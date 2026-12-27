@@ -63,6 +63,12 @@ def job_env(threads, *, tessera=False):
     return env
 
 
+def cpu_metrics(row):
+    """Use the same process boundary for CPU and elapsed time, including startup."""
+    return dict(process_cpu_ms_per_frame=1000 * row["cpu_s"] / row["case"][-1],
+                process_average_cores=row["cpu_s"] / row["process_s"])
+
+
 def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None):
     scene, codec, w, h, n = case
     suffix = "mov" if codec in ("raw", "prores") else "mp4"
@@ -113,6 +119,7 @@ def main():
     parser.add_argument("binaries", nargs="+", type=Path)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--cpu", action="store_true", help="include process CPU milliseconds per frame and average core use")
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--codecs-only", action="store_true")
     args = parser.parse_args()
@@ -130,6 +137,8 @@ def main():
                                threads=args.threads, load=os.getloadavg())
                     try:
                         row.update(measure(exe, case, args.results.parent, args.threads))
+                        if args.cpu:
+                            row.update(cpu_metrics(row))
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
                         row["error"] = str(err)
                         failed = True

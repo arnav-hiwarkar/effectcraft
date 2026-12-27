@@ -8,7 +8,7 @@ import subprocess
 
 import numpy as np
 
-from run import digest, measure
+from run import cpu_metrics, digest, measure
 
 SCENES = ("corners", "scroll", "scroll-odd", "scroll-half", "dense")
 
@@ -85,6 +85,18 @@ def inspect_raw(movie, case, hashes):
                                          for k in stats[0]})
 
 
+def verify_output(row, reference):
+    hashes = row["frames_sha256"]
+    if any(a == b for a, b in zip(hashes, hashes[1:])):
+        raise ValueError("unexpected repeated frame in continuous motion")
+    if reference is not None:
+        if row["video"] != reference["video"]:
+            raise ValueError("stream metadata changed across arms or repetitions")
+        changed = [i for i, (a, b) in enumerate(zip(hashes, reference["frames_sha256"], strict=True)) if a != b]
+        if changed:
+            raise ValueError(f"{len(changed)} decoded frames differ, first at {changed[0]}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
@@ -98,6 +110,8 @@ def main():
     args = parser.parse_args()
     if min(args.repeat, args.threads) < 1:
         parser.error("expected positive threads and repeat")
+    if len(set(args.frames)) != len(args.frames) or len(set(args.scenes)) != len(args.scenes):
+        parser.error("each requested scene and duration must be unique")
     exe = args.binary.resolve(strict=True)
     sha = digest(exe)
     failed = False
@@ -116,12 +130,10 @@ def main():
                         row.update(measure(exe, case, args.results.parent, args.threads, tessera=enabled,
                                            inspect_raw=inspect_raw if case[1] == "raw" else None))
                         if args.cpu:
-                            row["process_cpu_ms_per_frame"] = 1000 * row["cpu_s"] / case[-1]
-                        observed = row["video"], row["frames_sha256"]
+                            row.update(cpu_metrics(row))
+                        verify_output(row, reference)
                         if reference is None:
-                            reference = observed
-                        if observed != reference:
-                            raise ValueError("decoded frames differ across arms or repetitions")
+                            reference = row
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
                         row["error"] = str(err)
                         failed = True
