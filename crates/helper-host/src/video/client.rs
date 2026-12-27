@@ -19,6 +19,7 @@ mod patch;
 mod pressure;
 mod probe;
 mod reservation;
+mod retained;
 mod sparse;
 mod surface_time;
 mod vt_layout;
@@ -256,6 +257,8 @@ pub struct BridgeReceipt {
     #[serde(default)]
     planar_repeat_v1: bool,
     #[serde(default, deserialize_with = "probe::named_object")]
+    picture_capabilities_v1: Option<retained::Capabilities>,
+    #[serde(default, deserialize_with = "probe::named_object")]
     requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
@@ -412,6 +415,7 @@ struct JobState {
     /// Slot proving the contents of the VT session's retained picture.
     /// The helper owns that picture independently of the exchange slot.
     retained_slot: Option<usize>,
+    pipe_surface: Option<retained::Surface>,
     proven_repeats: u64,
     elided_bytes: u128,
     pressure: Option<pressure::Observed>,
@@ -750,6 +754,7 @@ impl<'a> VideoHelper<'a> {
             self.adapter.is_some() && device.api.eq_ignore_ascii_case(&p.device) && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
         let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
         let reject_picture_claims = nvenc || patch_api || device.api.eq_ignore_ascii_case("vaapi");
+        let known_pipe = reject_picture_claims && device.api.eq_ignore_ascii_case(&p.device);
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -863,6 +868,18 @@ impl<'a> VideoHelper<'a> {
         }
         self.start_by = None;
         let amf_qsv = opened.bridge.as_ref().filter(|b| hardware && patch_api && b.provider.eq_ignore_ascii_case(&p.device));
+        // Only the known raw pipes retain inputs in request order. The
+        // opened receipt must explicitly rule out per-picture controls.
+        let pipe_repeat = hardware
+            && known_pipe
+            && surface
+            && repeat_surface
+            && opened.bridge.as_ref().is_some_and(|bridge| {
+                bridge.matches_session(&p.device, &p.profile, picture.bit_depth)
+                    && bridge.picture_capabilities_v1.as_ref().is_some_and(|caps| {
+                        caps.permits_repeat(bridge.planar_repeat_v1, bridge.surface_patch_v1)
+                    })
+            });
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
         } else {
@@ -873,6 +890,7 @@ impl<'a> VideoHelper<'a> {
             JobState {
                 sparse,
                 retained_slot: None,
+                pipe_surface: pipe_repeat.then(retained::Surface::default),
                 proven_repeats: 0,
                 elided_bytes: 0,
                 pressure: if amf_qsv.is_some_and(|b| b.requested_mode.is_some()) {
@@ -1002,20 +1020,21 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
-        // The previous VT frame must have been acknowledged by this job
-        // before its IOSurface can be reused by proof. Never wait just to
-        // obtain that proof. Slot pressure may already have delivered it.
+        // V1 has job-level keyint and no per-frame controls. Substitute
+        // only the bare surface payload. Every frame still gets its own
+        // request, ordinal, output slot, acknowledgement and packet checks.
+        // VT needs an acknowledged IOSurface. The raw pipe also accepts
+        // ordered dependencies while its previous write is outstanding.
         let start = Instant::now();
         let surface_work = matches!(input, Input::Surface(_) | Input::Patch { .. });
         let mut proven = false;
         let input = match input {
             Input::Surface(bytes) => {
                 if let Some(st) = self.state.get(&job)
-                    && st.sent.is_empty()
                     && let Some(previous) = st.previous_surface
                     && previous.checked_add(1) == Some(frame)
-                    && let Some(cache) = st.retained_slot.and_then(|i| st.sparse.get(i))
-                    && cache.proves(bytes)
+                    && (st.pipe_surface.as_ref().is_some_and(|cache| cache.proves(bytes))
+                        || (st.sent.is_empty() && st.retained_slot.and_then(|i| st.sparse.get(i)).is_some_and(|cache| cache.proves(bytes))))
                 {
                     proven = true;
                     Input::Repeat(previous)
@@ -1025,21 +1044,15 @@ impl<'a> VideoHelper<'a> {
             }
             other => other,
         };
-        let surface = matches!(input, Input::Surface(_));
+        let surface = match &input {
+            Input::Surface(bytes) => Some(*bytes),
+            _ => None,
+        };
         let planar = matches!(input, Input::Eight(_) | Input::Ten(_));
         let upload = !matches!(input, Input::Repeat(_));
         let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
             let elapsed = start.elapsed();
-            if (upload || proven)
-                && let Some(st) = self.state.get_mut(&job)
-            {
-                st.input_write_time = st.input_write_time.saturating_add(elapsed);
-                if upload {
-                    st.input_bytes += u128::from(written);
-                    st.elided_bytes += u128::from(st.picture.len - written);
-                }
-            }
             self.undispatched = None;
             self.send(&request, self.opts.frame_timeout).map(|()| (written, elapsed))
         });
@@ -1047,12 +1060,24 @@ impl<'a> VideoHelper<'a> {
             // A local failure precedes dispatch. A pipe failure stops the helper instead.
             self.jobs.abandon_frame(job);
         }
-        let (written, elapsed) = sent?;
+        let (written, mut elapsed) = sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            let dispatched = Instant::now();
+            if upload && let Some(cache) = &mut st.pipe_surface {
+                cache.replace(surface);
+                elapsed = elapsed.saturating_add(dispatched.elapsed());
+            }
+            if upload || proven {
+                st.input_write_time = st.input_write_time.saturating_add(elapsed);
+                if upload {
+                    st.input_bytes += u128::from(written);
+                    st.elided_bytes += u128::from(st.picture.len - written);
+                }
+            }
             if let Some(timer) = &mut st.surface_time {
                 timer.record(start, surface_work, written, elapsed);
             }
-            if surface && st.repeat_surface && !st.sparse.is_empty() {
+            if surface.is_some() && st.repeat_surface && !st.sparse.is_empty() {
                 st.retained_slot = Some(slot as usize);
             }
             if proven {
@@ -1068,7 +1093,7 @@ impl<'a> VideoHelper<'a> {
             let from_planes = planar || (!upload && st.previous_planar.is_some());
             st.previous_surface = (!from_planes && st.repeat_surface).then_some(frame);
             st.previous_planar = (from_planes && st.planar_repeat).then_some(frame);
-            st.sent.push_back(Instant::now());
+            st.sent.push_back(dispatched);
         }
         Ok(())
     }
@@ -1416,6 +1441,11 @@ impl<'a> VideoHelper<'a> {
                                 Some(text) => text.push_str(&format!(", {host}")),
                                 None => summary = Some(host),
                             }
+                        }
+                        if let Some(text) = &mut summary
+                            && st.pipe_surface.is_some()
+                        {
+                            text.push_str(&format!(", {} proven pipe repeats", st.proven_repeats));
                         }
                         self.last_pressure = summary.map(|text| (*job, text));
                     }

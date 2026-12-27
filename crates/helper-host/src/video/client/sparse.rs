@@ -11,7 +11,7 @@ pub(super) struct Slot {
     len: usize,
 }
 
-fn pattern(block: &[u8]) -> Option<[u8; 4]> {
+pub(super) fn pattern(block: &[u8]) -> Option<[u8; 4]> {
     let (head, rest) = block.split_first_chunk::<4>()?;
     // Compare every byte after the prefix with the byte one period earlier.
     // No hash or sampled equality. Even a partial final period must match.
