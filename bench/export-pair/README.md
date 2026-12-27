@@ -40,3 +40,17 @@ ratio with its case. Values above one favour the candidate. The two MiB
 columns separately show maximum peaks. A missing or rejected case withholds
 all aggregates. Runs below five pairs are screens. Keep compressed-only and
 full-corpus summaries separate.
+
+## Diagnosing a changed Main10 sample
+
+Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.
+
+```sh
+export RAYON_NUM_THREADS=4
+"$OUT/base" moving reference16 640 360 6 "$OUT/moving.f32"
+"$OUT/base" moving main10 640 360 6 "$OUT/base.mp4"
+"$OUT/stock" moving main10 640 360 6 "$OUT/stock.mp4"
+python3 -B bench/export-pair/main10.py "$OUT/moving.f32" "$OUT/base.mp4" "$OUT/stock.mp4"
+```
+
+The diagnostic requires NumPy. Check the per-frame SHA-256 list against the timed runs. The script validates the stream tags and decodes native 10-bit planes. It composites float pixels over the composition background, converts to limited-range BT.709 in double precision, averages each 2×2 chroma cell and rounds once. It reports full-scale PSNR (peak 1023) per plane against that reference and against the 8-bit intermediate. The aggregate uses pooled square error. This is a single operating point. A smaller error on this witness cannot establish rate-distortion performance over other material.
