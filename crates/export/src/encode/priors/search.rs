@@ -11,16 +11,16 @@ use crate::cert::{Certifier, ExactBatch};
 pub(crate) type Region = ([usize; 4], [i16; 2], i8);
 
 impl Priors {
+    pub(crate) fn follows(&self, size: (u32, u32), index: u64, previous: Option<u64>, keyint: u32) -> bool {
+        self.size == size
+            && self.index == index
+            && previous.and_then(|i| i.checked_add(1)) == Some(index)
+            && keyint != 0
+            && !index.is_multiple_of(u64::from(keyint))
+    }
+
     pub(crate) fn regions(&self, size: (u32, u32), index: u64, previous: Option<u64>, keyint: u32) -> &[Region] {
-        if self.size != size
-            || self.index != index
-            || previous.and_then(|i| i.checked_add(1)) != Some(index)
-            || keyint == 0
-            || index.is_multiple_of(u64::from(keyint))
-        {
-            return &[];
-        }
-        &self.search
+        if self.follows(size, index, previous, keyint) { &self.search } else { &[] }
     }
 }
 
@@ -209,6 +209,7 @@ mod tests {
             size,
             pair_content: None,
             translation: Some(Translation::new(&cx, cx.comp().unwrap(), size).unwrap()),
+            still: None,
             search_job: Some(&job),
             saliency: Some(crate::cert::saliency::Plan::new(&job).unwrap()),
         };
@@ -309,7 +310,7 @@ mod tests {
         };
         let mut search = Vec::new();
         solid(&mut search, size, source, before);
-        let hints = Priors { index: 7, size, source: Some(source), repeated_rows: None, search };
+        let hints = Priors { index: 7, size, source: Some(source), repeated_rows: None, still_input: false, search };
         let valid = hints.regions(size, 7, Some(6), 12);
         assert!(valid.iter().any(|&([x, ..], [dx, _], q)| x as i32 + i32::from(dx) / 4 == before.x0 as i32 && dx < 0 && q < 0));
         assert!(valid.iter().any(|&(_, mv, _)| mv == [0, 0]));

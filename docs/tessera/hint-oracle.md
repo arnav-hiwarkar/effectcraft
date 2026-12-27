@@ -7,7 +7,7 @@ independent decode result exists for this experiment. The native opt-in is
 For the separate stock HEVC experiment, see [replaying a stable P picture](hevc-stills.md).
 It has its own switch and requires no codec patch.
 
-## Two different savings
+## Where advice can save work
 
 * **Stock HEVC and AV1, shared 8-bit GOP input.** The renderer sometimes
   supplies the same immutable `Held420` allocation again. The encoder's
@@ -18,6 +18,9 @@ It has its own switch and requires no codec patch.
   clears the handle. A hit avoids reading and widening the samples. Every
   packet still goes through normal encoding or the existing independent
   replay policy. No deep samples, inferred holds or equality hashes qualify.
+* **Stock HEVC, generated stills.** A [still interval](#stock-hevc-still-inputs-on-generated-timelines)
+  lets the adapter try an exact comparison even on a fresh allocation.
+  Serial inputs can also keep a weak binding to the widened planes.
 * **HEVC with the experimental codec delta.** The dependency pin is unchanged.
   The fork carries [the wavefront baseline](../../patches/craft-libs-all.patch)
   for revision `a754ce614e68eaa6f767c8ede383085666f89264`. The separate
@@ -179,3 +182,36 @@ Measure full export separately, including startup and the cost of declined
 probes. For VP9 compare converted planes and decoded alpha, including an
 odd-width final pixel differing outside the sampled window. For HEVC compare
 search proposals and packets with and without the veto on mixed stacks.
+
+## Stock HEVC still inputs on generated timelines
+
+Hypothesis recorded before implementation against `457d853f9`. On titles and
+cards the same picture can arrive as serial YUV or as a fresh allocation,
+even when the codec lacks a search API. Restricting a comparison with the
+lane's widened input to pairs inside one certified still interval could
+avoid repeated stores, especially at 4K. A bound immutable owner could also
+avoid the comparison on longer runs. This is an input preparation experiment
+under `EFFECTCRAFT_ENCODER_PRIORS=1`. It gives no permission to reuse a
+reference or packet, skip a submission or change QP.
+
+Try to disprove it with a one-code edit in the last Cr sample inside a
+predicted hold, a restored older allocation, a card boundary, a lane gap,
+an IDR and a global adjustment. Require exact input and packet parity with
+ordinary encoding. Moving graphics, mixed demos, footage and heavy effects
+are refusal or overhead controls. Exclude alpha, Main10 and odd geometry.
+Kill on a wrong accepted hint, any worse scene BD-rate or the wall-time
+regressions above. Count all comparisons and misses. No result is measured.
+
+The producer uses the existing generated-artwork proof for up to 64
+independent layers. The next trim or transform key ends the interval.
+Adjustment layers, moving segments, unsupported filters and staged timelines
+decline. The adapter requires the right picture index, dimensions, a fresh
+adjacent predecessor and a non-key position. It compares against input
+scratch only. A mismatch widens the entire picture and replaces the weak
+binding. The separate fixed-reference path already checks repacked inputs
+when there is no group cache, so it gets no second scan.
+
+Count the debug messages `HEVC still prior reused bound input`,
+`HEVC still prior matched all widened input samples` and
+`HEVC still prior declined=input-mismatch` separately. A hit says nothing
+about motion search, rate control or reconstructed pixels.

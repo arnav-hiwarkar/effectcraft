@@ -17,6 +17,8 @@ pub(crate) struct Priors {
     pub size: (u32, u32),
     pub source: Option<SolidPrior>,
     pub repeated_rows: Option<Confidence>,
+    /// Candidate for comparing the entire input with HEVC's widened scratch.
+    pub still_input: bool,
     pub search: Vec<Region>,
 }
 
@@ -209,10 +211,38 @@ impl<'a> Translation<'a> {
     }
 }
 
+struct StillInput<'a> {
+    spans: crate::cert::still::StillSpans<'a>,
+    settings: &'a RenderSettings,
+    comp: &'a Comp,
+}
+
+impl<'a> StillInput<'a> {
+    fn new(job: &'a Cx<'_>, comp: &'a Comp) -> Option<Self> {
+        if job.options.staged_timeline || job.output.codec.profile.bit_depth() != 8 || !comp.width.is_multiple_of(2) || !comp.height.is_multiple_of(2) {
+            return None;
+        }
+        let spans = crate::cert::still::StillSpans::new(job.job, comp)?;
+        Some(Self { spans, settings: job.settings, comp })
+    }
+
+    fn covers(&self, index: u64) -> bool {
+        if index == 0 || index >= self.settings.frame_count(self.comp) {
+            return false;
+        }
+        // The next trim or transform event is exclusive, even when the
+        // two cards on either side happen to have the same appearance.
+        let previous = self.settings.frame_time(self.comp, index - 1);
+        let now = self.settings.frame_time(self.comp, index);
+        previous < now && self.spans.until(previous).is_some_and(|end| now < end)
+    }
+}
+
 pub(crate) struct Producer<'a> {
     size: (u32, u32),
     pair_content: Option<Timeline>,
     translation: Option<Translation<'a>>,
+    still: Option<StillInput<'a>>,
     search_job: Option<&'a crate::Job<'a>>,
     saliency: Option<crate::cert::saliency::Plan<'a>>,
 }
@@ -222,13 +252,18 @@ impl<'a> Producer<'a> {
         if cfg!(target_arch = "wasm32") || !std::env::var("EFFECTCRAFT_ENCODER_PRIORS").is_ok_and(|v| v == "1") {
             return None;
         }
-        let search = job.output.format == OutputFormat::Hevc
+        Self::enabled(job, comp, size)
+    }
+
+    fn enabled(job: &'a Cx<'_>, comp: &'a Comp, size: (u32, u32)) -> Option<Self> {
+        let hevc = job.output.format == OutputFormat::Hevc
             && job.output.channels == Channels::Rgb
             && job.options.hardware.is_none()
             && size == (comp.width, comp.height)
             && std::ptr::eq(job.comp()?, comp);
-        let search_job = search.then_some(job.job).filter(|_| crate::hevc_av1::render_hints_available());
-        if search && search_job.is_none() {
+        let still = if hevc { StillInput::new(job, comp) } else { None };
+        let search_job = hevc.then_some(job.job).filter(|_| crate::hevc_av1::render_hints_available());
+        if hevc && search_job.is_none() {
             log::debug!(target: "effectcraft_export", "HEVC search priors declined=unsupported qp=unchanged");
         }
         // Only VP9 alpha takes RGBA input through the two-row verifier.
@@ -263,7 +298,7 @@ impl<'a> Producer<'a> {
         });
         let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
         let pair_content = content.filter(|_| pairs);
-        Some(Self { size, pair_content, translation, search_job, saliency })
+        Some(Self { size, pair_content, translation, still, search_job, saliency })
     }
 
     pub(crate) fn for_frame(&self, pixels: &Pixels, index: u64) -> Option<Priors> {
@@ -280,12 +315,20 @@ impl<'a> Producer<'a> {
         {
             search::protect(plan, pixels, self.size, index, &mut search);
         }
-        let hints = Priors { index, size: self.size, source, repeated_rows, search };
+        let still_input = self.still.as_ref().is_some_and(|plan| {
+            let frame = match pixels {
+                Pixels::Yuv420(_, f) => f,
+                Pixels::Held420(f) => f.as_ref(),
+                _ => return false,
+            };
+            matches!(frame, Frame420::Bits8(_)) && frame.fits(self.size.0, self.size.1) && plan.covers(index)
+        });
+        let hints = Priors { index, size: self.size, source, repeated_rows, still_input, search };
         if let Some(s) = hints.source {
             log::trace!(target: "effectcraft_export", "prior index={index} layer={:?} region={:?} transition={:?} qp_delta={:?} confidence={:?}",
                 s.layer, s.region, s.transition, s.qp_delta, s.confidence);
         }
-        (source.is_some() || repeated_rows.is_some() || !hints.search.is_empty() || matches!(pixels, Pixels::Held420(_))).then_some(hints)
+        (still_input || source.is_some() || repeated_rows.is_some() || !hints.search.is_empty() || matches!(pixels, Pixels::Held420(_))).then_some(hints)
     }
 }
 
@@ -367,6 +410,75 @@ pub(super) fn conversion_rows(bytes: &[u8], size: (u32, u32)) -> Option<std::ops
 #[cfg(test)]
 mod tests {
     use super::probe;
+
+    #[test]
+    fn still_input_stops_at_a_card_cut_and_declines_a_global_adjustment() {
+        use super::{Arc, Cx, Frame420, Pixels, Producer, VideoEncoder, submit_shared};
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{Comp, ItemKind, LayerSource, Project, Solid, build};
+        use effectcraft_raster::yuv::{Planes, Yuv420};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_25;
+        let size = (32, 32);
+        let mut comp = Comp::new(size.0, size.1, rate, rate.tick_of(7));
+        comp.work_area = (rate.tick_of(1), comp.duration);
+        let solid = Solid { width: 32, height: 32, pixel_aspect: 1.0, color: [0.8, 0.2, 0.1] };
+        let item = project.add_item("Red", Default::default(), None, ItemKind::Solid(solid));
+        for start in [1, 4] {
+            let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, size, None);
+            card.in_point = rate.tick_of(start);
+            comp.layers.push(card);
+        }
+        let id = project.add_item("Cards", Default::default(), None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.keyframe_interval = 5;
+        let settings = RenderSettings::default();
+        for adjustment in [false, true] {
+            project.comp_mut(id).unwrap().layers[1].switches.adjustment = adjustment;
+            let job = crate::Job {
+                project: &project,
+                comp: id,
+                settings: &settings,
+                output: &output,
+                path: "cards.mp4",
+                expr: None,
+                footage: &effectcraft_render::NoFootage,
+                accel: None,
+                nested_switches: true,
+                sink: None,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            let producer = Producer::enabled(&cx, cx.comp().unwrap(), size).unwrap();
+            let codes = crate::encode::output_codes(&project.settings, output.channels);
+            let encoder = || crate::hevc_av1::Hevc::new(size.0, size.1, rate, &output, codes, 6, None).unwrap();
+            let (mut reference, mut trial) = (encoder(), encoder());
+            let picture = |y| {
+                let frame = Frame420::Bits8(Planes { y: vec![y; 1024], u: vec![128; 256], v: vec![128; 256] });
+                Arc::new(Pixels::Yuv420(Yuv420::default(), frame))
+            };
+            let (a, b) = (picture(48), picture(192));
+            // Same artwork across a trim. Deliberately contradict the second
+            // hold with a different picture, then restore the old allocation.
+            for (index, px) in [a.clone(), a.clone(), a.clone(), a.clone(), b, a].iter().enumerate() {
+                let index = index as u64;
+                let candidate = producer.for_frame(px, index).is_some_and(|h| h.still_input);
+                assert_eq!(candidate, !adjustment && index != 0 && index != 3);
+                let expected = reference.encode(px, index).unwrap();
+                let actual = submit_shared(Some(&producer), &mut trial, px, index).unwrap();
+                assert_eq!(actual.len(), expected.len());
+                for (got, want) in actual.iter().zip(&expected) {
+                    assert_eq!((&got.data, got.key, got.cto), (&want.data, want.key, want.cto));
+                }
+                // No group cache here. Only an admitted serial input keeps
+                // a weak binding, and a key picture must clear it.
+                assert_eq!(Arc::weak_count(px) != 0, candidate && index != 5);
+            }
+            assert!(reference.flush().unwrap().is_empty() && trial.flush().unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn vp9_candidates_can_alternate_and_screen_margins_do_not_hide_a_central_title() {
