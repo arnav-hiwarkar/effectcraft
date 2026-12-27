@@ -40,6 +40,11 @@ fn run() -> Result<(), String> {
     {
         return pair::run(rest);
     }
+    if let [mode, rest @ ..] = &args[..]
+        && mode == "--fleet"
+    {
+        return pair::fleet::run(rest);
+    }
     let probe = args.first().is_some_and(|arg| arg == "--probe");
     let control = args.first().is_some_and(|arg| arg == "--control");
     let automatic = args.first().is_some_and(|arg| arg == "--auto");
