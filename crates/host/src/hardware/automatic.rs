@@ -92,6 +92,13 @@ mod tests {
         let adapters = parse(json!([table])).unwrap();
         assert_eq!((adapters[0].command)().get_program(), program.as_os_str());
         assert!(parse(json!([table, table])).is_none());
+        for key in ["0123456789ABCDEF", "+123456789abcdef"] {
+            let mut invalid = table.clone();
+            let mut extra = table["quality"][0].clone();
+            extra["key"] = json!(key);
+            invalid["quality"].as_array_mut().unwrap().push(extra);
+            assert!(parse(json!([invalid])).is_none());
+        }
         let mut unsafe_path = table.clone();
         unsafe_path["program"] = json!("relative-helper");
         assert!(parse(json!([unsafe_path])).is_none());

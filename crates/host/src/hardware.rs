@@ -842,7 +842,7 @@ impl VideoHelperEncoder {
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
                     return Err(HardwareRefusal::Declined("could not verify the fixed-QP receipt and IDR/P/IDR probe".into()));
                 }
-                Err(e @ (VideoError::Job { .. } | DeviceBlocked | CachedUnsupported | CachedTimeout)) if helper.is_running() => {
+                Err(e @ (VideoError::Job { .. } | VideoError::Uncalibrated | DeviceBlocked | CachedUnsupported | CachedTimeout)) if helper.is_running() => {
                     why = adapter.refusal(e);
                     continue;
                 }
@@ -1209,7 +1209,13 @@ impl Exporter for HardwareExporter {
         self.files.export_fanout(job, followers, progress)
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
-        if self.automatic && (job.staged_timeline || !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc)) {
+        // Automatic selection must not replace an explicit request for
+        // independent groups with a continuous hardware rate history.
+        if self.automatic
+            && (job.staged_timeline
+                || !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc)
+                || std::env::var_os("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_some_and(|value| value == "1"))
+        {
             return self.files.export_async(job, progress);
         }
         #[cfg(target_os = "linux")]

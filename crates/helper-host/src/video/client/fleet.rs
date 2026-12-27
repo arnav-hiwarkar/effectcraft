@@ -1,5 +1,6 @@
 //! Operator-supplied calibration only. A helper or project cannot grant itself
 //! an extra session. A missing or stale match keeps exclusive admission.
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -47,10 +48,16 @@ pub struct InstalledCalibration {
 
 impl InstalledCalibration {
     pub fn qualified(&self) -> bool {
+        let mut keys = HashSet::new();
         !self.generation.trim().is_empty()
             && self.render_node.is_none_or(|n| (100..=999).contains(&n))
             && (1..=256).contains(&self.quality.len())
-            && self.quality.iter().all(|q| q.key.len() == 16 && u64::from_str_radix(&q.key, 16).is_ok() && q.qualifies())
+            && self.quality.iter().all(|q| {
+                q.key.len() == 16
+                    && q.key.bytes().all(|b| b.is_ascii_hexdigit())
+                    && u64::from_str_radix(&q.key, 16).is_ok_and(|key| keys.insert(key))
+                    && q.qualifies()
+            })
     }
 
     pub fn accepts(&self, key: u64) -> bool {
