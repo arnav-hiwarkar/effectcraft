@@ -274,3 +274,62 @@ fn search_budget_depends_on_the_number_of_groups_actually_avoided() {
     assert!(search_fits(base * 15, extra));
     assert!(!search_fits(base * 15, extra * 2));
 }
+
+#[test]
+fn irregular_cuts_are_independent_in_display_order_even_after_a_one_frame_ripple() {
+    use crate::export_cut_groups_async;
+    use effectcraft_time::Tick;
+
+    let render = |workers, ripple: i64| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).stack_size(8 << 20).build().unwrap();
+        pool.install(|| {
+            let mut bytes = Vec::new();
+            with_card(true, |job| {
+                // A custom start advances one picture. The same editorial
+                // cuts therefore move one place earlier in the output.
+                let settings =
+                    RenderSettings { time_span: TimeSpan::Custom { start: RATE.tick_of(ripple), end: RATE.tick_of(FRAMES as i64) }, ..Default::default() };
+                let job = Job { settings: &settings, ..job };
+                let starts = [3, 7, 9, 12, 16, 18, 21, 24, 27, 31];
+                let cuts = starts.map(|k| RATE.tick_of(k) - Tick(1));
+                let report = block_on(export_cut_groups_async(&job, &cuts, &mut |_| true)).unwrap();
+                assert_eq!(report.frames, FRAMES - ripple as u64);
+                bytes = std::fs::read(job.path).unwrap();
+                let movie = open(bytes.as_slice()).unwrap();
+                let track = &movie.tracks[0];
+                let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+                assert_eq!(track.samples.len() as u64, report.frames);
+                let mut first = 0;
+                for end in starts.into_iter().chain([FRAMES as i64]) {
+                    let last = (end - ripple) as usize;
+                    let mut decoder = Decoder::with_threads(1);
+                    decoder.configure_avcc(&config.to_bytes()).unwrap();
+                    let mut displayed = Vec::new();
+                    for i in first..last {
+                        let sample = &track.samples[i];
+                        assert_eq!(sample.is_sync, i == first);
+                        let packet = movie.read_sample(bytes.as_slice(), 0, i).unwrap();
+                        displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+                    }
+                    displayed.extend(decoder.flush());
+                    assert!(decoder.take_error().is_none());
+                    assert_eq!(displayed.len(), last - first);
+                    for (picture, index) in displayed.iter().zip(first..last) {
+                        assert_eq!(picture.pts, index as i64 * RATE.den);
+                    }
+                    first = last;
+                }
+                // Neither adjacent IDRs nor a shot longer than the configured
+                // ceiling can be repaired by silently inserting a grid.
+                for bad in [&cuts[1..], &[cuts[0], cuts[0]][..]] {
+                    assert!(matches!(block_on(export_cut_groups_async(&job, bad, &mut |_| true)), Err(ExportError::Unsupported(_))));
+                    assert!(std::fs::read(job.path).unwrap() == bytes);
+                }
+            });
+            bytes
+        })
+    };
+    for ripple in [0, 1] {
+        assert!(render(1, ripple) == render(3, ripple));
+    }
+}

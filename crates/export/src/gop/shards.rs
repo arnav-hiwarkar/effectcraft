@@ -126,13 +126,13 @@ fn cancelled(job: &Cx<'_>) -> Result<()> {
 }
 
 impl<P: Send> Shards<P> {
-    pub(super) fn new(run: Range<u64>, interval: u64, count: usize, w: u32, h: u32) -> Self {
+    pub(super) fn new(run: Range<u64>, interval: u64, count: usize, w: u32, h: u32, cuts: Option<crate::cuts::Cuts>) -> Self {
         // Admission estimate only. The encoder owns its transient output. A
         // packet may enter the reorder queue only if its capacity really fits.
         let slot = (w as usize).saturating_mul(h as usize).saturating_mul(4).saturating_add(64 << 10);
         Self {
             next: Some(run.start),
-            dispatch: Dispatch::new(run.start, run.end, interval, count),
+            dispatch: Dispatch::new(run.start, run.end, interval, count, cuts),
             plan: Plan { run, slot, acquire: |bytes| credits::try_acquire(Mux, bytes) },
             ready: (0..count).map(|_| VecDeque::new()).collect(),
             buffered: budget::Queued::new(true),
@@ -301,7 +301,7 @@ mod tests {
     use crate::credits::Pool;
 
     fn schedule(run: Range<u64>, acquire: fn(usize) -> Option<Permit>) -> Shards<u64> {
-        let mut shards = Shards::new(run, 4, 3, 16, 16);
+        let mut shards = Shards::new(run, 4, 3, 16, 16, None);
         shards.buffered = budget::Queued::default();
         shards.plan.acquire = acquire;
         shards

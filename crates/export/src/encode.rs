@@ -1720,6 +1720,10 @@ fn movie_stream<'c, 'a>(
     } else {
         StreamPlan::mp4(job.output, keyint, total)
     };
+    // Legacy histories are keyed by interval and cannot describe irregular shots.
+    if job.cut_groups.is_some() {
+        return (plan, None);
+    }
     let stream = Stream::new(job, comp, plan, || format!("{:?}", encoder.sample_entry()));
     (plan, stream)
 }
@@ -1886,7 +1890,7 @@ impl MovieEncoders {
                     _ => Box::new(crate::hevc_av1::Av1::new(w, h, rate, om, codes)?),
                 })
             });
-            return Ok(Box::new(even::EvenGroups::new(make, keyint, end)?));
+            return Ok(Box::new(even::EvenGroups::new(make, keyint, end, job.cut_groups.clone())?));
         }
         Ok(match fmt {
             OutputFormat::H264 => Box::new(h264()?),
@@ -2012,6 +2016,7 @@ async fn movie_attempt<'a>(
 ) -> Result<Option<Report>> {
     #[cfg(not(target_arch = "wasm32"))]
     if companions.is_none()
+        && job.cut_groups.is_none()
         && let Some(winner) = matched::select(job, comp, &setup).await
     {
         return winner.write(job, comp, st, setup).map(Some);

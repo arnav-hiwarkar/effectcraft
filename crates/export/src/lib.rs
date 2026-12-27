@@ -40,6 +40,8 @@ pub mod cert;
 pub mod content;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod credits;
+mod cuts;
+pub use cuts::export_cut_groups_async;
 mod deep;
 mod egraph;
 mod encode;
