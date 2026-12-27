@@ -1,5 +1,6 @@
 mod annex;
 mod avc;
+mod capabilities;
 mod encoder;
 mod hevc;
 mod intel;
@@ -27,6 +28,7 @@ use craft_hwencode::{Codec, Colour, Profile, Range};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use capabilities::{PictureCapabilities, Refusal};
 use encoder::{Encoder, Install};
 use nvenc::{Trace, Trial};
 use picture::Picture;
@@ -178,9 +180,13 @@ impl Open {
         if self.bit_depth == 10 { 2 } else { 1 }
     }
 
+    fn control_refusal(&self) -> Option<Refusal> {
+        (self.roi || self.qp_map || self.picture_qp).then_some(Refusal::NoRegionalReadback)
+    }
+
     fn validate(&self, api: &str, len: u64) -> Result<u64> {
-        if self.roi || self.qp_map || self.picture_qp {
-            return Err(invalid("the raw video pipe cannot apply or verify per-picture ROI or QP controls"));
+        if let Some(reason) = self.control_refusal() {
+            return Err(invalid(reason.message()));
         }
         let [n, d] = self.rate;
         match (self.hevc_cqp, self.nvenc_cq, self.bitrate_kbps) {
@@ -338,9 +344,9 @@ enum Request {
 }
 
 impl Request {
-    // Keep deny_unknown_fields on every transport. Only the three known
-    // picture controls get a recoverable protocol response, even if empty.
-    fn picture_refusal(&self, expected: u64) -> Result<Option<Value>> {
+    // Check controls even on otherwise valid repeat and patch requests.
+    // Unknown fields still fail strict request decoding.
+    fn picture_refusal(&self, expected: u64, caps: PictureCapabilities) -> Result<Option<Value>> {
         let (job, frame, requested) = match self {
             Self::Frame { job, frame, roi, qp_map, picture_qp, .. }
             | Self::Surface { job, frame, roi, qp_map, picture_qp, .. }
@@ -348,16 +354,20 @@ impl Request {
             | Self::Patch { job, frame, roi, qp_map, picture_qp, .. } => (*job, *frame, *roi || *qp_map || *picture_qp),
             _ => return Ok(None),
         };
-        if !requested {
+        let reason = if requested {
+            Refusal::NoRegionalReadback
+        } else if matches!(self, Self::Patch { .. }) {
+            let Some(reason) = caps.patch_refusal() else { return Ok(None) };
+            reason
+        } else {
             return Ok(None);
-        }
+        };
         if frame != expected {
-            return Err(invalid("out-of-order picture control"));
+            return Err(invalid("out-of-order picture request"));
         }
-        Ok(Some(json!({
-            "op":"error", "job":job, "frame":frame, "code":"unsupported",
-            "message":"the raw video pipe cannot apply or verify per-picture ROI or QP controls"
-        })))
+        let mut reply = reason.reply(job);
+        reply["frame"] = json!(frame);
+        Ok(Some(reply))
     }
 }
 
@@ -728,7 +738,7 @@ fn say(reply: Value) -> Result<()> {
     out.flush()
 }
 
-fn hello(install: &Install) -> Result<()> {
+fn hello(install: &Install, caps: PictureCapabilities) -> Result<()> {
     let api = install.api;
     let encode: Vec<_> = formats(api)
         .filter(|(codec, _, _)| api != "mf" || !install.reorder || *codec == Codec::H264)
@@ -742,7 +752,8 @@ fn hello(install: &Install) -> Result<()> {
             }
             Some(json!({
                 "codec":codec, "profiles":[profile], "bit_depths":[depth],
-                "surface_formats":[Surface::for_depth(depth)], "repeat_surface":true,
+                "surface_formats":[Surface::for_depth(depth)], "repeat_surface":caps.repeat_surface(),
+                "picture_capabilities_v1":caps,
                 "min_size":[128,128], "max_size":[4096,2160], "rate_control":modes
             }))
         })
@@ -803,7 +814,8 @@ pub fn run() -> Result<()> {
     if !file.metadata()?.is_file() {
         return Err(invalid("expected a regular exchange file"));
     }
-    hello(&install)?;
+    let caps = PictureCapabilities::new(install.api, install.tail.is_some());
+    hello(&install, caps)?;
     // One export per process. Keep a failed id until cancellation, ignoring
     // any other already-pipelined frames for that job.
     let mut id = 0;
@@ -813,6 +825,10 @@ pub fn run() -> Result<()> {
         match req {
             Request::Open(plan) if id == 0 && plan.job != 0 => {
                 id = plan.job;
+                if let Some(reason) = plan.control_refusal() {
+                    say(reason.reply(id))?;
+                    continue;
+                }
                 match Job::open(&install, plan, &file) {
                     Ok(mut job) => {
                         let config = base64(&job.headers.record()?);
@@ -834,11 +850,7 @@ pub fn run() -> Result<()> {
                         if let Some(len) = job.plan.flush_reuse_bytes() {
                             reply["flush_reuse_bytes"] = json!(len);
                         }
-                        if matches!(install.api, "amf" | "qsv") {
-                            reply["surface_patch_v1"] = json!(true);
-                            job.picture.planar_repeat = true;
-                            reply["planar_repeat_v1"] = json!(true);
-                        }
+                        caps.opened(&mut reply, &mut job.picture);
                         if let Some(mode) = install.modes.label() {
                             reply["requested_mode"] = json!(mode);
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
@@ -907,7 +919,7 @@ pub fn run() -> Result<()> {
                 let Some(j) = active.as_mut() else { continue };
                 // Retire the job before reading a slot, reusing a held
                 // picture or submitting bytes. Never retry at scalar QP.
-                if let Some(reply) = req.picture_refusal(j.sent)? {
+                if let Some(reply) = req.picture_refusal(j.sent, caps)? {
                     active = None;
                     say(reply)?;
                     continue;
@@ -916,7 +928,7 @@ pub fn run() -> Result<()> {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
                     Request::Repeat { frame, slot, previous, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Repeat { previous, frame })),
-                    Request::Patch { frame, slot, previous, spans, .. } if matches!(install.api, "amf" | "qsv") => {
+                    Request::Patch { frame, slot, previous, spans, .. } => {
                         (Some(frame), j.frame(&file, frame, slot, Input::Patch { previous, frame, spans: &spans }))
                     }
                     Request::Flush { out, .. } => (None, j.flush(&file, out)),
@@ -1059,7 +1071,10 @@ mod tests {
                     let mut request = raw.clone();
                     request[field] = value;
                     let plan = parse(request);
+                    let refusal = plan.control_refusal().unwrap().reply(plan.job);
                     let reply = open_error(plan.job, plan.validate(api, 28672).unwrap_err()).unwrap();
+                    assert_eq!(refusal["picture_refusal_v1"], "no_regional_readback");
+                    assert_eq!(refusal["message"], reply["message"]);
                     assert_eq!(reply["job"], raw["job"]);
                     assert_eq!(reply["code"], "unsupported");
                 }
@@ -1068,7 +1083,57 @@ mod tests {
     }
 
     #[test]
+    fn picture_receipt_matches_legacy_flags_and_patch_admission() {
+        let plan: Open = serde_json::from_value(json!({
+            "job":31,"device":"qsv","codec":"hevc","profile":"main",
+            "width":128,"height":128,"rate":[30,1],"bitrate_kbps":0,"hevc_cqp":24,"keyint":30,
+            "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+            "slots":[{"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}}]
+        }))
+        .unwrap();
+        let patch: Request = serde_json::from_value(json!({
+            "op":"encode.surface_patch","job":31,"frame":17,"previous":16,"slot":0,"spans":[[0,8]]
+        }))
+        .unwrap();
+        let mut picture = Picture::black(&plan);
+        for (api, held, extended) in [
+            ("amf", false, true),
+            ("nvenc", false, false),
+            ("qsv", false, true),
+            ("vaapi", false, false),
+            ("nvenc", true, false),
+            ("vaapi", true, false),
+        ] {
+            let caps = PictureCapabilities::new(api, held);
+            let mut opened = json!({});
+            caps.opened(&mut opened, &mut picture);
+            let receipt = &opened["picture_capabilities_v1"];
+            assert_eq!(receipt, &json!(caps));
+            assert!(caps.repeat_surface() && receipt["repeat_surface"]["status"] == "supported");
+            assert_eq!(picture.planar_repeat, extended);
+            for (feature, flag) in [("planar_repeat", "planar_repeat_v1"), ("surface_patch", "surface_patch_v1")] {
+                assert_eq!(opened.get(flag).and_then(Value::as_bool), extended.then_some(true));
+                assert_eq!(receipt[feature]["status"] == "supported", extended);
+            }
+            for name in ["roi", "qp_map", "picture_qp"] {
+                assert!(opened.get(name).is_none());
+                assert_eq!(receipt[name]["status"], "refused");
+                assert_eq!(receipt[name]["reason"], "no_regional_readback");
+            }
+            let refused = patch.picture_refusal(17, caps).unwrap();
+            assert_eq!(refused.is_none(), extended);
+            if let Some(reply) = refused {
+                assert_eq!(reply["picture_refusal_v1"], receipt["surface_patch"]["reason"]);
+                assert_eq!(reply["code"], "unsupported");
+                assert_eq!(reply["frame"], 17);
+                assert!(patch.picture_refusal(16, caps).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn late_picture_controls_refuse_the_exact_input_on_all_transports() {
+        let caps = PictureCapabilities::new("qsv", false);
         let plane = json!({"offset":0, "len":64, "stride":8, "size":[8,8]});
         for mut raw in [
             json!({"op":"encode.frame","planes":[plane,plane,plane]}),
@@ -1080,13 +1145,14 @@ mod tests {
             raw["frame"] = json!(17);
             raw["slot"] = json!(1);
             let parse = |value: &Value| request(&mut io::Cursor::new(format!("{value}\n"))).unwrap().unwrap();
-            assert!(parse(&raw).picture_refusal(17).unwrap().is_none());
+            assert!(parse(&raw).picture_refusal(17, caps).unwrap().is_none());
             for (name, value) in [("roi", json!([{"delta":-1}])), ("roi", Value::Null), ("qp_map", json!([])), ("picture_qp", json!(false))] {
                 let mut controlled = raw.clone();
                 controlled[name] = value;
                 let req = parse(&controlled);
-                assert!(req.picture_refusal(16).is_err());
-                let reply = req.picture_refusal(17).unwrap().unwrap();
+                assert!(req.picture_refusal(16, caps).is_err());
+                let reply = req.picture_refusal(17, caps).unwrap().unwrap();
+                assert_eq!(reply["picture_refusal_v1"], "no_regional_readback");
                 assert_eq!(reply["op"], "error");
                 assert_eq!(reply["code"], "unsupported");
                 assert_eq!(reply["job"], raw["job"]);

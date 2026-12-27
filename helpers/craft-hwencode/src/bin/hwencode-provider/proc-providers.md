@@ -86,13 +86,29 @@ independent regional QP evidence. A client requiring per-picture controls
 must declare them at open. The bridge returns a job-scoped `unsupported`
 for any `roi`, `qp_map` or `picture_qp` field in `encode.open`, including
 empty or null values. This happens before encoder startup and also applies
-when the scalar HEVC QP or bitrate would otherwise be valid. No capability
-is advertised for these controls. If any of these fields arrive on an
-actual planar, surface, repeated surface or patched surface input, the
+when the scalar HEVC QP or bitrate would otherwise be valid. If any of
+these fields arrive on a planar, surface, repeated surface or patched
+surface input, the
 bridge returns `unsupported` with the job and exact input frame index
 before reading or reusing the picture. The job ends without a packet
 acknowledgement. Cancel and close remain available. No scalar fallback is
 allowed after submission. Other unknown frame fields remain protocol errors.
+
+Each hello encode entry and the opened reply carry the same optional
+`picture_capabilities_v1` object. Its fields describe input transport only.
+Each has `status` equal to `supported` or `refused`. A refusal includes a
+machine-readable `reason`, also returned as `picture_refusal_v1` on the
+corresponding unsupported request. Older hosts can keep using the existing
+`repeat_surface`, `planar_repeat_v1` and `surface_patch_v1` flags.
+
+* `repeat_surface` requires the immediately preceding validated surface.
+  `planar_repeat` also permits the packed result of a planar submission.
+* `surface_patch` accepts changed byte spans against a previous surface.
+  That input optimization carries no quality instructions. AMF and QSV
+  allow both extensions. Other pipes report `transport_unavailable`, and
+  held movie jobs report `immutable_anchor`.
+* `roi`, `qp_map` and `picture_qp` always report `no_regional_readback`.
+  No driver setting or effect is inferred from the receipt.
 
 On NVENC, AMF, QSV and VAAPI the host also rejects non-null ROI, QP map
 and picture QP claims on an accepted open, packet batch, individual packet
