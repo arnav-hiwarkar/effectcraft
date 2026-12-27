@@ -12,6 +12,7 @@ mod auto;
 mod aux_channels;
 mod collapse;
 mod color;
+mod crop_frame;
 mod drop_shadow_cover;
 mod fill_cover;
 mod footage_cover;
