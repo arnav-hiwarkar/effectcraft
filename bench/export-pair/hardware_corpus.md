@@ -107,9 +107,10 @@ python hardware_rd.py capture C:\bin\hardware_export.exe C:\bin\hardware_export.
 Repeat with the matching native API (nvenc, amf or qsv) for each scene
 and size above, on H.264 and HEVC. Score with the ordinary hardware_rd.py
 score command using the capture digest. Five ABBA blocks per target use
-fresh processes and VBR with zero B pictures. The comparison holds on
+fresh processes with zero B pictures. Run both the default VBR sweep
+and a separate `--native-rate cbr` sweep. The comparison holds on
 any median whole-export slowdown, worst matched-quality slowdown or
 positive BD-rate on any measured curve. Unstable bytes or invalid curves
 leave no qualifying result. The comparison never builds a calibration
-table. Separately verify engine fps, CBR, HEVC fixed QP, Main10 depth
+table. Separately verify engine fps, HEVC fixed QP, Main10 depth
 and driver readback. Missing required modes disqualify replacement.

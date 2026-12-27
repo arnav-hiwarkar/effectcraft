@@ -136,9 +136,10 @@ class WindowsComparison(unittest.TestCase):
 
         def fake(command, timeout, env):
             api = command[2].split("-")[0].upper()
+            mode = env["EFFECTCRAFT_HW_RATE"].upper()
             Path(command[5]).write_bytes(api.encode())
             label = (f"HEVC, external encoder (hardware execution unverified): {api} "
-                     f"(helper reported forced IDR, 3 checked packets, device #1), VBR request {command[-1]} kbps,")
+                     f"(helper reported forced IDR, 3 checked packets, device #1), {mode} request {command[-1]} kbps,")
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=label,
                                    choice="LiveProbeAccepted", probe={"pair_key": 3}))
 
@@ -150,13 +151,19 @@ class WindowsComparison(unittest.TestCase):
                                       comp="Comp", project=source, reference=source, hardware=source,
                                       software=source, probe=f"d3d12va-probe={source}", native="qsv")
             (root / "ffmpeg.exe").touch()
-            with patch("hardware_rd.subprocess.check_output", fake):
-                capture(args, root)
-            _, records, samples = read_capture(root, source)
-            self.assertEqual({movie.read_bytes() for _, _, movie, _ in samples}, {b"QSV", b"D3D12VA"})
-            manifest = root / "capture.jsonl"
+            for native in ("nvenc", "amf", "qsv"):
+                for mode in ("cbr", "vbr"):
+                    directory = root / f"{native}-{mode}"
+                    directory.mkdir()
+                    args.native, args.native_rate = native, mode
+                    with patch("hardware_rd.subprocess.check_output", fake):
+                        capture(args, directory)
+                    job, _, samples = read_capture(directory, source)
+                    self.assertEqual(job.native_rate, mode)
+                    self.assertEqual({movie.read_bytes() for _, _, movie, _ in samples}, {native.upper().encode(), b"D3D12VA"})
+            manifest = directory / "capture.jsonl"
             text = manifest.read_text()
             for original, replacement in [("QSV", "D3D12VA"), ("VBR", "CBR"), ("100 kbps", "200 kbps")]:
                 manifest.write_text(text.replace(original, replacement))
                 with self.assertRaises(ValueError):
-                    read_capture(root, source)
+                    read_capture(directory, source)

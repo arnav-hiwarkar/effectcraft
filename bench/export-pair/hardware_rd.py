@@ -192,7 +192,7 @@ def verify_pair(row, arm, index, args, renderer, target, native):
     api = native if arm == "base" else "d3d12va"
     label = row["encoder"]
     if (f": {api.upper()} (helper reported forced IDR," not in label
-            or f"VBR request {target} kbps," not in label):
+            or f"{args.native_rate.upper()} request {target} kbps," not in label):
         raise ValueError("wrong provider or rate in hardware comparison")
 
 
@@ -224,10 +224,15 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
     if native is not None and (args.adapter != "d3d12va-probe" or args.software.resolve() != args.hardware.resolve()
                                or native not in ("nvenc", "amf", "qsv") or calibration is not None):
         raise ValueError("use the same hardware_export binary twice and a D3D12VA probe")
+    if getattr(args, "native_rate", None) and not native:
+        raise ValueError("native rate requires a native comparison")
     if native:
         import os
+        args.native_rate = getattr(args, "native_rate", None) or "vbr"
+        if args.native_rate not in ("vbr", "cbr"):
+            raise ValueError("unsupported native comparison mode")
         env = dict(os.environ if env is None else env, EFFECTCRAFT_HW_FFMPEG=str(helper.with_name("ffmpeg.exe")),
-                   EFFECTCRAFT_HW_RATE="vbr", EFFECTCRAFT_HW_BFRAMES="0")
+                   EFFECTCRAFT_HW_RATE=args.native_rate, EFFECTCRAFT_HW_BFRAMES="0")
         env.pop("EFFECTCRAFT_NVENC_TRIAL", None)
     hashes = inputs()
     renderer = None
@@ -236,7 +241,7 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
             print(json.dumps(data, allow_nan=False), file=output, flush=True)
 
         emit(sha256=hashes, comp=args.comp, codec=args.codec, size=args.size, frames=args.frames,
-             kbps=args.kbps, clock=CLOCK, schema=2 if native else 1, adapter=args.adapter, **({"native": native} if native else {}),
+             kbps=args.kbps, clock=CLOCK, schema=2 if native else 1, adapter=args.adapter, **({"native": native, "native_rate": args.native_rate} if native else {}),
              calibration=calibration)
         for target in args.kbps:
             runs = {"base": [], "head": []}
@@ -279,6 +284,8 @@ def read_capture(directory, reference):
     args = argparse.Namespace(reference=reference, **header)
     validate(args)
     native = header.get("native")
+    if native is not None and header.get("native_rate") not in ("vbr", "cbr"):
+        raise ValueError("missing or unsupported comparison mode")
     if native is not None and (args.sha256["hardware"] != args.sha256["software"] or not args.sha256.get("ffmpeg") or args.calibration is not None):
         raise ValueError("different builds or unexpected calibration")
     if args.schema != (2 if native is not None else 1) or args.clock != CLOCK or digest(reference) != args.sha256["reference"]:
@@ -387,7 +394,8 @@ def main():
         parser.add_argument("reducer", type=Path)
     for name in ("project", "reference", "directory" if mode == "capture" else "receipt"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("--native", choices=["nvenc", "amf", "qsv"], help="Windows native control for a D3D12VA VBR comparison")
+    parser.add_argument("--native", choices=["nvenc", "amf", "qsv"], help="Windows native control for a D3D12VA comparison")
+    parser.add_argument("--native-rate", choices=["vbr", "cbr"], help="paired bitrate mode (default vbr)")
     parser.add_argument("--probe", required=True)
     parser.add_argument("--comp", required=True)
     parser.add_argument("--codec", choices=["h264", "hevc"], required=True)
