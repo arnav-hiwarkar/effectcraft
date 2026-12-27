@@ -83,10 +83,16 @@ impl Sources {
             return true;
         }
         // Retained lists have already checked any drops pending at open.
-        if snapshots.iter().any(|s| !s.drops.1.is_empty()) || !EntryFiles::unchanged_together(snapshots.iter().map(|s| &s.files)) {
+        if snapshots.iter().any(|s| !s.drops.1.is_empty()) {
             return false;
         }
-        Self::still_current(snapshots, cache)
+        // packet_sources required strictly increasing paths at admission.
+        // Only multiple snapshots need a map to reconcile shared paths.
+        let unchanged = match snapshots {
+            [single] => single.files.unchanged(None),
+            _ => EntryFiles::unchanged_together(snapshots.iter().map(|s| &s.files)),
+        };
+        unchanged && Self::still_current(snapshots, cache)
     }
 
     // Pending drops at open have already been checked. Sample reloads and
@@ -94,11 +100,22 @@ impl Sources {
     fn still_current(snapshots: &[Self], cache: &DiskCache) -> bool {
         let Ok(queue) = cache.queue.0.lock() else { return false };
         let generation = cache.history_slot.load(Ordering::Acquire) & !1;
-        queue.purges == 0 && snapshots.iter().all(|s| s.generation == generation && !queue.drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
+        // Both the forgotten-path floor and every individual mark are at
+        // most the current generation. Avoid hashing paths under the queue
+        // lock when no reload has happened since this snapshot was taken.
+        let drops = &queue.drops;
+        queue.purges == 0
+            && snapshots.iter().all(|s| {
+                s.generation == generation && (s.drops.0 == drops.generation || !drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
+            })
     }
 
     pub fn unchanged(&self, cache: &DiskCache) -> bool {
-        self.files.unchanged(None) && !cache.made_of_dropped(&self.files, &self.drops) && cache.replay_generation() == Some(self.generation)
+        // A drop pending at open may have completed without another bump.
+        if !self.drops.1.is_empty() && cache.made_of_dropped(&self.files, &self.drops) {
+            return false;
+        }
+        self.files.unchanged(None) && Self::still_current(std::slice::from_ref(self), cache)
     }
 }
 
@@ -148,6 +165,28 @@ fn purge_stops_both_prefetched_packets_and_an_in_progress_index() {
 }
 
 #[test]
+fn a_single_history_still_checks_pending_reloads_and_edits_without_a_reload() {
+    use crate::reads::{FileStamp, ReadFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let path = dir.path().join("overlay");
+    let path = path.to_str().unwrap();
+    std::fs::write(path, b"old").unwrap();
+    let read = ReadFile::new(path, FileStamp::native(path).unwrap());
+    let files = EntryFiles::of(&[read].into_iter().collect(), None).unwrap().settled(std::time::SystemTime::now()).unwrap();
+    let mut sources = [Sources { files, generation: cache.replay_generation().unwrap(), drops: cache.drops_now() }];
+    assert!(Sources::all_unchanged(&sources, &cache));
+    // Simulate the opening snapshot of a sweep which has since finished.
+    sources[0].drops.1.push(Arc::from(path));
+    assert!(!sources[0].unchanged(&cache));
+    assert!(!Sources::all_unchanged(&sources, &cache));
+    sources[0].drops.1.clear();
+    std::fs::write(path, b"edited").unwrap();
+    assert!(!Sources::all_unchanged(&sources, &cache));
+}
+
+#[test]
 fn a_reload_during_a_buffered_source_probe_revokes_admission_even_with_unchanged_bytes() {
     use crate::reads::{FileStamp, ReadFile};
 
@@ -162,10 +201,12 @@ fn a_reload_during_a_buffered_source_probe_revokes_admission_even_with_unchanged
     let sources = [Sources { files, generation, drops: cache.drops_now() }];
     cache.drop_files(["unrelated"]);
     assert!(Sources::still_current(&sources, &cache));
+    assert!(Sources::all_unchanged(&sources, &cache));
     cache.drop_files([path]);
     assert!(sources[0].files.unchanged(None));
     assert_eq!(cache.replay_generation(), Some(generation));
     assert!(!Sources::still_current(&sources, &cache));
+    assert!(!Sources::all_unchanged(&sources, &cache));
 }
 
 fn packet_len(header: &[u8; RECORD]) -> usize {
