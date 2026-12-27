@@ -1288,7 +1288,7 @@ impl MediaPool {
         let folder = lock(&self.inner.conform).clone()?;
         let meta = std::fs::metadata(path).ok()?;
         let stamp = FileStamp::of_metadata(&meta);
-        reads::note(ReadFile::new(path, stamp));
+        reads::note(ReadFile::from_open_file(path, &meta, None));
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (version, path, meta.len(), meta.modified().ok()).hash(&mut h);
         // Preserve pre-upgrade conformed sound for edits using the original origin.
@@ -1613,7 +1613,10 @@ impl Inner {
             return (Ok(b), ReadFile::new(path, FileStamp::Virtual));
         }
         match crate::read_regular_file_stamped(std::path::Path::new(path)) {
-            Ok((bytes, stamp)) => (Ok(bytes.into()), ReadFile::new(path, stamp)),
+            Ok((bytes, meta)) => {
+                let read = ReadFile::from_open_file(path, &meta, Some(&bytes));
+                (Ok(bytes.into()), read)
+            }
             Err(e) => (Err(MediaError::Io(format!("{path}: {e}"))), ReadFile::new(path, FileStamp::Missing)),
         }
     }
@@ -1662,9 +1665,9 @@ impl Inner {
         let file = std::path::Path::new(&**path);
         let mut timing = crate::craft_source::MpegClock::new(mpeg_picture_clock);
         let in_place = if in_memory { None } else { crate::stream::open_source_with_origin(file, &mut timing) };
-        let in_place = in_place.map(|(src, stamp)| {
+        let in_place = in_place.map(|(src, read)| {
             let (header, reader) = (crate::stream::movie_header(file), crate::stream::file_reader(file));
-            (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), ReadFile::new(path.clone(), stamp))
+            (src.map(|src| Opened::new(src, header.as_deref(), reader.as_deref())), read)
         });
         let (opened, read) = in_place.unwrap_or_else(|| {
             let (bytes, read) = self.read_file(path);

@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use super::VirtualFileId;
-use crate::reads::{FileStamp, MAX_READ_FILES, ReadFile, ReadFiles};
+use crate::reads::{FileStamp, MAX_READ_FILES, ReadFile, ReadFiles, ReadIdentity};
 
 // Never scan a large movie per packet group on a filesystem without
 // change times. Bound the total across the list, including on decode.
@@ -54,6 +54,9 @@ pub enum EntryStamp {
 pub struct EntryFile {
     pub path: Arc<str>,
     pub stamp: EntryStamp,
+    // Only carried from a live read to settlement. Never infer this from
+    // the current path when recovering a weak frame or layer from disk.
+    observed: Option<ReadIdentity>,
 }
 
 /// Every file a frame entry was made of.
@@ -79,15 +82,15 @@ impl EntryFiles {
                 }
                 FileStamp::Missing => EntryStamp::Missing,
             };
-            out.push(EntryFile { path: f.path.clone(), stamp });
+            out.push(EntryFile { path: f.path.clone(), stamp, observed: f.identity });
         }
         Some(EntryFiles(out))
     }
 
     /// The list with each file on disk known by more than its size and modification time, which a
     /// copy of another version may share. `None` when one was changed after `before`, so it may
-    /// not be what was read. Without change times, fingerprint small inputs
-    /// for subsequent replacement checks and decline large ones.
+    /// not be what was read. Also require the identity recorded by the
+    /// reader, since a cached read can predate the start of this export.
     pub fn settled(self, before: std::time::SystemTime) -> Option<EntryFiles> {
         self.settled_with(before, last_change)
     }
@@ -98,18 +101,26 @@ impl EntryFiles {
         let settle = |f: EntryFile| {
             let EntryStamp::Native { len, modified } = f.stamp else { return Some(f) };
             let md = std::fs::metadata(&*f.path).ok()?;
-            if FileStamp::of_metadata(&md) != (FileStamp::Native { len, modified }) {
+            if !md.is_file() || FileStamp::of_metadata(&md) != (FileStamp::Native { len, modified }) {
                 return None;
             }
-            match change(&md) {
-                Some((changed, _)) if changed > before => None,
-                Some((changed, number)) => Some(EntryFile { stamp: EntryStamp::Settled { len, modified, changed, number }, ..f }),
+            let stamp = match change(&md) {
+                Some((changed, number)) => {
+                    if changed > before || f.observed != Some(ReadIdentity::Change(changed, number)) {
+                        return None;
+                    }
+                    EntryStamp::Settled { len, modified, changed, number }
+                }
                 None => {
                     remaining = remaining.checked_sub(len)?;
                     let digest = fingerprint(&f.path, len, modified)?;
-                    Some(EntryFile { stamp: EntryStamp::Content { len, modified, digest }, ..f })
+                    if f.observed != Some(ReadIdentity::Content(digest)) {
+                        return None;
+                    }
+                    EntryStamp::Content { len, modified, digest }
                 }
-            }
+            };
+            Some(EntryFile { path: f.path, stamp, observed: None })
         };
         self.0.into_iter().map(settle).collect::<Option<_>>().map(EntryFiles)
     }
@@ -155,7 +166,7 @@ impl EntryFiles {
                     EntryStamp::Virtual { .. } => FileStamp::Virtual,
                     EntryStamp::Missing => FileStamp::Missing,
                 };
-                ReadFile::new(f.path.clone(), stamp)
+                ReadFile { path: f.path.clone(), stamp, identity: f.observed }
             })
             .collect()
     }
@@ -255,9 +266,35 @@ impl EntryFiles {
                 2 => EntryStamp::Missing,
                 _ => return Err(DecodeError::Invalid),
             };
-            out.push(EntryFile { path, stamp });
+            out.push(EntryFile { path, stamp, observed: None });
         }
         Ok((EntryFiles(out), r.0))
+    }
+}
+
+pub(crate) fn open_identity(md: &std::fs::Metadata, bytes: Option<&[u8]>) -> Option<ReadIdentity> {
+    if let Some((changed, number)) = last_change(md) {
+        return Some(ReadIdentity::Change(changed, number));
+    }
+    let bytes = bytes.filter(|b| md.len() <= CONTENT_LIMIT && b.len() as u64 == md.len())?;
+    let mut digest = super::Hash128::default();
+    digest.write(bytes);
+    Some(ReadIdentity::Content(digest.finish()))
+}
+
+pub(crate) fn read_identity(path: &str, stamp: FileStamp) -> Option<ReadIdentity> {
+    read_identity_with(path, stamp, last_change)
+}
+
+pub(super) fn read_identity_with(path: &str, stamp: FileStamp, change: fn(&std::fs::Metadata) -> Option<(i128, u64)>) -> Option<ReadIdentity> {
+    let FileStamp::Native { len, modified } = stamp else { return None };
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() || FileStamp::of_metadata(&md) != stamp {
+        return None;
+    }
+    match change(&md) {
+        Some((changed, number)) => Some(ReadIdentity::Change(changed, number)),
+        None => fingerprint(path, len, modified).map(ReadIdentity::Content),
     }
 }
 
