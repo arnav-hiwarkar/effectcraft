@@ -2405,10 +2405,13 @@ impl<'a> Cx<'a> {
         }
         let r = self.renderer_on(on);
         let accel = r.active_accel()?;
-        if let PlaneSource::Surface(format) = source
-            && let Some(surface) = accel.comp_frame_surface(&r, self.job.comp, t, comp.background, format)
-        {
-            return Some(PendingPicture::Mapped(surface));
+        if let PlaneSource::Surface(format) = source {
+            if let Some(surface) = accel.comp_frame_surface(&r, self.job.comp, t, comp.background, format) {
+                return Some(PendingPicture::Mapped(surface));
+            }
+            if let Some(bytes) = accel.comp_frame_surface_copy(&r, self.job.comp, t, comp.background, format) {
+                return Some(PendingPicture::SurfaceCopy(bytes));
+            }
         }
         // Unsupported layout or a held lease at the credit limit. Keep
         // the GPU planar path before considering a full float readback.
@@ -4996,10 +4999,21 @@ mod tests {
                 format: SurfaceFormat,
             ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
                 let k = FrameRate::FPS_25.frame_at(t) as u8;
-                if k == 7 {
+                if k == 7 || k == 10 {
                     return None;
                 }
                 Some(Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(vec![k; 192]) })))
+            }
+            fn comp_frame_surface_copy(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                _: SurfaceFormat,
+            ) -> Option<Pending420<'_, Vec<u8>>> {
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                (k == 10).then(|| Pending420::new(move || Some(vec![k; 192])))
             }
             fn comp_frame_resized_surface(
                 &self,
@@ -5121,9 +5135,10 @@ mod tests {
             assert!(held.last_picture(9).is_some());
             let input = Input::Surface { format: SurfaceFormat::Nv12 { dither: false }, lease: true };
             let mut sent = Vec::new();
-            cx.send_planes(comp, &[6, 7, 8, 9], &Held::new(), (16, 8), input, |k, px| {
+            cx.send_planes(comp, &[6, 7, 8, 9, 10, 11], &Held::new(), (16, 8), input, |k, px| {
                 let value = match &*px {
-                    Pixels::Mapped(surface) if k != 7 => surface.bytes()[0],
+                    Pixels::Mapped(surface) if k != 7 && k != 10 => surface.bytes()[0],
+                    Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, bytes) if k == 10 => bytes[0],
                     Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0],
                     _ => panic!("a single surface decline must retain planar acceleration"),
                 };
@@ -5131,7 +5146,7 @@ mod tests {
                 true
             })
             .unwrap();
-            assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9)]);
+            assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11)]);
             maps.high.store(0, Ordering::Relaxed);
         }
 

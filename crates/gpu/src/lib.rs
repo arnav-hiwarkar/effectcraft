@@ -495,6 +495,18 @@ impl Accelerator for Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn comp_frame_surface_copy(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        format: effectcraft_raster::yuv::surface::Format,
+    ) -> Option<Pending420<'_, Vec<u8>>> {
+        self.start_surface_copy(r, comp, t, bg, format, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn comp_frame_resized_surface_copy(
         &self,
         r: &Renderer,
@@ -504,7 +516,7 @@ impl Accelerator for Gpu {
         format: effectcraft_raster::yuv::surface::Format,
         resize: effectcraft_render::SurfaceResize,
     ) -> Option<Pending420<'_, Vec<u8>>> {
-        self.start_resized_surface_copy(r, comp, t, bg, format, resize)
+        self.start_surface_copy(r, comp, t, bg, format, Some(resize))
     }
 
     fn comp_frame_movie8(&self, r: &Renderer, comp: ItemId, t: Tick, to: MoviePack, dither: bool) -> Option<MovieBytes> {

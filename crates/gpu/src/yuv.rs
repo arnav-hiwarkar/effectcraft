@@ -603,16 +603,13 @@ fn start_for<'a, I: Into<MovieInput>>(
     let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let (size, path) = match target {
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface | Target::StagedSurface => {
+        Target::Surface | Target::StagedSurface | Target::TemporarySurface { .. } => {
             if resize.is_none() && layout.composite_groups(true).0 > g.device.limits().max_compute_workgroups_per_dimension {
                 return None;
             }
-            (layout.surface_bytes()?, Path::Surface)
+            let path = if matches!(target, Target::TemporarySurface { .. }) { Path::TemporarySurface } else { Path::Surface };
+            (layout.surface_bytes()?, path)
         }
-        // The resize shader writes tight CbCr even in a temporary slot.
-        // Planar chroma padding would inflate both staging and map traffic.
-        #[cfg(not(target_arch = "wasm32"))]
-        Target::TemporarySurface { .. } => (layout.surface_bytes()?, Path::TemporarySurface),
         _ => (layout.size(), if resize.is_some() { Path::ResizedPlanar } else { Path::Planar }),
     };
     let pixels = u64::from(ow) * u64::from(oh);
@@ -707,8 +704,11 @@ fn submit<'a, I: Into<MovieInput>>(
     // Only the native, unresized, byte NV12 path already rounds to RGB8.
     // Deep exports must retain sub-byte information all the way to P010.
     #[cfg(not(target_arch = "wasm32"))]
-    let bgra =
-        yp.bgra.as_ref().filter(|_| matches!(path, Path::Surface) && layout.sample == 1 && kernel.patch.is_some() && extra.is_none()).and_then(|control| {
+    let bgra = yp
+        .bgra
+        .as_ref()
+        .filter(|_| matches!(path, Path::Surface | Path::TemporarySurface) && layout.sample == 1 && kernel.patch.is_some() && extra.is_none())
+        .and_then(|control| {
             let pass = control.prepare(&g.device, (w, h));
             if pass.is_none() {
                 log::warn!(target: "effectcraft_gpu", "BGRA control declined {w}x{h}, packing from the regular canvas");
