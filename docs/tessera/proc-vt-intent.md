@@ -273,7 +273,26 @@ quality with zero bitrate. It requests and verifies both `RealTime=false`
 and `PrioritizeEncodingSpeedOverQuality=false` at preparation, after the
 first submission and at drain. The host checks both flags in the open and
 flush receipts. Omit the option on a manual row for the original scalar
-control. Neither trial enables reordering or claims lookahead or spatial AQ.
+control. Neither trial enables reordering.
+
+For a separate native Mac experiment, add `"lookahead_frames":4` or
+`"spatial_qp":true` to the scalar sweep reference above. Use one change
+at a time, then the combination. Keep `EFFECTCRAFT_VT_ASYNC_DEPTH=4`
+for the controls and trials. Lookahead requires a fixed queue depth at
+least as large as the window (1–8), quality below 1000, and at least two
+more pictures than the window because the first IDR is forced out. The
+helper sets the frame delay cap to the same window before requesting
+[lookahead](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_suggestedlookaheadframecount).
+Use `"spatial_qp":false` to disable adaptation for a paired control and
+`true` to allow the encoder's [default spatial QP adaptation](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_spatialadaptiveqplevel).
+Omit either key to leave that setting untouched. A rejected property or
+different readback disqualifies the trial. Matching readback proves only
+the settings. The encoder still chooses how much analysis to use.
+
+Compare against the scalar control on identical planes at equal video
+bytes and against the patched software ladder. Keep hardware experimental
+if it recovers less than 0.3 dB, slows by over 15%, or loses over 15%
+BD-rate to software. Record failed and fallback trials separately.
 
 Rebuild the standalone helper for exact quality rows and quality-mode
 `vt-intent`. Before advertising or reusing a disposable probe, the helper
