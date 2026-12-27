@@ -410,3 +410,34 @@ fn sparse_adjustments_keep_fractional_edges_and_recheck_changed_effects() {
         assert!(patch < full);
     }
 }
+
+/// The planner can be checked without an adapter. Orthogonal sampled
+/// blurs expand only the axes they read. A long running sum needs its
+/// prefix even when the same radius alone would still fit.
+#[test]
+fn adjustment_support_composes_per_axis_and_declines_large_prefixes() {
+    let mut scene = Scene::new(BitDepth::Bpc8);
+    let mut base = scene.solid([0.2; 3], 17, 11);
+    base.switches.adjustment = true;
+    set(&mut base, "transform/position", crate::tests::v3(65.25, 42.25));
+    let mut horizontal = base.clone();
+    scene.effect(&mut horizontal, "ec.blur.gaussian", &[("blurriness", n(2.0)), ("dimensions", Value::Enum(1))]);
+    let mut both = horizontal.clone();
+    scene.effect(&mut both, "ec.blur.gaussian", &[("blurriness", n(2.0)), ("dimensions", Value::Enum(2))]);
+    let mut running = base.clone();
+    scene.effect(&mut running, "ec.blur.fastbox", &[("radius", n(2.0)), ("iterations", n(1.0))]);
+    let mut spatial = base.clone();
+    scene.effect(&mut spatial, "ec.stylize.mosaic", &[]);
+    scene.push(base.clone());
+    let r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+    let size =
+        |l: &effectcraft_project::Layer| crate::ops::AdjustmentPatch::new(&r, &ctx, l, (scene.comp.width, scene.comp.height), 1.0).map(|patch| patch.size);
+    let (w, h) = size(&base).unwrap();
+    let (x, y) = size(&horizontal).unwrap();
+    assert!(x > w && y == h);
+    let (xy_w, xy_h) = size(&both).unwrap();
+    assert!(xy_w == x && xy_h > y);
+    assert!(size(&running).is_none());
+    assert!(size(&spatial).is_none());
+}
