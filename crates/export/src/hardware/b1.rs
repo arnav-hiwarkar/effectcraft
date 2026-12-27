@@ -654,6 +654,47 @@ mod tests {
     }
 
     #[test]
+    fn b1_short_and_escaped_long_hevc_headers_match_full_readback() {
+        use craft_media::bitstream::{BitWriter, escape_rbsp};
+        use std::sync::Arc;
+
+        let (r, mut headers, _) = pictures(HardwareCodec::Hevc);
+        let Headers::Hevc { sps, sets } = &mut headers else { unreachable!() };
+        Arc::make_mut(sps).height = 16_384;
+        Arc::make_mut(sets.get_mut(&0).unwrap()).entropy_coding_sync = true;
+        // Synthetic IDR headers with zero or many wavefront entry
+        // points. Escapes inside the offset array cross the short read.
+        for rows in [0, 255] {
+            let mut w = BitWriter::new();
+            w.write_bit(true);
+            w.write_bit(false);
+            w.write_ue(0);
+            w.write_ue(2);
+            w.write_se(0);
+            w.write_ue(rows);
+            if rows != 0 {
+                w.write_ue(15);
+                for _ in 0..rows {
+                    w.write_bits(0, 16);
+                }
+            }
+            w.rbsp_trailing();
+            let mut nal = vec![0x28, 1];
+            nal.extend(escape_rbsp(&w.finish()));
+            let sample = |nal: &[u8]| [(nal.len() as u32).to_be_bytes().as_slice(), nal].concat();
+            assert!(headers.parse_b1(&sample(&nal), &mut Readback::default(), false).is_err());
+            nal.extend([0x55; 4096]);
+            let packet = sample(&nal);
+            let (mut fast, mut full) = (Readback::default(), Readback::default());
+            let actual = headers.parse_b1(&packet, &mut fast, false).unwrap().hevc.unwrap();
+            let expected = headers.parse(&packet, &mut full, None, false).unwrap().unwrap();
+            assert_eq!(actual.entry_points, expected.entry_points);
+            assert_eq!(actual.data_offset, expected.data_offset);
+            assert_eq!(fast.summary(1, r.rate), full.summary(1, r.rate));
+        }
+    }
+
+    #[test]
     fn b1_rejects_a_second_slice_even_when_it_belongs_to_the_same_picture() {
         let (r, config, data) = encoded_pictures(HardwareCodec::H264, 2);
         let (_, headers) = r.configuration(&config, 1, false).unwrap();

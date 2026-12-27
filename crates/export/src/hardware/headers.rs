@@ -108,6 +108,19 @@ pub(super) struct Slices {
     pub hevc: Option<hevc::slice::SliceHeader>,
 }
 
+// Both parsers consume the header from the front. A successful parse
+// must also leave slice data in the unescaped prefix. For B1, avoid
+// copying residuals from large slices just to read a short header.
+// Retry from byte zero so an escape spanning the cut is handled once.
+fn slice_header<T>(data: &[u8], b1: bool, parse: impl Fn(&[u8]) -> Result<T, String>) -> Result<T, String> {
+    const SHORT: usize = 512;
+    const LIMIT: usize = 256 * 1024;
+    if b1 && data.len() > SHORT && let Ok(header) = parse(&unescape_rbsp(&data[..SHORT])) {
+        return Ok(header);
+    }
+    parse(&unescape_rbsp(&data[..data.len().min(LIMIT)]))
+}
+
 impl Headers {
     pub(super) fn avc(c: &AvcConfig, sps: avc::params::Sps, r: &HardwareRequest) -> Result<Self, String> {
         if (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc) {
@@ -185,8 +198,6 @@ impl Headers {
             obu::validate(sequence, rest)?;
             return geometry.sample(rest).map(|()| Slices::default());
         }
-        // Never allocate a second packet-sized buffer for a slice. Larger headers fail closed.
-        let prefix = |bytes: &[u8]| unescape_rbsp(&bytes[..bytes.len().min(256 * 1024)]);
         let mut avc_prev: Option<avc::slice::SliceHeader> = None;
         let mut hevc_prev: Option<hevc::slice::SliceHeader> = None;
         let mut last_segment = None;
@@ -204,13 +215,17 @@ impl Headers {
                         return Err("multiple slices in B1 trial".into());
                     }
                     let lookup = |id| sets.get(&id).map(|p| (p, sps.as_ref())).ok_or_else(|| avc::Error::MissingParameterSet(format!("PPS {id}")));
-                    let body = prefix(data);
-                    let (slice, pps, _) = avc::slice::SliceHeader::parse(&body, header, lookup).map_err(|e| e.to_string())?;
+                    let (slice, pps, _) = slice_header(data, b1, |body| {
+                        let parsed = avc::slice::SliceHeader::parse(body, header, lookup).map_err(|e| e.to_string())?;
+                        if parsed.0.header_bits >= body.len() * 8 {
+                            return Err("inconsistent or incomplete H.264 slices".into());
+                        }
+                        Ok(parsed)
+                    })?;
                     if keep_prior && slice.no_output_of_prior_pics {
                         return Err("H.264 IDR discards pending pictures".into());
                     }
-                    if slice.header_bits >= body.len() * 8
-                        || slice.first_mb_in_slice >= sps.pic_width_in_mbs * sps.frame_height_in_mbs()
+                    if slice.first_mb_in_slice >= sps.pic_width_in_mbs * sps.frame_height_in_mbs()
                         || (slice.idr && (slice.nal_ref_idc == 0 || !slice.slice_type.is_intra()))
                         || avc_prev.as_ref().map_or(slice.first_mb_in_slice != 0, |prev| {
                             slice.first_mb_in_slice <= prev.first_mb_in_slice || avc::slice::is_new_picture(prev, &slice, sps)
@@ -233,13 +248,17 @@ impl Headers {
                     }
                     let lookup =
                         |id| sets.get(&id).map(|p| (Arc::clone(p), Arc::clone(sps))).ok_or_else(|| hevc::Error::MissingParameterSet(format!("PPS {id}")));
-                    let body = prefix(&nal[2..]);
-                    let (slice, pps, _) = hevc::slice::SliceHeader::parse(&body, header, lookup, hevc_prev.as_ref()).map_err(|e| e.to_string())?;
+                    let (slice, pps, _) = slice_header(&nal[2..], b1, |body| {
+                        let parsed = hevc::slice::SliceHeader::parse(body, header, lookup, hevc_prev.as_ref()).map_err(|e| e.to_string())?;
+                        if parsed.0.data_offset >= body.len() {
+                            return Err("inconsistent or incomplete HEVC slices".into());
+                        }
+                        Ok(parsed)
+                    })?;
                     if keep_prior && slice.no_output_of_prior_pics {
                         return Err("HEVC IDR discards pending pictures".into());
                     }
-                    if slice.data_offset >= body.len()
-                        || !slice.pic_output
+                    if !slice.pic_output
                         || (header.is_irap() && !slice.is_intra())
                         || last_segment.is_some_and(|address| slice.segment_address <= address)
                         || slice.first_slice_segment_in_pic != hevc_prev.is_none()
