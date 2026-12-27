@@ -76,10 +76,41 @@ pub(crate) fn linear_pixels(img: crate::Image, (w, h): (u32, u32), parallel: boo
     pixels
 }
 
-/// One admitted window. Only rendering consumes GPU slots. Each finished group
+/// A slow first encoder pins all later files until the scope joins. Bound that
+/// backlog in large windows without blocking a worker on a full queue. Budget
+/// by float image size because a queued task can still own its entire render.
+/// Keep at least two render groups so compression can overlap the next draw.
+/// This is a scheduling target, not a replacement for admission accounting.
+pub(crate) fn ordered<I: Send, T: Send>(
+    indices: &[u64],
+    cap: usize,
+    output: crate::StillOutput,
+    live: impl Fn() -> bool + Sync,
+    render: impl Fn(u64) -> I + Sync,
+    encode: impl Fn(u64, I) -> T + Sync,
+    mut publish: impl FnMut(u64, T) -> Result<()>,
+) -> Result<()> {
+    let limit = if matches!(output.format, OutputFormat::PngSequence | OutputFormat::ExrSequence) {
+        const TARGET: usize = 128 << 20;
+        let (w, h) = output.size;
+        let frame = (w as usize).saturating_mul(h as usize).saturating_mul(size_of::<[f32; 4]>());
+        (TARGET / frame.max(1)).max(cap.saturating_mul(2))
+    } else {
+        indices.len()
+    };
+    for batch in indices.chunks(limit.max(1)) {
+        let files = overlap(batch, cap, &live, &render, &encode);
+        for (&k, file) in batch.iter().zip(files) {
+            publish(k, file)?;
+        }
+    }
+    Ok(())
+}
+
+/// One batch. Only rendering consumes GPU slots. Each finished group
 /// can compress while the next group renders. Separate output slots keep errors
 /// and bytes in input order even when later encoders finish first.
-pub(crate) fn overlap<I: Send, T: Send>(
+fn overlap<I: Send, T: Send>(
     indices: &[u64],
     cap: usize,
     live: impl Fn() -> bool + Sync,
@@ -168,6 +199,93 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    // Model large renders with small owned payloads. The dimensions select the
+    // scheduling regime without allocating gigabytes on the test runner.
+    fn large_output(format: OutputFormat) -> crate::StillOutput {
+        crate::StillOutput { format, channels: crate::Channels::Rgba, size: (3841, 2161), quality: 100, png: Png::Fast, parallel: true }
+    }
+
+    #[test]
+    fn slow_first_still_releases_later_buffers_before_the_next_batch() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Mutex, Weak, mpsc};
+        let indices = [0, 3, 8, 9, 12, 20, 22];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+        let measure = |output: crate::StillOutput, bounded: bool| -> Result<_> {
+            let (send, receive) = mpsc::channel();
+            let receive = Mutex::new(receive);
+            let buffers = Mutex::new(Vec::<Weak<Vec<u8>>>::new());
+            let mut published = Vec::new();
+            let encode = |k, sample| {
+                if k == 0 {
+                    // Force the second file to finish first. A timeout only
+                    // guards against a future scheduler deadlock.
+                    receive.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                }
+                let data = Arc::new(vec![sample; 4096]);
+                buffers.lock().unwrap().push(Arc::downgrade(&data));
+                if k == 3 {
+                    send.send(()).unwrap();
+                }
+                data
+            };
+            let render = |k: u64| k as u8;
+            let mut peak = 0;
+            let mut publish = |k, file: Arc<Vec<u8>>| {
+                let live = buffers.lock().unwrap().iter().filter_map(Weak::upgrade).map(|v| v.capacity()).sum::<usize>();
+                peak = peak.max(live);
+                published.push((k, file[0]));
+                Ok(())
+            };
+            if bounded {
+                ordered(&indices, 1, output, || true, render, encode, &mut publish)?;
+            } else {
+                let files = overlap(&indices, 1, || true, render, encode);
+                for (k, file) in indices.into_iter().zip(files) {
+                    publish(k, file)?;
+                }
+            }
+            assert!(buffers.into_inner().unwrap().iter().all(|v| v.upgrade().is_none()));
+            Ok((published, peak))
+        };
+        for format in [OutputFormat::PngSequence, OutputFormat::ExrSequence] {
+            let output = large_output(format);
+            let (baseline, full) = pool.install(|| measure(output, false))?;
+            let (actual, bounded) = pool.install(|| measure(output, true))?;
+            assert_eq!(actual, baseline);
+            assert_eq!(actual, indices.map(|k| (k, k as u8)));
+            assert!(bounded < full);
+            eprintln!("{format:?} peak live result capacity in bytes, full {full}, bounded {bounded}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_still_drain_stops_before_later_renders_even_after_device_loss() {
+        use std::sync::Mutex;
+        let indices = [2, 5, 7, 12, 15, 18, 23];
+        let rendered = Mutex::new(Vec::new());
+        let mut written = Vec::new();
+        let result = ordered(
+            &indices,
+            1,
+            large_output(OutputFormat::ExrSequence),
+            || false,
+            |k| rendered.lock().unwrap().push(k),
+            |k, ()| k,
+            |k, data| {
+                if k == 5 {
+                    return Err(ExportError::Cancelled);
+                }
+                written.push(data);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(ExportError::Cancelled)));
+        assert_eq!(written, [indices[0]]);
+        let rendered = rendered.into_inner().unwrap();
+        assert!(rendered.contains(&5) && rendered.len() < indices.len());
     }
 
     #[test]

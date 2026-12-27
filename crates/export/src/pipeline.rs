@@ -1669,7 +1669,14 @@ impl<'a> Cx<'a> {
 
     /// Bypass the render/encode barrier only for an already settled GPU
     /// compositor. Auto probing and deferred readbacks stay in `frames`.
-    pub(crate) fn overlap_stills<T: Send>(&self, comp: &Comp, ks: &[u64], encode: impl Fn(u64, Image) -> T + Sync) -> Option<Vec<T>> {
+    pub(crate) fn overlap_stills<T: Send>(
+        &self,
+        comp: &Comp,
+        ks: &[u64],
+        output: crate::StillOutput,
+        encode: impl Fn(u64, Image) -> T + Sync,
+        publish: impl FnMut(u64, T) -> crate::Result<()>,
+    ) -> Option<crate::Result<()>> {
         let accel = self.job.accel?;
         if self.sink.is_some() || self.deferred() || self.choice()?.renderer != crate::JobRenderer::Gpu || !accel.available() {
             return None;
@@ -1680,9 +1687,12 @@ impl<'a> Cx<'a> {
             return None;
         }
         self.draw_nested(comp, ks);
-        let files = crate::sequence_encode::overlap(ks, cap, || accel.available(), |k| self.frame_on(comp, k, crate::JobRenderer::Gpu), encode);
-        self.sequence_overlap.fetch_add(ks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        Some(files)
+        let render = |k| self.frame_on(comp, k, crate::JobRenderer::Gpu);
+        let result = crate::sequence_encode::ordered(ks, cap, output, || accel.available(), render, encode, publish);
+        if result.is_ok() {
+            self.sequence_overlap.fetch_add(ks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(result)
     }
 
     /// Draw once the nested comps that several of the frames `ks`, about to render side by side,
