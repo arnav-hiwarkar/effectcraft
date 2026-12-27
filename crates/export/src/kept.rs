@@ -788,6 +788,10 @@ impl<'c, 'a> Stream<'c, 'a> {
         Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, sequence_generation, keys: OnceLock::new(), open: Mutex::default() })
     }
 
+    fn frame_keys(&self, on: JobRenderer) -> FrameKeys {
+        FrameKeys::for_export(&self.cx.renderer_on(on), self.cx.job.comp, self.total)
+    }
+
     fn frame_key(&self, keys: &FrameKeys, on: JobRenderer, k: u64) -> Option<u128> {
         let r = self.cx.renderer_on(on);
         let at = |t| r.frame_key(self.cx.job.comp, t, keys);
@@ -917,7 +921,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             None => vec![JobRenderer::Cpu, JobRenderer::Gpu],
         };
         choices.into_iter().find_map(|on| {
-            let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+            let keys = self.frame_keys(on);
             let key = self.piece_key(0..self.total, &keys, on)?;
             let piece = Piece::Kept { start: 0, end: self.total, key };
             #[cfg(not(target_arch = "wasm32"))]
@@ -984,7 +988,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         };
         let choice = self.cx.choice();
         let on = |on: JobRenderer| {
-            let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+            let keys = self.frame_keys(on);
             let fixed = merkle::Fixed::new(self, on);
             let mut actions = fixed.and_then(|f| f.memo(self, &keys));
             let frames: Vec<Option<u128>> = (0..self.total).into_par_iter().map(|k| self.frame_key(&keys, on, k)).collect();
@@ -1036,7 +1040,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         let keys = match self.keys.get().filter(|keys| keys.on == on) {
             Some(keys) => &keys.frames,
             None => {
-                made = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+                made = self.frame_keys(on);
                 &made
             }
         };
@@ -1401,7 +1405,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return };
         let keys = self.keys.get_or_init(|| StreamKeys {
             on,
-            frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp),
+            frames: self.frame_keys(on),
             actions: None,
             recurring_files: false,
         });
