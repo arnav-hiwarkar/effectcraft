@@ -229,6 +229,7 @@ impl Drop for Spool {
 }
 
 struct Prepared {
+    first_frame: i64,
     spool: Spool,
     session: Session,
     started: Instant,
@@ -236,14 +237,26 @@ struct Prepared {
 
 impl Prepared {
     fn valid(&self, job: &Job<'_>) -> bool {
-        // Check the first action before attaching the private cache. The
-        // movie planner independently derives every candidate from this job.
-        let Some(first) = self.session.groups.first() else { return false };
-        self.session.current()
+        if !self.session.current() || self.started.elapsed() > MAX_AGE {
+            return false;
+        }
+        let Some(comp) = job.project.comp(job.comp) else { return false };
+        let origin = job.settings.first_frame(comp);
+        let total = job.settings.frame_count(comp);
+        // A shorter requested span can start at a later prepared shot. Map
+        // only complete ranges into the new clock, then pay for one action
+        // walk. Position alone never authorizes a hit. The foreground planner
+        // independently derives each ordered closure and reopens its seal.
+        let candidate = self.session.groups.iter().find_map(|group| {
+            let absolute = self.first_frame.checked_add(i64::try_from(group.frames.start).ok()?)?;
+            let start = u64::try_from(absolute.checked_sub(origin)?).ok()?;
+            let end = start.checked_add(group.frames.end - group.frames.start)?;
+            (end <= total && self.spool.cache.holds_encoded(group.action)).then_some((start..end, group.action))
+        });
+        let Some((frames, expected)) = candidate else { return false };
+        eligible(job, frames.start).as_ref() == Some(&frames)
+            && action(job, &self.spool.cache, frames).ok().flatten() == Some(expected)
             && self.started.elapsed() <= MAX_AGE
-            && eligible(job, first.frames.start).as_ref() == Some(&first.frames)
-            && action(job, &self.spool.cache, first.frames.clone()).ok().flatten() == Some(first.action)
-            && self.spool.cache.holds_encoded(first.action)
             && self.session.current()
     }
 
@@ -327,12 +340,13 @@ impl Speculator {
             && !batch.groups.is_empty()
             && let Ok(Some(spool)) = result
         {
+            let first_frame = job.settings.first_frame(job.project.comp(job.comp).ok_or(ExportError::NoComp)?);
             self.receipt.prepared += batch.groups.len() as u64;
             self.receipt.wasted += cost.saturating_sub(batch.groups.iter().map(|g| g.cost).sum());
             self.receipt.wasted_frames += batch.pending;
             let session = Session { revision, groups: batch.groups.into() };
             *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::downgrade(&spool.cache), session.clone()));
-            self.ready = Some(Prepared { spool, session, started });
+            self.ready = Some(Prepared { first_frame, spool, session, started });
             return Ok(true);
         }
         self.receipt.wasted += cost;
