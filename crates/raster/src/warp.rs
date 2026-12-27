@@ -1078,7 +1078,11 @@ impl<S: AsRef<Image>> Warp<S> {
         if width == 0 || height == 0 || opts.opacity <= 0.0 {
             return Planned::Nothing;
         }
-        let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
+        if opts.mode.is_stencil() {
+            return Planned::Now(src);
+        }
+        // A layer scaled to zero lands on no pixel. As in `miss`, only a stencil acts there.
+        let Some(mut inv) = m.inverse().filter(|_| !img.is_empty()) else { return Planned::Nothing };
         let Some(mut at) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
         let (depth, dims) = level_geometry(m, &mut inv, img.width, img.height);
         // A cofactor may overflow even when the bottom row looks affine.
@@ -2089,8 +2093,21 @@ mod tests {
         assert!(bits(&got) == bits(&want));
         let part = draw_warps_region(later, (13, 7), (89, 57));
         assert_eq!(bits(&part), bits(&want.crop(13, 7, 89, 57)));
+        // Scaled to zero, a layer draws nothing and need not be drawn at once.
+        for flat in [Mat3::scale(vec2(0.0, 1.0)), turned * Mat3::scale(vec2(1.0, 0.0))] {
+            for mode in [BlendMode::Normal, BlendMode::Add, BlendMode::Dissolve] {
+                let opts = WarpOpts { mode, ..Default::default() };
+                let mut same = want.clone();
+                composite_warp_changed(&mut same, &thin, &flat, &opts, Some(255.0));
+                assert!(bits(&same) == bits(&want));
+                let plan = Warp::plan((160, 110), Borrowed(&thin), Known { bytes: || None, clear: || None }, &flat, &opts, Some(255.0));
+                assert!(matches!(plan, Planned::Nothing));
+            }
+        }
         // What can't wait says so.
         let stencil = WarpOpts { mode: BlendMode::StencilAlpha, ..Default::default() };
+        let flat = Mat3::scale(vec2(0.0, 1.0));
+        assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), Known { bytes: || None, clear: || None }, &flat, &stencil, None), Planned::Now(_)));
         assert!(matches!(Warp::plan((160, 110), Borrowed(&thin), Known { bytes: || None, clear: || None }, &turned, &stencil, None), Planned::Now(_)));
     }
 
