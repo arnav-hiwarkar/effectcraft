@@ -1,11 +1,14 @@
 //! Reopen a finalized private preview. Only actual compressed sample sizes
 //! and decoded, displayed pictures can satisfy the publication limits.
+mod inputs;
+
 use std::fs::File;
 
 use craft_media::isobmff::{CodecConfig, ColorInfo, Track, TrackKind, open};
 use craft_video::h264::decode::{Decoder, Picture};
 use effectcraft_raster::yuv::Planes;
 
+use self::inputs::Inputs;
 use super::ranked::Floor;
 use super::{Pictures, Run, Status, invalid};
 use crate::plan::ExportPlan;
@@ -32,18 +35,29 @@ pub struct Observation {
     pub peak_error: u8,
 }
 
+/// Never leaves the ranked request that owns the immutable reference cache.
+#[derive(Default)]
+pub(super) struct History {
+    peaks: Vec<[u8; 3]>,
+    inputs: Option<Inputs>,
+    pub retain: bool,
+}
+
 pub(super) struct Review<'a> {
     pub floors: &'a [Floor],
     pub groups: &'a [GopCap],
     pub budget: Budget,
     pub limits: &'a [u8],
     pub previous: Option<&'a [Observation]>,
-    /// One Y/Cb/Cr triple per displayed picture for successive ranked previews.
-    pub peaks: Option<&'a mut Vec<[u8; 3]>>,
+    pub history: Option<&'a mut History>,
 }
 
 fn reject(reason: &str) -> Status {
     Status::Failed(invalid(reason))
+}
+
+fn no_improvement() -> Status {
+    reject("decoded preview has no measured improvement")
 }
 
 fn failed(error: impl std::fmt::Display) -> Status {
@@ -96,16 +110,16 @@ impl Observation {
 
 impl Review<'_> {
     fn record_peaks(&mut self, displayed: u64, actual: [u8; 3]) -> Result<(), Status> {
-        let Some(history) = &mut self.peaks else {
+        let Some(history) = &mut self.history else {
             return if self.previous.is_none() { Ok(()) } else { Err(reject("missing preview peak history")) };
         };
         if self.previous.is_none() {
-            history.push(actual);
+            history.peaks.push(actual);
             return Ok(());
         }
         // Each displayed index is visited once, including delayed pictures at
         // flush. Any failure ends the run, so the old slot can be reused now.
-        let prior = history.get_mut(displayed as usize).ok_or_else(|| reject("missing preview picture peaks"))?;
+        let prior = history.peaks.get_mut(displayed as usize).ok_or_else(|| reject("missing preview picture peaks"))?;
         if actual.iter().zip(prior.iter()).any(|(new, old)| new > old) {
             return Err(reject("decoded preview increases a picture's luma or chroma peak error"));
         }
@@ -134,7 +148,7 @@ impl Review<'_> {
             better |= self.check_prefix(index, actual)?;
         }
         if !better {
-            return Err(reject("decoded preview has no measured improvement"));
+            return Err(no_improvement());
         }
         Ok(())
     }
@@ -220,17 +234,40 @@ impl Review<'_> {
         }
 
         let mut observations = self.payloads(track, rate.den, run, job)?;
-        if let Some(history) = &mut self.peaks {
+        if let Some(history) = &mut self.history {
             if self.previous.is_none() {
-                history.try_reserve_exact(track.samples.len()).map_err(failed)?;
-            } else if history.len() != track.samples.len() {
+                history.peaks.try_reserve_exact(track.samples.len()).map_err(failed)?;
+            } else if history.peaks.len() != track.samples.len() {
                 return Err(reject("incomplete preview peak history"));
+            }
+        }
+        let avcc = config.to_bytes();
+        let mut buffered = None;
+        let mut recording = None;
+        if let Some(history) = &mut self.history {
+            // payloads checked the timestamp addition and every GOP before
+            // this comparison. Same-size samples alone are insufficient.
+            let calls = track.samples.iter().map(|sample| (sample.size, sample.pts + track.edit_offset));
+            if let Some(mut prior) = history.inputs.take().filter(|p| self.previous.is_some() && p.matches(&avcc, calls)) {
+                let identical = prior.replace(|i| {
+                    run.remaining(job)?;
+                    movie.read_sample(&file, 0, i).map_err(failed)
+                })?;
+                run.remaining(job)?;
+                if identical {
+                    // The preceding publication was decoded through flush.
+                    // Identical calls cannot pass accept's strict gain test.
+                    return Err(no_improvement());
+                }
+                buffered = Some(prior);
+            } else if history.retain {
+                recording = Inputs::new(&avcc, track, pictures.spare);
             }
         }
         let mut decoder = Decoder::with_threads(1);
         decoder.set_memory_budget(256 << 20);
         decoder.set_max_picture_luma_samples(u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 256);
-        decoder.configure_avcc(&config.to_bytes()).map_err(failed)?;
+        decoder.configure_avcc(&avcc).map_err(failed)?;
         let mut displayed = 0_u64;
         let mut display_shot = 0_usize;
         let mut consume = |picture: Picture| -> Result<(), Status> {
@@ -257,12 +294,24 @@ impl Review<'_> {
             Ok(())
         };
 
+        let mut remaining = buffered.as_ref().map(Inputs::bytes);
         for (i, sample) in track.samples.iter().enumerate() {
             run.remaining(job)?;
             // The immutable sample table and edit offset were checked above.
             let pts = sample.pts + track.edit_offset;
-            let bytes = movie.read_sample(&file, 0, i).map_err(failed)?;
-            for picture in decoder.decode(&bytes, pts).map_err(failed)? {
+            let owned;
+            let bytes = if let Some(rest) = remaining {
+                let (bytes, tail) = rest.split_at_checked(sample.size as usize).ok_or_else(|| reject("short buffered preview sample"))?;
+                remaining = Some(tail);
+                bytes
+            } else {
+                owned = movie.read_sample(&file, 0, i).map_err(failed)?;
+                if let Some(inputs) = &mut recording {
+                    inputs.record(pts, &owned)?;
+                }
+                owned.as_slice()
+            };
+            for picture in decoder.decode(bytes, pts).map_err(failed)? {
                 consume(picture)?;
             }
         }
@@ -276,6 +325,11 @@ impl Review<'_> {
             return Err(reject("incomplete preview decode"));
         }
         self.accept(&observations)?;
+        if let Some(history) = &mut self.history
+            && history.retain
+        {
+            history.inputs = buffered.or(recording);
+        }
         Ok(observations)
     }
 }
@@ -329,8 +383,8 @@ mod tests {
         let old = previous[0].plane(&[128, 128], &[140, 140], 2, 2, 12).unwrap();
         let mut candidate = [Observation::default()];
         let new = candidate[0].plane(&[128], &[138], 1, 1, 12).unwrap();
-        let mut history = Vec::new();
-        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[12], previous: None, peaks: Some(&mut history) };
+        let mut history = History::default();
+        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[12], previous: None, history: Some(&mut history) };
         review.record_peaks(0, [old, 0, 0]).unwrap();
         review.record_peaks(1, [0; 3]).unwrap();
         review.previous = Some(&previous);
@@ -352,7 +406,7 @@ mod tests {
         let floors = [0, 1].map(|i| Floor { frames: 2 * i..2 * i + 2, class: Class::Background, max_loss: 25, missing_loss: 100 });
         let previous = [Observation { loss: 20, peak_error: 4, video_bits: 64 }; 2];
         let budget = Budget { max_bits: 256, max_encode_us: 1000 };
-        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), peaks: None };
+        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), history: None };
         assert!(review.check_prefix(0, &previous[0]).is_ok());
         assert!(review.accept(&previous).is_err());
         let mut candidate = previous;
@@ -371,7 +425,7 @@ mod tests {
         let floors = [0, 1].map(|start| Floor { frames: start..start + 1, class: Class::Background, max_loss: 90, missing_loss: 100 });
         let previous = [Observation { loss: 30, peak_error: 3, video_bits: 64 }; 2];
         let budget = Budget { max_bits: 256, max_encode_us: 1000 };
-        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), peaks: None };
+        let review = Review { floors: &floors, groups: &[], budget, limits: &[8, 8], previous: Some(&previous), history: None };
         let mut candidate = previous;
         candidate[0].loss /= 2;
         assert!(review.accept(&candidate).is_ok());

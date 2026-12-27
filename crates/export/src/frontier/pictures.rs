@@ -16,6 +16,7 @@ pub(crate) struct Pictures {
     ready: OnceLock<bool>,
     hits: AtomicU64,
     remaining: AtomicUsize,
+    pub(super) spare: usize,
     _charge: Arc<dyn MemoryHolder>,
 }
 
@@ -60,11 +61,20 @@ impl Pictures {
         if slots == 0 || (require_worst_case && slots < count) {
             return None;
         }
-        let charge = crate::reuse::Reservation::admit(index + slots * per_picture, job.options.cache_budget)?;
+        let reserved = index + slots * per_picture;
+        let charge = crate::reuse::Reservation::admit(reserved, job.options.cache_budget)?;
         let mut frames = Vec::new();
         frames.try_reserve_exact(count).ok()?;
         frames.resize_with(count, OnceLock::new);
-        Some(Arc::new(Self { frames, size: (w, h), ready: OnceLock::new(), hits: AtomicU64::new(0), remaining: AtomicUsize::new(slots), _charge: charge }))
+        Some(Arc::new(Self {
+            frames,
+            size: (w, h),
+            ready: OnceLock::new(),
+            hits: AtomicU64::new(0),
+            remaining: AtomicUsize::new(slots),
+            spare: limit - reserved,
+            _charge: charge,
+        }))
     }
 
     /// Called only after preflight required the same project, comp and span.

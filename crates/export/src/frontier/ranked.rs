@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use effectcraft_project::{FrameBlend, LayerSource};
 
-use super::audit::Review;
+use super::audit::{History, Review};
 use super::{Audit, Cancellation, Event, Outcome, Pass, Pictures, Publication, Run, Status, invalid, preflight};
 use crate::jnd::Class;
 use crate::plan::ExportPlan;
@@ -18,7 +18,7 @@ use crate::shot::{Budget, GopCap, ShotCurve, ShotLayout};
 use crate::{Job, OutputModule};
 
 // At most 36 forecasts and eight additional continuous exports. Keep only
-// the current round's scores and per-shot losses, never pictures or packets.
+// the current round's scores and losses. Audits also retain bounded evidence.
 const MAX_PREVIEWS: usize = 8;
 const MAX_GROUPS: usize = 4096;
 
@@ -357,19 +357,20 @@ impl Run<'_> {
         } else {
             None
         };
-        let mut peaks = Vec::new();
+        let mut history = History::default();
         loop {
             let score = self.choose(&candidates, &delivery, &mut ranking, &layout, &current, published)?;
             let Candidate { index, setting, mut pass, destination } = candidates.remove(score.slot);
             pass.estimate = score.cost();
             let expires = current.expires.map_or(score.expires, |limit| limit.min(score.expires));
+            history.retain = candidates.iter().any(|other| other.setting != setting);
             let review = audit.map(|policy| Review {
                 floors: ranking.shots,
                 groups: ranking.groups,
                 budget: ranking.video,
                 limits: policy.max_error,
                 previous: published.last().map(|p| p.observations.as_slice()),
-                peaks: Some(&mut peaks),
+                history: Some(&mut history),
             });
             let sharing = pictures.as_ref().map(super::Sharing::Across);
             let receipt = self.export(index, pass, &destination, Some(expires), sharing, review).await?;
@@ -421,6 +422,12 @@ pub async fn export_ranked_async<'a>(
 /// preserves earlier movies. Each upgrade must also preserve or reduce the
 /// peak error in each plane at every display time. The explicit peak limits
 /// require calibration.
+///
+/// When another distinct setting remains, spare reference memory can retain
+/// up to 4 MiB of exact decoder inputs. An identical upgrade fails the same
+/// strict improvement test before decoding. Any difference requires decoding
+/// from the beginning, including every per-picture plane check and flush.
+/// Continue to budget the entire audit for every forecast.
 pub async fn export_audited_async<'a>(
     previews: Vec<Pass<'a>>,
     delivery: Pass<'a>,
@@ -517,7 +524,7 @@ pub async fn export_autotuned_async(
         index = pick.slot;
         job.output = &outputs[index];
         selected = Some(job.output.h264_preset);
-        let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None, peaks: None };
+        let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None, history: None };
         let pass = Pass { job, estimate: pick.cost };
         let sharing = Some(super::Sharing::Across(&pictures));
         let receipt = run.export(index, pass, &destination, Some(pick.expires), sharing, Some(review)).await?;
