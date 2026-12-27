@@ -447,6 +447,7 @@ pub struct VideoHelper<'a> {
     undispatched: Option<u64>,
     dedicated_export: Option<u64>,
     vt: Option<vt::Trial>,
+    vt_settings: Option<vt::Settings>,
     vt_depth: vt_layout::Depth,
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
@@ -541,6 +542,7 @@ impl<'a> VideoHelper<'a> {
             undispatched: None,
             dedicated_export: None,
             vt: None,
+            vt_settings: None,
             vt_depth,
             last_pressure: None,
             bridge: None,
@@ -607,6 +609,12 @@ impl<'a> VideoHelper<'a> {
             s.exchange.unlink();
         }
         Ok(())
+    }
+
+    /// Whether the active VT session returned live rate and timing properties
+    /// matching this open. A launch-plan echo does not set this flag.
+    pub fn vt_settings_confirmed(&self) -> bool {
+        self.vt_settings.as_ref().is_some_and(vt::Settings::confirmed)
     }
 
     /// Start a job. One job at a time: a second open is refused until the first is finished or
@@ -752,6 +760,7 @@ impl<'a> VideoHelper<'a> {
         }
         let plan = probe.as_ref().map(|probe| probe.plan);
         self.active_device = probe.map(|probe| probe.block_id);
+        self.vt_settings = videotoolbox.then(|| vt::Settings::new(p, vt.as_ref()));
         self.vt = vt;
         self.last_pressure = None;
         self.bridge = None;
@@ -1100,6 +1109,7 @@ impl<'a> VideoHelper<'a> {
             );
         }
         self.vt = None;
+        self.vt_settings = None;
         self.active_device = None;
         if let Some(conn) = &mut self.conn {
             conn.engine = None;
@@ -1304,6 +1314,17 @@ impl<'a> VideoHelper<'a> {
                 Verdict::Break(why) => return Err(self.broke(why)),
                 verdict => {
                     self.apply(&verdict)?;
+                    if matches!(&verdict, Verdict::Opened { .. } | Verdict::Flushed { .. }) {
+                        let flush = matches!(&verdict, Verdict::Flushed { .. });
+                        if let Err(why) = vt::Settings::observe(self.vt_settings.as_mut(), &receipt, flush) {
+                            // A driver can legitimately refuse a property. Retire
+                            // the session without counting this as a device crash.
+                            self.check_stop()?;
+                            self.stop(false);
+                            let code = if flush { ErrorCode::Encoder } else { ErrorCode::Unsupported };
+                            return Err(VideoError::Job { code, message: why.into() });
+                        }
+                    }
                     if matches!(&verdict, Verdict::Opened { .. }) && self.vt.is_none() {
                         // Opening is serialized. Only an accepted, matching job reaches here.
                         // Legacy v1 opens have no rate extension and may serve plain bitrate jobs.
