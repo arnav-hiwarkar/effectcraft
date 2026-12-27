@@ -21,6 +21,71 @@ def digest(value):
 
 
 class GateTest(unittest.TestCase):
+    @contextlib.contextmanager
+    def stock_builds(self, left, right):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            Path("dist").mkdir()
+            Path("bench").mkdir()
+            Path("bench/gate.rev").write_text("gate")
+            for side in ("base", "head"):
+                path = Path("dist") / side
+                path.write_text(side)
+                path.with_suffix(".sha256").write_text(f"{digest(side)}  {path}\n")
+                path.with_suffix(".rev").write_text(side)
+                path.with_suffix(".run").write_text("1.2")
+            base, head = Path("cli-base"), Path("cli-repeat")
+            base.symlink_to(Path("dist") / left)
+            head.symlink_to(Path("dist") / right)
+            with (
+                patch.dict(os.environ, BASE_SHA="base", GITHUB_SHA="head", GITHUB_RUN_ID="1",
+                           GITHUB_RUN_ATTEMPT="2", GENERATOR="gen", CENSUS="census"),
+                patch.multiple(census, BASE=base, HEAD=head, REPORT=Path("report"), export=census.export),
+                patch.object(census, "invoke") as invoke,
+            ):
+                yield invoke
+
+    def test_stock_preflight_rejects_swapped_or_collapsed_aliases_before_execution(self):
+        for left, right in (("head", "base"), ("base", "base"), ("head", "head")):
+            with self.subTest(left=left, right=right), self.stock_builds(left, right) as invoke:
+                with self.assertRaisesRegex(ValueError, "wrong .* binary"):
+                    ci_gate.prepare_run()
+                invoke.assert_not_called()
+                self.assertFalse(Path("report/manifest.json").exists())
+
+    def test_stock_build_outputs_cannot_alias_each_other_even_with_matching_receipts(self):
+        with self.stock_builds("base", "head") as invoke:
+            Path("dist/head").unlink()
+            Path("dist/head").hardlink_to("dist/base")
+            Path("dist/head.sha256").write_text(digest("base"))
+            with self.assertRaisesRegex(ValueError, "same file"):
+                ci_gate.prepare_run()
+            invoke.assert_not_called()
+
+    def test_stock_and_same_head_profiles_reject_stale_build_digests(self):
+        for profile, side in ((None, "head"), (None, "base"), ("holds", "head"), ("replay", "head")):
+            with self.subTest(profile=profile, side=side), self.stock_builds(
+                    "head" if profile else "base", "head") as invoke:
+                if profile:
+                    Path("report").mkdir()
+                (Path("dist") / side).write_text("different executable")
+                with self.assertRaisesRegex(ValueError, "stock digest changed"):
+                    ci_gate.prepare_run(profile, ci_gate.hold_environment if profile else None)
+                invoke.assert_not_called()
+
+    def test_stock_aliases_allow_equal_build_bytes_and_intentional_same_head(self):
+        with self.stock_builds("base", "head"):
+            Path("dist/base").write_text("head")
+            Path("dist/base.sha256").write_text(digest("head"))
+            ci_gate.prepare_run()
+            manifest = read(Path("report/manifest.json"))
+            self.assertEqual(manifest["base"]["sha256"], manifest["head"]["sha256"])
+            self.assertNotEqual(manifest["base"]["revision"], manifest["head"]["revision"])
+        with self.stock_builds("head", "head"):
+            Path("report").mkdir()
+            ci_gate.prepare_run("holds", ci_gate.hold_environment)
+            manifest = read(Path("report/holds/manifest.json"))
+            self.assertNotEqual(manifest["base"]["switches"], manifest["head"]["switches"])
+
     def test_four_binary_receipts_bind_order_and_attempt(self):
         import json
         from build_patched_cli import STACK, DIGEST, PIN
