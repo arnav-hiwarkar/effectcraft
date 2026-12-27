@@ -10,6 +10,7 @@ struct ShutterInput {
     matte_kind: u32,
     bounds: vec4<u32>,
     shifts: array<Shift, 32>,
+    matte_bounds: vec4<u32>,
     // xy are the bin-width exponents. z selects dense, empty-bin
     // rejection, or ordered set-bit traversal for a bounded sprite.
     cull: vec4<u32>,
@@ -79,7 +80,13 @@ fn canvas_pixel(pos: vec2<u32>) -> vec4<f32> {
             s = s + vec4<f32>(0.0) * (1.0 - s.a);
         }
         if (shutter.matte_kind != 0u) {
-            let m = textureLoad(matte_image, pos, 0);
+            // Pooled textures may be larger than their logical window.
+            // The exterior is transparent before luma and inversion.
+            var m = vec4<f32>(0.0);
+            let rect = shutter.matte_bounds;
+            if (all(pos >= rect.xy) && all(pos < rect.zw)) {
+                m = textureLoad(matte_image, pos - rect.xy, 0);
+            }
             var k = m.a;
             if (shutter.matte_kind >= 3u) {
                 k = luma(m.rgb);

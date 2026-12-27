@@ -631,7 +631,7 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     if !layer.preserve_transparency
         && let Some((m, kind)) = track
         && m.is_active_at(ctx.time)
-        && let Some(body) = ops::Isolation::new(canvas, &src, &at, 1.0)
+        && let Some(body) = ops::Isolation::new((canvas.width, canvas.height), &src, &at, 1.0)
     {
         // Once evaluated, reuse the same matte on every fallback, including
         // a missing or empty source. None here means a transparent matte.
@@ -642,7 +642,7 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
             } else {
                 let mask = e.g.upload_buf(&buf)?;
                 let pos = r.placement(ctx, m, &buf);
-                if let Some(track) = ops::Isolation::new(canvas, &mask, &pos, mo)
+                if let Some(track) = ops::Isolation::new((canvas.width, canvas.height), &mask, &pos, mo)
                     && let Some(out) = body.composite(e, canvas, (track, kind), layer.blend_mode, opacity, levels)
                 {
                     *canvas = out;
@@ -796,20 +796,38 @@ fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: Gpu
     let Some((m, kind)) = r.track_matte(ctx, layer) else { return Some(img) };
     let mimg = match matte_img.filter(|i| (i.width, i.height) == (img.width, img.height)) {
         Some(i) => i,
-        None => placed_matte(e, r, ctx, m, (img.width, img.height))?,
+        None => placed_matte(e, r, ctx, m, (img.width, img.height), false)?.0,
     };
     Some(ops::matte(e, &img, &mimg, kind))
 }
 
-/// The movie packer can apply the placed matte while blending the final layer.
-pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, (w, h): (u32, u32)) -> Option<GpuImage> {
-    let blank = e.zeros(w, h);
+/// Only the movie packer accepts an offset matte. Decide after reading
+/// the buffer once so dense and unsupported placements share the upload.
+pub(crate) fn placed_matte(
+    e: &mut Enc,
+    r: &Renderer,
+    ctx: &EvalCtx,
+    m: &Layer,
+    (w, h): (u32, u32),
+    crop: bool,
+) -> Option<(GpuImage, [u32; 2])> {
     if m.is_active_at(ctx.time)
         && let Some(mb) = r.layer_buf(ctx, m)
+        && !mb.img.is_empty()
     {
-        return place(e, r, ctx, m, &mb, &blank, BlendMode::Normal, ctx.opacity(m) as f32, None);
+        let opacity = ctx.opacity(m) as f32;
+        if opacity <= 0.0 {
+            return Some((e.zeros(w, h), [0; 2]));
+        }
+        let src = e.g.upload_buf(&mb)?;
+        let at = r.placement(ctx, m, &mb);
+        if crop && let Some(track) = ops::Isolation::new((w, h), &src, &at, opacity) {
+            return Some(track.into_crop(e));
+        }
+        let blank = e.zeros(w, h);
+        return Some((place_uploaded(e, &blank, &src, &at, BlendMode::Normal, opacity, None), [0; 2]));
     }
-    Some(blank)
+    Some((e.zeros(w, h), [0; 2]))
 }
 
 /// A styled layer's buffer on the GPU (none when empty) and where it lands.
