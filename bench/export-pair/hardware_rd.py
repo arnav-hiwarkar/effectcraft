@@ -201,8 +201,21 @@ def verify_pair(row, arm, index, args, renderer, target, native):
         raise ValueError("expected native Windows control and D3D12VA candidate")
     verify_run(row, "head", index, args.frames, renderer)
     api = native if arm == "base" else "d3d12va"
-    label = row["encoder"]
-    if (f": {api.upper()} (helper reported forced IDR," not in label
+    # Both arms use a three-packet forced-IDR probe without B pictures. A prepared
+    # settings receipt cannot stand in for these three live packets.
+    probe = row["probe"]
+    if (row["choice"] != "LiveProbeAccepted" or not isinstance(probe, dict)
+            or type(probe.get("checked_packets")) is not int or probe["checked_packets"] != 3):
+        raise ValueError("missing live forced-IDR evidence in hardware comparison")
+
+    # hardware_export may trim trailing AMF/QSV wait counters for identity.
+    # The active provider must agree with the original, untrimmed report.
+    label, report = row["encoder"], row.get("encoder_report")
+    marker = ", external encoder (hardware execution unverified): "
+    if (not isinstance(label, str) or not isinstance(report, str) or not report.startswith(label)
+            or "built-in software encoder" in report or report.count(marker) != 1
+            or report.count(" (helper reported forced IDR,") != 1
+            or not label.partition(marker)[2].startswith(f"{api.upper()} (helper reported forced IDR, 3 checked packets,")
             or f"{args.native_rate.upper()} request {target} kbps," not in label):
         raise ValueError("wrong provider or rate in hardware comparison")
 
