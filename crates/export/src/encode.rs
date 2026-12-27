@@ -1838,11 +1838,14 @@ impl MovieEncoders {
         .then_some(input)
     }
 
-    fn make<'a>(&self, job: &Cx<'a>, end: u64) -> Result<Box<dyn VideoEncoder + 'a>> {
+    fn make<'a>(&self, job: &Cx<'a>, end: u64, parallel: bool) -> Result<Box<dyn VideoEncoder + 'a>> {
         let Self { w, h, rate, codes, channels, keyint, even, threads, .. } = *self;
         let om = job.job.output;
         let preset = job.h264_preset();
         let h264 = move || {
+            // Parallel groups run on Rayon. Keep the same slice boundaries
+            // with just one private codec worker per active group.
+            let threads = if parallel { Some(1) } else { threads };
             let mut cfg = h264_config(w, h, rate, om, codes, threads, preset);
             // Each independent group needs one IDR. A second IDR at a
             // cut could meet the next group's under the same id.
@@ -1872,17 +1875,18 @@ impl MovieEncoders {
 
     fn opening<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>, first: Option<Box<dyn VideoEncoder + 'a>>) -> Result<MovieOpening<'a>> {
         let end = frames.end;
-        let make = || first.map_or_else(|| self.make(job, end), Ok);
+        let make = |parallel| first.map_or_else(|| self.make(job, end, parallel), Ok);
         if self.gop_pool == usize::MAX || (self.gop_pool > 0 && rayon::current_num_threads() <= self.gop_pool) {
-            crate::gop::Opening::new(job, self.keyint, self.w, self.h, frames, make)
+            let independent_avc = !cfg!(target_arch = "wasm32") && self.even && job.output.format == OutputFormat::H264;
+            crate::gop::Opening::movie(job, self.keyint, (self.w, self.h), frames, independent_avc, make)
         } else {
-            Ok(crate::gop::Opening::serial(vec![make()?]))
+            Ok(crate::gop::Opening::serial(vec![make(false)?]))
         }
     }
 
     fn groups<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>) -> Result<MovieGops<'a>> {
         let end = frames.end;
-        self.opening(job, frames, None)?.finish(true, || self.make(job, end))
+        self.opening(job, frames, None)?.finish(true, || self.make(job, end, true))
     }
 
     fn initial_run<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, opening: MovieOpening<'a>, fresh: Option<u64>) -> Result<MovieGops<'a>> {
@@ -1892,9 +1896,9 @@ impl MovieEncoders {
             // Recompute the lane count for the actual prefix. Never carry
             // a rate controller or a submitted picture across a replay seam.
             let first = opening.into_first().and_then(|mut encoder| encoder.shorten_unstarted(end).then_some(encoder));
-            return self.opening(job, 0..end, first)?.finish(true, || self.make(job, end));
+            return self.opening(job, 0..end, first)?.finish(true, || self.make(job, end, true));
         }
-        opening.finish(fresh.is_some(), || self.make(job, tracks.total))
+        opening.finish(fresh.is_some(), || self.make(job, tracks.total, true))
     }
 
     fn start<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, workers: usize, external: Option<crate::hardware::Hardware<'a>>) -> Result<MovieOpening<'a>> {
@@ -1904,7 +1908,7 @@ impl MovieEncoders {
             Ok(crate::gop::Opening::serial(vec![stream]))
         } else if tracks.brand == Brand::Mov {
             // MOV frames are independent.
-            Ok(crate::gop::Opening::serial((0..workers).map(|_| self.make(job, tracks.total)).collect::<Result<Vec<_>>>()?))
+            Ok(crate::gop::Opening::serial((0..workers).map(|_| self.make(job, tracks.total, false)).collect::<Result<Vec<_>>>()?))
         } else {
             self.opening(job, 0..tracks.total, None)
         }

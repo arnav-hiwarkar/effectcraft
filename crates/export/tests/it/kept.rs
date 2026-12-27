@@ -312,6 +312,32 @@ fn continuous_rate_control_never_combines_independently_cached_groups() {
     }
 }
 
+/// Six groups on three workers, including a one-frame tail. Compare the
+/// complete mux (AAC, edit list and reordered video samples included).
+#[test]
+fn independent_avc_groups_mux_identically_across_worker_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    let export = |threads, om: &OutputModule| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap()
+            .install(|| run_with_policy(dir, (&p, comp), om, None, Policy::Even).0)
+    };
+    for (name, mut om) in modules().into_iter().filter(|(_, om)| om.format == OutputFormat::H264) {
+        om.keyframe_interval = 5;
+        // Exercise multiple slices even though the source is only 48 rows tall.
+        om.resize.enabled = true;
+        om.resize.width = 192;
+        om.resize.height = 144;
+        om.audio = AudioOutput::On;
+        assert!(export(1, &om) == export(3, &om), "{name}: parallel groups changed the MP4");
+    }
+}
+
 /// With a rate control for each group, an edited bitrate movie is the one a new export writes,
 /// byte for byte, and only the group of the edit is encoded.
 #[test]
