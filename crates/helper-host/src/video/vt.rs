@@ -14,6 +14,18 @@ use super::client::EncodeParams;
 use super::jobs::Verdict;
 use super::wire::{Codec, Colour, ColourRange, Device};
 
+/// Only an exact, identified probe can supply reusable VT evidence. Generic
+/// ordinals remain usable for diagnostics, never for installed or pair keys.
+pub(super) fn identified(id: &str, codec: Codec, profile: &str, depth: u8) -> bool {
+    let prefix = match (codec, profile, depth) {
+        (Codec::H264, "high", 8) => "vt1:h264:high:8:",
+        (Codec::Hevc, "main", 8) => "vt1:hevc:main:8:",
+        (Codec::Hevc, "main10", 10) => "vt1:hevc:main10:10:",
+        _ => return false,
+    };
+    id.strip_prefix(prefix).is_some_and(|tag| tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+
 // Optional controls can be absent. Explicit null must not silently turn off a guard.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
@@ -168,11 +180,10 @@ impl Point {
             Codec::Hevc => "hevc",
         };
         let control = if self.vt_quality_permille.is_some() { "vt_quality_permille" } else { "bitrate" };
-        if (self.offline() || self.vt_quality_permille.is_some())
-            && (caps.codec != codec
-                || caps.profiles.as_slice() != std::slice::from_ref(&self.profile)
-                || caps.bit_depths.as_slice() != [u32::from(self.bit_depth)]
-                || !matches!(caps.rate_control.as_slice(), [mode] if mode == control))
+        if caps.codec != codec
+            || caps.profiles.as_slice() != std::slice::from_ref(&self.profile)
+            || caps.bit_depths.as_slice() != [u32::from(self.bit_depth)]
+            || !matches!(caps.rate_control.as_slice(), [mode] if mode == control)
         {
             return Err("VT probe must report only the requested codec, profile, depth and rate mode");
         }
@@ -495,6 +506,18 @@ mod tests {
     }
 
     #[test]
+    fn calibration_identity_is_specific_to_the_output_format() {
+        let id = "vt1:hevc:main10:10:0123456789abcdef";
+        assert!(identified(id, Codec::Hevc, "main10", 10));
+        assert!(!identified(id, Codec::H264, "high", 8));
+        assert!(!identified(id, Codec::Hevc, "main", 8));
+        assert!(!identified(id, Codec::Hevc, "main10", 8));
+        for stale in ["videotoolbox:0", "vt1:hevc:main10:10:", "vt1:hevc:main10:10:0123456789abcdeg"] {
+            assert!(!identified(stale, Codec::Hevc, "main10", 10));
+        }
+    }
+
+    #[test]
     fn ambiguous_or_legacy_probes_do_not_qualify_as_exact() {
         let point = point(average());
         let mut device: Device = serde_json::from_value(json!({
@@ -505,6 +528,10 @@ mod tests {
         .unwrap();
         assert!(point.params(std::slice::from_ref(&device)).is_ok());
         assert!(point.params(&[device.clone(), device.clone()]).is_err());
+        let mut mixed = device.clone();
+        mixed.encode[0].profiles.push("main10".into());
+        mixed.encode[0].bit_depths.push(10);
+        assert!(point.params(&[mixed]).is_err());
         device.encode[0].min_size = [64, 64];
         assert!(point.params(&[device]).is_err());
     }

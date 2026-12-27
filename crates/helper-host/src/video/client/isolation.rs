@@ -101,6 +101,11 @@ impl Adapter {
         };
         #[cfg(not(target_os = "linux"))]
         let (identified, physical) = (true, None);
+        // The full device (including the observed encoder/registry tag) is
+        // hashed below. Never mint a reusable key for a generic VT ordinal.
+        let identified = identified
+            && (!device.api.eq_ignore_ascii_case("VideoToolbox")
+                || crate::video::vt::identified(&device.id, open.codec, &open.profile, open.bit_depth));
         let block_id = format!("{BLOCK_ID}-device-{:016x}", key.finish());
         if blocklist::video_blocked(&block_id) {
             return Err(VideoError::DeviceBlocked);

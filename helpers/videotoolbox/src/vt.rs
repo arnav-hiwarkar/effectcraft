@@ -806,6 +806,22 @@ impl VtEncoder {
         [(pk, pv, "Rec. 709 colour"), (tk, tv, "Rec. 709 transfer"), (mk, mv, "Rec. 709 matrix")]
     }
 
+    /// Never pass a registry ID through binary64. Distinct devices can
+    /// otherwise become indistinguishable above the exact integer range.
+    pub fn calibration_device(&self) -> Option<String> {
+        // SAFETY: reading immutable framework constants.
+        let (encoder, registry) = unsafe {
+            (objc2_video_toolbox::kVTCompressionPropertyKey_EncoderID, objc2_video_toolbox::kVTCompressionPropertyKey_UsingGPURegistryID)
+        };
+        let encoder = self.property(encoder)?;
+        let registry = self.property(registry)?;
+        let registry = registry.downcast_ref::<CFNumber>()?;
+        if registry.is_float_type() {
+            return None;
+        }
+        crate::probe::device_id(self.config.codec, &encoder.downcast_ref::<CFString>()?.to_string(), registry.as_i64()?)
+    }
+
     /// Whether VideoToolbox says this session runs on a hardware encoder. The session is created
     /// with one required, so it should always hold; asking (and testing it) means a requirement
     /// dropped by accident could never turn into a silent software encode.

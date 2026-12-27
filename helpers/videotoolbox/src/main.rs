@@ -78,6 +78,7 @@ mod helper {
         id: u64,
         encoder: VtEncoder,
         config: VtConfig,
+        device: Option<String>,
         surface_offered: bool,
         /// The codec configuration EffectCraft was told.
         record: Vec<u8>,
@@ -94,9 +95,17 @@ mod helper {
     }
 
     impl Job {
+        fn confirm_device(&self) -> Result<(), String> {
+            if self.device.is_some() && self.encoder.calibration_device() != self.device {
+                return Err("VideoToolbox encoder identity changed or became unavailable after the probe".into());
+            }
+            Ok(())
+        }
+
         // Read once per boundary. The plan and scalar evidence must agree
         // with this reply's live settings, even after the last sample.
         fn report(&self, mode: Launch, reply: &mut Value, include_plan: bool) -> Result<(), String> {
+            self.confirm_device()?;
             let settings = self.encoder.settings()?;
             let bits = settings.reconcile(self.config.target)?;
             reply["vt_settings_v1"] = settings.receipt();
@@ -269,7 +278,7 @@ mod helper {
         } else {
             let system = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output();
             let system = system.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-            json!([{"id": "videotoolbox:0", "name": "Apple video encoder", "api": "VideoToolbox", "driver": format!("macOS {system}"), "encode": encode, "decode": []}])
+            json!([{"id": offered.address(), "name": "Apple video encoder", "api": "VideoToolbox", "driver": format!("macOS {system}"), "encode": encode, "decode": []}])
         };
         let reply = json!({
             "op": "hello", "version": 1, "name": "VideoToolbox (prototype)", "helper_version": env!("CARGO_PKG_VERSION"), "loads": [],
@@ -291,7 +300,8 @@ mod helper {
                 Launch::Exact(..) => (size, size),
             };
             match trial_record(probe, queue, mode) {
-                Ok(record) => {
+                Ok((record, device)) => {
+                    offered.device = device;
                     offered.verified(probe, queue, record);
                     encode.push(json!({
                         "codec": name, "profiles": [profile], "bit_depths": [codec.depth()], "min_size": min,
@@ -308,7 +318,7 @@ mod helper {
 
     fn open(id: u64, r: &Value, mode: Launch, queue: Queue, offered: &mut Probes) -> Result<Job, Refusal> {
         let unsupported = |why: String| ("unsupported", why);
-        if r["device"] != "videotoolbox:0" {
+        if r["device"] != offered.address() {
             return Err(unsupported("unknown VideoToolbox device".into()));
         }
         let (config, guard) = mode.open(r).map_err(unsupported)?;
@@ -341,14 +351,21 @@ mod helper {
         }
         // Contention is transient. Unsupported settings are cached by the host.
         let lease = VideoLease::acquire().map_err(encoder_error)?;
-        let record = offered.open_record(config, || trial_record(config, queue, mode)).map_err(unsupported)?;
+        let device = offered.device.clone();
+        let record = offered.open_record(config, || {
+            let (record, current) = trial_record(config, queue, mode)?;
+            if device.is_some() && current != device {
+                return Err("VideoToolbox configuration trial changed encoder".into());
+            }
+            Ok(record)
+        }).map_err(unsupported)?;
         let encoder = VtEncoder::new(config, queue).map_err(unsupported)?;
-        Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false, _lease: lease })
+        Ok(Job { id, encoder, config, device, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false, _lease: lease })
     }
 
     // Only advertise a profile after a real hardware frame at the selected
     // depth. The disposable session cannot consume a live frame or timestamp.
-    fn trial_record(config: VtConfig, queue: Queue, mode: Launch) -> Result<Vec<u8>, String> {
+    fn trial_record(config: VtConfig, queue: Queue, mode: Launch) -> Result<(Vec<u8>, Option<String>), String> {
         let mut trial = VtEncoder::new(config, queue)?;
         let mut packets = trial.encode(0, Input::Grey)?;
         packets.extend(trial.flush()?);
@@ -361,7 +378,12 @@ mod helper {
         if let Some(q) = mode.exact_quality() {
             trial.quality_readback(q)?;
         }
-        record(config.codec, trial.parameter_sets())
+        let record = record(config.codec, trial.parameter_sets())?;
+        let device = match mode {
+            Launch::Exact(..) => trial.calibration_device(),
+            Launch::Legacy(_) => None,
+        };
+        Ok((record, device))
     }
 
     // A VM can have CoreVideo pools but no VT hardware. Exercise every
@@ -377,7 +399,7 @@ mod helper {
                 eprintln!("{codec:?} hardware control unavailable: {reason}");
                 continue;
             }
-            let announced = trial_record(config, queue, mode)?;
+            let (announced, _) = trial_record(config, queue, mode)?;
             let mut encoder = VtEncoder::new(config, queue)?;
             let mut packets = Vec::new();
             let picture = Picture::from(config);
@@ -443,6 +465,7 @@ mod helper {
         let input = picture.input(r, slot.input.offset, file, job.surface_offered).map_err(encoder_error)?;
         let packets = job.encoder.encode(frame, input).map_err(encoder_error)?;
         if frame == 0 {
+            job.confirm_device().map_err(encoder_error)?;
             if record(job.config.codec, job.encoder.parameter_sets()).map_err(encoder_error)? != job.record {
                 return Err(encoder_error("the first frame came with another codec configuration than announced"));
             }

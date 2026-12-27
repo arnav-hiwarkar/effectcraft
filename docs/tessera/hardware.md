@@ -31,9 +31,20 @@ one to five objects in preference order, with each API listed once.
   and tested workload. During calibration set `EFFECTCRAFT_HW_PAIR_GENERATION`
   to this value. Run `hardware_export --probe` on the final installation
   with the same encoder path, driver revision, node and controls. Use the
-  emitted hex `calibration_key` for each tested request. The installed
-  generation supplies the default at runtime. A conflicting override
-  invalidates the table.
+  emitted hex `calibration_key` for each tested request. For VideoToolbox,
+  keep this machine-specific variable set at runtime too. A missing or
+  conflicting generation skips the VT probe. Other providers default to
+  the installed generation and reject conflicting overrides.
+- Rebuild the VT helper and regenerate installed VT tables with explicit
+  workloads. The exact probe binds its codec, profile and component depth
+  to a fingerprint of the reported [encoder ID](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_encoderid)
+  and [GPU registry ID](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_usinggpuregistryid).
+  The first matching open can reuse the disposable probe's configuration
+  bytes once. The fresh live session must report the same identity at
+  open, first picture and drain. An unavailable identifier leaves a manual
+  trial possible without a reusable key. Registry IDs are machine-local
+  and can change. Use distinct generations on different machines and
+  recalibrate after changes. The helper and operator are trusted.
 - `quality` holds one to 256 measured objects in the same format as the
   [pair quality evidence](#admit-a-measured-pair-for-independent-exports).
   Use the key for the requested bitrate, depth, geometry, timing and frame

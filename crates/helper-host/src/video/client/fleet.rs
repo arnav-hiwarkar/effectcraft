@@ -62,6 +62,17 @@ pub struct InstalledCalibration {
 }
 
 impl InstalledCalibration {
+    // A registry ID is machine-local. A copied VT table cannot supply its
+    // own machine generation, or admit a row with no measured movie format.
+    fn matches_vt_generation(&self, current: Option<&str>) -> bool {
+        current == Some(self.generation.as_str()) && !self.generation.trim().is_empty()
+    }
+
+    fn current_device(&self) -> bool {
+        !self.api.eq_ignore_ascii_case("VideoToolbox")
+            || self.matches_vt_generation(std::env::var("EFFECTCRAFT_HW_PAIR_GENERATION").ok().as_deref())
+    }
+
     pub fn qualified(&self) -> bool {
         let mut keys = HashSet::new();
         !self.generation.trim().is_empty()
@@ -76,15 +87,18 @@ impl InstalledCalibration {
     }
 
     /// A missing row rules out this movie only when all rows have workload
-    /// metadata. Legacy tables retain their live probe at lower priority.
+    /// metadata. Legacy tables outside VT retain their lower-priority probe.
     /// Use the slowest matching score when cadence or GOP are ambiguous.
     pub fn probe_priority(&self, movie: CalibrationWorkload) -> Option<f64> {
+        if !self.current_device() {
+            return None;
+        }
         self.quality
             .iter()
             .filter(|q| q.workload == Some(movie))
             .map(|q| q.median_speed_vs_patched_sw)
             .reduce(f64::min)
-            .or_else(|| self.quality.iter().any(|q| q.workload.is_none()).then_some(0.0))
+            .or_else(|| (!self.api.eq_ignore_ascii_case("VideoToolbox") && self.quality.iter().any(|q| q.workload.is_none())).then_some(0.0))
     }
 
     fn point(&self, key: u64) -> Option<&Quality> {
@@ -100,7 +114,10 @@ impl InstalledCalibration {
     }
 
     pub(super) fn accepts_movie(&self, key: u64, movie: CalibrationWorkload) -> bool {
-        self.point(key).is_some_and(|q| q.workload.is_none_or(|workload| workload == movie))
+        self.current_device() && self.point(key).is_some_and(|q| match q.workload {
+            Some(workload) => workload == movie,
+            None => !self.api.eq_ignore_ascii_case("VideoToolbox"),
+        })
     }
 }
 
@@ -257,6 +274,19 @@ mod tests {
         table.quality[0].points = 4;
         table.quality[0].independent_decode_and_metadata_passed = false;
         assert!(!table.accepts(10));
+    }
+
+    #[test]
+    fn a_vt_table_cannot_supply_its_own_machine_generation_or_omit_the_output() {
+        let [mut q, _] = profile().quality;
+        q.key = "000000000000000a".into();
+        let table = InstalledCalibration { api: "VideoToolbox".into(), generation: "machine-a".into(), render_node: None, quality: vec![q] };
+        assert!(table.matches_vt_generation(Some("machine-a")));
+        assert!(!table.matches_vt_generation(None));
+        assert!(!table.matches_vt_generation(Some("machine-b")));
+        let movie = CalibrationWorkload { codec: super::super::Codec::Hevc, bit_depth: 8, width: 1920, height: 1080, frames: 120, kbps: 8000 };
+        assert!(table.probe_priority(movie).is_none());
+        assert!(!table.accepts_movie(10, movie));
     }
 
     #[test]

@@ -2,14 +2,33 @@
 //! compression session with history cannot be a fresh stream's encoder.
 use crate::queue::Queue;
 use crate::rate::{VtCodec, VtConfig};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// The registry ID is local to this machine. Keep the machine generation
+/// in the host key as well. This fingerprint is a cache tag, not attestation.
+pub fn device_id(codec: VtCodec, encoder: &str, registry: i64) -> Option<String> {
+    if registry <= 0 || encoder.trim().is_empty() {
+        return None;
+    }
+    let mut identity = DefaultHasher::new();
+    (encoder, registry).hash(&mut identity);
+    let (family, profile) = codec.names();
+    Some(format!("vt1:{family}:{profile}:{}:{:016x}", codec.depth(), identity.finish()))
+}
 
 #[derive(Default)]
 pub struct Probes {
+    // Only an exact launch offers a single profile on an identified encoder.
+    pub device: Option<String>,
     codecs: Vec<VtCodec>,
     records: Vec<(VtConfig, Vec<u8>)>,
 }
 
 impl Probes {
+    pub fn address(&self) -> &str {
+        self.device.as_deref().unwrap_or("videotoolbox:0")
+    }
+
     // Called at most once per codec per hello. The queue policy, rate plan
     // and device are fixed at process startup.
     pub fn verified(&mut self, config: VtConfig, queue: Queue, record: Vec<u8>) {
@@ -17,7 +36,7 @@ impl Probes {
         // Both offline sweep modes bind the actual size, cadence, depth
         // and rate controls at launch. Even the default queue can skip
         // repeating that same disposable IDR on the first exact open.
-        if config.prefer_quality() || queue.threshold().is_some() {
+        if self.device.is_some() || config.prefer_quality() || queue.threshold().is_some() {
             self.records.push((config, record));
         }
     }
@@ -40,6 +59,28 @@ impl Probes {
 mod tests {
     use super::*;
     use crate::rate::{Launch, Target};
+
+    #[test]
+    fn exact_device_is_scoped_to_observed_encoder_registry_and_output() {
+        let codec = VtCodec::Hevc;
+        let registry = 1_i64 << 54;
+        let id = device_id(codec, "encoder", registry).unwrap();
+        for other in [
+            device_id(codec, "encoder", registry + 1),
+            device_id(codec, "alternate", registry),
+            device_id(VtCodec::H264, "encoder", registry),
+            device_id(VtCodec::HevcMain10, "encoder", registry),
+        ] {
+            assert_ne!(other.as_ref(), Some(&id));
+        }
+        assert!(device_id(codec, " ", registry).is_none());
+        assert!(device_id(codec, "encoder", 0).is_none());
+        let config = Launch::Legacy(None).probe(codec).unwrap();
+        let mut probes = Probes { device: Some(id), ..Probes::default() };
+        probes.verified(config, Queue::Legacy, vec![1]);
+        assert!(probes.open_record(config, || Err("duplicate probe".into())).is_ok());
+        assert!(probes.open_record(config, || Err("fresh trial".into())).is_err());
+    }
 
     #[test]
     fn only_reuse_a_matching_trial_once_and_keep_surface_offers() {
