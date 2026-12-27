@@ -83,7 +83,7 @@ impl Gpu {
     }
 }
 
-impl DeviceSurfaceSubmission<'_> {
+impl<'a> DeviceSurfaceSubmission<'a> {
     /// Whether the final layer was composited in the packing dispatch.
     pub fn fused(&self) -> bool {
         self.fused
@@ -101,13 +101,43 @@ impl DeviceSurfaceSubmission<'_> {
     /// Record one trusted in-process consumer pass against the producer's
     /// storage. Use only the supplied encoder and do not retain the input.
     /// Success means queued, not completed. The consumer owns completion
-    /// checks for its result. This does not provide a native encoder handle.
+    /// checks for its result. Prefer [`Self::consume_fenced`] for delivery
+    /// outside the queue. This does not provide a native encoder handle.
     pub fn consume<T>(
         self,
         gpu: &Gpu,
         size: (u32, u32),
         format: Format,
         record_pass: impl FnOnce(&wgpu::Device, &mut wgpu::CommandEncoder, &wgpu::Buffer) -> T,
+    ) -> Result<T, PackedError> {
+        self.queue_pass(gpu, size, format, record_pass, None)
+    }
+
+    /// Like [`Self::consume`], but withhold the result until the last queue
+    /// read completes. The producer and consumer use the same ordered queue.
+    /// This fence cannot signal completion of work on another API or process.
+    pub fn consume_fenced<T>(
+        self,
+        gpu: &Gpu,
+        size: (u32, u32),
+        format: Format,
+        record_pass: impl FnOnce(&wgpu::Device, &mut wgpu::CommandEncoder, &wgpu::Buffer) -> T,
+    ) -> Result<DeviceSurfaceFence<'a, T>, PackedError> {
+        let context = self.context;
+        let cancel = self.cancel;
+        let epoch = self.slot.generation;
+        let done = Arc::new(AtomicBool::new(false));
+        let result = self.queue_pass(gpu, size, format, record_pass, Some(Arc::clone(&done)))?;
+        Ok(DeviceSurfaceFence { context, cancel, epoch, done, result: Some(result), waiting_since: None })
+    }
+
+    fn queue_pass<T>(
+        self,
+        gpu: &Gpu,
+        size: (u32, u32),
+        format: Format,
+        record_pass: impl FnOnce(&wgpu::Device, &mut wgpu::CommandEncoder, &wgpu::Buffer) -> T,
+        signal: Option<Arc<AtomicBool>>,
     ) -> Result<T, PackedError> {
         let g = gpu.context();
         if !std::ptr::eq(g, self.context) {
@@ -125,11 +155,43 @@ impl DeviceSurfaceSubmission<'_> {
             // Never recycle a buffer exposed to an external recording callback.
             let pin = Arc::clone(&self.slot.pin);
             let storage = self.buffer.clone();
-            enc.on_submitted_work_done(move || drop((pin, storage)));
+            enc.on_submitted_work_done(move || {
+                drop((pin, storage));
+                if let Some(done) = signal {
+                    done.store(true, Ordering::Release);
+                }
+            });
             g.submit_counted(enc, 1);
             active(g, self.cancel)?;
             Ok(result)
         })
         .map_err(PackedError::Frame)?
+    }
+}
+
+/// Single delivery of a trusted same-queue consumer result. Dropping this
+/// ticket discards the result. The queue callback independently retains the
+/// producer storage and its budget credit until the last read completes.
+#[must_use]
+pub struct DeviceSurfaceFence<'a, T> {
+    context: &'a GpuContext,
+    cancel: &'a AtomicBool,
+    epoch: u64,
+    done: Arc<AtomicBool>,
+    result: Option<T>,
+    waiting_since: Option<super::Instant>,
+}
+
+impl<T> DeviceSurfaceFence<'_, T> {
+    /// Nonblocking. Poll again on `Ok(None)`. The deadline starts on first
+    /// poll. Delivery and all errors permanently consume the ticket.
+    pub fn try_finish(&mut self) -> Result<Option<T>, PackedError> {
+        let result = self.result.take().ok_or(PackedError::AlreadyFinished)?;
+        if !super::consumer_ready(self.context, self.cancel, self.epoch, &self.done, &mut self.waiting_since)? {
+            self.result = Some(result);
+            return Ok(None);
+        }
+        active(self.context, self.cancel)?;
+        Ok(Some(result))
     }
 }

@@ -242,8 +242,10 @@ fn device_surface_matches_cpu_words_without_mapping_the_frame() {
         let traffic = g.ctx.packed_movie_traffic();
         let ticket = g.submit_device_surface(&r, s.cid, Tick::ZERO, bg, format, &cancel).unwrap();
         assert!(ticket.fused());
-        let result = ticket.consume(g, (width, height), format, |device, enc, src| compare_surface(device, enc, src, &expected)).unwrap();
+        let mut fence = ticket.consume_fenced(g, (width, height), format, |device, enc, src| compare_surface(device, enc, src, &expected)).unwrap();
         g.wait();
+        let result = fence.try_finish().unwrap().expect("completed consumer");
+        assert!(matches!(fence.try_finish(), Err(PackedError::AlreadyFinished)));
         assert_eq!(before.readbacks, g.ctx.transfer_stats().readbacks);
         let after = g.ctx.packed_movie_traffic();
         assert_eq!(traffic.map_requests, after.map_requests);
@@ -281,6 +283,50 @@ fn device_surface_declines_invalid_consumers_before_recording() {
     let cancelled = submit();
     cancel.store(true, Ordering::Release);
     assert_eq!(cancelled.consume(&g, size, format, reject), Err(PackedError::Cancelled));
+}
+
+#[test]
+fn device_surface_completion_cannot_publish_a_discarded_result() {
+    use effectcraft_raster::yuv::surface::Format;
+    if gpu().is_none() {
+        return;
+    }
+    let g = Gpu::try_headless().unwrap();
+    let mut s = Scene::new(BitDepth::Bpc8);
+    let size = (68, 34);
+    s.comp.width = size.0;
+    s.comp.height = size.1;
+    *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+    let r = Renderer::new(&s.p, &Pattern, opts());
+    let format = Format::Nv12 { dither: false };
+    let cancel = AtomicBool::new(false);
+    let queue = || {
+        let ticket = g.submit_device_surface(&r, s.cid, Tick::ZERO, [0.0; 3], format, &cancel).unwrap();
+        ticket.consume_fenced(&g, size, format, |_, _, src| src.size()).unwrap()
+    };
+    drop(queue());
+    g.wait();
+    let pipe = g.ctx.yuv_pipe().unwrap();
+    assert_eq!(pipe.bytes(), 0, "abandoned storage must be released without recycling");
+
+    let mut stale = queue();
+    g.wait();
+    pipe.trim();
+    assert_eq!(stale.try_finish(), Err(PackedError::StaleGeneration));
+    assert_eq!(stale.try_finish(), Err(PackedError::AlreadyFinished));
+
+    let mut cancelled = queue();
+    cancel.store(true, Ordering::Release);
+    assert_eq!(cancelled.try_finish(), Err(PackedError::Cancelled));
+    g.wait();
+    assert_eq!(cancelled.try_finish(), Err(PackedError::AlreadyFinished));
+    assert_eq!(pipe.bytes(), 0);
+
+    cancel.store(false, Ordering::Release);
+    let mut lost = queue();
+    g.wait();
+    g.context().device_failure_notifier()("lost before surface delivery".into());
+    assert!(matches!(lost.try_finish(), Err(PackedError::Device(_))));
 }
 
 #[test]
