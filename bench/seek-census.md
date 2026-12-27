@@ -66,3 +66,62 @@ output there is consistent with one decode per requested position. Compare
 the trimmed and linear cases before diagnosing a repeated seek. In the
 single-position case below 1.5 pictures per output, deprioritize redundant
 decode work for that source. These ratios do not measure whole-export speed.
+
+For each trimmed and simultaneous case, the runner also exports the first
+30 pictures separately. It subtracts those decoder counts from the 120-picture
+job for the same build and repeat. The suffix requests 90 more positions for
+the trim and 180 for the split. A one-time preroll of 180 pictures can raise
+the full trim ratio to 2.5 while the added pictures still cost one decode each.
+The final `marginal_medians` summarize these estimates. Any negative difference
+makes that metric unknown across the repeats. A different export plan or
+decoder lookahead can change the difference between two cold jobs.
+
+Use moving material with visibly different content at both offsets. Identical
+linear and simultaneous decodes invalidate that witness. Compare single-sync
+and all-intra inputs separately. Consistent incremental ratios below 1.5
+deprioritize repeated decoding for that regime. An expensive first seek may
+still affect short trims.
+
+## Two distant decoder positions
+
+Use `--long-gop` with the same pair of binaries on a moving CFR movie
+whose first 1,200 pictures contain only two sync samples, at 0 and 600.
+Use closed GOPs and verify the source encoding separately. Run once with
+`--threads 1` and once with `--threads 2`, keeping the receipts separate.
+These six jobs replace the default cases in this mode.
+
+For 24 pictures starting at 0 and 600, export each position alone, then
+both together. Repeat at 570 and 1170. The latter two positions can each
+require decoding 570 pictures before the first requested one. Even perfect
+sequential cursors might therefore emit 1,188 pictures for 24 split outputs.
+That 49.5 pictures/output alone says little about avoidable work.
+
+Read `pictures_vs_separate` and `packets_vs_separate` on the split cases.
+Each divides the simultaneous count by the sum of the two isolated counts
+from the same binary and repeat. Compare the deep starts against the sync
+starts. Ratios consistently near one argue against repeated reconstruction.
+Large ratios warrant a decoder trace. The sum of two process times is not
+a fair speed reference because it includes two renders, encodes and muxes.
+This screen measures software decoder work, not delivery-cache savings.
+
+### Software H.264 cursor retention
+
+The shared MP4 reader recognizes a return from one deep GOP to the next
+sequential picture of a previously visited GOP. It retains one extra decoder
+under the source mutex. The first return still reconstructs its prefix.
+Further alternating requests can resume the two live reference chains.
+The parked decoder releases its emitted pictures. The extra internal
+reference memory is estimated from the last frame, not reserved by the pool.
+
+Eligibility requires full-quality, budgeted H.264 reads, at least 64 packets
+of prefix on each side, a single sample description and forward progress.
+The extra decoder is single-threaded. The normal path handles an unavailable
+decoder, short prefixes, reverse reads or a different access pattern. A draft
+request or withdrawal of the read-ahead budget releases the parked state.
+The current MediaPool budget reaches full-size 8-bit reads. Scaled requests,
+float paths and hardware work need separate evidence.
+
+Compare both decoder work and full export time against the pre-change
+reader. Reject any changed decoded frame, timestamp or colour metadata.
+Require substantial reduction relative to the isolated prefixes before
+crediting cursor retention. No speed estimate follows from the prefix model.

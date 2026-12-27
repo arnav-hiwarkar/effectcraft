@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::time::{Duration, Instant};
 
 mod fleet;
+pub use fleet::InstalledCalibration;
 mod isolation;
 mod patch;
 mod pressure;
@@ -83,6 +84,8 @@ pub enum VideoError {
     },
     /// Another process bridge in this host owns the hardware session.
     EngineBusy,
+    /// The complete live request differs from installed quality evidence.
+    Uncalibrated,
     /// This device and driver have repeatedly stopped a named helper.
     DeviceBlocked,
     /// The same plan was recently refused by this device.
@@ -101,6 +104,7 @@ impl std::fmt::Display for VideoError {
         match self {
             VideoError::Job { code, message } => write!(f, "the video encoder refused the job ({code:?}): {message}"),
             VideoError::Helper(why) | VideoError::Request(why) => f.write_str(why),
+            VideoError::Uncalibrated => f.write_str("no matching hardware quality calibration"),
             VideoError::EngineBusy => f.write_str("hardware video bridge already reserved"),
             VideoError::DeviceBlocked => f.write_str("video device blocked after repeated helper failures, retry in Settings"),
             VideoError::CachedUnsupported => f.write_str("video probe recently refused these settings as unsupported"),
@@ -397,6 +401,10 @@ fn write_at(file: &mut File, at: u64, bytes: &[u8]) -> Result<(), VideoError> {
 
 struct JobState {
     sparse: Vec<sparse::Slot>,
+    /// Slot proving the contents of the VT session's retained picture.
+    /// The helper owns that picture independently of the exchange slot.
+    retained_slot: Option<usize>,
+    proven_repeats: u64,
     elided_bytes: u128,
     pressure: Option<pressure::Observed>,
     picture: PictureLayout,
@@ -423,6 +431,7 @@ pub struct VideoHelper<'a> {
     conn: Option<Conn>,
     adapter: Option<isolation::Adapter>,
     active_device: Option<String>,
+    calibration: Option<Arc<InstalledCalibration>>,
     pair_frames: Option<u64>,
     pair_key: Option<u64>,
     shared: Option<Shared>,
@@ -517,6 +526,7 @@ impl<'a> VideoHelper<'a> {
             conn: Some(conn),
             adapter,
             active_device: None,
+            calibration: None,
             pair_frames: None,
             pair_key: None,
             shared,
@@ -550,6 +560,11 @@ impl<'a> VideoHelper<'a> {
     /// Only the host's explicit live bitrate probe routes opt into paired dispatch.
     pub fn set_pair_frames(&mut self, frames: u64) {
         self.pair_frames = Some(frames);
+    }
+
+    /// Require installation evidence for the exact device and wire plan before encode.open.
+    pub fn require_calibration(&mut self, calibration: Arc<InstalledCalibration>) {
+        self.calibration = Some(calibration);
     }
 
     /// Opaque settings generation for the operator's paired throughput trial.
@@ -714,7 +729,13 @@ impl<'a> VideoHelper<'a> {
         // The process bridge runs its hardware probe on encode.open.
         // Reserve before allocating the exchange or sending the request.
         let paired_vt = videotoolbox && vt.is_some();
-        let key = self.pair_frames.and_then(|frames| probe.as_ref()?.pair_key(frames));
+        let generation = self.calibration.as_ref().map(|c| c.generation.as_str());
+        let key = self.pair_frames.and_then(|frames| probe.as_ref()?.pair_key(frames, generation));
+        if let Some(c) = &self.calibration
+            && (!device.api.eq_ignore_ascii_case(&c.api) || !key.is_some_and(|k| c.accepts(k)))
+        {
+            return Err(VideoError::Uncalibrated);
+        }
         let gated = process_bridge || (paired_vt && std::env::var_os("EFFECTCRAFT_HW_PAIR_V1").is_some());
         let engine = gated.then(|| fleet::BridgePermit::acquire(key)).transpose()?;
         self.pair_key = key;
@@ -811,6 +832,8 @@ impl<'a> VideoHelper<'a> {
             job,
             JobState {
                 sparse,
+                retained_slot: None,
+                proven_repeats: 0,
                 elided_bytes: 0,
                 pressure: if amf_qsv.is_some_and(|b| b.requested_mode.is_some()) {
                     Some(pressure::Observed::amf_qsv())
@@ -938,15 +961,41 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
+        // The previous VT frame must have been acknowledged by this job
+        // before its IOSurface can be reused by proof. Never wait just to
+        // obtain that proof. Slot pressure may already have delivered it.
+        let start = Instant::now();
+        let mut proven = false;
+        let input = match input {
+            Input::Surface(bytes) => {
+                if let Some(st) = self.state.get(&job)
+                    && st.sent.is_empty()
+                    && let Some(previous) = st.previous_surface
+                    && previous.checked_add(1) == Some(frame)
+                    && let Some(cache) = st.retained_slot.and_then(|i| st.sparse.get(i))
+                    && cache.proves(bytes)
+                {
+                    proven = true;
+                    Input::Repeat(previous)
+                } else {
+                    Input::Surface(bytes)
+                }
+            }
+            other => other,
+        };
+        let surface = matches!(input, Input::Surface(_));
         let planar = matches!(input, Input::Eight(_) | Input::Ten(_));
         let upload = !matches!(input, Input::Repeat(_));
         let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
-        let start = Instant::now();
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
-            if upload && let Some(st) = self.state.get_mut(&job) {
+            if (upload || proven)
+                && let Some(st) = self.state.get_mut(&job)
+            {
                 st.input_write_time = st.input_write_time.saturating_add(start.elapsed());
-                st.input_bytes += u128::from(written);
-                st.elided_bytes += u128::from(st.picture.len - written);
+                if upload {
+                    st.input_bytes += u128::from(written);
+                    st.elided_bytes += u128::from(st.picture.len - written);
+                }
             }
             self.undispatched = None;
             self.send(&request, self.opts.frame_timeout)
@@ -957,6 +1006,12 @@ impl<'a> VideoHelper<'a> {
         }
         sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            if surface && st.repeat_surface && !st.sparse.is_empty() {
+                st.retained_slot = Some(slot as usize);
+            }
+            if proven {
+                st.proven_repeats += 1;
+            }
             if dependent && let Some(observed) = &mut st.pressure {
                 observed.dependent_input();
             }
@@ -1275,10 +1330,11 @@ impl<'a> VideoHelper<'a> {
                             Ok(summary) => summary.map(|mut text| {
                                 if !st.sparse.is_empty() {
                                     text.push_str(&format!(
-                                        ", host input {} B written, {} B reused in slots ({} ns)",
+                                        ", host input {} B written, {} B reused in slots ({} ns), {} proven VT repeats",
                                         st.input_bytes,
                                         st.elided_bytes,
-                                        st.input_write_time.as_nanos()
+                                        st.input_write_time.as_nanos(),
+                                        st.proven_repeats
                                     ));
                                 }
                                 (*job, text)
@@ -1455,6 +1511,11 @@ impl<'a> VideoHelper<'a> {
         let Some(planes) = state.slots.get(slot as usize).and_then(|s| picture.at(s.input)) else {
             return Err(VideoError::Request("the picture does not fit the reserved slot".into()));
         };
+        // Invalidate before any write, including one that fails midway or
+        // succeeds locally but cannot be dispatched. Repeats touch no slot.
+        if !matches!(input, Input::Repeat(_)) {
+            state.retained_slot = None;
+        }
         let mut sparse = state.sparse.get_mut(slot as usize);
         if matches!(input, Input::Eight(_) | Input::Ten(_))
             && let Some(cache) = sparse.as_mut()

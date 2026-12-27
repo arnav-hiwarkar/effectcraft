@@ -105,7 +105,7 @@ impl Exporter for FileExporter {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_superres_ladder(&j, &targets, &mut report))
         } else if j.output.format == OutputFormat::WebM {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_ladder(&j, &targets, &mut report))
-        } else if targets.first().is_some_and(|(output, _)| output.format == OutputFormat::Av1) {
+        } else if targets.iter().all(|(output, _)| output.format == OutputFormat::Av1) {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_copies(&j, &targets, &mut report))
         } else {
             effectcraft_engine::render::passes::block_on(effectcraft_export::export_av1_fanout(&j, &targets, &mut report))
@@ -385,6 +385,10 @@ pub fn session() -> Session {
         plugins_dir: config_dir().map(|d| d.join("Plug-ins")),
         ..Default::default()
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(exporter) = hardware::automatic::installed() {
+        s.exporter = Some(Arc::new(exporter));
+    }
     effectcraft_script::install(&mut s);
     // The caches' common budget from the start (#3298): the CLI and the MCP server never load
     // the settings, and the caches have no limits of their own below it. Without a memory

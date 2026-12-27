@@ -2174,8 +2174,15 @@ enum VideoState {
 
 impl VideoState {
     fn packet(decoder: TrackDecoder) -> Mutex<Self> {
-        Mutex::new(Self::Packet(Box::new(PacketVideoState {
+        Mutex::new(Self::Packet(PacketVideoState::fresh(decoder)))
+    }
+}
+
+impl PacketVideoState {
+    fn fresh(decoder: TrackDecoder) -> Box<Self> {
+        Box::new(Self {
             decoder,
+            parked: None,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             hardware: hardware::Route::default(),
             next_decode_idx: 0,
@@ -2188,12 +2195,15 @@ impl VideoState {
             cached_bytes: 0,
             last_target: None,
             warm: WarmBlock::default(),
-        })))
+        })
     }
 }
 
 struct PacketVideoState {
     decoder: TrackDecoder,
+    // At most one other live H.264 reference chain. The parked cursor never
+    // owns another cursor or any emitted pictures.
+    parked: Option<Box<PacketVideoState>>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     hardware: hardware::Route,
     next_decode_idx: usize,
@@ -2220,6 +2230,62 @@ struct PacketVideoState {
 }
 
 impl PacketVideoState {
+    /// A -> B -> A+1 deep inside two distant GOPs. Keep B's codec references
+    /// instead of repeatedly reconstructing its entire prefix. Only restart
+    /// the incoming decoder on the first switch. Both use the same track index.
+    fn switch_forward(active: &mut Box<Self>, track: &isobmff::Track, sync: usize, target: usize, budget: usize) {
+        const MIN_PREFIX: usize = 64;
+        let Some(last) = active.last_target else { return };
+        if active.gop_start_idx == sync
+            || target.saturating_sub(sync) < MIN_PREFIX
+            || last.saturating_sub(active.gop_start_idx) < MIN_PREFIX
+            || (sync > active.gop_start_idx && sync < active.next_decode_idx)
+            || track.entries.len() != 1
+            || !track.samples[sync].is_sync
+            || track.sync_sample_before(last) != active.gop_start_idx
+            || active.emitted_max_pts != Some(track.samples[last].pts)
+            || active.draft_change.is_some()
+            || active.failed_pts.is_some()
+            || active.flushed
+            || cancelled()
+        {
+            return;
+        }
+        let Some(picture) = cached_picture(&active.decoded, track.samples[last].pts, false) else { return };
+        // Estimate headroom for the extra codec references from a real frame.
+        // Keep one single-threaded decoder and share the movie and sample index.
+        if picture.frame.byte_size() > (budget / 64).min(4 << 20) {
+            return;
+        }
+        let mut incoming = if let Some(cursor) = active.parked.take() {
+            if cursor.gop_start_idx != sync
+                || cursor.last_target.and_then(|i| i.checked_add(1)) != Some(target)
+                || cursor.emitted_max_pts.is_none_or(|pts| pts >= track.samples[target].pts)
+            {
+                return;
+            }
+            cursor
+        } else {
+            let Some((previous, index)) = active.warm.previous else { return };
+            if previous != sync || index.checked_add(1) != Some(target) || track.samples[index].pts >= track.samples[target].pts {
+                return;
+            }
+            let options = TrackDecoderOptions { threads: Some(1), draft: false };
+            let Ok(decoder) = TrackDecoder::with_options(&track.codec_params(), options) else { return };
+            let mut cursor = Self::fresh(decoder);
+            cursor.next_decode_idx = sync;
+            cursor.gop_start_idx = sync;
+            stats::seek();
+            cursor
+        };
+        active.warm.clear();
+        stats::evicted(active.decoded.len() as u64);
+        active.decoded.clear();
+        active.cached_bytes = 0;
+        std::mem::swap(active, &mut incoming);
+        active.parked = Some(incoming);
+    }
+
     // A reset is imminent. Move only already emitted pictures, leaving the
     // warm block separate from decoder progress and missing-picture fallback.
     fn park_decoded(&mut self, limit: usize, wanted: impl Fn(i64) -> bool) {
@@ -2557,6 +2623,9 @@ impl MediaSource for CraftMediaSource {
         // reset and clear their cache for the same full-quality picture.
         let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
         let want_draft = req.scale < 0.99 && supports_draft;
+        if want_draft || budget < (64 << 20) {
+            state.parked = None;
+        }
         // Release an over-budget warm block even on an active-cache hit, so a
         // zero-budget request does not retain it until the next miss.
         if state.warm.bytes > budget / 2 {
@@ -2595,6 +2664,13 @@ impl MediaSource for CraftMediaSource {
         // an independent picture. Do not read an earlier, possibly damaged chunk.
         let direct_avi_prores = state.decoder.codec() == CodecId::ProRes && self.file.scanned_avi_has_picture(video_idx, target_idx);
         let sync_idx = if direct_avi_prores { target_idx } else { self.file.sync_sample_before(video_idx, target_idx) };
+        if budget >= (64 << 20)
+            && !want_draft
+            && state.decoder.codec() == CodecId::H264
+            && let ContainerFile::Isobmff(file) = &self.file
+        {
+            PacketVideoState::switch_forward(state, &file.tracks[video_idx], sync_idx, target_idx, budget);
+        }
         let draft_changed = state.decoder.draft() != want_draft;
         if draft_changed {
             state.decoder.set_draft(want_draft);
@@ -2622,6 +2698,7 @@ impl MediaSource for CraftMediaSource {
             if cancelled() {
                 return Err(MediaError::Cancelled);
             }
+            state.parked = None;
             self.warm_before_reset(state, video_idx, sync_idx, target_idx, budget);
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
@@ -6074,6 +6151,41 @@ mod tests {
             assert_eq!(frame.pts, time, "frame {k}");
         }
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "sequential playback re-read the keyframe");
+    }
+
+    #[test]
+    fn deep_alternating_reads_resume_both_h264_prefixes() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(240, 120, 0);
+        let source = Arc::new(CountingKeyReads {
+            bytes: movie.bytes.clone(),
+            reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+            keyframes: movie.keyframes,
+        });
+        let media = open_isobmff_with_workers("split.mp4", source.clone(), 1).unwrap().unwrap();
+        let reference = [0, 1].map(|_| open_isobmff_with_workers("single.mp4", Arc::new(movie.bytes.clone()), 1).unwrap().unwrap());
+        let reads = || source.reads.iter().map(|n| n.load(Ordering::Relaxed)).sum::<usize>();
+        let mut after_switch = 0;
+        // More than one speculative block, with both positions well past their sync samples.
+        for k in 70..110 {
+            for (i, single) in reference.iter().enumerate() {
+                let time = Tick::from_units(k + i as i64 * 120, 25);
+                let frame = with_read_ahead(128 << 20, || media.video_frame(FrameRequest::full(time))).unwrap();
+                let expected = single.video_frame(FrameRequest::full(time)).unwrap();
+                assert_eq!(frame.pts, expected.pts);
+                let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&frame.data, &expected.data) else {
+                    panic!("expected 8-bit planes");
+                };
+                assert!(planes == original, "different pixels at {time:?}");
+            }
+            if k == 72 {
+                after_switch = reads();
+            }
+        }
+        assert_eq!(reads(), after_switch, "alternation reconstructed an already paid prefix");
+        with_read_ahead(0, || media.video_frame(FrameRequest::full(Tick::from_units(110, 25)))).unwrap();
+        assert!(reads() > after_switch, "withdrawn budget retained the other cursor");
     }
 
     #[test]

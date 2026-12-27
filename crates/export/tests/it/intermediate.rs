@@ -38,7 +38,11 @@ fn make(pool: &MediaPool, output: &OutputModule) -> ProResIntermediate {
 }
 
 fn import(pool: &MediaPool, movie: &ProResIntermediate, path: &str) -> (Project, ItemId, ItemId) {
-    let (f, _) = pool.probe_and_add_bytes(path, movie.bytes(), false).unwrap();
+    import_bytes(pool, movie.bytes(), path)
+}
+
+fn import_bytes(pool: &MediaPool, bytes: Arc<[u8]>, path: &str) -> (Project, ItemId, ItemId) {
+    let (f, _) = pool.probe_and_add_bytes(path, bytes, false).unwrap();
     let mut p = Project::default();
     let mut c = Comp::new(f.width, f.height, f.frame_rate, f.duration);
     let item = p.add_item("Source", Label::Aqua, None, ItemKind::Footage(f));
@@ -458,4 +462,175 @@ fn replacing_registered_bytes_requires_a_fresh_native_interpretation() {
     // A byte-identical independent allocation is also a valid match.
     let copy: Arc<[u8]> = short.bytes().to_vec().into();
     assert!(pool.matches_movie(item, &native, &copy));
+}
+
+#[test]
+fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
+    use craft_media::isobmff::{CodecConfig, open};
+    use craft_video::h264::decode::Decoder;
+    use effectcraft_export::AvcIntermediate;
+    use effectcraft_export::render_queue::H264Preset;
+
+    let pool = MediaPool::new();
+    let (p, id) = crate::support::project(None);
+    let rate = p.comp(id).unwrap().frame_rate;
+    let settings = RenderSettings::default();
+    let output =
+        OutputModule { keyframe_interval: 8, audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let cuts = [3, 7, 9].map(|i| rate.tick_of(i));
+    let source = job(&p, id, &pool, &settings, &output, "source.mp4");
+    let clip = block_on(AvcIntermediate::render(source, &cuts, 1 << 20, &mut |_| true)).unwrap();
+    let original = clip.bytes();
+    let source = open(original.as_ref()).unwrap();
+    let (p, id, _) = import_bytes(&pool, clip.bytes(), "clip.mp4");
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("edit.mp4");
+    let path = dest.to_str().unwrap();
+    let whole = job(&p, id, &pool, &settings, &output, path);
+    let report = block_on(clip.export(&whole, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    assert!(report.timing.encode_seconds.is_none());
+    assert_eq!(std::fs::read(&dest).unwrap().as_slice(), original.as_ref());
+
+    // A new audio track requires a new container even for an identity edit.
+    let audio = OutputModule { audio: AudioOutput::On, ..output.clone() };
+    let mixed = job(&p, id, &pool, &settings, &audio, path);
+    let report = block_on(clip.export(&mixed, &mut |_| true)).unwrap();
+    assert!(report.audio);
+    assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    let mixed_bytes = std::fs::read(&dest).unwrap();
+    let mixed_movie = open(mixed_bytes.as_slice()).unwrap();
+    assert!(mixed_movie.tracks.iter().any(|track| track.kind == craft_media::isobmff::TrackKind::Audio));
+
+    let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
+    let edited = job(&p, id, &pool, &trim, &output, path);
+    let report = block_on(clip.export(&edited, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("6 samples copied, 4 re-encoded"));
+    let bytes = std::fs::read(&dest).unwrap();
+    let movie = open(bytes.as_slice()).unwrap();
+    let track = &movie.tracks[0];
+    assert_eq!(track.samples.len(), 10);
+    for i in 3..9 {
+        assert_eq!(movie.read_sample(bytes.as_slice(), 0, i - 1).unwrap(), source.read_sample(original.as_ref(), 0, i).unwrap());
+    }
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    for range in [0..2, 2..6, 6..8, 8..10] {
+        let mut decoder = Decoder::with_threads(1);
+        decoder.configure_avcc(&config.to_bytes()).unwrap();
+        let mut displayed = Vec::new();
+        for i in range.clone() {
+            let sample = &track.samples[i];
+            assert_eq!(sample.is_sync, i == range.start);
+            let packet = movie.read_sample(bytes.as_slice(), 0, i).unwrap();
+            displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+        }
+        displayed.extend(decoder.flush());
+        assert!(decoder.take_error().is_none());
+        assert!(displayed.iter().map(|p| p.pts).eq(range.map(|i| i as i64 * rate.den)));
+    }
+
+    let other = OutputModule { h264_preset: H264Preset::Speed, ..output.clone() };
+    let changed = job(&p, id, &pool, &trim, &other, path);
+    let report = block_on(clip.export(&changed, &mut |_| true)).unwrap();
+    assert!(!report.timing.encoder.contains("passthrough"));
+
+    let previous = std::fs::read(&dest).unwrap();
+    let error = block_on(clip.export(&whole, &mut |progress| {
+        if progress.done == progress.total {
+            pool.add_bytes("clip.mp4", Arc::from([0u8]));
+        }
+        true
+    }))
+    .unwrap_err();
+    assert!(matches!(error, ExportError::Io(_)));
+    assert_eq!(std::fs::read(dest).unwrap(), previous);
+}
+
+#[test]
+fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() {
+    use std::collections::BTreeMap;
+
+    use craft_media::isobmff::open;
+    use effectcraft_export::AvcIntermediate;
+    use effectcraft_export::render_queue::H264Preset;
+
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let output =
+        OutputModule { keyframe_interval: 8, audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let rate = FrameRate::new(10, 1);
+    let mut edit = Project::default();
+    let mut sources = BTreeMap::new();
+    let mut capture = |name: &str, background: [f32; 3], length: i64, cuts: &[i64]| {
+        let (mut p, id) = crate::support::project(None);
+        let comp = p.comp_mut(id).unwrap();
+        comp.background = background;
+        comp.duration = rate.tick_of(length);
+        comp.work_area = (Tick::ZERO, comp.duration);
+        let cuts = cuts.iter().map(|&i| rate.tick_of(i)).collect::<Vec<_>>();
+        let source = job(&p, id, &pool, &settings, &output, name);
+        let clip = block_on(AvcIntermediate::render(source, &cuts, 1 << 20, &mut |_| true)).unwrap();
+        let (footage, _) = pool.probe_and_add_bytes(name, clip.bytes(), false).unwrap();
+        let item = edit.add_item(name, Label::Aqua, None, ItemKind::Footage(footage));
+        sources.insert(item, clip);
+        item
+    };
+    let a = capture("a.mp4", [0.1, 0.8, 0.3], 12, &[3, 6, 9]);
+    let b = capture("b.mp4", [0.2, 0.1, 0.9], 6, &[]);
+    let ItemKind::Footage(f) = &edit.item(a).unwrap().kind else { panic!("expected footage") };
+    let mut comp = Comp::new(f.width, f.height, rate, rate.tick_of(15));
+    // Stack order differs from display order. B[0..6] and A[6..12] must
+    // never coalesce even though the source sample numbers are contiguous.
+    for (item, name, start, end, from) in [(a, "tail", 9, 15, 6), (b, "middle", 3, 9, 0), (a, "head", 0, 3, 0)] {
+        let mut layer = build::layer(&mut edit, &comp, name, LayerSource::Footage { item }, (comp.width, comp.height), None);
+        layer.start_time = rate.tick_of(start - from);
+        layer.in_point = rate.tick_of(start);
+        layer.out_point = rate.tick_of(end);
+        comp.layers.push(layer);
+    }
+    let id = edit.add_item("Assembly", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assembly.mp4");
+    let target = job(&edit, id, &pool, &settings, &output, path.to_str().unwrap());
+    let report = block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("15 samples copied, 0 re-encoded"));
+    let bytes = std::fs::read(&path).unwrap();
+    let output_movie = open(bytes.as_slice()).unwrap();
+    let mut dst = 0;
+    for (item, range) in [(a, 0..3), (b, 0..6), (a, 6..12)] {
+        let input = sources[&item].bytes();
+        let movie = open(input.as_ref()).unwrap();
+        for src in range {
+            assert_eq!(output_movie.read_sample(bytes.as_slice(), 0, dst).unwrap(), movie.read_sample(input.as_ref(), 0, src).unwrap());
+            dst += 1;
+        }
+    }
+    // Preserve both the duration and the number of complete groups while
+    // swapping the two halves. Copying the original file would undo the edit.
+    let original = sources[&a].bytes();
+    let source = open(original.as_ref()).unwrap();
+    let mut swapped = Comp::new(crate::support::W, crate::support::H, rate, rate.tick_of(12));
+    for (start, from) in [(0, 6), (6, 0)] {
+        let mut layer = build::layer(&mut edit, &swapped, "half", LayerSource::Footage { item: a }, (swapped.width, swapped.height), None);
+        layer.start_time = rate.tick_of(start - from);
+        layer.in_point = rate.tick_of(start);
+        layer.out_point = rate.tick_of(start + 6);
+        swapped.layers.push(layer);
+    }
+    let swapped_id = edit.add_item("Swap", Label::Sandstone, None, ItemKind::Comp(swapped.into()));
+    let swap = job(&edit, swapped_id, &pool, &settings, &output, path.to_str().unwrap());
+    let report = block_on(sources[&a].export(&swap, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    let swapped_bytes = std::fs::read(&path).unwrap();
+    let result = open(swapped_bytes.as_slice()).unwrap();
+    for i in 0..12 {
+        assert_eq!(result.read_sample(swapped_bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, (i + 6) % 12).unwrap());
+    }
+
+    // Same recipe, dimensions and sample clock cannot vouch for another file.
+    let wrong = sources[&a].clone();
+    sources.insert(b, wrong);
+    let target = job(&edit, id, &pool, &settings, &output, path.to_str().unwrap());
+    let report = block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
+    assert!(!report.timing.encoder.contains("passthrough"));
 }

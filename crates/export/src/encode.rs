@@ -332,6 +332,13 @@ impl crate::pipeline::Picture for Pixels {
         }
     }
 
+    fn packed_rgba(&self) -> Option<&[u8]> {
+        match self {
+            Pixels::Rgba(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
         if !matches!(self.as_ref(), Pixels::Yuv420(..)) {
             *history = Self::History::default();
@@ -2062,10 +2069,21 @@ async fn write_movie_stream<'a>(
     }
     let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
     check_movie_stop(job)?;
-    let delay = opening.first()?.media_start().unwrap_or(0);
+    let initial = opening.first()?;
+    let delay = initial.media_start().unwrap_or(0);
+    let link = job.source_link.as_deref().filter(|link| link.compatible(&initial.sample_entry(), delay));
     let mut runs = Runs::movie(stream.as_ref(), total, plan.ahead(window.frames), rate.den, delay);
     runs.repeat(opening.lanes());
     let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, opening.first()?.as_ref(), &mut runs)?;
+    // Source runs use the same prefetch and encoder limits as cache replay.
+    // A copy at frame zero needs only the opening encoder's configuration.
+    let first_run = if let Some(link) = link {
+        fresh_end = link.first();
+        (fresh_end > 0).then_some(fresh_end)
+    } else {
+        first_run
+    };
+    let mut linked = 0;
     let replay_parallel = first_run.is_none() && opening.parallel();
     let mut gops = encoders.initial_run(job, &tracks, opening, first_run)?;
     let mut reuse = first_run.and(reuse);
@@ -2252,14 +2270,26 @@ async fn write_movie_stream<'a>(
         if i == fresh_end {
             // No queued pictures straddle this closed group. Admitted encoders
             // have no delayed samples to drain at an intermediate seam.
-            fresh_end = replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
-                // Replayed packets already have a source and must never re-enter either capture.
-                let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
-                write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
-                job.wrote_replay(1);
-                audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
-                st.advance(1)
-            })?;
+            fresh_end = if let Some(link) = link {
+                let before = i;
+                let next = link.write(&mut i, total, |sample, taken| {
+                    check_movie_stop(job)?;
+                    write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
+                    audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
+                    st.advance(1)
+                })?;
+                linked += i - before;
+                next
+            } else {
+                replay_groups(job, &mut i, total, &mut capture, stream.as_ref(), |packet, taken| {
+                    // Replayed packets already have a source and must never re-enter either capture.
+                    let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
+                    write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
+                    job.wrote_replay(1);
+                    audio_after(&mut audio, &mut mux, taken, &mut cursor)?;
+                    st.advance(1)
+                })?
+            };
             check_movie_stop(job)?;
             if i == total {
                 // Run the ordinary final flush through runs.ended(total).
@@ -2381,6 +2411,9 @@ async fn write_movie_stream<'a>(
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = job.timed(Stage::Write, || file.first.finish())?;
+    if linked > 0 {
+        let _ = job.linked_samples.set(linked);
+    }
     if holds.saved > 0
         && let Some(stats) = &job.raw_mov_vfr
     {

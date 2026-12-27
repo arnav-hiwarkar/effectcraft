@@ -14,16 +14,34 @@ import numpy as np
 from run import decode, digest
 
 
-def parse_trace(lines, w, h, n):
+def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
     """One fresh export process. Workers can report frames in any order."""
     jobs, rows, culls = set(), {}, Counter()
+    draws = {}
+    batches = []
     for line in lines:
-        if not line.startswith(("split_census ", "cpu_cover ", "cpu_footage ", "cpu_skip ", "cpu_hold ", "cpu_grade ")):
+        if not line.startswith(("split_census ", "cpu_regions ", "cpu_band_batch ", "cpu_cover ", "cpu_footage ", "cpu_skip ", "cpu_hold ", "cpu_grade ")):
             continue
         kind, fields = line.split(" ", 1)
         fields, _, regions = fields.partition(" rects=")
+        if kind == "cpu_band_batch":
+            job, _, frames = fields.partition(" frames=")
+            if not job.startswith("job="):
+                raise ValueError("missing job identity")
+            jobs.add(job[4:])
+            batch = json.loads(frames)
+            if not isinstance(batch, list) or not all(type(k) is int for k in batch):
+                raise ValueError("invalid batch")
+            batches.extend(batch)
+            continue
         data = dict(field.split("=", 1) for field in fields.split())
-        if kind == "cpu_cover":
+        if kind == "cpu_regions":
+            jobs.add(data["job"])
+            k, count, pixels = (int(data[key]) for key in ("frame", "count", "pixels"))
+            if k in draws or not 0 < k < n or not 2 <= count <= 4:
+                raise ValueError("ambiguous split draw")
+            draws[k] = (count, pixels)
+        elif kind == "cpu_cover":
             culls["passes"] += 1
             for key in ("candidates", "overwritten", "solid"):
                 culls[key] += int(data[key])
@@ -57,6 +75,25 @@ def parse_trace(lines, w, h, n):
                 if not isinstance(rects, list) or len(rects) > 128:
                     raise ValueError("invalid footprint list")
             rows[k] = (box, planned, rects)
+    if bands:
+        if len(jobs) != 1 or sorted(batches) != list(range(n)):
+            raise ValueError("incomplete band instrumentation or bypassed shared renderer")
+        expected = {k for k, (box, planned, _) in rows.items() if planned < box}
+        if draws.keys() != expected:
+            raise ValueError("split plans and completed draws differ")
+        culls.update(transitions=n - 1 - len(cuts), split_draws=0, split_pixels=0, saved_box_pixels=0)
+        for k, (count, pixels) in draws.items():
+            box, planned, rects = rows[k]
+            if not rects or pixels != planned or pixels <= 0:
+                raise ValueError("split draw does not match damage proof")
+            if k in cuts:
+                continue
+            culls["split_draws"] += 1
+            culls[f"regions_{count}"] += 1
+            culls["split_pixels"] += pixels
+            culls["saved_box_pixels"] += box - pixels
+    elif draws or batches:
+        raise ValueError("unexpected split draw in observation mode")
     if not rows and not culls:
         raise ValueError("no census events from this binary")
     return rows, culls
@@ -126,6 +163,7 @@ def main():
     parser.add_argument("frames", type=int)
     parser.add_argument("--cuts", type=int, nargs="*", default=[])
     parser.add_argument("--work", type=Path)
+    parser.add_argument("--bands", action="store_true")
     parser.add_argument("--covered-holds", action="store_true")
     parser.add_argument("--window-grades", action="store_true")
     args = parser.parse_args()
@@ -146,6 +184,7 @@ def main():
         if info["pix_fmt"] != "rgb24" or len(hashes) != n:
             raise ValueError("expected complete RGB24 baseline")
         settings = dict(env, EFFECTCRAFT_SPLIT_CENSUS="1", EFFECTCRAFT_TESSERA_SPLIT_DAMAGE="0",
+                        EFFECTCRAFT_TESSERA_DAMAGE_BANDS=str(int(args.bands)),
                         EFFECTCRAFT_TESSERA_COVERED_HOLDS=str(int(args.covered_holds)),
                         EFFECTCRAFT_TESSERA_WINDOW_GRADES=str(int(args.window_grades)))
         trace = export(args.candidate, head, settings)
@@ -155,16 +194,18 @@ def main():
         ], timeout=90)
         if json.loads(probe)["streams"] != [info]:
             raise ValueError("candidate video format differs from baseline")
-        rows, culls = parse_trace(trace.splitlines(), w, h, n)
+        rows, culls = parse_trace(trace.splitlines(), w, h, n, bands=args.bands, cuts=args.cuts)
         shots = inspect(decoded(head, hashes, w, h), rows, args.cuts)
         if identities != [digest(exe) for exe in (args.base, args.candidate)]:
             raise ValueError("binary changed during census")
+        if args.bands and args.scene == "moving" and (w, h) == (1920, 1080) and not args.cuts and not culls["regions_4"]:
+            raise ValueError("four-row positive control did not draw four regions")
         if args.covered_holds and args.scene in ("hidden", "graded-cover") and not culls["cover_keys"]:
             raise ValueError("opaque cover proof did not run")
         if args.window_grades and args.scene == "graded-patch" and not culls["window_fused_runs"]:
             raise ValueError("window grade fusion did not run")
         print(json.dumps(dict(scene=args.scene, size=[w, h], frames=n, binary_sha256=identities,
-                              covered_holds=args.covered_holds, window_grades=args.window_grades, unique_rgb=len(set(hashes)),
+                              bands=args.bands, covered_holds=args.covered_holds, window_grades=args.window_grades, unique_rgb=len(set(hashes)),
                               shots=shots, cpu_events=culls, matched_frames=len(hashes))))
 
 

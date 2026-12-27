@@ -1948,3 +1948,23 @@ fn fused_window_grades_repair_rare_alpha_misses_in_local_coordinates() {
     assert_eq!(fill.finish_part(clip), expected);
     assert!(!r.adjust_by_channel(&ctx, &[(&a, 1.0)], &mut Canvas::new(200, 100)));
 }
+
+#[test]
+fn a_damage_request_excludes_a_distant_blur_but_keeps_its_halo() {
+    let (mut p, cid, comp) = setup();
+    let mut layer = solid(&mut p, &comp, [0.9, 0.3, 0.1], 20, 20);
+    layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([30.0, 50.0, 0.0]);
+    add_effect(&mut p, &mut layer, "ec.blur.gaussian", [20.0, 20.0], &[("blurriness", Value::Scalar(6.0))]);
+    p.comp_mut(cid).unwrap().layers.push(layer);
+    let full = every_layer_drawn(&p, cid, Tick::ZERO);
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    for (x, outside) in [(180, true), (40, false)] {
+        let rect = crate::color::PxRect { x0: x, y0: 40, x1: x + 16, y1: 60 };
+        r.clip = Some(rect);
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        assert_eq!(r.out_of_sight(&ctx, &ctx.comp.layers[0], (200, 100)), outside);
+        let expected = full.crop(i64::from(x), 40, 16, 20);
+        assert_eq!(expected.data.iter().any(|pixel| pixel[3] > 0.0), !outside);
+        assert_eq!(r.comp_frame_cpu(cid, Tick::ZERO).data, expected.data);
+    }
+}

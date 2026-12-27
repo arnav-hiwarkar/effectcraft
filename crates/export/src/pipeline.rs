@@ -48,6 +48,12 @@ const AHEAD_MAX_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
 /// at least 1.
 pub(crate) const GPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_GPU_INFLIGHT";
 
+/// The generated packing probe covers one resize ratio and one shader.
+/// It cannot establish parity for arbitrary phases or fused composition.
+pub(crate) fn gpu_packing_enabled(name: &str) -> bool {
+    !cfg!(target_arch = "wasm32") && std::env::var_os(name).is_some_and(|value| value == "1")
+}
+
 /// GPU frames in flight from the `EFFECTCRAFT_GPU_INFLIGHT` value: a positive whole number, or
 /// `None` (with a warning when a value was given) when it is unset, 0, negative, not a number
 /// or too large.
@@ -433,6 +439,11 @@ pub(crate) trait Picture: Send + Sync + Sized {
         None
     }
 
+    /// Packed replacement bytes can prove identity only in the same representation.
+    fn packed_rgba(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
         self.patched(&part, rect, w).map(Arc::new)
@@ -452,6 +463,34 @@ enum Drawn<T> {
     Whole(T),
     Part(PxRect, Vec<u8>),
     Parts(Vec<(PxRect, Vec<u8>)>),
+}
+
+impl<T: Picture> Drawn<T> {
+    /// Damage bounds every possible change. Verify the actual replacements,
+    /// including alpha and every disjoint clip, before retaining the old Arc.
+    /// This is input equality only. Inter codecs still submit every sample.
+    fn unchanged(&self, previous: &T, w: u32, h: u32) -> bool {
+        let Some(old) = previous.packed_rgba() else { return false };
+        let Some(stride) = (w as usize).checked_mul(4) else { return false };
+        if stride == 0 || stride.checked_mul(h as usize) != Some(old.len()) {
+            return false;
+        }
+        let same = |rect: PxRect, bytes: &[u8]| {
+            if rect.x1 > w || rect.y1 > h || rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+                return false;
+            }
+            let start = rect.x0 as usize * 4;
+            let row = (rect.x1 - rect.x0) as usize * 4;
+            let region = &old[rect.y0 as usize * stride..rect.y1 as usize * stride];
+            bytes.len() == row * (rect.y1 - rect.y0) as usize
+                && region.chunks_exact(stride).zip(bytes.chunks_exact(row)).all(|(a, b)| &a[start..start + row] == b)
+        };
+        match self {
+            Self::Whole(_) => false,
+            Self::Part(rect, bytes) => same(*rect, bytes),
+            Self::Parts(parts) => !parts.is_empty() && parts.iter().all(|(rect, bytes)| same(*rect, bytes)),
+        }
+    }
 }
 
 /// Write the rows of `part` over the `rect` of a frame `w` pixels wide, `samples` to a pixel.
@@ -607,6 +646,8 @@ fn estimated_plane_window(memory: FrameMemory, caps: Inflight, slots: impl Fn(u6
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
+    pub(crate) source_link: Option<Box<crate::intermediate::avc::Link>>,
+    pub(crate) linked_samples: std::sync::OnceLock<u64>,
     pub(crate) cut_groups: Option<crate::cuts::Cuts>,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
     master: master::Master,
@@ -930,8 +971,8 @@ impl<'a> Cx<'a> {
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
             keyed_holds: crate::switch::Exact::Holds.allowed(),
-            gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
-            gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
+            gpu_planar_resize: gpu_packing_enabled("EFFECTCRAFT_GPU_PLANAR_RESIZE"),
+            gpu_fused_resize: gpu_packing_enabled("EFFECTCRAFT_GPU_FUSED_RESIZE"),
             cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
             main10_geometry,
             main10_packs: Default::default(),
@@ -955,6 +996,8 @@ impl<'a> Cx<'a> {
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
+            source_link: None,
+            linked_samples: Default::default(),
             cut_groups: None,
             intermediate: None,
             master: Default::default(),
@@ -1097,10 +1140,18 @@ impl<'a> Cx<'a> {
             group_repeats,
             packet_replay,
             movie: None,
-            encoder: if let Some(method) = self.passed_through.get() {
+            encoder: if let Some(&copied) = self.linked_samples.get().filter(|&&n| n == frames) {
+                let method = self.passed_through.get().copied().unwrap_or("remuxed original samples");
+                format!("AVC source passthrough ({method}): {copied} samples copied, 0 re-encoded")
+            } else if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if let Some(&copied) = self.linked_samples.get() {
+                    label.push_str(&format!(", AVC source passthrough: {copied} samples copied, {} re-encoded", frames.saturating_sub(copied)));
+                } else if self.source_link.is_some() {
+                    label.push_str(", AVC source passthrough declined");
+                }
                 let previews = self.preview_lookups.load(std::sync::atomic::Ordering::Relaxed);
                 if previews > 0 {
                     label.push_str(&format!(", {previews} exact CPU preview lookup hits"));
@@ -1743,6 +1794,9 @@ impl<'a> Cx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
+        if self.damage_census && self.damage_bands {
+            log::debug!(target: "effectcraft_export", "cpu_band_batch job={} frames={ks:?}", self.number);
+        }
         let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input)).unzip();
         let crop = crop.flatten();
         if crop.is_none()
@@ -1920,6 +1974,10 @@ impl<'a> Cx<'a> {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
+                    (Some(part), Some(last)) if part.unchanged(&last, w, h) => {
+                        history = T::History::default();
+                        Some(last)
+                    }
                     (Some(Drawn::Parts(parts)), Some(last)) => {
                         history = T::History::default();
                         last.patched_parts(parts, w).map(Arc::new)

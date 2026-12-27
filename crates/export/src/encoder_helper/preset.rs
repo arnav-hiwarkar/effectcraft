@@ -87,16 +87,18 @@ pub enum QualityControl {
     Kvazaar { qp: u8, vaq: u8 },
 }
 
-/// Translate only the host CRF path. Clamp at 63 and linearly rescale with nearest
-/// rounding. Kvazaar has no CRF, so use a base QP with VAQ strength 1 pending BD sweeps.
+/// The host already divided AV1 qindex by four. With SVT 1.7.0, AQ off
+/// and fixed key-frame offset zero, settings 19/22/40/45/63 yielded
+/// base_q_idx 76/88/160/180/255. Keep the existing minimum of one.
+/// Only Kvazaar needs rescaling to its QP span, pending BD sweeps.
 pub fn quality_control(backend: Backend, host_crf: u8) -> QualityControl {
     let cq = host_crf.min(MAX_CRF);
     let max = u16::from(MAX_CRF);
-    let scale = |span: u16| ((u16::from(cq) * span + max / 2) / max) as u8;
+    let qp = ((u16::from(cq) * 51 + max / 2) / max) as u8;
     match backend {
-        Backend::SvtAv1 => QualityControl::SvtAv1 { crf: 1 + scale(69) },
+        Backend::SvtAv1 => QualityControl::SvtAv1 { crf: cq.max(1) },
         Backend::LibAom => QualityControl::LibAom { cq },
-        Backend::Kvazaar => QualityControl::Kvazaar { qp: scale(51), vaq: 1 },
+        Backend::Kvazaar => QualityControl::Kvazaar { qp, vaq: 1 },
     }
 }
 
@@ -143,10 +145,11 @@ mod tests {
     }
 
     #[test]
-    fn quality_spans_native_ranges_without_reversals_or_wraparound() {
+    fn quality_preserves_av1_scale_without_reversals_or_wraparound() {
         assert_eq!(controls(0), [1, 0, 0]);
-        assert_eq!(controls(MAX_CRF), [70, 63, 51]);
+        assert_eq!(controls(MAX_CRF), [63, 63, 51]);
         for host in 1..=u8::MAX {
+            assert_eq!(controls(host)[0], host.min(MAX_CRF));
             assert!(controls(host - 1).into_iter().zip(controls(host)).all(|(a, b)| a <= b));
         }
         assert_eq!(controls(u8::MAX), controls(MAX_CRF));

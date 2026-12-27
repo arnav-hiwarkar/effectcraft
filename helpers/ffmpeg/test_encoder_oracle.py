@@ -2,7 +2,7 @@
 from argparse import Namespace
 import unittest
 
-from encoder_oracle import validate, verify
+from encoder_oracle import cut_plan, validate, verify
 
 
 class EncoderOracle(unittest.TestCase):
@@ -17,8 +17,20 @@ class EncoderOracle(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify(opts, dict(streams=[stream], frames=changed), "av1")
 
+    def test_multi_shot_map_must_match_the_actual_decode(self):
+        opts = Namespace(width=128, height=72, frames=7, fps=2)
+        stream = dict(codec_name="av1", width=128, height=72, pix_fmt="yuv420p", time_base="1/2")
+        frames = [dict(pts=i, duration=1, key_frame=int(i in (0, 3, 6))) for i in range(7)]
+        info = dict(streams=[stream], frames=frames)
+        verify(opts, info, "av1", [3, 6])
+        with self.assertRaises(ValueError):
+            verify(opts, info, "av1", [2, 6])
+        for cuts in ([], [1, 4], [3, 3], [3, 7], [5]):
+            with self.assertRaises(ValueError):
+                cut_plan(cuts, 7, 2)
+
     def test_priority_warning_does_not_mask_preset_or_tune_override(self):
-        opts = Namespace(recipe="svt10")
+        opts = Namespace(recipe="library-svt10")
         log = ("(libsvtav1)\npreset / tune / pred struct : 10 / VQ / random access\n"
                "Svt[warn]: Failed to set thread priority\n")
         validate(opts, b"", log, 500, "candidate")
@@ -26,3 +38,16 @@ class EncoderOracle(unittest.TestCase):
                       log.replace("random access", "low delay"), log + "Failed to set tune"]:
             with self.subTest(log=wrong), self.assertRaises(ValueError):
                 validate(opts, b"", wrong, 500, "candidate")
+
+    def test_direct_helper_receipt_must_be_cold_and_match_the_pin(self):
+        opts = Namespace(recipe="pipe-svt10", cuts=[], helper_sha256="ab" * 32, width=320, height=180, frames=30)
+        receipt = f"svt-av1@sha256:{opts.helper_sha256} k500 320x180 b8 frames=30 reused=0"
+        log = "prediction=low-delay rate_mode=cbr cuts=-"
+        validate(opts, receipt.encode(), log, 500, "candidate")
+        for invalid in ("", log.replace("cbr", "vbr"), log.replace("low-delay", "random-access"), log.replace("=-", "=7")):
+            with self.assertRaises(ValueError):
+                validate(opts, receipt.encode(), invalid, 500, "candidate")
+        for wrong in (receipt.replace("reused=0", "reused=30"), receipt.replace("ab", "ba"),
+                      receipt.replace("k500", "k501"), receipt.replace("svt-av1", "aom-av1-good6")):
+            with self.subTest(receipt=wrong), self.assertRaises(ValueError):
+                validate(opts, wrong.encode(), log, 500, "candidate")

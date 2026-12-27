@@ -108,6 +108,9 @@ impl VideoHelperEncoder {
         if adapter.probe {
             helper.set_pair_frames(r.frames);
         }
+        if let Some(table) = &adapter.calibration {
+            helper.require_calibration(table.clone());
+        }
         let opened = helper.open_vt_encoder_bounded(point, MAX_EXCHANGE).map_err(|error| match adapter.refusal(error) {
             HardwareRefusal::Stopped => HardwareRefusal::Stopped,
             HardwareRefusal::Declined(why) => HardwareRefusal::Declined(format!("VT rate v1 probe or prepared settings unconfirmed ({why})")),

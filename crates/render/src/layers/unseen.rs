@@ -252,11 +252,19 @@ impl Renderer<'_> {
             return false;
         }
         let Some(painted) = self.painted(ctx, layer) else { return false };
+        // Damage and fixed crops already require a pixel-local backdrop.
+        // Compare the complete painted extent (including effect spread) with
+        // the requested output, never with a clip inherited by a child comp.
+        let [left, top, right, bottom] = match self.clip {
+            Some(r) if self.depth == 0 && self.top && r.within(size.0, size.1) => [r.x0, r.y0, r.x1, r.y1],
+            _ => [0, 0, size.0, size.1],
+        }
+        .map(f64::from);
         let [w, h] = painted.size.map(f64::from);
         let outside = |samples: usize| {
             let at = self.placement_at(ctx, layer, painted, samples);
             let corners = at.matrices.iter().flat_map(|m| [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y))));
-            bounds(corners).is_some_and(|[x0, y0, x1, y1]| x1 < -SLACK || y1 < -SLACK || x0 > f64::from(size.0) + SLACK || y0 > f64::from(size.1) + SLACK)
+            bounds(corners).is_some_and(|[x0, y0, x1, y1]| x1 < left - SLACK || y1 < top - SLACK || x0 > right + SLACK || y0 > bottom + SLACK)
         };
         // One in sight at the frame's own time is drawn, without a look at the rest of its shutter.
         outside(1) && (!self.blurred(ctx, layer) || outside(self.mb_samples(ctx, layer, painted))) && !self.evaluates(ctx, layer)

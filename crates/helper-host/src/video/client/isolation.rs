@@ -102,10 +102,20 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub fn pair_key(&self, frames: u64) -> Option<u64> {
+    pub fn pair_key(&self, frames: u64, installed: Option<&str>) -> Option<u64> {
         // Device strings alone may only identify an API. Also pin an
         // operator-maintained generation for the machine and driver stack.
-        let generation = std::env::var("EFFECTCRAFT_HW_PAIR_GENERATION").ok()?;
+        let configured = match std::env::var("EFFECTCRAFT_HW_PAIR_GENERATION") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => return None,
+        };
+        if let (Some(current), Some(expected)) = (configured.as_deref(), installed)
+            && current != expected
+        {
+            return None;
+        }
+        let generation = configured.as_deref().or(installed)?;
         if generation.trim().is_empty() || frames == 0 {
             return None;
         }
