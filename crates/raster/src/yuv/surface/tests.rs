@@ -71,6 +71,29 @@ fn repeated_blocks_respect_bottom_row_edits_and_position_dependent_dither() -> R
     check_nv12(&img, [0.0; 3])
 }
 
+#[test]
+fn repeated_pairs_keep_row_order_late_alpha_edits_and_single_row_chroma() -> Result<(), WriteError> {
+    let bg = [0.75, 0.5, 0.25];
+    let (w, h) = (129, 67);
+    let mut img = Image::new(w as u32, h as u32);
+    for (y, row) in img.data.chunks_exact_mut(w).enumerate() {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let t = x as f32 / (w - 1) as f32;
+            *pixel = if y % 2 == 0 { [0.5, t, 0.0, 1.0] } else { [0.0, 0.25 * t, 0.25, 0.5] };
+        }
+    }
+    // An interior edit evades both endpoint probes. The next pair matches
+    // again, and the very last row has no blue bottom neighbour.
+    img.data[31 * w + w - 2][3] = 1.0;
+    check_nv12(&img, bg)?;
+    let (y, uv) = padded_over(&img, bg, Format::P010Le, true)?;
+    let (mut luma, mut u, mut v) = (vec![], vec![], vec![]);
+    rgba_to_yuv420_bits(&img.to_rgba8_over(bg), w, h, 10, &mut luma, &mut u, &mut v);
+    assert_eq!(unpack(&y), luma);
+    assert_eq!(unpack(&uv), u.into_iter().zip(v).flat_map(|(u, v)| [u, v]).collect::<Vec<_>>());
+    Ok(())
+}
+
 fn check_nv12(img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
     for dither in [false, true] {
         let (y, uv) = padded(img, bg, Format::Nv12 { dither })?;
