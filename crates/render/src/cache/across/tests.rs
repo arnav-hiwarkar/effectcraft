@@ -30,6 +30,127 @@ fn effect(p: &mut Project, id: &str) -> PropGroup {
     effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [80.0, 60.0])
 }
 
+/// Compare each repeat hit with a fresh CPU picture, including hits from
+/// unrelated earlier revisions. A key that ignores the sole edit must fail
+/// on at least one frame of every revision, or the witness is ineffective.
+#[test]
+fn repeat_export_invalidates_static_spans_after_edits() {
+    let mut p = Project::default();
+    let rate = FrameRate::FPS_30;
+    let mut comp = Comp::new(13, 9, rate, rate.tick_of(16));
+    let item = p.add_item("Card", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 5, height: 3, pixel_aspect: 1.0 }));
+    let card = build::layer(&mut p, &comp, "Card", LayerSource::Solid { item }, (5, 3), None);
+    // Outside-span hits must replay a real background, not just empty frames.
+    let blue = p.add_item("Blue", Label::Red, None, ItemKind::Solid(Solid { color: [0.0, 0.0, 1.0], width: 13, height: 9, pixel_aspect: 1.0 }));
+    let background = build::layer(&mut p, &comp, "Background", LayerSource::Solid { item: blue }, (13, 9), None);
+    comp.layers.extend([card, background]);
+    let id = p.add_item("Cards", Label::Red, None, ItemKind::Comp(comp.into()));
+    let mut history = HashMap::new();
+    let mut outside = 0usize;
+    let mut hits = 0;
+    for start in 0..8 {
+        for end in 8..16 {
+            let card = &mut p.comp_mut(id).unwrap().layers[0];
+            (card.in_point, card.out_point) = (rate.tick_of(start), rate.tick_of(end));
+            let mut baseline = Vec::new();
+            for edit in ["original", "colour", "opacity", "position", "extend", "undo"] {
+                let mut revision = p.clone();
+                let card = &mut revision.comp_mut(id).unwrap().layers[0];
+                match edit {
+                    "colour" => {
+                        let ItemKind::Solid(s) = &mut revision.items.get_mut(&item).unwrap().kind else { unreachable!() };
+                        s.color = [0.0, 1.0, 0.0];
+                    }
+                    "opacity" => card.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(40.0),
+                    "position" => card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([3.5, 4.5, 0.0]),
+                    "extend" => card.out_point = rate.tick_of(end + 1),
+                    _ => {}
+                }
+                let r = Renderer::new(&revision, &NoFootage, RenderOpts::default());
+                let memo = FrameKeys::export_plan(&r, id, 16, false);
+                let spans = FrameKeys::export_plan(&r, id, 16, true);
+                assert!(spans.solid_spans);
+                assert!(memo.activity.is_some());
+                let walk = FrameKeys::new(&r, id);
+                let mut caught = false;
+                // Seek across both boundaries before filling the gaps.
+                for (slot, frame) in (0..16).step_by(2).chain((0..16).rev().step_by(2)).enumerate() {
+                    let time = rate.tick_of(frame);
+                    let key = r.frame_key(id, time, &memo).unwrap();
+                    assert_eq!(Some(key), r.frame_key(id, time, &walk));
+                    let cold = r.comp_frame(id, time);
+                    let span_key = r.frame_key(id, time, &spans).unwrap();
+                    assert!(*history.entry(span_key).or_insert_with(|| cold.clone()) == cold, "{start}..{end} {edit} stale span hit {frame}");
+                    let picture = history.entry(key).or_insert_with(|| cold.clone());
+                    assert!(*picture == cold, "{start}..{end} {edit} stale frame {frame}");
+                    if edit == "original" {
+                        baseline.push((key, span_key));
+                    } else if edit == "undo" {
+                        assert_eq!((key, span_key), baseline[slot]);
+                    } else {
+                        // Negative control: replay as though this edit were omitted.
+                        let changed = history[&baseline[slot].0] != cold;
+                        caught |= changed;
+                        assert_eq!(span_key != baseline[slot].1, changed, "{start}..{end} {edit} frame {frame}");
+                        if frame < start || frame >= end + i64::from(edit == "extend") {
+                            outside += 1;
+                            hits += usize::from(key == baseline[slot].0);
+                        }
+                    }
+                }
+                assert!(matches!(edit, "original" | "undo") || caught, "{start}..{end} invisible {edit}");
+            }
+        }
+    }
+    eprintln!("repeat export outside-span hits {hits}/{outside}");
+    assert!(outside > 0 && hits * 100 >= outside * 98);
+}
+
+#[test]
+fn solid_repeats_follow_sampled_activity_across_subframe_trims() {
+    let (mut p, outer, id) = nested();
+    let rate = FrameRate::FPS_30;
+    let mut seed = 0x5eed_u32;
+    let mut history = HashMap::new();
+    for _ in 0..256 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let start = rate.tick_of(i64::from(seed % 8));
+        let end = rate.tick_of(8 + i64::from((seed >> 8) % 8));
+        let mut previous: Option<(Vec<u128>, [u128; 2])> = None;
+        // Neither trim crosses a progressive sample. Probe the single ticks
+        // too, as a different sampling schedule must still see the change.
+        for offset in [0, 1 + i64::from(seed) % (rate.tick_of(1).0 - 1)] {
+            let layer = &mut p.comp_mut(id).unwrap().layers[0];
+            (layer.in_point, layer.out_point) = (Tick(start.0 - offset), Tick(end.0 - offset));
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let keys = FrameKeys::export_plan(&r, id, 16, true);
+            assert!(keys.solid_spans);
+            let mut sample = |t| {
+                let key = r.frame_key(id, t, &keys).unwrap();
+                let fresh = r.comp_frame(id, t);
+                assert!(*history.entry(key).or_insert_with(|| fresh.clone()) == fresh, "seed {seed} at {t:?}");
+                key
+            };
+            let sequence: Vec<_> = (0..16).map(|i| r.frame_key(id, rate.tick_of(i), &keys).unwrap()).collect();
+            let edges = [sample(Tick(start.0 - 1)), sample(Tick(end.0 - 1))];
+            if let Some((prior, boundaries)) = previous {
+                assert_eq!(sequence, prior);
+                assert_ne!(edges[0], boundaries[0]);
+                assert_ne!(edges[1], boundaries[1]);
+            }
+            previous = Some((sequence, edges));
+        }
+    }
+    let tint = effect(&mut p, "ec.color.tint");
+    p.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(tint.into());
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    for comp in [id, outer] {
+        let keys = FrameKeys::export_plan(&r, comp, 16, true);
+        assert!(!keys.solid_spans);
+        assert_eq!(r.frame_key(comp, Tick::ZERO, &keys), r.frame_key(comp, Tick::ZERO, &FrameKeys::new(&r, comp)));
+    }
+}
+
 #[test]
 fn export_keys_keep_a_single_tick_flash_between_identical_holds() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +161,7 @@ fn export_keys_keep_a_single_tick_flash_between_identical_holds() {
     let partial = AtomicBool::new(false);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
     r.partial = Some(&partial);
-    let memo = FrameKeys::for_export(&r, inner, 240);
+    let memo = FrameKeys::export_plan(&r, inner, 240, false);
     let ordinary = FrameKeys::new(&r, inner);
     // Visit both sides of the flash before sampling the flash itself.
     for i in (0..240).step_by(2).chain((0..240).rev().step_by(2)) {

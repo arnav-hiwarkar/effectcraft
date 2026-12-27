@@ -94,6 +94,7 @@ pub struct FrameKeys {
     whole: OnceLock<u128>,
     parts: RwLock<HashMap<Part, u128>>,
     activity: Option<Activity>,
+    solid_spans: bool,
 }
 
 /// In a static generated composition the set of active layers determines
@@ -144,19 +145,45 @@ impl Activity {
     }
 }
 
+fn independent_solid(project: &Project, l: &Layer) -> bool {
+    let LayerSource::Solid { item } = l.source else { return false };
+    project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_)))
+        && !l.is_3d()
+        && !l.switches.adjustment
+        && !l.switches.motion_blur
+        && l.parent.is_none()
+        && l.track_matte.is_none()
+        && l.effects().is_none_or(|g| g.children.is_empty())
+        && l.masks().is_none_or(|g| g.children.is_empty())
+}
+
 impl FrameKeys {
     /// For frames of `comp` by `r`, or a renderer with the same project and options.
     pub fn new(r: &Renderer, comp: ItemId) -> FrameKeys {
         let (base, comps, stable_inputs) = Self::base(r, comp).map_or_else(Default::default, |(base, comps, stable)| (Some(base), comps, stable));
-        FrameKeys { comp, base, comps, stable_inputs, whole: OnceLock::new(), parts: RwLock::default(), activity: None }
+        FrameKeys { comp, base, comps, stable_inputs, whole: OnceLock::new(), parts: RwLock::default(), activity: None, solid_spans: false }
     }
 
     /// For an export that will request many keys from this same renderer.
     /// Keep all file and packet validity checks independent of this memo.
+    /// EFFECTCRAFT_REPEAT_SOLID_SPANS=1 lets static CPU solid stacks retain
+    /// their keys across trims at samples where activity is unchanged.
     pub fn for_export(r: &Renderer, comp: ItemId, samples: u64) -> Self {
+        Self::export_plan(r, comp, samples, std::env::var_os("EFFECTCRAFT_REPEAT_SOLID_SPANS").is_some_and(|v| v == "1"))
+    }
+
+    fn export_plan(r: &Renderer, comp: ItemId, samples: u64, solid_spans: bool) -> Self {
         let mut keys = Self::new(r, comp);
         if keys.stable_inputs {
             keys.activity = Activity::new(r, comp, samples);
+        }
+        if solid_spans {
+            // Activity already excludes animation, expressions, shutter sampling,
+            // temporal reads and attached devices. Require independent 2D solids
+            // across the entire stack so no consumer can observe another span.
+            keys.solid_spans = keys.activity.is_some()
+                && r.project.comp(comp).is_some_and(|c| !c.layers.is_empty() && c.layers.iter().all(|l| independent_solid(r.project, l)));
+            log::debug!(target: "effectcraft_repeat", "solid span reuse comp={} eligible={}", comp.0, keys.solid_spans);
         }
         keys
     }
@@ -249,6 +276,12 @@ impl FrameKeys {
             let mut form = layer.picture_form(false).unwrap_or_else(|| layer.clone());
             // Read by expressions alone, excluded above.
             form.markers.clear();
+            if self.solid_spans {
+                // Walk::layer hashes actual activity before this memoized part.
+                // Never replace the live cuts or share this domain with ordinary keys.
+                "static-solid-span-v1".hash(h);
+                (form.in_point, form.out_point) = (Tick::ZERO, Tick::ZERO);
+            }
             leave_out_keys(&mut form.props);
             hash_debug(h, &form);
             hash_fonts(h, layer);
