@@ -735,7 +735,9 @@ pub fn run() -> Result<()> {
                                 "rate":job.plan.rate,"keyint":job.plan.keyint,
                                 "checked_packets":job.received},
                             "profile":job.plan.profile,"bit_depth":job.plan.bit_depth,
-                            "requested_rate":install.rate.receipt(&job.plan)});
+                            // Even a matching slice QP cannot identify the driver's rate mode.
+                            "requested_rate":install.rate.receipt(&job.plan),
+                            "applied_rate":null,"rate_readback":null});
                         if let Some(len) = job.plan.flush_reuse_bytes() {
                             reply["flush_reuse_bytes"] = json!(len);
                         }

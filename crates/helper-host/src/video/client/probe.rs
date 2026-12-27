@@ -131,6 +131,8 @@ pub(super) fn claims_bridge(json: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| {
         [
             "requested_rate",
+            "applied_rate",
+            "rate_readback",
             "probe_frames",
             "probe_inputs",
             "b1_probe",

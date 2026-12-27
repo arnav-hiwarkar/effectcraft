@@ -71,6 +71,12 @@ impl Picture {
                 Ok(Input::Surface(file))
             }
             Some("encode.frame") => {
+                // Spatial AQ on the session does not authorize picture maps.
+                for key in request.as_object().ok_or("expected a planar request")?.keys() {
+                    if !matches!(key.as_str(), "op" | "job" | "frame" | "slot" | "planes") {
+                        return Err(format!("unexpected planar field {key}"));
+                    }
+                }
                 self.validate_planes(&request["planes"], offset)?;
                 file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
                 Ok(Input::Planar(file))
@@ -89,7 +95,8 @@ impl Picture {
             let (w, h) = (self.width / scale, self.height / scale);
             let stride = self.row_bytes() / scale;
             let len = (stride * h) as u64;
-            if plane["offset"].as_u64() != Some(at)
+            if plane.as_object().is_none_or(|fields| fields.len() != 4)
+                || plane["offset"].as_u64() != Some(at)
                 || plane["size"] != json!([w, h])
                 || plane["stride"].as_u64() != Some(stride as u64)
                 || plane["len"].as_u64() != Some(len)
@@ -359,6 +366,16 @@ mod tests {
             let mut request = json!({"op":"encode.surface", "job":1, "frame":0, "slot":0,
                 "layout": if ten_bit { "p010le" } else { "nv12" }});
             let mut file = Cursor::new(vec![0x7b; 64 + picture.wire_bytes() + 16]);
+            for (key, value) in [("roi", json!(null)), ("qp_map", json!([])), ("picture_qp", json!(22))] {
+                for mut invalid in [frame.clone(), request.clone()] {
+                    invalid[key] = value.clone();
+                    assert!(picture.input(&invalid, 64, &mut file, true).is_err());
+                }
+                let mut nested = frame.clone();
+                nested["planes"][0][key] = value;
+                assert!(picture.input(&nested, 64, &mut file, true).is_err());
+                assert_eq!(file.position(), 0);
+            }
             for i in 0..3 {
                 request["frame"] = json!(i);
                 let (message, data) = if i == 1 { (&frame, &planar) } else { (&request, &surface) };
