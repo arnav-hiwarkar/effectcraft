@@ -9,7 +9,7 @@ import sys
 from run import FULL, SMOKE
 
 
-def summarize(rows, cases, baseline, candidate, repeat):
+def summarize(rows, cases, baseline, candidate, repeat, *, same_binary=False):
     grouped = {}
     identities = {}
     thread_counts = set()
@@ -27,7 +27,9 @@ def summarize(rows, cases, baseline, candidate, repeat):
         grouped[key] = row
     if len(thread_counts) > 1 or any(type(n) is not int or n <= 0 for n in thread_counts):
         raise ValueError("unmatched or invalid thread counts")
-    if baseline == candidate or (baseline in identities and identities[baseline] == identities.get(candidate)):
+    if same_binary and len(set(identities.values())) > 1:
+        raise ValueError("expected a single binary")
+    if baseline == candidate or (not same_binary and baseline in identities and identities[baseline] == identities.get(candidate)):
         raise ValueError("identical binaries")
     for case in cases:
         pairs = [[grouped.get((s, case, i)) for i in range(repeat)] for s in (baseline, candidate)]

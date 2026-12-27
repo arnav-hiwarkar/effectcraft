@@ -265,7 +265,32 @@ impl log::Log for Census {
     fn flush(&self) {}
 }
 
+// One marker per process, only after successful affinity readback.
+struct FeedTrace;
+
+impl log::Log for FeedTrace {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "effectcraft_feed"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        use std::io::Write;
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        if self.enabled(record.metadata()) {
+            FIRST.call_once(|| {
+                let _ = writeln!(std::io::stderr().lock(), "feed_applied");
+            });
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("EFFECTCRAFT_FEED_TRACE").is_some_and(|v| v == "1") {
+        log::set_logger(&FeedTrace).map_err(|_| "feed logger already in use")?;
+        log::set_max_level(log::LevelFilter::Debug);
+    }
     if std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1") {
         log::set_logger(&Census).map_err(|_| "census logger already in use")?;
         log::set_max_level(log::LevelFilter::Trace);

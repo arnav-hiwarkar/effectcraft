@@ -265,3 +265,30 @@ reach the threshold in every scene. Each contrast has five alternating
 pairs. This report cannot replace the separate five-block HEVC screen
 or give changed bytes matched-quality credit. Treat the artifacts as
 trusted inputs from the fork job and keep the original build receipts.
+
+## Linux hybrid CPU placement screen
+
+Stage one copy of this caller as above. On a Linux hybrid with readable
+cpu_capacity and CPU cooling devices, run the following with a new receipt path.
+Choose a thread budget where half the workers fit on the highest capacity tier.
+
+```sh
+python3 bench/export-pair/fast_feed.py "$OUT/stock" "$OUT/feed.jsonl" --threads 4
+```
+
+This uses five alternating pairs per case, one binary, and independent video
+decodes. Both arms install the same logger. Only the candidate requests
+EFFECTCRAFT_FAST_FEED=1. A marker confirms at least one successful thread
+mask readback per candidate process. Missing markers, incomplete pairs and
+changed pictures withhold the result. Check container differences separately.
+The process wall geomean must reach 1.05× with no case over 10% slower.
+These are cold CPU movies. Iterative, cuts-only, hardware and PNG remain
+unmeasured. No inference about other operating systems.
+
+A marker cannot prove CPU residency or fairness. Before enabling by default,
+trace scheduler switches and wakeups for export-encode and export-render
+workers in both arms, under competing foreground and background work, and
+repeat under sustained thermal load. Reject any starvation, 90% or higher
+baseline fast-core residency, or output regression. Watch for inherited
+affinity in newly created threads. A cooling request vetoes new placement
+at the next batch boundary. Existing batches finish normally.

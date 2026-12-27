@@ -32,7 +32,7 @@ fn cool(root: &std::path::Path) -> Option<bool> {
         }
         let device = entry.path();
         let kind = fs::read_to_string(device.join("type")).ok()?;
-        if kind.trim() == "Processor" || kind.starts_with("cpufreq-") {
+        if kind.trim() == "Processor" || kind.starts_with("cpufreq-") || kind.starts_with("thermal-cpufreq-") {
             seen = true;
             if fs::read_to_string(device.join("cur_state")).ok()?.trim() != "0" {
                 return Some(false);
@@ -69,7 +69,7 @@ pub(super) fn encode_batch(workers: usize) -> Option<Restore> {
     if sched_getaffinity(None).ok()? != fast {
         return None;
     }
-    log::debug!("export feed affinity {allowed:?} -> {fast:?}");
+    log::debug!(target: "effectcraft_feed", "export feed affinity {allowed:?} -> {fast:?}");
     Some(restore)
 }
 
@@ -106,7 +106,7 @@ mod tests {
         for index in 0..2 {
             let path = root.path().join(format!("cooling_device{index}"));
             fs::create_dir(&path).unwrap();
-            fs::write(path.join("type"), "cpufreq-0\n").unwrap();
+            fs::write(path.join("type"), if index == 0 { "Processor\n" } else { "thermal-cpufreq-0\n" }).unwrap();
             assert_eq!(cool(root.path()), None);
             fs::write(path.join("cur_state"), "0\n").unwrap();
         }

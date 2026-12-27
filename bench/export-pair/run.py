@@ -69,10 +69,12 @@ def cpu_metrics(row):
                 process_average_cores=row["cpu_s"] / row["process_s"])
 
 
-def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None):
+def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, fast_feed=None):
     scene, codec, w, h, n = case
     suffix = "mov" if codec in ("raw", "prores") else "mp4"
     env = job_env(threads, tessera=tessera)
+    if fast_feed is not None:
+        env.update(EFFECTCRAFT_FAST_FEED=str(int(fast_feed)), EFFECTCRAFT_FEED_TRACE="1")
     with tempfile.TemporaryDirectory(dir=root) as work:
         movie = Path(work) / f"render.{suffix}"
         with tempfile.TemporaryFile(dir=work) as log:
@@ -102,6 +104,8 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None):
         if len(hashes) != n:
             raise ValueError(f"decoded {len(hashes)} of {n}")
         extra = {}
+        if fast_feed is not None:
+            extra.update(feed_requested=fast_feed, feed_applied="feed_applied" in report.splitlines())
         if inspect_raw is not None:
             if codec != "raw" or info["pix_fmt"] != "rgb24":
                 raise ValueError("transition check requires native RGB24")
