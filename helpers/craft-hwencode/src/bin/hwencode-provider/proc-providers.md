@@ -74,7 +74,10 @@ target as the peak, and one second of peak-rate buffering. Use `cbr` for
 equal minimum, average and peak. QSV selects the mode from the rates. The
 other backends also receive an explicit mode. The `encode.opened` extension
 `requested_rate` records these arguments in kbit/s and kbits. There is no
-rate-property readback. For a separate [HEVC fixed-QP trial](../../../../../docs/tessera/astra20-cqp-roi.md),
+rate-property readback. The bridge reports `applied_rate` and `rate_readback`
+as null. Older bridges may omit both. The host rejects non-null claims, since
+the pipe cannot verify the driver mode. Matching slice QPs establish only the
+coded luma QP. For a separate [HEVC fixed-QP trial](../../../../../docs/tessera/astra20-cqp-roi.md),
 leave `EFFECTCRAFT_HW_RATE` unset and use the host's `-cqp` selector. The host
 checks actual probe and movie slice headers. For NVENC the fixed-QP
 command explicitly disables spatial and temporal AQ alongside lookahead.

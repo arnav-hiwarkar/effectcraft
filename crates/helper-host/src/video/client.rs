@@ -258,6 +258,12 @@ pub struct BridgeReceipt {
     requested_vaapi: Option<probe::VaapiQueue>,
     probe_inputs: Option<u32>,
     requested_rate: BridgeRate,
+    // Legacy pipes omit these fields. New pipes must explicitly report unknown
+    // when present. A non-null claim requires an independent verification path.
+    #[serde(default, rename = "applied_rate")]
+    _applied_rate: (),
+    #[serde(default, rename = "rate_readback")]
+    _rate_readback: (),
     cqp_probe: Option<[String; 3]>,
     b1_probe: Option<[(i64, i64, String); 4]>,
 }
@@ -1773,6 +1779,22 @@ mod tests {
         receipt.requested_rate.peak_kbps = 4000;
         receipt.requested_rate.buffer_kbits = 4000;
         assert!(receipt.confirmed_request("VAAPI", "main10", 10, 4000).is_some());
+    }
+
+    #[test]
+    fn a_pipe_cannot_promote_a_rate_request_to_a_driver_observation() {
+        let mut reply = serde_json::json!({
+            "provider":"qsv","profile":"main","bit_depth":8,"probe_frames":3,
+            "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
+            "applied_rate":null,"rate_readback":null
+        });
+        assert!(serde_json::from_value::<BridgeReceipt>(reply.clone()).is_ok());
+        for key in ["applied_rate", "rate_readback"] {
+            reply[key] = reply["requested_rate"].clone();
+            assert!(serde_json::from_value::<BridgeReceipt>(reply.clone()).is_err());
+            assert!(probe::claims_bridge(&serde_json::json!({(key): "vbr"}).to_string()));
+            reply[key] = serde_json::Value::Null;
+        }
     }
 
     #[test]
