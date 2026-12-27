@@ -138,3 +138,36 @@ resolve a BD-rate claim. Withhold the aggregate on incomplete evidence.
 Kill below 1.5× geometric mean, and hold a slowdown over 5% in any scene.
 Evaluate each revision separately. This does not exercise GPU or disk-cache
 defaults and does not establish an effect across application revisions.
+
+## Native Main10 quality curves (unmeasured)
+
+Use the same verified movie ladder and source render for both encoder routes.
+For 8-bit sweeps keep the existing [software BD protocol](../../docs/tessera/software-bd.md).
+The separate `main10-bd` binary in the software helper package reuses its
+curve math for a single native Main10 scene. It does not promote a route.
+
+For example, with a 640×360 six-frame 30 fps moving reference from
+`reference16`, NumPy and a libvmaf-enabled FFmpeg, use the following form.
+Supply real measured movies at each target, in increasing target order.
+
+```sh
+python3 -B bench/export-pair/main10_rd.py moving.f32 "$MAIN10_BD" moving.jsonl \
+  --pair 500 base500.mp4 head500.mp4 --pair 1000 base1000.mp4 head1000.mp4 \
+  --pair 2000 base2000.mp4 head2000.mp4 --pair 4000 base4000.mp4 head4000.mp4
+```
+
+Four points **inside the overlapping quality range on each side** are
+required on every metric. Expect to extend both ends of the sample ladder.
+Keep all existing points. A flat or reversed curve, lossless plane, invalid
+timeline or missing score blocks completion. The example is a short diagnostic,
+not a sufficient sample for a release decision. Use only the small in-memory
+reference clips for which this diagnostic was designed.
+
+Each movie must be limited-range BT.709 HEVC 4:2:0 Main10. Rate uses video
+packet bytes at common duration. Quality uses pooled PSNR on each native
+plane, full-timeline VMAF v0.6.1 and the mean of the lowest ceil(N/20) frame
+scores. The VMAF inputs are distorted then reference, both 10-bit. The
+receipt preserves every score, movie and frame digests, reference and reducer
+hashes, and the average and worst local rate deltas. Require the final
+completion record. Preserve app, encoder, model/tool versions and proof of
+the common source separately. Quality results never authorize a speedup.
