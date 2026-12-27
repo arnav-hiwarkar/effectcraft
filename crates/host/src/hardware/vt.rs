@@ -142,11 +142,7 @@ impl VideoHelperEncoder {
         } else {
             format!("VideoToolbox (VT rate v1 plan requested, prepared {plan})")
         };
-        let description = if live {
-            format!("{description}, VT rate and timing read back at open")
-        } else {
-            format!("{description}, no VT property audit")
-        };
+        let description = if live { format!("{description}, VT rate and timing read back at open") } else { format!("{description}, no VT property audit") };
         let probe = Some(EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay, pair_key: helper.pair_key() });
         Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe, hold: None, amf_qsv: false, video: Some(permit) })
     }

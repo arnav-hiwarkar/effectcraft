@@ -219,9 +219,7 @@ fn guarded_report(r: peak::Receipt) -> Value {
         "within_limit"
     };
     let pressure = r.pressure;
-    let contraction = pressure.first_contraction.map(|event| {
-        json!({"request": event.request, "budget_bytes": event.budget_bytes, "peak_kib": event.peak_kib})
-    });
+    let contraction = pressure.first_contraction.map(|event| json!({"request": event.request, "budget_bytes": event.budget_bytes, "peak_kib": event.peak_kib}));
     json!({
         "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
         "first_excess_kib": r.first_excess_kib, "telemetry_lost": r.unavailable,

@@ -217,11 +217,7 @@ impl Picture {
         }
         for band in main10_bands(dst, stride, row) {
             copied.slot += read_rows(*reader, band, stride, 0..row).map_err(failed)?;
-            let valid = if stride == row {
-                p010_aligned(band)
-            } else {
-                band.chunks_exact(stride).all(|line| p010_aligned(&line[..row]))
-            };
+            let valid = if stride == row { p010_aligned(band) } else { band.chunks_exact(stride).all(|line| p010_aligned(&line[..row])) };
             if !valid {
                 return Err(format!("expected high-aligned P010LE samples in plane {index}"));
             }

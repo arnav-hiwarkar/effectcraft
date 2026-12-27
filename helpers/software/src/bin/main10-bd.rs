@@ -49,16 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if timed {
             let wall = delta.time.ok_or("incomplete timing")?;
             // Machine-readable columns for the paired hardware runner.
-            rows.push(format!(
-                "{name} {} {} {mean} {peak} {} {}",
-                delta.low, delta.high, (-wall.mean_log).exp(), (-wall.peak_log).exp()
-            ));
+            rows.push(format!("{name} {} {} {mean} {peak} {} {}", delta.low, delta.high, (-wall.mean_log).exp(), (-wall.peak_log).exp()));
             continue;
         }
-        rows.push(format!(
-            "{name} {:.6}..{:.6} BD-rate {mean:+.6}% worst {peak:+.6}% at {:.6}",
-            delta.low, delta.high, rate.peak_quality
-        ));
+        rows.push(format!("{name} {:.6}..{:.6} BD-rate {mean:+.6}% worst {peak:+.6}% at {:.6}", delta.low, delta.high, rate.peak_quality));
     }
     println!("{}", rows.join("\n"));
     Ok(())

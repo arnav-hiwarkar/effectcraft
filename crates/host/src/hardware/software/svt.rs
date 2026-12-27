@@ -285,18 +285,8 @@ pub(super) fn open<'a>(
             request.target_kbps,
         )
     };
-    let job = Job {
-        peer,
-        ring,
-        ffmpeg,
-        config,
-        description,
-        den: i64::from(request.fps_den),
-        ready: Vec::new(),
-        fragment: None,
-        dispatched: false,
-        ended: false,
-    };
+    let job =
+        Job { peer, ring, ffmpeg, config, description, den: i64::from(request.fps_den), ready: Vec::new(), fragment: None, dispatched: false, ended: false };
     if let Some(plan) = hold {
         return Ok(Box::new(plan.start(job)));
     }

@@ -536,12 +536,7 @@ mod tests {
         let mut samples = Samples::new(&r, 1);
         samples.submitted = r.frames;
         samples.b1 = Some(Output::default());
-        let packet = |index: i64, key: bool| HardwarePacket {
-            data: data[usize::from(!key)].clone(),
-            key,
-            pts: index * 1001,
-            dts: (index - 1) * 1001,
-        };
+        let packet = |index: i64, key: bool| HardwarePacket { data: data[usize::from(!key)].clone(), key, pts: index * 1001, dts: (index - 1) * 1001 };
         for n in 0..1025 {
             let idr = n == 0 || n == 1024;
             let local = n % 1024;

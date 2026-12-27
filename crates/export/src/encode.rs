@@ -2019,17 +2019,8 @@ fn preferred_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) ->
     let rate = setup.tracks.rate;
     let threads = setup.limits.h264;
     crate::preset::admit(&trial, comp, (w, h), rate, total, threads, false);
-    let encoders = MovieEncoders {
-        w,
-        h,
-        rate,
-        codes: setup.codes,
-        channels: setup.channels,
-        keyint: setup.keyint,
-        even: false,
-        threads,
-        gop_pool: setup.limits.gop_pool,
-    };
+    let encoders =
+        MovieEncoders { w, h, rate, codes: setup.codes, channels: setup.channels, keyint: setup.keyint, even: false, threads, gop_pool: setup.limits.gop_pool };
     // Opening the software header must not select a rendering path.
     let opening = encoders.opening(&trial, 0..total, None).ok()?;
     let initial = opening.first().ok()?;

@@ -155,7 +155,10 @@ impl Observed {
         }
         Ok(format!(
             "VT helper reported {} fresh inputs ({} planar), {} repeats, {slot} B read from slots, {chroma} B copied to scratch, {repacked} B repacked, fill {} ns",
-            self.fresh, self.planar, self.replies - self.fresh, report.fill_ns
+            self.fresh,
+            self.planar,
+            self.replies - self.fresh,
+            report.fill_ns
         ))
     }
 
@@ -263,12 +266,9 @@ mod tests {
         }});
         assert!(summary(&receipt).unwrap().unwrap().contains("2 fresh inputs (1 planar)"));
         assert!(summary(&json!({"vt_frames":3})).unwrap().is_none());
-        for (pointer, value) in [
-            ("/vt_frames", 2),
-            ("/vt_import_v1/slot_bytes", 3 * len),
-            ("/vt_import_v1/scratch_bytes", 0),
-            ("/vt_import_v1/repacked_bytes", len / 3),
-        ] {
+        for (pointer, value) in
+            [("/vt_frames", 2), ("/vt_import_v1/slot_bytes", 3 * len), ("/vt_import_v1/scratch_bytes", 0), ("/vt_import_v1/repacked_bytes", len / 3)]
+        {
             let mut bad = receipt.clone();
             *bad.pointer_mut(pointer).unwrap() = json!(value);
             assert!(summary(&bad).is_err(), "{pointer}");

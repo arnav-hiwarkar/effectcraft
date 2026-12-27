@@ -378,9 +378,8 @@ fn fingerprint_open(path: &str, before: &std::fs::Metadata, mut file: std::fs::F
 fn file_unchanged(f: &EntryFile, virtual_id: Option<VirtualFileId<'_>>) -> bool {
     let from_memory = || virtual_id.and_then(|id| id(&f.path));
     match f.stamp {
-        EntryStamp::Content { len, modified, digest } => std::fs::metadata(&*f.path).is_ok_and(|md| {
-            FileStamp::of_metadata(&md) == FileStamp::Native { len, modified } && fingerprint(&f.path, &md) == Some(digest)
-        }),
+        EntryStamp::Content { len, modified, digest } => std::fs::metadata(&*f.path)
+            .is_ok_and(|md| FileStamp::of_metadata(&md) == FileStamp::Native { len, modified } && fingerprint(&f.path, &md) == Some(digest)),
         EntryStamp::Native { len, modified } => FileStamp::native(&f.path) == Some(FileStamp::Native { len, modified }),
         EntryStamp::Settled { len, modified, changed, device, number } => std::fs::metadata(&*f.path).is_ok_and(|md| {
             md.is_file()
@@ -518,11 +517,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn replay_cannot_validate_two_versions_by_switching_the_path_between_probes() {
-        let source = |digest| EntryFile {
-            path: "input".into(),
-            stamp: EntryStamp::Content { len: 1, modified: None, digest },
-            observed: None,
-        };
+        let source = |digest| EntryFile { path: "input".into(), stamp: EntryStamp::Content { len: 1, modified: None, digest }, observed: None };
         let a = EntryFiles(vec![source(1)]);
         let b = EntryFiles(vec![source(2)]);
         // Even a path that presents the requested version on every visit

@@ -68,9 +68,9 @@ fn failed(error: impl std::fmt::Display) -> Status {
 // beyond the last visible sample is immaterial, just as in plane().
 fn complete(width: u32, height: u32, stride: usize, len: usize) -> bool {
     let w = width as usize;
-    w > 0 && stride >= w && height.checked_sub(1).is_some_and(|last| {
-        (last as usize).checked_mul(stride).and_then(|start| start.checked_add(w)).is_some_and(|end| end <= len)
-    })
+    w > 0
+        && stride >= w
+        && height.checked_sub(1).is_some_and(|last| (last as usize).checked_mul(stride).and_then(|start| start.checked_add(w)).is_some_and(|end| end <= len))
 }
 
 impl Observation {

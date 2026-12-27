@@ -37,10 +37,8 @@ fn solid(p: &mut Project, c: &Comp, (width, height): (u32, u32), color: [f32; 3]
 }
 
 fn motion(l: &mut Layer, x: f64, y: f64) {
-    l.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([x, y, 0.0])),
-        Keyframe::new(RATE.tick_of(60), Value::Vec3([x + 150.0, y + 20.0, 0.0])),
-    ];
+    l.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([x, y, 0.0])), Keyframe::new(RATE.tick_of(60), Value::Vec3([x + 150.0, y + 20.0, 0.0]))];
 }
 
 fn effect(p: &mut Project, l: &mut Layer, id: &str, param: &str, value: f64, (w, h): (u32, u32)) {
@@ -112,10 +110,12 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
             };
             let item = p.add_item("Texture", Label::Aqua, None, ItemKind::Footage(source));
             let mut l = build::layer(&mut p, &c, "Texture", LayerSource::Footage { item }, (w, height), None);
-            l.props.prop_mut("transform/position").unwrap().keys = [0, 312].map(|frame| {
-                let y = height as f64 / 2.0 - 4.0 - step * frame as f64;
-                Keyframe::new(RATE.tick_of(frame), Value::Vec3([w as f64 / 2.0, y, 0.0]))
-            }).into();
+            l.props.prop_mut("transform/position").unwrap().keys = [0, 312]
+                .map(|frame| {
+                    let y = height as f64 / 2.0 - 4.0 - step * frame as f64;
+                    Keyframe::new(RATE.tick_of(frame), Value::Vec3([w as f64 / 2.0, y, 0.0]))
+                })
+                .into();
             c.layers.push(l);
         }
         "footage" | "dense" => {
@@ -300,10 +300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=300).contains(&frames) || rate.tick_of(12 + frames) > project.comp(comp).ok_or("missing comp")?.duration {
         return Err("expected 1 to 300 frames within the composition".into());
     }
-    let settings = RenderSettings {
-        time_span: TimeSpan::Custom { start: rate.tick_of(12), end: rate.tick_of(12 + frames) },
-        ..Default::default()
-    };
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(12), end: rate.tick_of(12 + frames) }, ..Default::default() };
     let job = Job {
         project: &project,
         comp,

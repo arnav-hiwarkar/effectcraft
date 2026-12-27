@@ -2372,7 +2372,9 @@ impl DiskCache {
     pub fn holds_encoded(&self, key: u128) -> bool {
         let drops = self.drops_now();
         self.contains(Kind::Encoded, key)
-            && self.entry_files(Kind::Encoded, key).is_some_and(|files| files.packet_sources() && !self.made_of_dropped(&files, &drops) && files.unchanged(None))
+            && self
+                .entry_files(Kind::Encoded, key)
+                .is_some_and(|files| files.packet_sources() && !self.made_of_dropped(&files, &drops) && files.unchanged(None))
     }
 
     /// Queue a piece of an exported stream for writing with the source files its pictures were

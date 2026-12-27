@@ -103,7 +103,6 @@ impl Request {
         }
     }
 
-
     /// CPU reference for the same finished float image. No resizing or padding.
     pub fn convert(self, img: &Image, bg: [f32; 3]) -> Option<PackedFrame> {
         let (w, h) = (img.width, img.height);

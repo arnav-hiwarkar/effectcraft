@@ -1320,10 +1320,7 @@ mod tests {
             assert!(runs.ended(3));
             assert!(runs.next(3).replay());
 
-            let job = Job {
-                options: JobOptions { strict_footage: true, kept: Some(cache), staged_timeline: true, ..Default::default() },
-                ..*stream.cx.job
-            };
+            let job = Job { options: JobOptions { strict_footage: true, kept: Some(cache), staged_timeline: true, ..Default::default() }, ..*stream.cx.job };
             let cx = Cx::new(&job);
             let plan = StreamPlan::mp4(job.output, 3, 5);
             let timeline = Stream::new(&cx, cx.comp().unwrap(), plan, || "test".into()).unwrap();

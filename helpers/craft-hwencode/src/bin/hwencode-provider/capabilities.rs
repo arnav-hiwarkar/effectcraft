@@ -65,14 +65,7 @@ impl PictureCapabilities {
             Feature::Refused { reason: Refusal::TransportUnavailable }
         };
         let regional = Feature::Refused { reason: Refusal::NoRegionalReadback };
-        Self {
-            repeat_surface: Feature::Supported,
-            planar_repeat: extension,
-            surface_patch: extension,
-            roi: regional,
-            qp_map: regional,
-            picture_qp: regional,
-        }
+        Self { repeat_surface: Feature::Supported, planar_repeat: extension, surface_patch: extension, roi: regional, qp_map: regional, picture_qp: regional }
     }
 
     pub(super) fn repeat_surface(self) -> bool {

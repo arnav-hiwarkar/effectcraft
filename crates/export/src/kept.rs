@@ -835,11 +835,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             && cx.frame_times.is_none()
             && crate::switch::Exact::SequenceRepeats.on();
         let sequence_generation = repeat.then(|| kept.cache.drop_generation());
-        let anchors = if matches!(grid, Grid::Every(1..)) && !placed && even.is_none() {
-            anchors::Anchors::new(cx.job, comp, total)
-        } else {
-            None
-        };
+        let anchors = if matches!(grid, Grid::Every(1..)) && !placed && even.is_none() { anchors::Anchors::new(cx.job, comp, total) } else { None };
         Some(Stream {
             cx,
             kept,
@@ -1669,13 +1665,7 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
         Some(Self::planned(Some(stream), stream.total, 1, Some(ready.clock), Some(ready.hit)))
     }
 
-    fn planned(
-        stream: Option<&'s Stream<'c, 'a>>,
-        total: u64,
-        ahead: usize,
-        clock: Option<TrackClock>,
-        ready: Option<(Piece, History)>,
-    ) -> Self {
+    fn planned(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize, clock: Option<TrackClock>, ready: Option<(Piece, History)>) -> Self {
         let mut read = VecDeque::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut file = None;

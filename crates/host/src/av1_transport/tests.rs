@@ -375,10 +375,9 @@ fn a_pending_odd_picture_sheds_spare_capacity_and_moves_tight_planes() {
 
 #[test]
 fn unsupported_depth_and_malformed_planes_never_cross_the_input_channel() {
-    for frame in [
-        Frame420::Bits10(Planes { y: vec![0; 9], u: vec![0; 4], v: vec![0; 4] }),
-        Frame420::Bits8(Planes { y: vec![0; 9], u: vec![0; 5], v: vec![0; 3] }),
-    ] {
+    for frame in
+        [Frame420::Bits10(Planes { y: vec![0; 9], u: vec![0; 4], v: vec![0; 4] }), Frame420::Bits8(Planes { y: vec![0; 9], u: vec![0; 5], v: vec![0; 3] })]
+    {
         let (tx, events) = sync_channel(1);
         let (reply, rx) = sync_channel(1);
         tx.send(Event::Input { first: None, size: (3, 3), reply }).unwrap();

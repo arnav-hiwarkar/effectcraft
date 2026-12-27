@@ -1498,10 +1498,7 @@ fn render_receipt(
 }
 
 fn report_done(name: &str, item: &effectcraft_engine::project::render_queue::RenderQueueItem, progress: bool) {
-    note!(
-        "done: {}",
-        diagnostic(format!("{name} → {} in {:.2}s", item.last_output.as_deref().unwrap_or("?"), item.render_time.unwrap_or(0.0)), progress)
-    );
+    note!("done: {}", diagnostic(format!("{name} → {} in {:.2}s", item.last_output.as_deref().unwrap_or("?"), item.render_time.unwrap_or(0.0)), progress));
     if let Some(t) = &item.last_timing {
         note!("timing: {}", diagnostic(t.summary(), progress));
     }
@@ -2367,15 +2364,9 @@ mod tests {
     #[test]
     fn hardware_preference_and_strict_api_requirement_are_distinct_in_receipts() {
         let session = Session::default();
-        for options in [
-            &["--require-hardware"][..],
-            &["--video-encoder", "hardware", "--require-hardware"],
-            &["--video-encoder", "hardware"],
-        ] {
+        for options in [&["--require-hardware"][..], &["--video-encoder", "hardware", "--require-hardware"], &["--video-encoder", "hardware"]] {
             let args = helper_args("qsv-probe", "hevc", options);
-            let receipt = render_receipt(&session, &args, &Default::default(), false, std::time::Instant::now(), None)
-                .map_err(Failure::message)
-                .unwrap();
+            let receipt = render_receipt(&session, &args, &Default::default(), false, std::time::Instant::now(), None).map_err(Failure::message).unwrap();
             assert_eq!(receipt["requestedVideoEncoder"], "hardware");
             assert_eq!(receipt["requireHardwareApi"] == true, options.contains(&"--require-hardware"));
         }

@@ -162,11 +162,7 @@ impl Hold<'_> {
             // Only a later occurrence of this exact ordinal needs the bytes.
             // A short final prefix can still need the key after the last full
             // group, while the other payloads are already on their last use.
-            let data = if !self.job.ffmpeg && r.frames - i <= r.keyint {
-                std::mem::take(&mut seed.data)
-            } else {
-                seed.data.clone()
-            };
+            let data = if !self.job.ffmpeg && r.frames - i <= r.keyint { std::mem::take(&mut seed.data) } else { seed.data.clone() };
             let pts = i64::from(i) * self.job.den;
             self.ready.push(HardwarePacket { data, pts, dts: pts, key: seed.key });
         }

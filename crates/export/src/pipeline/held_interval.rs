@@ -129,8 +129,7 @@ mod tests {
         let mut track = build::layer(&mut project, &comp, "Audio", LayerSource::Footage { item: audio }, (0, 0), None);
         track.in_point = rate.tick_of(2);
         track.out_point = rate.tick_of(8);
-        track.props.prop_mut("audio/levels").unwrap().keys =
-            [(2, -12.0), (4, 0.0)].map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Vec2([v; 2]))).into();
+        track.props.prop_mut("audio/levels").unwrap().keys = [(2, -12.0), (4, 0.0)].map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Vec2([v; 2]))).into();
         comp.layers.push(track);
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         (project, id, audio)
@@ -196,8 +195,7 @@ mod tests {
         let end = rate.tick_of(100_002);
         card.in_point = start;
         card.out_point = end;
-        card.props.prop_mut("transform/opacity").unwrap().keys =
-            [0, 100_005].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0))).into();
+        card.props.prop_mut("transform/opacity").unwrap().keys = [0, 100_005].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0))).into();
         // Output frame zero lands on composition frame two.
         let time_span = TimeSpan::Custom { start: rate.tick_of(1) + Tick(1), end: comp.duration };
         let settings = RenderSettings { time_span, ..Default::default() };
@@ -294,9 +292,8 @@ mod tests {
         doc.size = 16.0;
         let offset = Tick(rate.tick_of(1).0 / 2);
         title.start_time = offset;
-        title.props.prop_mut("transform/position").unwrap().keys = [(0, 8.0), (2, 40.0), (7, 40.0), (10, 112.0)]
-            .map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 32.0, 0.0])))
-            .into();
+        title.props.prop_mut("transform/position").unwrap().keys =
+            [(0, 8.0), (2, 40.0), (7, 40.0), (10, 112.0)].map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 32.0, 0.0]))).into();
         title.props.prop_mut("transform/opacity").unwrap().keys = [2, 7].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(80.0))).into();
         comp.layers.push(title);
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));

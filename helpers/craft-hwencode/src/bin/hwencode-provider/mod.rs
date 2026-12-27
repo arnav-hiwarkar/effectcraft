@@ -424,7 +424,6 @@ impl Order {
         Ok(())
     }
 
-
     fn accept(&mut self, index: u64, pts: i64, key: bool, b: bool, forced: bool) -> Result<()> {
         let shown = u64::try_from(pts).map_err(|_| invalid("negative presentation time"))?;
         if (forced && !key) || (key && (shown != index || self.missing.is_some())) {
@@ -533,9 +532,7 @@ impl Job {
     // status before reusing just the input picture in the next session.
     fn drain_probe(mut self, file: &File, by: Instant) -> Result<Picture> {
         let drain = self.encoder.close_input(by).and_then(|()| self.deliver(file, Region { offset: 0, len: 0 }, 0, by));
-        let result = drain
-            .and_then(|_| self.order.drained(self.received, self.preroll, 0))
-            .and_then(|_| self.encoder.finish(by));
+        let result = drain.and_then(|_| self.order.drained(self.received, self.preroll, 0)).and_then(|_| self.encoder.finish(by));
         result.map_err(|error| self.encoder.probe_error(error, by))?;
         Ok(self.picture)
     }
@@ -874,7 +871,9 @@ pub fn run() -> Result<()> {
                                 }
                             }
                         }
-                        if install.api == "nvenc" && let Some(tail) = job.tail {
+                        if install.api == "nvenc"
+                            && let Some(tail) = job.tail
+                        {
                             reply["probe_inputs"] = json!(install.probe_inputs(&job.plan));
                             reply["nvenc_tail"] = json!({"frames":tail.frames,"held":tail.held,"movie_inputs":tail.inputs()});
                         }
@@ -1098,14 +1097,9 @@ mod tests {
         }))
         .unwrap();
         let mut picture = Picture::black(&plan);
-        for (api, held, extended) in [
-            ("amf", false, true),
-            ("nvenc", false, false),
-            ("qsv", false, true),
-            ("vaapi", false, false),
-            ("nvenc", true, false),
-            ("vaapi", true, false),
-        ] {
+        for (api, held, extended) in
+            [("amf", false, true), ("nvenc", false, false), ("qsv", false, true), ("vaapi", false, false), ("nvenc", true, false), ("vaapi", true, false)]
+        {
             let caps = PictureCapabilities::new(api, held);
             let mut opened = json!({});
             caps.opened(&mut opened, &mut picture);

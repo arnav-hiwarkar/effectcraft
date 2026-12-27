@@ -141,9 +141,10 @@ impl Settings {
             }
         }
         if session.expected.contains_key("Quality")
-            && !report.properties.get("AverageBitRate").is_some_and(|row| {
-                row.state == "not_set" && row.status == 0 && row.observed.as_ref().and_then(Value::as_u64) == Some(0)
-            })
+            && !report
+                .properties
+                .get("AverageBitRate")
+                .is_some_and(|row| row.state == "not_set" && row.status == 0 && row.observed.as_ref().and_then(Value::as_u64) == Some(0))
         {
             return Err("VT quality requires an observed inactive average");
         }
@@ -223,7 +224,8 @@ mod tests {
                     "Quality":{"requested":0.825,"observed":observed,"status":0,"state":"confirmed"},
                     "AverageBitRate":{"observed":0,"status":0,"state":"not_set"}
                 }}
-            }).to_string()
+            })
+            .to_string()
         };
         let double = 0.825_f64;
         let single = f64::from(double as f32);

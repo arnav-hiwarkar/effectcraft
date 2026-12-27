@@ -206,9 +206,7 @@ impl Parallel {
         let scale = std::array::from_fn(|i| BINS as f64 / (end[i] - start[i]));
         let mut table = Box::new(Self { dir, start, scale, masks: [[0; BINS]; 3] });
         for (i, &extent) in boxes.iter().enumerate() {
-            let ranges = extent.map_or([(0, BINS - 1); 3], |(lo, hi)| {
-                std::array::from_fn(|j| (table.bin(j, lo[j]), table.bin(j, hi[j])))
-            });
+            let ranges = extent.map_or([(0, BINS - 1); 3], |(lo, hi)| std::array::from_fn(|j| (table.bin(j, lo[j]), table.bin(j, hi[j]))));
             mark(&mut table.masks, i, ranges);
         }
         Some(table)

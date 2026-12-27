@@ -1,7 +1,7 @@
 //! Allow the next independent picture to be read while the writer owns
 //! the previous one. The existing writer and packet credit limits stand.
-use super::{Encoder, Install, Modes, Output, Receiver, Result, Value, invalid, io, json, mpsc, receive};
 use super::super::{Input, Open, Picture, Region};
+use super::{Encoder, Install, Modes, Output, Receiver, Result, Value, invalid, io, json, mpsc, receive};
 use std::fs::File;
 use std::time::{Duration, Instant};
 
@@ -97,10 +97,12 @@ impl Encoder {
     }
 
     pub(in super::super) fn overlap_receipt(&self) -> Option<Value> {
-        self.overlap.as_ref().map(|q| json!({
-            "ready":q.ready, "ahead":q.ahead, "dependent":q.dependent, "fallback":q.fallback,
-            "wait_ns":u64::try_from(q.wait.as_nanos()).unwrap_or(u64::MAX)
-        }))
+        self.overlap.as_ref().map(|q| {
+            json!({
+                "ready":q.ready, "ahead":q.ahead, "dependent":q.dependent, "fallback":q.fallback,
+                "wait_ns":u64::try_from(q.wait.as_nanos()).unwrap_or(u64::MAX)
+            })
+        })
     }
 }
 

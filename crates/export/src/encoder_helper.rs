@@ -131,7 +131,8 @@ impl Mp4Request {
         rate: FrameRate,
         preset: u8,
     ) -> io::Result<Self> {
-        if !matches!(backend, Backend::SvtAv1 | Backend::LibAom) || om.format != OutputFormat::Av1 || om.channels != Channels::Rgb || fields != FieldRender::Off {
+        if !matches!(backend, Backend::SvtAv1 | Backend::LibAom) || om.format != OutputFormat::Av1 || om.channels != Channels::Rgb || fields != FieldRender::Off
+        {
             return Err(invalid("expected progressive RGB AV1 MP4 with a software AV1 backend"));
         }
         let config = Av1Config::from_output(om, project, size, rate, Some(i32::from(preset)))?;
