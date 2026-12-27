@@ -183,10 +183,12 @@ impl Writer {
         let (head, size_pos, start) = webm_head(audio.duration_ms(rate, total), video, &audio);
         let (width, height) = output.output_size(comp, job.settings);
         let report = Report { path: path.into(), width, height, frames: total, audio: audio.enabled(), ..Default::default() };
-        let (mut file, stage) = StagedFile::open(job, report, output)?;
-        file.write_all(&head).map_err(io)?;
+        let (file, stage) = StagedFile::open(job, report, output)?;
         let soundtrack = audio.enabled().then_some((output.audio_channels, output.opus_bitrate_kbps, output.opus_application));
-        Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
+        // On a header error, close the file worker before removing its stage.
+        let mut writer = Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start };
+        writer.file.write_all(&head).map_err(io)?;
+        Ok(writer)
     }
 
     fn audio_group(&mut self, job: &Cx, until: Tick, last: bool, mix: &mut crate::webm::OpusMix) -> Result<Vec<Block>> {
@@ -274,7 +276,6 @@ impl Writer {
 
 struct Batch<'a> {
     copies: copies::Copies<'a>,
-    targets: Vec<(&'a OutputModule, &'a str)>,
     rate: FrameRate,
     total: u64,
     seen: u64,
@@ -298,34 +299,23 @@ impl Batch<'_> {
 }
 
 impl Av1Muxes for Batch<'_> {
-    fn start_copies(&mut self, job: &Cx) -> Vec<Out<'static>> {
-        self.copies.start_copies(job)
+    fn start(&mut self, job: &Cx, av1c: Option<&[u8]>) -> Vec<Out<'static>> {
+        let mut video = None;
+        self.copies.start_with(job, |output, path| {
+            let private = av1c.filter(|data| !data.is_empty() && job.sound()).ok_or_else(|| io("missing usable AV1 stream"))?;
+            let comp = job.comp().ok_or(ExportError::NoComp)?;
+            let track = video.get_or_insert_with(|| {
+                let (w, h) = job.output.output_size(comp, job.settings);
+                let codes = output_codes(&job.project.settings, job.output.channels);
+                video_track("V_AV1", Some(private), self.rate, w, h, false, codes)
+            });
+            self.active.push(Writer::new(job, output, path, track, self.rate, self.total)?);
+            Ok(())
+        })
     }
 
     fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
         self.copies.finish_copies(copies, bytes);
-    }
-
-    fn open(&mut self, job: &Cx, av1c: &[u8]) {
-        let Some(comp) = job.comp() else { return };
-        if av1c.is_empty() || !job.sound() {
-            return;
-        }
-        let (w, h) = job.output.output_size(comp, job.settings);
-        let codes = output_codes(&job.project.settings, job.output.channels);
-        let video = video_track("V_AV1", Some(av1c), self.rate, w, h, false, codes);
-        for &(output, path) in &self.targets {
-            if job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                break;
-            }
-            match Writer::new(job, output, path, &video, self.rate, self.total) {
-                Ok(writer) => self.active.push(writer),
-                Err(e) => {
-                    log::info!("queue fanout declined WebM staging: {e}");
-                    break;
-                }
-            }
-        }
     }
 
     fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &Window<'_>) {
@@ -473,7 +463,7 @@ pub async fn export_av1_fanout(
 ) -> Result<(Report, Vec<StagedWebm>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
     let total = job.settings.frame_count(comp);
-    // Validate the entire prefix before separating the two writer types.
+    // Validate the entire prefix before opening either kind of writer.
     // This keeps path collisions and the handle cap global to the export.
     let targets = targets(job, followers, total, |leader, other| {
         compatible(leader, other)
@@ -483,10 +473,8 @@ pub async fn export_av1_fanout(
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
     let rate = job.settings.rate(comp);
-    let (mp4, webm) = targets.iter().copied().partition(|(output, _)| output.format == OutputFormat::Av1);
     let mut batch = Batch {
-        copies: copies::Copies::new(mp4),
-        targets: webm,
+        copies: copies::Copies::new(&targets),
         rate,
         total,
         seen: 0,

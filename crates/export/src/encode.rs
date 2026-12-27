@@ -399,12 +399,10 @@ impl crate::pipeline::Picture for Pixels {
 pub(crate) trait Av1Muxes: Send {
     // Identical MP4s share the entire byte stream, including audio and
     // backpatches. Other containers only observe video packets.
-    fn start_copies(&mut self, _job: &Cx) -> Vec<Out<'static>> {
-        Vec::new()
-    }
+    // Admit both containers in queue order before the first MP4 write.
+    fn start(&mut self, job: &Cx, av1c: Option<&[u8]>) -> Vec<Out<'static>>;
     fn finish_copies(&mut self, _copies: Vec<Out<'static>>, _bytes: u64) {}
 
-    fn open(&mut self, job: &Cx, av1c: &[u8]);
     fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &crate::admission::Window<'_>);
 }
 
@@ -2289,7 +2287,7 @@ async fn write_movie_stream<'a>(
 
     let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
     let first = job.timed(Stage::Write, || job.create(&path))?;
-    let copies = companions.as_deref_mut().map_or_else(Vec::new, |outputs| outputs.start_copies(job));
+    let copies = companions.as_deref_mut().map_or_else(Vec::new, |outputs| outputs.start(job, gops.first().webm_private().as_deref()));
     let mut file = Broadcast { first, copies };
     let mut opts = WriterOptions::new(brand);
     opts.movie_timescale = movie_ts;
@@ -2300,11 +2298,6 @@ async fn write_movie_stream<'a>(
     let first = gops.first();
     let (vt, mut audio) = tracks.add(job, comp, first.sample_entry(), first.media_start(), &mut mux)?;
 
-    if let Some(outputs) = companions.as_deref_mut()
-        && let Some(private) = gops.first().webm_private()
-    {
-        outputs.open(job, &private);
-    }
     let mut holds = if stream.is_none() && companions.is_none() && !using_external && reuse.is_none() && capture.is_none() {
         raw_holds::Holds::new(job, rate)
     } else {
