@@ -398,6 +398,7 @@ impl Software {
         let limits = Limits { stop, by: Some(by) };
         let mut stream = Stream::start(request, self.program.clone(), sha256).map_err(|e| declined(format!("could not start: {e}")))?;
         let luma = (request.width * request.height) as usize;
+        let mut kv_probe = kvazaar::Probe::new(request, r);
         let mut packets = Vec::new();
         let mut state: Option<Box<effectcraft_export::ReorderedAv1>> = None;
         // Discard a checked offline trial packet immediately. Retaining 65
@@ -439,7 +440,22 @@ impl Software {
                     frame.v.resize(request.chroma_samples(), 128);
                 })
                 .map_err(failed)?;
-            accept(stream.ready().map_err(failed)?)?;
+            let ready = stream.ready().map_err(failed)?;
+            if let Some(probe) = &mut kv_probe {
+                for packet in ready {
+                    probe.push(packet).map_err(declined)?;
+                }
+            } else {
+                accept(ready)?;
+            }
+        }
+        if let Some(mut probe) = kv_probe {
+            while let Some(packet) = stream.drain_next(limits).map_err(failed)? {
+                probe.push(packet).map_err(declined)?;
+            }
+            let trial = probe.finish().map_err(declined)?;
+            limits.check().map_err(failed)?;
+            return Ok(trial);
         }
         accept(stream.finish(limits).map_err(failed)?)?;
         if let Some(plan) = plan {
@@ -533,38 +549,7 @@ impl Trial {
             };
             r.validate_hevc_parallelism(&config, tiles)?;
         }
-        let groups = if request.provider == Provider::KvazaarHevcB8 {
-            let trial = HardwareRequest { frames: u64::from(request.frames), keyint: request.keyint, ..*r };
-            let mut order = HevcOrder::new(&trial, &config)?;
-            for packet in packets {
-                let (data, _) = samples.convert_hevc(&packet.bytes)?;
-                order.packet(data)?;
-            }
-            order.complete()?;
-            // A closed encoder may count the IDR separately from the predicted
-            // pictures. Require that same convention throughout the real movie.
-            let extra = (last_key as u32).checked_sub(request.period()).filter(|&n| n <= 1);
-            let Some(extra) = extra.filter(|_| order.saw_reordered_b()) else {
-                return Err("the trial did not show reordered B pictures and a closed IDR boundary".into());
-            };
-            let interval = Request { keyint: r.keyint, ..request }.period() + extra;
-            let movie = HardwareRequest { keyint: interval, ..*r };
-            Some(BGroups { order: HevcOrder::new(&movie, &config)?, interval })
-        } else {
-            None
-        };
-        let probe = if request.provider.fixed_qp().is_some() {
-            let mut first_idr = None;
-            for packet in packets {
-                let (data, _) = samples.convert_hevc(&packet.bytes)?;
-                r.validate_intra_qp(&config, &data)?;
-                first_idr.get_or_insert(data);
-            }
-            first_idr
-        } else {
-            None
-        };
-        Ok(Self { config, coded_width, frames: packets.len(), samples, groups, probe, offline: None })
+        Ok(Self { config, coded_width, frames: packets.len(), samples, groups: None, probe: None, offline: None })
     }
 }
 
@@ -877,18 +862,26 @@ impl Stream {
         }
     }
 
-    /// Close the input and wait for the rest.
-    fn finish(&mut self, limits: Limits<'_>) -> Result<Vec<Packet>, Failure> {
+    /// Close input before waiting for delayed packets. Only a successful
+    /// join is EOF, even when the last packet has already arrived.
+    fn drain_next(&mut self, limits: Limits<'_>) -> Result<Option<Packet>, Failure> {
         self.frames = None;
-        let mut out = Vec::new();
         loop {
             limits.check()?;
             match self.packets.recv_timeout(POLL) {
-                Ok(packet) => out.push(packet),
+                Ok(packet) => return Ok(Some(packet)),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return self.end().map(|()| out),
+                Err(RecvTimeoutError::Disconnected) => return self.end().map(|()| None),
             }
         }
+    }
+
+    fn finish(&mut self, limits: Limits<'_>) -> Result<Vec<Packet>, Failure> {
+        let mut out = Vec::new();
+        while let Some(packet) = self.drain_next(limits)? {
+            out.push(packet);
+        }
+        Ok(out)
     }
 }
 
