@@ -327,8 +327,13 @@ impl Fake {
         } else if self.is("vt_capped") {
             capped_receipt(job, true);
         } else if self.is("vt_sparse") || self.is("vt_resident") {
+            // Both scripts import one planar picture. Sparse sends one
+            // explicit repeat and resident proves three identical surfaces.
+            let fresh = if self.is("vt_sparse") { 9 } else { 4 };
+            let len = SPARSE_PIXELS * 3 / 2;
             let reply = serde_json::json!({
                 "op":"encode.flushed", "job":job, "vt_frames":frames,
+                "vt_import_v1":{"slot_bytes":fresh * len, "scratch_bytes":len / 3, "repacked_bytes":len / 3, "fill_ns":7},
                 "vt_queue_v1":{
                     "auto":false, "cap":1, "target":1, "trial":false, "peak":1,
                     "forced":0, "forced_ns":0, "submit_ns":0, "pool_prefix":0, "pool_full":0, "pool_ns":0,
@@ -732,7 +737,7 @@ fn resident_vt(exe: &Path) -> Result<bool, VideoError> {
     h.submit_surface(job, &flat)?;
     let packets = h.finish(job)?;
     let markers = [0, 0, 0, 3, 93, 5, 5];
-    Ok(h.backpressure(job).is_some_and(|line| line.contains("3 proven VT repeats"))
+    Ok(h.backpressure(job).is_some_and(|line| line.contains("3 proven VT repeats") && line.contains("4 fresh inputs (1 planar)"))
         && packets.len() == markers.len()
         && packets.iter().zip(markers).enumerate().all(|(i, (p, marker))| p.pts == i as i64 && p.dts == p.pts && p.data.last() == Some(&marker)))
 }
@@ -763,6 +768,7 @@ fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
     let written = h.backpressure(job).and_then(|line| line.split_once("host input ")?.1.split_whitespace().next()?.parse::<usize>().ok());
     Ok(written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
         && h.backpressure(job).is_some_and(|line| line.contains("host nv12 surface preparation 8/10 inputs"))
+        && h.backpressure(job).is_some_and(|line| line.contains(&format!("{} B read from slots", 9 * SPARSE_PIXELS * 3 / 2)))
         && packets.len() == 10
         && packets.iter().enumerate().all(|(i, p)| {
             let marker = match i {

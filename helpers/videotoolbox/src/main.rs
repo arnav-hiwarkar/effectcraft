@@ -474,6 +474,7 @@ mod helper {
             job.report(mode, &mut reply).map_err(encoder_error)?;
         }
         job.report_settings(&mut reply).map_err(encoder_error)?;
+        reply["vt_import_v1"] = job.encoder.import_receipt();
         if let Some(receipt) = job.encoder.queue_receipt(tail, drain) {
             reply["vt_queue_v1"] = receipt;
         }

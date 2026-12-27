@@ -392,6 +392,31 @@ Park direct import if an isolated end-to-end comparison finds less than
 8% avoidable copy time or if conversion cancels the saving. There is
 no measured hardware speedup here relative to 0.27.1.
 
+## Native helper import hypothesis and disproof criteria
+
+At baseline `457d853f9`, a sparse VT slot update can write just a few
+blocks while the helper still imports every active Y and UV byte. A
+retained repeat bypasses the import. Test whether removing those fresh
+imports would save at least 8% of frame wall time before attempting a
+native handle transport. Reject the accounting if a short write reduces
+the helper's full read, a repeat adds bytes, pitch padding or the grey
+probe enters the totals, or planar scratch is attributed to a surface.
+
+Compare title and card holds with moving artwork and footage at HD and
+4K, including Main10. Use demo and heavy scenes to expose overlap with
+rendering. Keep direct mapping optional and compare like-for-like output.
+Odd hardware dimensions and alpha fallback earn no import savings.
+Park each regime below 8% exposed cost through drain. A fill interval
+includes locking, validation and conversion and can overlap the sender.
+It cannot establish a win by itself. No hardware result is available.
+
+Use the [VT import receipt](../video-helper-protocol.md#videotoolbox-import-receipt)
+to compare bytes read from slots with host bytes written. For one fresh
+UHD P010 surface followed by nine repeats, expect 24,883,200 slot bytes
+and zero scratch or repack bytes. Sending ten fresh surfaces, even with
+sparse slot updates, raises the reads to 248,832,000 bytes. Compare
+`fill_ns` separately with the host's first-input-to-flush interval.
+
 ## Prove it wrong
 
 Compare staged and direct modes with and without leases on the same

@@ -454,6 +454,29 @@ attaches the summary after validating the last sample batch. Helper
 measurements are self-reported and may overlap host waits. The receipt
 grants no new capability and cannot waive rate or bitstream checks.
 
+### VideoToolbox import receipt
+
+The optional `vt_import_v1` object in `encode.flushed` is independent of
+`vt_queue_v1`. All four fields are unsigned 64-bit integers. The host
+compares `vt_frames` with delivered frames and the byte counts with the
+actual requests sent by the job. A missing object leaves import cost
+unknown. A malformed object or inconsistent count fails the job.
+
+| Field | What the helper counts |
+|---|---|
+| `slot_bytes` | Active bytes read from the exchange into CoreVideo, even when the host updated only part of the slot |
+| `scratch_bytes` | Planar chroma copied to row scratch |
+| `repacked_bytes` | Interleaved planar chroma written back plus planar Main10 luma shifted in place |
+| `fill_ns` | Time filling fresh buffers, including the first frame, format checks, lock, reads, validation, conversion and unlock |
+
+Each fresh planar or surface input reads one tight picture. Each planar
+input copies one third of a picture to scratch and repacks one third at
+eight bits or the whole picture at ten bits. Surface inputs need neither
+pass. Retained repeats, the disposable probe and row padding contribute
+zero bytes. Pool waits, encoder submission and drain are outside the fill
+timer. These are payload counts. Double each for logical reads plus
+writes, with no inference about driver copies or physical bandwidth.
+
 ### VideoToolbox input slot reuse trial
 
 Set `EFFECTCRAFT_VT_SPARSE_INPUT=1` on the host to try fewer writes for

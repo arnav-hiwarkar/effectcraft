@@ -10,7 +10,7 @@
 //! Frame reordering is off: compressed frames come out in presentation order. VideoToolbox encodes
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
-use crate::picture::{Input, Picture};
+use crate::picture::{Import, Input, Picture};
 use crate::pressure::{Pressure, Wait};
 use crate::queue::{Queue, acquire, ticks as frame_ticks, validate_batch};
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
@@ -430,7 +430,7 @@ impl Drop for Locked<'_> {
 
 /// Validate even a buffer returned by the prepared session's own pool.
 /// A live session checks its first allocation before acknowledging open.
-fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> Result<(), String> {
+fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> Result<Import, String> {
     if CVPixelBufferGetPixelFormatType(pb) != pixel_format(config.codec)
         || CVPixelBufferGetPlaneCount(pb) != 2
         || CVPixelBufferGetWidth(pb) != config.width as usize
@@ -444,6 +444,7 @@ fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> R
         return Err("cannot lock the input buffer".into());
     }
     let lock = Locked(pb);
+    let mut copied = Import::default();
     for i in 0..2 {
         let base = CVPixelBufferGetBaseAddressOfPlane(pb, i) as *mut u8;
         if base.is_null() {
@@ -456,11 +457,11 @@ fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> R
             // stride * height bytes, bounded by isize::MAX above. Only one plane is
             // borrowed at a time and the slice dies before the lock is released.
             let data = unsafe { std::slice::from_raw_parts_mut(base, len) };
-            picture.fill_plane(i, stride, data, input)?;
+            copied.add(picture.fill_plane(i, stride, data, input)?);
         }
     }
     drop(lock);
-    Ok(())
+    Ok(copied)
 }
 
 fn source_attributes(config: VtConfig) -> CFRetained<CFDictionary<CFString, CFType>> {
@@ -518,6 +519,8 @@ pub struct VtEncoder {
     attrs: CFRetained<CFDictionary<CFString, CFType>>,
     queue: Queue,
     pressure: Pressure,
+    imported: Import,
+    fill_time: Duration,
     last_reply: Option<Instant>,
     limit: Option<CFRetained<CFDictionary<CFString, CFType>>>,
     // Immutable while retained. Release before the next pool acquisition.
@@ -612,6 +615,8 @@ impl VtEncoder {
             attrs,
             queue,
             pressure: Pressure::new(queue),
+            imported: Import::default(),
+            fill_time: Duration::ZERO,
             last_reply: None,
             limit,
             previous: None,
@@ -826,6 +831,10 @@ impl VtEncoder {
         self.queue.delay()
     }
 
+    pub fn import_receipt(&self) -> serde_json::Value {
+        self.imported.receipt(self.fill_time)
+    }
+
     pub fn queue_receipt(&self, tail: u64, drain: Duration) -> Option<serde_json::Value> {
         self.limit.as_ref().map(|_| self.pressure.receipt(tail, drain))
     }
@@ -890,7 +899,12 @@ impl VtEncoder {
                 // a bounded pool even after completing every pending frame.
                 self.previous = None;
                 let buffer = self.new_buffer(&mut wait)?;
-                fill(&buffer, self.config, Some(fresh))?;
+                // Include frame zero. Pool acquisition, retained repeats and
+                // encoder submission are outside the locked-buffer fill.
+                let start = Instant::now();
+                let copied = fill(&buffer, self.config, Some(fresh))?;
+                self.fill_time = self.fill_time.saturating_add(start.elapsed());
+                self.imported.add(copied);
                 buffer
             }
         };

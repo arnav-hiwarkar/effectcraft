@@ -14,6 +14,30 @@ pub enum Input<'a> {
     Repeat,
 }
 
+/// Payload written at each step of a successful import. A byte copied
+/// into scratch and then interleaved appears in two separate columns.
+#[derive(Default)]
+pub struct Import {
+    slot: u64,
+    scratch: u64,
+    repacked: u64,
+}
+
+impl Import {
+    pub fn add(&mut self, part: Self) {
+        self.slot = self.slot.saturating_add(part.slot);
+        self.scratch = self.scratch.saturating_add(part.scratch);
+        self.repacked = self.repacked.saturating_add(part.repacked);
+    }
+
+    pub fn receipt(&self, fill: std::time::Duration) -> Value {
+        json!({
+            "slot_bytes": self.slot, "scratch_bytes": self.scratch, "repacked_bytes": self.repacked,
+            "fill_ns": u64::try_from(fill.as_nanos()).unwrap_or(u64::MAX)
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Picture {
     width: usize,
@@ -147,11 +171,12 @@ impl Picture {
         stride.checked_mul(rows).filter(|&n| n <= isize::MAX as usize).ok_or_else(|| "CoreVideo plane size overflow".into())
     }
 
-    pub fn fill_plane(self, index: usize, stride: usize, dst: &mut [u8], input: &mut Input<'_>) -> Result<(), String> {
+    pub fn fill_plane(self, index: usize, stride: usize, dst: &mut [u8], input: &mut Input<'_>) -> Result<Import, String> {
         if self.plane_bytes(index, stride)? != dst.len() {
             return Err("incorrect destination plane length".into());
         }
         let row = self.row_bytes();
+        let mut copied = Import::default();
         let reader = match input {
             Input::Grey => {
                 // The original planar probe uses 126/128 at eight bits and
@@ -164,7 +189,7 @@ impl Picture {
                         line[..row].fill(code);
                     }
                 }
-                return Ok(());
+                return Ok(copied);
             }
             Input::Planar(reader) => return self.read_planar(*reader, index, stride, dst),
             Input::Surface(reader) => reader,
@@ -172,10 +197,11 @@ impl Picture {
         };
         let failed = |e| format!("cannot read surface plane {index}: {e}");
         if !self.ten_bit {
-            return read_rows(*reader, dst, stride, 0..row).map_err(failed);
+            copied.slot = read_rows(*reader, dst, stride, 0..row).map_err(failed)?;
+            return Ok(copied);
         }
         for band in main10_bands(dst, stride, row) {
-            read_rows(*reader, band, stride, 0..row).map_err(failed)?;
+            copied.slot += read_rows(*reader, band, stride, 0..row).map_err(failed)?;
             for line in band.chunks_exact(stride) {
                 // A single bit outside the ten-bit field survives OR. Keep
                 // the validity branch outside the inner loop on valid rows.
@@ -185,39 +211,43 @@ impl Picture {
                 }
             }
         }
-        Ok(())
+        Ok(copied)
     }
 
     // The mapping is already checked and exclusively locked. Place U in
     // the first half of every active chroma row, then V in the second.
     // Neither the wire layout nor the mapping needs a second picture.
-    fn read_planar(self, reader: &mut dyn Read, index: usize, stride: usize, dst: &mut [u8]) -> Result<(), String> {
+    fn read_planar(self, reader: &mut dyn Read, index: usize, stride: usize, dst: &mut [u8]) -> Result<Import, String> {
         let row = self.row_bytes();
+        let mut copied = Import::default();
         if index == 0 {
             let failed = |e| format!("cannot read Y: {e}");
             if !self.ten_bit {
-                return read_rows(reader, dst, stride, 0..row).map_err(failed);
+                copied.slot = read_rows(reader, dst, stride, 0..row).map_err(failed)?;
+                return Ok(copied);
             }
             for band in main10_bands(dst, stride, row) {
-                read_rows(reader, band, stride, 0..row).map_err(failed)?;
+                copied.slot += read_rows(reader, band, stride, 0..row).map_err(failed)?;
                 for line in band.chunks_exact_mut(stride) {
                     let mut bits = 0;
                     for word in line[..row].as_chunks_mut::<2>().0 {
                         *word = align(*word, &mut bits);
                     }
                     validate_codes(bits)?;
+                    copied.repacked += row as u64;
                 }
             }
-            return Ok(());
+            return Ok(copied);
         }
 
         let half = row / 2;
-        read_rows(reader, dst, stride, 0..half).map_err(|e| format!("cannot read U: {e}"))?;
-        read_rows(reader, dst, stride, half..row).map_err(|e| format!("cannot read V: {e}"))?;
+        copied.slot += read_rows(reader, dst, stride, 0..half).map_err(|e| format!("cannot read U: {e}"))?;
+        copied.slot += read_rows(reader, dst, stride, half..row).map_err(|e| format!("cannot read V: {e}"))?;
         let mut scratch = vec![0; row];
         for line in dst.chunks_exact_mut(stride) {
             let active = &mut line[..row];
             scratch.copy_from_slice(active);
+            copied.scratch += active.len() as u64;
             let (cb, cr) = scratch.split_at(half);
             if self.ten_bit {
                 let mut bits = 0;
@@ -231,8 +261,9 @@ impl Picture {
                     *pair = [u, v];
                 }
             }
+            copied.repacked += active.len() as u64;
         }
-        Ok(())
+        Ok(copied)
     }
 
     // Independent whole-picture reference for the streaming path.
@@ -283,10 +314,12 @@ fn main10_bands(dst: &mut [u8], stride: usize, row: usize) -> impl Iterator<Item
 }
 
 /// Read the selected range in each row, skipping all other bytes and padding.
-fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::ops::Range<usize>) -> io::Result<()> {
+fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::ops::Range<usize>) -> io::Result<u64> {
     if active == (0..stride) {
-        return reader.read_exact(dst);
+        reader.read_exact(dst)?;
+        return Ok(dst.len() as u64);
     }
+    let mut read = 0;
     for batch in dst.chunks_mut(stride.saturating_mul(PITCHED_ROWS)) {
         let mut rows = batch.chunks_exact_mut(stride);
         let count = rows.len();
@@ -300,13 +333,16 @@ fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::
         while !rest.is_empty() {
             match reader.read_vectored(rest) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => IoSliceMut::advance_slices(&mut rest, n),
+                Ok(n) => {
+                    read += n as u64;
+                    IoSliceMut::advance_slices(&mut rest, n);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
     }
-    Ok(())
+    Ok(read)
 }
 
 // Accumulate before shifting so that a truncated high bit still rejects
@@ -381,14 +417,20 @@ mod tests {
                 let (message, data) = if i == 1 { (&frame, &planar) } else { (&request, &surface) };
                 file.get_mut()[64..64 + data.len()].copy_from_slice(data);
                 let mut input = picture.input(message, 64, &mut file, true).unwrap();
+                let mut imported = Import::default();
                 for (index, stride) in [(0, row + 2), (1, row + 6)] {
                     let mut actual = vec![0xa5; picture.plane_bytes(index, stride).unwrap()];
                     let mut expected = actual.clone();
                     picture.pack(index, stride, &mut expected, &planar).unwrap();
-                    picture.fill_plane(index, stride, &mut actual, &mut input).unwrap();
+                    imported.add(picture.fill_plane(index, stride, &mut actual, &mut input).unwrap());
                     assert_eq!(actual, expected);
                 }
                 assert_eq!(file.position(), 64 + picture.wire_bytes() as u64);
+                let report = imported.receipt(std::time::Duration::ZERO);
+                let scratch = if i == 1 { planar.len() - row * picture.height } else { 0 };
+                assert_eq!(report["slot_bytes"], file.position() - 64);
+                assert_eq!(report["scratch_bytes"], scratch);
+                assert_eq!(report["repacked_bytes"], if i == 1 && ten_bit { planar.len() } else { scratch });
             }
         }
     }
@@ -403,7 +445,8 @@ mod tests {
                 let mut actual = vec![0xa5; picture.plane_bytes(index, stride).unwrap()];
                 let mut expected = actual.clone();
                 picture.pack(index, stride, &mut expected, &grey).unwrap();
-                picture.fill_plane(index, stride, &mut actual, &mut Input::Grey).unwrap();
+                let probe = picture.fill_plane(index, stride, &mut actual, &mut Input::Grey).unwrap();
+                assert_eq!(probe.slot, 0);
                 assert_eq!(actual, expected);
             }
         }
