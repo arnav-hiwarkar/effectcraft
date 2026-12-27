@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from hardware_corpus import scenes
-from hardware_rd import ORDER, curves, score
+from hardware_rd import ORDER, curves, score, timed_movie
 from run import digest
 
 
@@ -90,7 +90,9 @@ def measure(job, device, reducer, root, emit):
             if hashes.setdefault(arm, sha) != sha:
                 raise ValueError(f"unstable {api} movie at {target}")
         for arm, samples in times.items():
-            result = score(root / f"{arm}.mp4", job, root, None)
+            movie = root / f"{arm}.mp4"
+            with timed_movie(movie, hashes[arm]):
+                result = score(movie, job, root, None)
             emit(arm=arm, target=target, wall_us=samples, movie_sha256=hashes[arm], **result)
             # CQP decreases with increasing quality. The reducer needs increasing
             # sweep keys and uses actual packet bytes for the bitrate axis.

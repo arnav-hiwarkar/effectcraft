@@ -10,7 +10,7 @@ import tempfile
 import numpy as np
 
 from hardware_corpus import scenes
-from hardware_rd import curves, score
+from hardware_rd import curves, score, timed_movie
 from main10_rd import payload
 from run import digest
 
@@ -148,11 +148,8 @@ def sweep(job, reducer, root, emit):
         unchanged = {(a, b) for a, b in unchanged if hashes[a] == hashes[b]}
         for name in arms:
             movie = root / f"{name}.mp4"
-            if digest(movie) != hashes[name]:
-                raise ValueError(f"{name} movie changed before scoring at {rate} kbps")
-            result = score(movie, job, root, None)
-            if digest(movie) != hashes[name]:
-                raise ValueError(f"{name} movie changed during scoring at {rate} kbps")
+            with timed_movie(movie, hashes[name]):
+                result = score(movie, job, root, None)
             emit(arm=name, kbps=rate, **result)
             points[name].append((rate, result["video_bytes"], round(median(times[name])), *result["quality"]))
     if unchanged:

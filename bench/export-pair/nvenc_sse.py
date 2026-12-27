@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from hardware_rd import ORDER, curves, score
+from hardware_rd import ORDER, curves, score, timed_movie
 from run import digest
 
 
@@ -103,14 +103,11 @@ def scene_scores(probe, scenes, sync, result):
 
 
 def scored_movie(movie, args, root, scenes, sync, expected):
-    if digest(movie) != expected:
-        raise ValueError("retained movie changed before scoring")
-    probe = json.loads(subprocess.check_output([
-        "ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", "-show_entries",
-        "stream=time_base:packet=pts,size,flags:frame=pts,key_frame", "-of", "json", movie], timeout=600))
-    result = score(movie, args, root, None)
-    if digest(movie) != expected:
-        raise ValueError("retained movie changed during scoring")
+    with timed_movie(movie, expected):
+        probe = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", "-show_entries",
+            "stream=time_base:packet=pts,size,flags:frame=pts,key_frame", "-of", "json", movie], timeout=600))
+        result = score(movie, args, root, None)
     return dict(**result, movie_sha256=expected, scenes=scene_scores(probe, scenes, sync, result))
 
 

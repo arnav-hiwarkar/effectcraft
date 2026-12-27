@@ -87,3 +87,20 @@ GPU1:
                 self.assertTrue(all(int(a[1]) < int(b[1]) and int(a[2]) < int(b[2])
                                     for a, b in zip(arm, arm[1:])))
             self.assertGreater(int(rows[0][3]), int(rows[1][3]))
+
+    def test_changed_movie_never_reaches_the_rate_reducer(self):
+        job = Namespace(targets=[100], frames=1)
+
+        def encode(api, device, job, target, movie, frames):
+            movie.write_bytes(b"original")
+            return 100
+
+        def score(movie, *args):
+            movie.write_bytes(b"replaced")
+            return dict(video_bytes=8, quality=[30] * 5)
+
+        with (tempfile.TemporaryDirectory() as td, patch("av1_linux.encode", encode),
+              patch("av1_linux.score", score), patch("av1_linux.subprocess.check_output") as reduce):
+            with self.assertRaisesRegex(ValueError, "movie changed during scoring"):
+                measure(job, {}, "reducer", Path(td), lambda **row: None)
+            reduce.assert_not_called()

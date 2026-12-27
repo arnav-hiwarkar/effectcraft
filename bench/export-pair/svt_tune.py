@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from hardware_rd import ORDER, curves, score
+from hardware_rd import ORDER, curves, score, timed_movie
 from run import digest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "helpers/ffmpeg"))
@@ -67,7 +67,8 @@ def paired(args, root, report):
                 dst.unlink()
         for arm, trial in trials.items():
             movie = root / f"first-{arm}.mp4"
-            result = score(movie, args, root, None)
+            with timed_movie(movie, trial["movie_sha256"]):
+                result = score(movie, args, root, None)
             movie.unlink()
             wall = round(median(trial["wall_us"]))
             points.append(dict(**trial, median_us=wall, **result))

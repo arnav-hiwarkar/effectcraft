@@ -1,5 +1,6 @@
 """Whole-process hardware vs software or Windows native encode, one 30 fps 8-bit BT.709 composition."""
 import argparse
+from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,16 @@ import tempfile
 import time
 
 from run import digest
+
+
+@contextmanager
+def timed_movie(movie, expected):
+    """Bind probe and quality results to the MP4 retained from the timed run."""
+    if digest(movie) != expected:
+        raise ValueError(f"{movie.stem} movie changed before scoring")
+    yield
+    if digest(movie) != expected:
+        raise ValueError(f"{movie.stem} movie changed during scoring")
 
 
 def score(movie, args, root, retained):
@@ -356,7 +367,8 @@ def evaluate(directory, reference, reducer, receipt, planes=None, expected=None)
             groups.setdefault((record["arm"], record["target"]), []).append(record["run"])
         for arm, target, movie, wall in samples:
             retained = planes / f"{target}-{arm}.i420" if planes else None
-            result = score(movie, args, Path(td), retained)
+            with timed_movie(movie, groups[arm, target][0]["movie_sha256"]):
+                result = score(movie, args, Path(td), retained)
             if arm == "base":
                 control = result, wall
             else:
