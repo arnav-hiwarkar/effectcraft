@@ -142,7 +142,15 @@ impl Route {
             let keep = if self.native_jump(target) { available.min(1) } else { available };
             Batch::plan(format, track, target, room, keep, transfer)?
         };
-        Some(self.replace_native(batch, reverse, room, slots))
+        let mut run = self.replace_native(batch, reverse, room, slots);
+        if reverse && run.download > batch.download {
+            // A sustained reverse scan can include complete earlier GOPs.
+            // After clipping against a verified neighbor, submit only the
+            // IDR chain needed by the first remaining output. The input
+            // builder still checks that the new start really is an IDR.
+            run.start = track.sync_sample_before(run.download);
+        }
+        Some(run)
     }
 
     pub(super) fn replace_native(&mut self, mut batch: Batch, reverse: bool, room: usize, slots: usize) -> Batch {
@@ -529,6 +537,43 @@ mod tests {
         assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
         let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
         assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn native_reverse_bridge_omits_whole_gops_but_preserves_required_references() {
+        let movie = generated_h264_movie(80, 8, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        // Bridge to an existing frame just before an IDR or partway
+        // through either of the final two GOPs in the expanded run.
+        for anchor in [39, 41, 50] {
+            let mut route = Route::default();
+            let request = |route: &mut Route, target, slots| {
+                assert!(route.lookup(target, true).is_none());
+                let transfer = route.mac_transfer(target, true);
+                let run = route.native_short(format, track, target, WINDOW_LIMIT, slots, transfer).unwrap();
+                let frame = publish(route, track, run, target);
+                check(track, target, &frame);
+                (run, Arc::downgrade(&frame))
+            };
+            let (_, parked) = request(&mut route, anchor, 1);
+            request(&mut route, 64, 64);
+            let (previous, _) = request(&mut route, 63, 64);
+            for target in (previous.target..63).rev() {
+                check(track, target, &route.lookup(target, true).unwrap().0);
+            }
+            let target = previous.target - 1;
+            let expanded = Batch::reverse(format, track, target, WINDOW_LIMIT, 64, true).unwrap();
+            let (bridge, _) = request(&mut route, target, 64);
+            assert!(bridge.start > expanded.start);
+            assert_eq!(bridge.start, track.sync_sample_before(anchor + 1));
+            assert_eq!(bridge.download..bridge.end, anchor + 1..target + 1);
+            for ordinal in (anchor + 1..target).rev() {
+                check(track, ordinal, &route.lookup(ordinal, true).unwrap().0);
+            }
+            assert!(Arc::ptr_eq(&parked.upgrade().unwrap(), &route.lookup(anchor, true).unwrap().0));
+        }
     }
 
     #[test]
