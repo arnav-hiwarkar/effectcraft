@@ -165,7 +165,8 @@ impl Picture {
         data
     }
 
-    /// Validate the mapping before constructing a Rust slice from the plane pointer.
+    /// Bound the slice made from the plane pointer at the last active byte.
+    /// Pitch describes the distance between rows, including on a cropped mapping.
     pub fn span(self, index: usize, width: usize, height: usize, stride: usize) -> Result<usize, String> {
         let scale = match index {
             0 => 1,
@@ -175,21 +176,29 @@ impl Picture {
         if width != self.width / scale || height != self.height / scale {
             return Err(format!("unexpected CoreVideo plane {index} geometry"));
         }
-        self.plane_bytes(index, stride)
+        self.plane_extents(index, stride).map(|(active, _)| active)
     }
 
-    fn plane_bytes(self, index: usize, stride: usize) -> Result<usize, String> {
+    fn plane_extents(self, index: usize, stride: usize) -> Result<(usize, usize), String> {
         if index > 1 || stride < self.row_bytes() || (self.ten_bit && !stride.is_multiple_of(2)) {
             return Err(format!("unexpected CoreVideo plane {index} or byte stride"));
         }
         let rows = if index == 0 { self.height } else { self.height / 2 };
-        stride.checked_mul(rows).filter(|&n| n <= isize::MAX as usize).ok_or_else(|| "CoreVideo plane size overflow".into())
+        let full = stride.checked_mul(rows).filter(|&n| n <= isize::MAX as usize && n != 0).ok_or("CoreVideo plane size overflow")?;
+        Ok((full - (stride - self.row_bytes()), full))
+    }
+
+    #[cfg(test)]
+    fn plane_bytes(self, index: usize, stride: usize) -> Result<usize, String> {
+        self.plane_extents(index, stride).map(|(_, full)| full)
     }
 
     pub fn fill_plane(self, index: usize, stride: usize, dst: &mut [u8], input: &mut Input<'_>) -> Result<Import, String> {
-        if self.plane_bytes(index, stride)? != dst.len() {
+        let (active, full) = self.plane_extents(index, stride)?;
+        if dst.len() != active && dst.len() != full {
             return Err("incorrect destination plane length".into());
         }
+        let dst = &mut dst[..active];
         let row = self.row_bytes();
         let mut copied = Import::default();
         let reader = match input {
@@ -197,7 +206,7 @@ impl Picture {
                 // The original planar probe uses 126/128 at eight bits and
                 // 504/512 at ten. Both give the same high byte in P010LE.
                 let code = if index == 0 { 126 } else { 128 };
-                for line in dst.chunks_exact_mut(stride) {
+                for line in dst.chunks_mut(stride) {
                     if self.ten_bit {
                         line[..row].as_chunks_mut::<2>().0.fill([0, code]);
                     } else {
@@ -220,7 +229,7 @@ impl Picture {
             let valid = if stride == row {
                 p010_aligned(band)
             } else {
-                band.chunks_exact(stride).all(|line| p010_aligned(&line[..row]))
+                band.chunks(stride).all(|line| p010_aligned(&line[..row]))
             };
             if !valid {
                 return Err(format!("expected high-aligned P010LE samples in plane {index}"));
@@ -249,7 +258,7 @@ impl Picture {
                     continue;
                 }
                 copied.slot += read_rows(reader, band, stride, 0..row).map_err(failed)?;
-                for line in band.chunks_exact_mut(stride) {
+                for line in band.chunks_mut(stride) {
                     align_luma(&mut line[..row])?;
                     copied.repacked += row as u64;
                 }
@@ -264,7 +273,7 @@ impl Picture {
         let mut scratch = Vec::with_capacity(row);
         for band in dst.chunks_mut(stride.saturating_mul(PITCHED_ROWS)) {
             copied.slot += read_rows(reader, band, stride, half..row).map_err(|e| format!("cannot read V: {e}"))?;
-            for line in band.chunks_exact_mut(stride) {
+            for line in band.chunks_mut(stride) {
                 let active = &mut line[..row];
                 scratch.clear();
                 scratch.extend_from_slice(active);
@@ -389,7 +398,8 @@ fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::
     }
     let mut read = 0;
     for batch in dst.chunks_mut(stride.saturating_mul(PITCHED_ROWS)) {
-        let mut rows = batch.chunks_exact_mut(stride);
+        // The final chunk can end at the last active byte, with no padding.
+        let mut rows = batch.chunks_mut(stride);
         let count = rows.len();
         // Stack descriptors avoid a heap allocation per validation band.
         // Only live descriptors are passed on, including in a short tail.
@@ -912,6 +922,48 @@ mod tests {
     }
 
     #[test]
+    fn submitted_planes_end_at_the_final_active_byte_even_in_a_one_row_uv_batch() {
+        for ten_bit in [false, true] {
+            let picture = Picture { width: 6, height: 130, ten_bit };
+            let row = picture.row_bytes();
+            let mut wire = Vec::new();
+            for i in 0..picture.width * picture.height * 3 / 2 {
+                if ten_bit {
+                    let code = ((i * 37) % 1024) as u16;
+                    wire.extend((code << 6).to_le_bytes());
+                } else {
+                    wire.push(i as u8);
+                }
+            }
+            wire.extend([0xde, 0xad]);
+            let mut src = wire.as_slice();
+            for (index, scale, padding) in [(0, 1, 2), (1, 2, 10)] {
+                let stride = row + padding;
+                let rows = picture.height / scale;
+                let span = picture.span(index, picture.width / scale, rows, stride).unwrap();
+                assert_eq!(span, (rows - 1) * stride + row);
+                let mut dst = vec![0xa5; span];
+                let before = src;
+                assert!(picture.fill_plane(index, stride, &mut dst[..span - 1], &mut Input::Surface(&mut src)).is_err());
+                assert_eq!(src, before);
+                let part = picture.fill_plane(index, stride, &mut dst, &mut Input::Surface(&mut src)).unwrap();
+                assert_eq!(part.slot, (row * rows) as u64);
+                assert_eq!((part.scratch, part.repacked), (0, 0));
+                for (line, expected) in dst.chunks(stride).zip(before.chunks_exact(row)) {
+                    assert_eq!(&line[..row], expected);
+                    assert!(line[row..].iter().all(|&byte| byte == 0xa5));
+                }
+                if ten_bit {
+                    let mut bad = before[..rows * row].to_vec();
+                    bad[rows * row - 2] |= 1;
+                    assert!(picture.fill_plane(index, stride, &mut dst, &mut Input::Surface(&mut bad.as_slice())).is_err());
+                }
+            }
+            assert_eq!(src, &[0xde, 0xad]);
+        }
+    }
+
+    #[test]
     fn padded_reads_resume_within_a_row_and_across_batches() {
         struct Fragments<'a>(&'a [u8]);
         impl Read for Fragments<'_> {
@@ -941,8 +993,9 @@ mod tests {
         let u = [511u16, 512, 513, 514];
         let v = [960u16, 941, 129, 64];
         let wire: Vec<_> = y.into_iter().chain(u).chain(v).flat_map(u16::to_le_bytes).collect();
-        let mut luma = vec![0xa5; TEN.span(0, 4, 4, 10).unwrap()];
-        let mut chroma = vec![0xa5; TEN.span(1, 2, 2, 14).unwrap()];
+        // Include the trailing padding in the reference to check its sentinel.
+        let mut luma = vec![0xa5; TEN.span(0, 4, 4, 10).unwrap() + 2];
+        let mut chroma = vec![0xa5; TEN.span(1, 2, 2, 14).unwrap() + 6];
         TEN.pack(0, 10, &mut luma, &wire).unwrap();
         TEN.pack(1, 14, &mut chroma, &wire).unwrap();
         let codes = |data: &[u8], stride| {
