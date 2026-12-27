@@ -124,6 +124,13 @@ fn compare(solo: [&Value; 2], pair: [&Value; 2], wall: f64) -> Result<f64, Strin
         .ok_or_else(|| "invalid duration or no demonstrated overlap between export calls".into())
 }
 
+// Keep timing-only experiments useful when a generation is absent, but
+// never hand the operator an installable-looking profile for an alias.
+fn trial_profile(keys: Option<[Option<String>; 2]>, seconds: Vec<Value>) -> Option<Value> {
+    let [Some(a), Some(b)] = keys? else { return None };
+    (a != b).then(|| json!({"keys":[a,b], "seconds":seconds}))
+}
+
 pub(super) fn run(args: &[String]) -> Result<(), String> {
     let [a, b, project, comp, format, bitrate, directory] = args else {
         return Err("usage: hardware_export --pair API-probe=PATH API-probe=PATH PROJECT COMP h264|hevc KBPS NEW_DIRECTORY".into());
@@ -189,7 +196,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         "project_sha256":project_hash, "format":format, "kbps":bitrate,
         "median_throughput_vs_best_single":ratios[2], "minimum_pair_speedup":MIN_PAIR_SPEEDUP,
         "throughput_gate_passed":ratios[2] >= MIN_PAIR_SPEEDUP, "quality_verified":false, "engine_count_verified":false,
-        "pair_trial":{"keys":keys, "seconds":seconds}
+        "pair_trial":trial_profile(keys, seconds)
     });
     println!("{summary}");
     Ok(())
@@ -198,6 +205,15 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_only_runs_cannot_produce_a_pair_profile() {
+        let a = Some("000000000000000a".to_owned());
+        let b = Some("000000000000000b".to_owned());
+        assert!(trial_profile(Some([a.clone(), None]), vec![]).is_none());
+        assert!(trial_profile(Some([a.clone(), a.clone()]), vec![]).is_none());
+        assert!(trial_profile(Some([a, b]), vec![]).is_some());
+    }
 
     #[test]
     fn timing_noise_is_not_a_renderer_change() {
