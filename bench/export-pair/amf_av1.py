@@ -147,7 +147,12 @@ def sweep(job, reducer, root, emit):
                 raise ValueError(f"unstable {name} movie at {rate} kbps")
         unchanged = {(a, b) for a, b in unchanged if hashes[a] == hashes[b]}
         for name in arms:
-            result = score(root / f"{name}.mp4", job, root, None)
+            movie = root / f"{name}.mp4"
+            if digest(movie) != hashes[name]:
+                raise ValueError(f"{name} movie changed before scoring at {rate} kbps")
+            result = score(movie, job, root, None)
+            if digest(movie) != hashes[name]:
+                raise ValueError(f"{name} movie changed during scoring at {rate} kbps")
             emit(arm=name, kbps=rate, **result)
             points[name].append((rate, result["video_bytes"], round(median(times[name])), *result["quality"]))
     if unchanged:
