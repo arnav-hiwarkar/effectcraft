@@ -5,6 +5,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod aac_worker;
 mod even;
+#[cfg(not(target_arch = "wasm32"))]
+mod fifo;
 pub(crate) mod fragment;
 #[cfg(not(target_arch = "wasm32"))]
 mod matched;
@@ -2317,6 +2319,18 @@ async fn write_movie_stream<'a>(
         repeats.raw_cycle = job.frontier_cycle.as_ref();
     }
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
+    // An experiment for short, fully funded packed windows where tearing
+    // down the streaming handoff every two pictures leaves a pipeline bubble.
+    #[cfg(not(target_arch = "wasm32"))]
+    let paired = window.funded_pairs()
+        && !using_external
+        && !job.output.resize.enabled
+        && job.settings.output_size(comp) == (w, h)
+        && job.output.output_bits() == 8
+        && matches!(input, Input::Yuv420(to) if matches!(to.codes, Codes420::Eight | Codes420::EightMean))
+        && std::env::var("EFFECTCRAFT_PACKED_FIFO").is_ok_and(|value| value == "1");
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut probe = paired.then(fifo::Probe::default);
     // A streaming encoder has its own one-picture queue. Do not render
     // the next window as well when that queue will consume it.
     let prefetch_end = |end, limit| if streaming().is_some() { end } else { window.movie_end(end, limit) };
@@ -2524,6 +2538,42 @@ async fn write_movie_stream<'a>(
         } else if ready.is_empty()
             && let Some(source) = streaming()
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            if run_end == total
+                && let Some(probe) = &mut probe
+                && probe.pilot(i, total, st.t0.elapsed())
+            {
+                let prefix = st.t0.elapsed();
+                let pilot_end = i + fifo::SAMPLE;
+                let start = i;
+                for limit in [pilot_end, total] {
+                    let next = fifo::run::<Arc<Pixels>>(
+                        job,
+                        beside,
+                        i..limit,
+                        |range, send| {
+                            let Some(input) = streaming() else { return Ok(false) };
+                            let frames = range.collect::<Vec<_>>();
+                            job.send_planes(comp, &frames, &held, (w, h), input, send)?;
+                            Ok(true)
+                        },
+                        |k, picture| {
+                            let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
+                            write_video(&mut audio, &mut mux, Video::Encoded(&packets, k + 1), &mut capture)?;
+                            audio_after(&mut audio, &mut mux, k + 1, &mut cursor)
+                        },
+                        |n| st.advance(n),
+                    )
+                    .await?;
+                    i = next;
+                    if i != pilot_end || !probe.keep(prefix, st.t0.elapsed(), total - start) {
+                        break;
+                    }
+                }
+                // Re-enter normal selection even on a partial pilot. Never
+                // send a prefetched picture twice or use a stale window end.
+                continue;
+            }
             // A one-picture handoff releases each CPU copy as soon as the encoder
             // accepts it. Dropping either endpoint releases its blocked peer.
             let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Arc<Pixels>)>(1);

@@ -32,6 +32,14 @@ impl Window<'_> {
         self.frames < self.group
     }
 
+    /// Two full input slots and two conversion slots must already be
+    /// charged together. The one-frame progress exception cannot opt in.
+    /// Even groups keep every pair inside the original audio boundary.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn funded_pairs(&self) -> bool {
+        self.frames == 2 && self.group.is_multiple_of(2) && self.permit.is_some()
+    }
+
     /// Keep audio mixing, interleaving and WebM clusters on the original
     /// frame boundaries, even when the render batch doesn't divide the group.
     pub fn movie_end(&self, start: u64, total: u64) -> u64 {
@@ -318,6 +326,27 @@ mod tests {
         drop(window);
         assert_eq!(used.into_inner().unwrap(), 0);
         assert_eq!(POOL.receipt().live, 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn packed_pairs_need_full_stage_credits_and_cannot_cross_an_odd_audio_group() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let used = Mutex::new(0);
+        let comp = Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let cost = frame_cost(&comp, &RenderSettings::default(), &output);
+        for group in [8, 9] {
+            let limit = cost.request(2, group).unwrap().iter().map(|(_, n)| n).sum();
+            let plain = reserve(&used, u64::MAX, cost.legacy(), group, true);
+            assert!(!plain.funded_pairs());
+            let window = plain.with_credits(&POOL, &cost, limit);
+            assert_eq!(window.frames, 2);
+            assert_eq!(window.funded_pairs(), group == 8);
+            assert!(POOL.acquire(&[(Stage::Convert, 1)], limit).is_none());
+            drop(window);
+            assert_eq!(POOL.receipt().live, 0);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
