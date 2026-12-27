@@ -183,6 +183,67 @@ mod tests {
     }
 
     #[test]
+    fn dense_opacity_keys_share_one_picture_per_plateau_across_sound_changes() {
+        let rate = FrameRate::FPS_25;
+        let (mut project, id, _) = with_soundtrack();
+        let card = &mut project.comp_mut(id).unwrap().layers[0];
+        card.props.prop_mut("transform/opacity").unwrap().keys = (0..10)
+            .map(|k| {
+                let key = Keyframe::new(rate.tick_of(k), Value::Scalar(if k == 5 { 0.0 } else { 80.0 }));
+                if (4..=6).contains(&k) { key.hold() } else { key }
+            })
+            .collect();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = movie_job(&project, id, &settings, &output);
+        let cx = ordinary(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let pass = |k| block_on(cx.gop_frames(comp, vec![k], size, input, false)).pop().unwrap();
+        // Seed from the middle. Both directions must find the same
+        // interval, even through a linear segment ending at a Hold key.
+        let seed = pass(3);
+        let Pixels::Held420(reference) = &seed else { panic!("missing plateau") };
+        let ks = [0, 4, 5, 6, 9];
+        let actual = ks.map(pass);
+        let fresh = block_on(cx.draw_gop(comp, ks.to_vec(), size, input, false));
+        assert_eq!(fresh.len(), actual.len());
+        for ((picture, expected), k) in actual.iter().zip(&fresh).zip(ks) {
+            assert_eq!(picture.planes(8, size.1, size.2).unwrap(), expected.planes(8, size.1, size.2).unwrap());
+            assert_eq!(matches!(picture, Pixels::Held420(p) if Arc::ptr_eq(p, reference)), k < 5);
+        }
+        assert!(matches!((&actual[3], &actual[4]), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b)));
+        assert_ne!(actual[1].planes(8, size.1, size.2).unwrap(), actual[2].planes(8, size.1, size.2).unwrap());
+        // Whole-group planning keeps the original per-key boundary.
+        assert_eq!(StillSpans::new(&job, comp).unwrap().until(Tick::ZERO), Some(rate.tick_of(1)));
+    }
+
+    #[test]
+    fn plateau_cannot_bridge_an_eased_excursion_or_admit_time_remap() {
+        use effectcraft_project::keyframe::{Ease, Interp};
+
+        let rate = FrameRate::FPS_25;
+        let (mut project, id, _) = with_soundtrack();
+        let opacity = project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap();
+        opacity.keys = [0, 2, 4, 6, 8].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(50.0))).into();
+        opacity.keys[2].out_interp = Interp::Bezier;
+        opacity.keys[2].out_ease = vec![Ease { speed: 100.0, influence: 0.5 }];
+        assert_ne!(opacity.value_at(rate.tick_of(5)), opacity.keys[2].value);
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let job = movie_job(&project, id, &settings, &output);
+        let spans = StillSpans::for_gop(&job).unwrap();
+        assert_eq!(spans.until(rate.tick_of(1)), Some(rate.tick_of(4)));
+        assert_eq!(spans.until(rate.tick_of(5)), Some(rate.tick_of(5)));
+        assert_eq!(spans.interval(rate.tick_of(9)).unwrap().start, rate.tick_of(6));
+
+        let remap = build::Ids(&mut project.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+        project.comp_mut(id).unwrap().layers[0].props.children.push(remap.into());
+        assert!(StillSpans::for_gop(&movie_job(&project, id, &settings, &output)).is_none());
+    }
+
+    #[test]
     fn long_trimmed_hold_walks_once_across_forward_and_reverse_batches() {
         use effectcraft_project::render_queue::TimeSpan;
         use std::sync::atomic::Ordering;

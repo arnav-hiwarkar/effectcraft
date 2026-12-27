@@ -15,11 +15,48 @@ use super::{
 
 pub(crate) struct StillSpans<'a> {
     comp: &'a Comp,
+    gop_picture: bool,
     // One complete intersection for this immutable composition. A hit
     // proves only time invariance, never permission to use a saved picture.
     last: Mutex<Range<Tick>>,
     #[cfg(test)]
     pub(crate) proof_walks: std::sync::atomic::AtomicUsize,
+}
+
+/// Segment n has n keys at or before the sample. Segments zero and
+/// keys.len() are the constant tails. Check every intervening segment,
+/// since equal keys can bracket a pulse or a temporal Bezier excursion.
+fn opacity_plateau(property: &Property, local: Tick) -> Option<(Option<Tick>, Option<Tick>)> {
+    let keys = &property.keys;
+    let here = keys.partition_point(|key| key.time <= local);
+    let Value::Scalar(value) = keys.get(here.saturating_sub(1))?.value else { return None };
+    let matches = |n: usize| {
+        let left = &keys[n.saturating_sub(1)];
+        let same = |v: &Value| matches!(v, Value::Scalar(x) if x.to_bits() == value.to_bits());
+        if !same(&left.value) {
+            return false;
+        }
+        if n == 0 || n == keys.len() || left.out_interp == Interp::Hold {
+            return true;
+        }
+        // The evaluator treats incoming Hold as linear. Only an outgoing
+        // Hold freezes a segment whose destination has a different value.
+        left.out_interp == Interp::Linear
+            && keys[n].in_interp != Interp::Bezier
+            && value.to_bits() != (-0.0_f64).to_bits()
+            && same(&keys[n].value)
+    };
+    if !matches(here) {
+        return None;
+    }
+    let (mut first, mut last) = (here, here);
+    while first > 0 && matches(first - 1) {
+        first -= 1;
+    }
+    while last < keys.len() && matches(last + 1) {
+        last += 1;
+    }
+    Some((first.checked_sub(1).map(|i| keys[i].time), keys.get(last).map(|k| k.time)))
 }
 
 /// The transform schema has already ruled out expressions, muted keys and
@@ -56,6 +93,10 @@ impl<'a> StillSpans<'a> {
 
     /// Only the picture is shared across passes. No packet, clock or codec state is reused.
     pub(crate) fn for_gop(job: &Job<'a>) -> Option<Self> {
+        Some(Self { gop_picture: true, ..Self::gop_canvas(job)? })
+    }
+
+    fn gop_canvas(job: &Job<'a>) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
         if !matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
             || job.options.staged_timeline
@@ -109,6 +150,7 @@ impl<'a> StillSpans<'a> {
         }
         picture.then_some(Self {
             comp,
+            gop_picture: false,
             last: Mutex::new(Tick::ZERO..Tick::ZERO),
             #[cfg(test)]
             proof_walks: Default::default(),
@@ -157,6 +199,19 @@ impl<'a> StillSpans<'a> {
             for node in &layer.transform()?.children {
                 let property = node.as_prop()?;
                 let keys = &property.keys;
+                if keys.is_empty() {
+                    continue;
+                }
+                if self.gop_picture && property.match_id == "opacity" {
+                    let Some((from, to)) = opacity_plateau(property, local) else { return Some(at..at) };
+                    if let Some(from) = from {
+                        start = start.max(Tick(layer.start_time.0.saturating_add(from.0)));
+                    }
+                    if let Some(to) = to {
+                        end = end.min(Tick(layer.start_time.0.checked_add(to.0)?));
+                    }
+                    continue;
+                }
                 let next = keys.partition_point(|key| key.time <= local);
                 if next > 0 {
                     // An earlier key below the tick range cannot shorten the
