@@ -31,7 +31,7 @@ regression and bookkeeping below 10% of the work saved before expansion.
 
 ## Quality counterexamples
 
-The same script runs two synthetic numerical models without any files.
+The same script runs synthetic numerical models without any files.
 
 * A one-pixel line translated by 24 pixels over a uniform shutter has
   mean error 0.0415 codes for 24 endpoint samples versus 0.0499 for
@@ -78,20 +78,26 @@ over 24 × 24 subpixel starts per case. At 1.25, 2, 4 and 8 pixels of travel
 the worst axial differences were 5, 8, 8 and 8 codes. The two diagonal slopes
 reached 7 codes. Reject against the one-code limit before timing.
 
-## Pointwise adjustment patch
+## Local adjustment patch
 
 On integer GPU export with a translated unmasked white adjustment solid,
 derive the bounded input from the ordinary single bilinear warp. Require
 a Normal blend, no track matte, no expressions or colour-space round trip,
-and the renderer's pointwise effect proof. The crop includes the sampling
-margin and must be smaller than a quarter of the canvas to budget for copies.
+and either the renderer's pointwise effect proof or known Gaussian and
+Fast Box Blur support. Add the tap radii per axis through the stack.
+Preserve the original start on each axis that uses running sums.
+The crop including all margins and prefixes must be smaller than a
+quarter of the canvas to budget for copies.
 Compute coverage from the original sample centres in the final mix, then
 quantise in the same pass. Only a private, already quantised canvas can
 accept an in-place patch copy. A shared canvas gets a fresh full-sized mix.
 Recompute placement, parameters and eligibility on every draw.
 
-For a 120 × 90 solid at a fractional translation in a 1920 × 1080 frame,
+For a pointwise adjustment on a 120 × 90 solid at a fractional translation in a 1920 × 1080 frame,
 the model bounds effect input by 123 × 93 pixels before clipping, or
 0.55% of the canvas. This excludes crop and composite traffic. No measured
-speedup. Keep spatial effects on the full input until their GPU kernel
-reach, edge equivalence and timing are established.
+speedup. In 1,200 modelled float32 sliding-sum crops, restarting with
+only the radius changed bits in 925 cases. Keeping the prefix changed
+none. The model covers both per-row and blocked per-column accumulation.
+The GPU differential test also checks a far-corner fallback when preserving
+both prefixes would consume the whole frame.

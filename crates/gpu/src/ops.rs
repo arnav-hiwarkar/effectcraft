@@ -305,7 +305,48 @@ pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bo
     out
 }
 
-/// A white, unmasked adjustment solid translated over a pointwise stack.
+/// Compose support in output pixels. For a running box sum, a radius
+/// alone is insufficient: resetting the accumulator at the crop edge
+/// changes rounding. Preserve its original start along every such axis.
+fn adjustment_input(
+    ctx: &effectcraft_render::EvalCtx,
+    layer: &effectcraft_project::Layer,
+    scale: f64,
+    dst: (u32, u32),
+    [left, top, right, bottom]: [u32; 4],
+) -> Option<[u32; 4]> {
+    let mut halo = [0u32; 2];
+    let mut prefix = [false; 2];
+    if let Some(effects) = layer.effects().filter(|_| layer.switches.effects) {
+        for group in effects.groups().filter(|g| g.enabled) {
+            let effectcraft_project::GroupKind::Effect { effect } = &group.kind else { return None };
+            if effectcraft_render::cache::pointwise_effect(effect) {
+                continue;
+            }
+            if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") {
+                return None;
+            }
+            let params = effectcraft_effects::flatten_params(group, &mut |p| ctx.value(layer, p));
+            let reach = effectcraft_effects::blur_reach_xy(effect, &params, scale)?;
+            let sampled = effect == "ec.blur.gaussian" && {
+                let sigma = params.f("blurriness").max(0.0) * 0.5 * scale;
+                effectcraft_raster::gaussian_is_exact(sigma, sigma)
+            };
+            for axis in 0..2 {
+                halo[axis] = halo[axis].checked_add(reach[axis])?;
+                prefix[axis] |= !sampled && reach[axis] != 0;
+            }
+        }
+    }
+    Some([
+        if prefix[0] { 0 } else { left.saturating_sub(halo[0]) },
+        if prefix[1] { 0 } else { top.saturating_sub(halo[1]) },
+        right.saturating_add(halo[0]).min(dst.0),
+        bottom.saturating_add(halo[1]).min(dst.1),
+    ])
+}
+
+/// A white, unmasked adjustment solid translated over a local stack.
 /// The same inverse rows and inflated bounds drive the ordinary matte warp.
 pub(crate) struct AdjustmentPatch {
     origin: [u32; 2],
@@ -314,7 +355,15 @@ pub(crate) struct AdjustmentPatch {
 }
 
 impl AdjustmentPatch {
-    pub fn new(dst: (u32, u32), src: (u32, u32), pl: &effectcraft_render::Placement, levels: f32, opacity: f32) -> Option<Self> {
+    pub fn new(
+        r: &effectcraft_render::Renderer,
+        ctx: &effectcraft_render::EvalCtx,
+        layer: &effectcraft_project::Layer,
+        dst: (u32, u32),
+        opacity: f32,
+    ) -> Option<Self> {
+        let levels = r.pipe().levels?;
+        let (pl, src) = r.white_adjustment_placement(ctx, layer)?;
         let [m] = pl.matrices.as_slice() else { return None };
         let [[a, b, x], [c, d, y], bottom] = m.0;
         if pl.sampling != Sampling::Bilinear
@@ -333,6 +382,7 @@ impl AdjustmentPatch {
         if plan.depth != 0 || left >= right || top >= bottom || right > dst.0 || bottom > dst.1 {
             return None;
         }
+        let [left, top, right, bottom] = adjustment_input(ctx, layer, r.opts.scale, dst, [left, top, right, bottom])?;
         let size = (right - left, bottom - top);
         // Budget for a crop copy and a possible second copy into the private canvas.
         if 4 * u64::from(size.0) * u64::from(size.1) >= u64::from(dst.0) * u64::from(dst.1) {
