@@ -77,21 +77,22 @@ mod helper {
         out: Region,
     }
 
-    struct Job {
+    struct Job<Encoder = VtEncoder, Packet = VtPacket, Lease = VideoLease> {
         id: u64,
-        encoder: VtEncoder,
+        // Release undelivered packets before session teardown can block on cancellation.
+        ready: VecDeque<Packet>,
+        encoder: Encoder,
         config: VtConfig,
         surface_offered: bool,
         /// The codec configuration EffectCraft was told.
         record: Vec<u8>,
         slots: Vec<Slot>,
-        ready: VecDeque<VtPacket>,
         guard: Option<Match>,
         frames: u64,
         video_bytes: u64,
         // Session::drop completes callbacks and invalidates the encoder
         // before field drop order releases the cross-process lease.
-        _lease: VideoLease,
+        _lease: Lease,
     }
 
     impl Job {
@@ -354,6 +355,52 @@ mod helper {
             trial.quality_readback(q)?;
         }
         record(config.codec, trial.parameter_sets())
+    }
+
+    #[test]
+    fn cancel_and_failure_release_spill_before_encoder_teardown_but_keep_the_lease() {
+        use std::rc::{Rc, Weak};
+
+        struct Teardown {
+            spill: Weak<()>,
+            lease: Weak<()>,
+        }
+
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                assert!(self.spill.upgrade().is_none(), "undelivered packet survived into encoder teardown");
+                assert!(self.lease.upgrade().is_some(), "another job could start before teardown");
+            }
+        }
+
+        for cancel in [true, false] {
+            // One callback packet has left the batch but did not fit the reply.
+            let packet = Rc::new(());
+            let lease = Rc::new(());
+            let encoder = Teardown { spill: Rc::downgrade(&packet), lease: Rc::downgrade(&lease) };
+            let released = Rc::downgrade(&lease);
+            let job = Job {
+                id: 1,
+                ready: VecDeque::from([packet]),
+                encoder,
+                config: Launch::Legacy(None).probe(VtCodec::H264).unwrap(),
+                surface_offered: false,
+                record: Vec::new(),
+                slots: Vec::new(),
+                guard: None,
+                frames: 0,
+                video_bytes: 0,
+                _lease: lease,
+            };
+            let mut slot = Some(JobSlot::new(job.id, job));
+            if cancel {
+                JobSlot::end(&mut slot, 1);
+            } else {
+                let result = slot.as_mut().unwrap().run(|_| Err::<(), _>("late failure"));
+                assert_eq!(result, Some(Err("late failure")));
+            }
+            assert!(released.upgrade().is_none());
+        }
     }
 
     // A VM can have CoreVideo pools but no VT hardware. Exercise every
