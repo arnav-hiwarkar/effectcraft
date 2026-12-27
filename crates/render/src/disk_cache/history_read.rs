@@ -39,7 +39,7 @@ impl Sources {
         &self.files == expected
     }
 
-    /// Budget the entries and paths retained by a buffered replay. The caller
+    /// Budget the entries and paths retained by a replay. The caller
     /// separately bounds the number of snapshots and their fixed overhead.
     pub fn list_bytes(&self) -> usize {
         self.files.files().iter().map(|file| std::mem::size_of_val(file) + file.path.len()).sum()
@@ -203,6 +203,12 @@ impl Record {
 }
 
 impl HistoryReader {
+    /// Size or compare dependencies before submitting packets. Only finish()
+    /// returns the revalidated snapshot to retain through publication.
+    pub fn source_snapshot(&self) -> &Sources {
+        &self.sources
+    }
+
     /// A direct splice cannot rely on length and modification time alone.
     /// Even a valid replacement entry may name a source changed after an
     /// earlier group in this export was drawn.
