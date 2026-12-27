@@ -581,6 +581,68 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
 }
 
 #[test]
+fn avc_overlay_redraws_only_the_touched_group_and_solo_refuses_reuse() {
+    use craft_media::isobmff::{CodecConfig, open};
+    use craft_video::h264::decode::Decoder;
+    use effectcraft_export::AvcIntermediate;
+    use effectcraft_export::render_queue::H264Preset;
+    use effectcraft_project::Solid;
+
+    let pool = MediaPool::new();
+    let (p, id) = crate::support::project(None);
+    let rate = p.comp(id).unwrap().frame_rate;
+    let settings = RenderSettings::default();
+    let output =
+        OutputModule { keyframe_interval: 8, audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let source = job(&p, id, &pool, &settings, &output, "source.mp4");
+    let clip = block_on(AvcIntermediate::render(source, &[rate.tick_of(3), rate.tick_of(7)], 1 << 20, &mut |_| true)).unwrap();
+    let original = clip.bytes();
+    let source = open(original.as_ref()).unwrap();
+    let (mut edit, id, _) = import_bytes(&pool, clip.bytes(), "clip.mp4");
+    let scene = edit.comp(id).unwrap().clone();
+    let size = (scene.width, scene.height);
+    let white = Solid { color: [1.0; 3], width: size.0, height: size.1, pixel_aspect: 1.0 };
+    let item = edit.add_item("White", Label::Red, None, ItemKind::Solid(white));
+    let mut overlay = build::layer(&mut edit, &scene, "Flash", LayerSource::Solid { item }, size, None);
+    overlay.in_point = rate.tick_of(3) + Tick(1);
+    overlay.out_point = rate.tick_of(6);
+    edit.comp_mut(id).unwrap().layers.insert(0, overlay);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flash.mp4");
+    let run = |project: &Project| {
+        let target = job(project, id, &pool, &settings, &output, path.to_str().unwrap());
+        block_on(clip.export(&target, &mut |_| true)).unwrap()
+    };
+    let report = run(&edit);
+    assert!(report.timing.encoder.contains("8 samples copied, 4 re-encoded"));
+    let bytes = std::fs::read(&path).unwrap();
+    let movie = open(bytes.as_slice()).unwrap();
+    let track = &movie.tracks[0];
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    let mut decoder = Decoder::with_threads(1);
+    decoder.configure_avcc(&config.to_bytes()).unwrap();
+    let mut displayed = Vec::new();
+    for (i, sample) in track.samples.iter().enumerate() {
+        let packet = movie.read_sample(bytes.as_slice(), 0, i).unwrap();
+        if !(3..7).contains(&i) {
+            assert_eq!(packet, source.read_sample(original.as_ref(), 0, i).unwrap());
+        }
+        displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+    }
+    displayed.extend(decoder.flush());
+    assert!(decoder.take_error().is_none());
+    assert_eq!(displayed.len(), 12);
+    for (i, frame) in displayed.iter().enumerate() {
+        assert_eq!(frame.pts, i as i64 * rate.den);
+        assert_eq!(frame.y[0] > 180, (4..6).contains(&i));
+    }
+
+    // Solo affects the backing clip even outside the overlay interval.
+    edit.comp_mut(id).unwrap().layers[0].switches.solo = true;
+    assert!(!run(&edit).timing.encoder.contains("passthrough"));
+}
+
+#[test]
 fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() {
     use std::collections::BTreeMap;
 
