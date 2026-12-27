@@ -126,7 +126,11 @@ def stage_times(spans, done, encodes):
         active[stage] += delta
         previous = now
     split["other"] += wall - previous
-    return dict(wall_ns=split, union_ns=union, wall_share={k: v / wall for k, v in split.items()})
+    # To reach 1.15x even a free stage must remove 1 - 20/23 of wall.
+    # Use inclusive intervals: a busy stage may have no exclusive time.
+    below = [key for key, ns in union.items() if 23 * ns < 3 * wall]
+    return dict(wall_ns=split, union_ns=union, wall_share={k: v / wall for k, v in split.items()},
+                below_1_15x_ceiling=below)
 
 
 def analyze(trace, hashes):

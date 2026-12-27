@@ -63,6 +63,17 @@ class Census(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "interval"):
             analyze(list(events([lines[0].replace("end=24", "end=95"), *lines[1:]])), "ab")
 
+    def test_free_stage_screen_counts_overlap_and_keeps_exact_boundary(self):
+        from png_census import stage_times
+
+        spans = [dict(stage="render", start=0, end=20),
+                 dict(stage="convert", start=2, end=5),
+                 dict(stage="write", start=8, end=10)]
+        stages = stage_times(spans, dict(clock_ns=20, ns=23), 0)
+        self.assertFalse(stages["wall_ns"]["convert"])
+        self.assertNotIn("convert", stages["below_1_15x_ceiling"])
+        self.assertIn("write", stages["below_1_15x_ceiling"])
+
     def test_legacy_and_all_cached_are_distinct(self):
         cached = batch(0, 2, [], 20, disk=2)
         self.assertIsNone(score("ab", cached)["stages"])
