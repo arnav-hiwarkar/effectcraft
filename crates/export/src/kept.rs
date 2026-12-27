@@ -32,6 +32,8 @@ use crate::{Cx, Job, JobRenderer};
 pub(crate) mod anchors;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod automatic;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod identity;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod inputs;
