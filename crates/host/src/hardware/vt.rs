@@ -13,10 +13,10 @@ static VIDEO_BUSY: AtomicBool = AtomicBool::new(false);
 pub(super) struct VideoPermit;
 
 impl VideoPermit {
-    pub(super) fn acquire() -> Result<Self, HardwareRefusal> {
+    pub(super) fn acquire() -> Result<std::sync::Arc<Self>, HardwareRefusal> {
         VIDEO_BUSY
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Self)
+            .map(|_| std::sync::Arc::new(Self))
             .map_err(|_| HardwareRefusal::Declined("VideoToolbox video engine already reserved".into()))
     }
 }
@@ -103,7 +103,7 @@ impl VideoHelperEncoder {
         let permit = VideoPermit::acquire()?;
         let mut command = (adapter.command)();
         command.arg(&argument);
-        let mut helper = VideoHelper::start_adapter(command, self.options, by, stop).map_err(|e| adapter.refusal(e))?;
+        let mut helper = VideoHelper::start_reserved(command, self.options, by, stop, true, permit.clone()).map_err(|e| adapter.refusal(e))?;
         running(stop)?;
         if adapter.probe {
             helper.set_pair_frames(r.frames);

@@ -399,9 +399,13 @@ enum Line {
     Closed,
 }
 
+type Reap = Box<dyn FnOnce() + Send>;
+
 struct Conn {
     child: Child,
+    fallback: Sender<Reap>,
     engine: Option<Arc<fleet::BridgePermit>>,
+    reservation: Option<Arc<dyn Send + Sync>>,
     /// Request lines for the writer thread, which owns the helper's stdin: a helper that stops
     /// reading can block that thread, never the export waiting for it.
     input: Sender<Vec<u8>>,
@@ -495,7 +499,7 @@ impl VideoHelper<'static> {
 
     /// For a prepared command (tests give the stand-in helper its settings in the environment).
     pub fn start_with(cmd: Command, opts: Options) -> Result<Self, String> {
-        VideoHelper::launch(cmd, opts, None, None, None).map_err(|e| e.to_string())
+        VideoHelper::launch(cmd, opts, None, None, None, None).map_err(|e| e.to_string())
     }
 }
 
@@ -503,7 +507,7 @@ impl<'a> VideoHelper<'a> {
     /// For an export the user can `stop` at any time, also while the helper hangs. The helper has
     /// `start_timeout` in all to say hello and open the first job.
     pub fn start_for_export(cmd: Command, opts: Options, start_timeout: Duration, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
-        VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop, None)
+        VideoHelper::launch(cmd, opts, Some(deadline(start_timeout)), stop, None, None)
     }
 
     /// Start one explicitly named adapter. Never persist a local program path in the block list.
@@ -511,7 +515,34 @@ impl<'a> VideoHelper<'a> {
     /// by the caller must not disable the other APIs on the same executable.
     pub fn start_adapter(cmd: Command, opts: Options, start_by: Instant, stop: Option<&'a AtomicBool>) -> Result<Self, VideoError> {
         let adapter = isolation::Adapter::new(&cmd)?;
-        Self::launch(cmd, opts, Some(start_by), stop, Some(adapter))
+        Self::launch(cmd, opts, Some(start_by), stop, Some(adapter), None)
+    }
+
+    /// Keep the host's exclusive engine reservation through hello, open and
+    /// asynchronous child teardown, including a cancelled startup.
+    pub fn start_reserved(
+        cmd: Command,
+        opts: Options,
+        start_by: Instant,
+        stop: Option<&'a AtomicBool>,
+        pinned: bool,
+        reservation: Arc<dyn Send + Sync>,
+    ) -> Result<Self, VideoError> {
+        let adapter = pinned.then(|| isolation::Adapter::new(&cmd)).transpose()?;
+        Self::launch(cmd, opts, Some(start_by), stop, adapter, Some(reservation))
+    }
+
+    /// An unpinned helper identifies its engine only after hello. Change
+    /// reservations between attempts, never while an encode job is open.
+    pub fn set_reservation(&mut self, reservation: Option<Arc<dyn Send + Sync>>) -> Result<(), VideoError> {
+        if !self.state.is_empty() || self.jobs.cancelling() != 0 {
+            return Err(VideoError::Request("cannot change an active engine reservation".into()));
+        }
+        self.alive()?;
+        if let Some(conn) = &mut self.conn {
+            conn.reservation = reservation;
+        }
+        Ok(())
     }
 
     fn launch(
@@ -520,6 +551,7 @@ impl<'a> VideoHelper<'a> {
         start_by: Option<Instant>,
         stop: Option<&'a AtomicBool>,
         adapter: Option<isolation::Adapter>,
+        reservation: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self, VideoError> {
         let blocked = match &adapter {
             Some(adapter) => blocklist::video_blocked(adapter.launch_id()),
@@ -546,7 +578,8 @@ impl<'a> VideoHelper<'a> {
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
         cmd.env_remove("EFFECTCRAFT_HW_PAIR_V1").env_remove("EFFECTCRAFT_HW_PAIR_GENERATION");
-        let conn = spawn(&mut cmd).map_err(VideoError::Request)?;
+        let mut conn = spawn(&mut cmd).map_err(VideoError::Request)?;
+        conn.reservation = reservation;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
         let mut helper = VideoHelper {
@@ -1588,17 +1621,9 @@ impl<'a> VideoHelper<'a> {
             // Dropping Child does not reap it. Keep a slow exit off the
             // export thread, including when the probe exhausted its budget.
             let mut child = conn.child;
-            let engine = conn.engine.clone();
-            if let Err(e) = std::thread::Builder::new().name("video-helper-reap".into()).spawn(move || {
-                if let Err(e) = child.wait() {
-                    log::warn!("video helper: could not confirm child exit: {e}");
-                    // Cannot prove teardown. Retain the credit until host exit.
-                    std::mem::forget(engine);
-                }
-            }) {
-                std::mem::forget(conn.engine);
-                log::warn!("video helper: could not wait for the killed child: {e}");
-            }
+            drop(conn.input);
+            let task = reap_task(move || child.wait().map(|_| ()), conn.engine, conn.reservation);
+            dispatch_reap(task, conn.fallback, spawn_reaper);
         }
         if !count {
             return;
@@ -1716,6 +1741,48 @@ impl Drop for VideoHelper<'_> {
     }
 }
 
+fn reap_task(
+    wait: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    engine: Option<Arc<fleet::BridgePermit>>,
+    reservation: Option<Arc<dyn Send + Sync>>,
+) -> Reap {
+    Box::new(move || {
+        if let Err(e) = wait() {
+            log::warn!("video helper: could not confirm child exit: {e}");
+            // Cannot prove teardown. Retain both credits until host exit.
+            std::mem::forget((engine, reservation));
+        }
+    })
+}
+
+fn spawn_reaper(rx: Receiver<Reap>) -> std::io::Result<()> {
+    std::thread::Builder::new().name("video-helper-reap".into()).spawn(move || run_reap(rx)).map(|_| ())
+}
+
+fn run_reap(rx: Receiver<Reap>) {
+    if let Ok(task) = rx.recv() {
+        task();
+    }
+}
+
+// Spawn with only a receiver. If the OS refuses a new thread, we still
+// own the child and can hand it to the existing writer as its last task.
+fn dispatch_reap(task: Reap, fallback: Sender<Reap>, spawn: impl FnOnce(Receiver<Reap>) -> std::io::Result<()>) {
+    let (tx, rx) = channel();
+    let target = match spawn(rx) {
+        Ok(()) => tx,
+        Err(e) => {
+            log::warn!("video helper: using writer to reap killed child: {e}");
+            fallback
+        }
+    };
+    if let Err(lost) = target.send(task) {
+        // A worker panicked. Do not release admission without proof of exit.
+        log::warn!("video helper: lost child reaper");
+        std::mem::forget(lost.0);
+    }
+}
+
 /// Poll once even at a zero timeout so an already exited child is reaped. Most
 /// helpers exit promptly, but a slow exit should not keep a CPU busy.
 fn poll_exit(mut running: impl FnMut() -> bool, mut remaining: impl FnMut() -> Duration, mut sleep: impl FnMut(Duration)) -> bool {
@@ -1796,15 +1863,19 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
     });
     let (input, lines) = channel::<Vec<u8>>();
     let (done, written) = channel();
+    let (fallback, pending) = channel();
     let writer = std::thread::Builder::new().name("video-helper-in".into()).spawn(move || {
         let mut stdin = stdin;
         for line in lines {
             let r = stdin.write_all(&line).and_then(|()| stdin.flush()).map_err(|e| e.to_string());
             let failed = r.is_err();
             if done.send(r).is_err() || failed {
-                return;
+                break;
             }
         }
+        drop(stdin);
+        drop(done);
+        run_reap(pending);
     });
     if let Err(e) = reader.and(writer) {
         let _ = child.kill();
@@ -1825,7 +1896,7 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
             }
         });
     }
-    Ok(Conn { child, engine: None, input, written, rx })
+    Ok(Conn { child, fallback, engine: None, reservation: None, input, written, rx })
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -1942,6 +2013,41 @@ mod tests {
         receipt.requested_rate.driver_readback = false;
         receipt.requested_rate.average_kbps = 1000;
         assert!(probe(&receipt).is_none());
+    }
+
+    #[test]
+    fn cancelled_startup_retains_the_host_reservation_until_reaped() {
+        check_reap(spawn_reaper);
+        check_reap(|_| Err(std::io::ErrorKind::WouldBlock.into()));
+    }
+
+    fn check_reap(spawn: impl FnOnce(Receiver<Reap>) -> std::io::Result<()>) {
+        let (release, released) = channel();
+        let (entered, waiting) = channel();
+        let (exit, child) = channel();
+        struct Reservation(Sender<()>);
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let task = reap_task(
+            move || {
+                entered.send(()).unwrap();
+                child.recv().unwrap();
+                Ok(())
+            },
+            None,
+            Some(Arc::new(Reservation(release))),
+        );
+        let (fallback, pending) = channel();
+        let writer = std::thread::spawn(move || run_reap(pending));
+        dispatch_reap(task, fallback, spawn);
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        exit.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
     }
 
     #[test]
