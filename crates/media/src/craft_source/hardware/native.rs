@@ -58,26 +58,31 @@ impl Route {
         }
         let len = self.frames.len();
         let reverse = len != 0 && target + 1 == self.first;
-        // A hold, a turn or a partially consumed window cannot justify
-        // copying a larger suffix. Preserve the scan across the 120th input.
+        // Preserve a continuous scan across the 120th input.
         let consumed = len > 1 && self.used.count_ones() as usize == len;
         let sustained = consumed && ((reverse && self.descending) || (self.forward && target == self.first + len));
-        let (transfer, bytes) = if sustained { (Transfer::SequentialGop, 4 * WINDOW_LIMIT) } else { (Transfer::SingleGopSurface, WINDOW_LIMIT) };
+        // The extended wire requires dense output. For a proven small
+        // forward step, cover just one more request and charge every
+        // intervening frame. Never send a sparse step to this decoder.
+        let isolated = pool && !reverse && self.native_jump(target);
+        let stride = if isolated { self.native_stride(track, target).filter(|&step| step <= 4) } else { None };
+        let (transfer, bytes) = if sustained || stride.is_some() {
+            (Transfer::SequentialGop, 4 * WINDOW_LIMIT)
+        } else {
+            (Transfer::SingleGopSurface, WINDOW_LIMIT)
+        };
         let available = if pool { self.native_slots(track, target, format, room, slots) } else { slots };
         let capacity = available.min(MAX_SEEK_OUTPUTS).min(room.min(bytes) / format.bytes());
         // A backwards step needs the same compressed prefix. Keep its
         // last pictures instead of speculatively reading past the request.
-        // A disjoint jump gives no evidence for reading a forward suffix.
-        // One exact picture also leaves room for a return to the old position.
-        let isolated = pool && self.native_jump(target);
-        let keep = if reverse || isolated { capacity.min(1) } else { capacity };
+        let keep = if reverse || isolated { capacity.min(1 + stride.unwrap_or(0)) } else { capacity };
         let mut run = Batch::plan_bounded(format, track, target, room, keep, transfer, MAX_SEEK_INPUTS)?;
         if reverse {
             run.target = run.end.checked_sub(capacity)?.max(run.start);
             run.download = run.target;
         }
         if pool {
-            return Some(self.replace_native(run, reverse, room, slots));
+            return Some(self.replace_native(run, reverse, room, slots, stride.unwrap_or(1)));
         }
         self.clear();
         self.descending = reverse;

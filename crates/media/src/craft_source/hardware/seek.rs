@@ -173,7 +173,7 @@ impl Route {
             let keep = if self.native_jump(target) { available.min(1) } else { available };
             Batch::plan(format, track, target, room, keep, transfer)?
         };
-        let mut run = self.replace_native(batch, reverse, room, slots);
+        let mut run = self.replace_native(batch, reverse, room, slots, batch.step);
         if reverse && run.download > batch.download {
             // A sustained reverse scan can include complete earlier GOPs.
             // After clipping against a verified neighbor, submit only the
@@ -184,7 +184,7 @@ impl Route {
         Some(run)
     }
 
-    pub(super) fn replace_native(&mut self, mut batch: Batch, reverse: bool, room: usize, slots: usize) -> Batch {
+    pub(super) fn replace_native(&mut self, mut batch: Batch, reverse: bool, room: usize, slots: usize, interval: usize) -> Batch {
         // A demand miss can bridge a gap between verified runs. Stop at
         // the closest occupied ordinal without cutting the IDR prefix. The
         // request itself is at the opposite end and already missed lookup.
@@ -201,9 +201,10 @@ impl Route {
             }
         }
 
-        // Don't feed trailing samples that cannot yield a selected frame.
-        if batch.step > 1 {
-            batch.end -= (batch.end - batch.target - 1) % batch.step;
+        // Stop at a requested ordinal even when a neighbor or input cap
+        // truncates a step. Extended runs still download the entire gap.
+        if interval > 1 {
+            batch.end -= (batch.end - batch.target - 1) % interval;
             if batch.end == batch.target + 1 {
                 batch.step = 1;
             }
@@ -685,6 +686,47 @@ mod tests {
         check(track, 81, &publish(&mut route, track, gap, 81));
         route.clear();
         assert!(route.lookup(81, true).is_none() && route.native_stride(track, 86).is_none());
+    }
+
+    #[test]
+    fn native_extended_forward_seeks_only_buy_complete_dense_intervals() {
+        let movie = generated_h264_movie(156, 148, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten: true };
+        let tiny = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let trace = |slots: usize, room: usize| {
+            let mut route = Route::default();
+            let mut inputs = 0;
+            let mut outputs = 0;
+            for target in (120..148).step_by(4) {
+                let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                    hit
+                } else {
+                    let slots = if target == 120 { 1 } else { slots };
+                    let batch = route.native_window(format, track, target, room, slots, true).unwrap();
+                    let count = batch.downloads().len();
+                    assert!(matches!(count, 1 | 5));
+                    assert_eq!(batch.step, 1);
+                    assert_eq!(batch.start, track.sync_sample_before(target));
+                    assert!(batch.end <= 148 && count <= slots && count * format.bytes() <= room);
+                    if target <= 124 || target == 144 {
+                        assert_eq!(count, 1, "no established stride or next step crosses the IDR");
+                    }
+                    inputs += batch.end - batch.start;
+                    outputs += count;
+                    publish(&mut route, track, Batch { format: tiny, ..batch }, target)
+                };
+                check(track, target, &frame);
+            }
+            (inputs, outputs)
+        };
+        let room = 5 * format.bytes();
+        let tight = trace(4, room);
+        assert_eq!(tight, trace(5, room - 1));
+        let covered = trace(5, room);
+        assert!(covered.0 < tight.0);
+        assert!(covered.1 > tight.1, "dense coverage must charge its intervening pixels");
     }
 
     #[test]
