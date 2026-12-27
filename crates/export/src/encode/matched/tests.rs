@@ -321,7 +321,7 @@ fn irregular_cuts_are_independent_in_display_order_even_after_a_one_frame_ripple
                 }
                 // Neither adjacent IDRs nor a shot longer than the configured
                 // ceiling can be repaired by silently inserting a grid.
-                for bad in [&cuts[1..], &[cuts[0], cuts[0]][..]] {
+                for bad in [&cuts[1..], &[cuts[0], RATE.tick_of(4)][..], &[cuts[0], cuts[0]][..]] {
                     assert!(matches!(block_on(export_cut_groups_async(&job, bad, &mut |_| true)), Err(ExportError::Unsupported(_))));
                     assert!(std::fs::read(job.path).unwrap() == bytes);
                 }
