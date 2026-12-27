@@ -94,22 +94,25 @@ mod helper {
     }
 
     impl Job {
-        // `vt_rate_v1` repeats the plan. This is what the driver answered.
-        fn report_settings(&self, reply: &mut Value) -> Result<(), String> {
-            reply["vt_settings_v1"] = self.encoder.settings()?.receipt();
-            Ok(())
-        }
-
-        // Build each receipt from the live session. Never cache the open
-        // readback for flush, even if the delivered byte count matches.
-        fn report(&self, mode: Launch, reply: &mut Value) -> Result<(), String> {
+        // Read once per boundary. The plan and scalar evidence must agree
+        // with this reply's live settings, even after the last sample.
+        fn report(&self, mode: Launch, reply: &mut Value, include_plan: bool) -> Result<(), String> {
+            let settings = self.encoder.settings()?;
+            let bits = settings.reconcile(self.config.target)?;
+            reply["vt_settings_v1"] = settings.receipt();
+            if !include_plan {
+                return Ok(());
+            }
             if let Target::QualityPermille(q) = self.config.target {
                 reply["vt_quality_permille"] = json!(q);
             }
-            if let Some(q) = mode.exact_quality() {
-                reply["vt_quality_f64_bits"] = json!(self.encoder.quality_readback(q)?);
+            if mode.exact_quality().is_some() {
+                if !self.encoder.uses_hardware() {
+                    return Err("VideoToolbox lost hardware confirmation during quality readback".into());
+                }
+                reply["vt_quality_f64_bits"] = json!(bits.ok_or("missing exact VT quality evidence")?);
                 reply["vt_average_bps"] = json!(0);
-                reply["hardware"] = json!(self.encoder.uses_hardware());
+                reply["hardware"] = json!(true);
             }
             let mut receipt = self.config.receipt();
             if let Some(guard) = self.guard {
@@ -189,7 +192,7 @@ mod helper {
                                 "op": "encode.opened", "job": id, "codec_config": base64(&new.record),
                                 "delay": new.encoder.delay(), "reorder": 0, "hardware": hardware,
                             });
-                            if let Err(message) = new.report(mode, &mut reply).and_then(|()| new.report_settings(&mut reply)) {
+                            if let Err(message) = new.report(mode, &mut reply, true) {
                                 say(&json!({"op":"error", "job":id, "code":"unsupported", "message":message}))?;
                                 continue;
                             }
@@ -469,11 +472,11 @@ mod helper {
             guard.validate(job.frames, job.video_bytes).map_err(encoder_error)?;
         }
         let mut reply = json!({"op": "encode.flushed", "job": job.id, "vt_frames": job.frames, "vt_video_bytes": job.video_bytes});
-        if job.config.max_frame_qp.is_some() || mode.exact_quality().is_some() {
+        let include_plan = job.config.max_frame_qp.is_some() || mode.exact_quality().is_some();
+        if include_plan {
             job.encoder.confirm().map_err(encoder_error)?;
-            job.report(mode, &mut reply).map_err(encoder_error)?;
         }
-        job.report_settings(&mut reply).map_err(encoder_error)?;
+        job.report(mode, &mut reply, include_plan).map_err(encoder_error)?;
         reply["vt_import_v1"] = job.encoder.import_receipt();
         if let Some(receipt) = job.encoder.queue_receipt(tail, drain) {
             reply["vt_queue_v1"] = receipt;

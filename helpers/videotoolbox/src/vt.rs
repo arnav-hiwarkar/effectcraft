@@ -72,6 +72,11 @@ fn quality_key() -> CFRetained<CFString> {
     CFString::from_str("Quality")
 }
 
+fn average_key() -> &'static CFString {
+    // SAFETY: reading an immutable framework constant.
+    unsafe { kVTCompressionPropertyKey_AverageBitRate }
+}
+
 fn speed_key() -> CFRetained<CFString> {
     CFString::from_str("PrioritizeEncodingSpeedOverQuality")
 }
@@ -639,7 +644,7 @@ impl VtEncoder {
     }
 
     /// Read back every requested property, and a few the driver chose alone.
-    /// A difference is reported here and only refused by `confirm`.
+    /// The caller reconciles the completed snapshot before reporting success.
     pub fn settings(&self) -> Result<Settings, String> {
         let mut all = Settings::default();
         for request in requests(&self.config)? {
@@ -661,7 +666,11 @@ impl VtEncoder {
         }
         for name in OBSERVED {
             if !all.has(name) {
-                let (status, actual) = self.copy_property(&CFString::from_str(name));
+                let (status, actual) = if name == "AverageBitRate" {
+                    self.copy_property(average_key())
+                } else {
+                    self.copy_property(&CFString::from_str(name))
+                };
                 all.add(name, None, status, actual.map(|v| plain(&v)));
             }
         }
@@ -774,13 +783,11 @@ impl VtEncoder {
         Ok(())
     }
 
-    /// Exact quality jobs must also prove that no average took precedence.
-    /// Legacy diagnostic launches only require the original Quality check.
+    /// The probe and first frame have no settings receipt. Verify the same
+    /// inactive average directly at those boundaries.
     pub fn quality_readback(&self, q: u16) -> Result<u64, String> {
         let number = |key: &CFString| self.property(key).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
-        // SAFETY: reading an immutable framework constant.
-        let average = unsafe { kVTCompressionPropertyKey_AverageBitRate };
-        crate::rate::quality_bits(q, number(&quality_key()), number(average))
+        crate::rate::quality_bits(q, number(&quality_key()), number(average_key()))
     }
 
     fn colour_properties() -> [(&'static CFString, &'static CFString, &'static str); 3] {
