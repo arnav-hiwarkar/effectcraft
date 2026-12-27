@@ -145,7 +145,9 @@ pub fn install(system_peak_kib: u64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn installed() -> bool {
+/// Fast presence check. No receipt lock or status read.
+#[inline]
+pub fn installed() -> bool {
     GUARD.get().is_some()
 }
 
@@ -180,13 +182,38 @@ pub fn monitor_lost() {
 }
 
 pub fn read_peak() -> Option<u64> {
-    parse_peak(&std::fs::read_to_string("/proc/self/status").ok()?)
+    parse_peak(std::fs::File::open("/proc/self/status").ok()?)
 }
 
-fn parse_peak(status: &str) -> Option<u64> {
-    let mut fields = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?.split_ascii_whitespace();
-    let peak = fields.next()?.parse::<u64>().ok()?;
-    (peak > 0 && fields.next()? == "kB" && fields.next().is_none()).then_some(peak)
+// Parse in fixed stack buffers to avoid growing the measured heap. Stop at the
+// VmHWM record. Fields such as Name can contain arbitrary bytes, and Groups
+// can span many reads. Never interpret a suffix of another line as a key.
+fn parse_peak(mut status: impl std::io::Read) -> Option<u64> {
+    let mut block = [0; 1024];
+    let mut line = [0; 64];
+    let mut used = 0;
+    loop {
+        let count = match status.read(&mut block) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) | Ok(0) => return None,
+            Ok(n) => n,
+        };
+        for part in block[..count].split_inclusive(|&b| b == b'\n') {
+            // Retain only the prefix of long unrelated lines. An overlong
+            // VmHWM line cannot end in a retained newline and fails closed.
+            let n = part.len().min(line.len() - used);
+            line[used..used + n].copy_from_slice(&part[..n]);
+            used += n;
+            if part.ends_with(b"\n") {
+                if let Some(value) = line[..used].strip_prefix(b"VmHWM:") {
+                    let mut fields = std::str::from_utf8(value.strip_suffix(b"\n")?).ok()?.split_ascii_whitespace();
+                    let peak = fields.next()?.parse::<u64>().ok()?;
+                    return (peak > 0 && fields.next()? == "kB" && fields.next().is_none()).then_some(peak);
+                }
+                used = 0;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,10 +334,32 @@ mod tests {
     }
 
     #[test]
+    fn peak_survives_binary_names_long_fields_and_every_split_of_its_record() {
+        use std::io::Read;
+
+        let mut header = b"Name:\t\xff\nGroups: ".to_vec();
+        header.extend(std::iter::repeat_n(b' ', 4096));
+        header.extend_from_slice(b"VmHWM: 1 kB\n");
+        let field = b"VmHWM:\t9988 kB\n";
+        for cut in 0..=field.len() {
+            let status = header.as_slice().chain(&field[..cut]).chain(&field[cut..]);
+            assert_eq!(parse_peak(status), Some(9988));
+        }
+    }
+
+    #[test]
+    fn peak_requires_a_complete_line_even_if_the_prefix_looks_valid() {
+        assert!(parse_peak(&b"VmHWM: 123 kB"[..]).is_none());
+        let overlong = format!("VmHWM: 123 kB{}extra\n", " ".repeat(128));
+        assert!(parse_peak(overlong.as_bytes()).is_none());
+    }
+
+    #[test]
     fn current_rss_and_unknown_units_are_never_used_as_a_peak() {
-        assert_eq!(parse_peak("VmRSS:\t12 kB\nVmHWM:\t  89 kB\n"), Some(89));
+        assert_eq!(parse_peak(&b"VmRSS:\t12 kB\nVmHWM:\t  89 kB\n"[..]), Some(89));
         for status in ["VmRSS: 1 kB", "VmHWM: 0 kB", "VmHWM: 89", "VmHWM: 89 MB", "VmHWM: 89 kB extra"] {
-            assert!(parse_peak(status).is_none());
+            assert!(parse_peak(status.as_bytes()).is_none());
+            assert!(parse_peak(format!("{status}\n").as_bytes()).is_none());
         }
     }
 }
