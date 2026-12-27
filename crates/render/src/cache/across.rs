@@ -4,8 +4,9 @@
 //! [`Renderer::held_key`] compares the frames of one unchanged project, so it leaves out what is the
 //! same at every time. [`Renderer::frame_key`] is the same walk with that put back: each layer a
 //! frame can depend on is hashed whole, but for keyframed properties, which count with their value
-//! at the frame's time. So an edit elsewhere in time keeps a frame's key. Where a picture depends on
-//! other times (motion in the shutter, echoes, paths a layer turns along) their values are not
+//! at the frame's time. So an edit elsewhere in time keeps a frame's key. Motion in the shutter
+//! counts the layers within its reach with all their keyframes. Where a picture depends on other
+//! times in another way (echoes, paths a layer turns along) their values are not
 //! known here: such a frame's key holds the whole content of the comp instead
 //! ([`comp_content_key`]), and any edit changes it.
 //!
@@ -81,7 +82,11 @@ fn wide(write: impl FnOnce(&mut WideHasher)) -> u128 {
 enum Part {
     Comp(ItemId),
     Layer(ItemId, u64),
+    /// A layer with its keyframes.
+    Moving(ItemId, u64),
     Item(ItemId),
+    /// All that is in a comp.
+    Content(ItemId),
 }
 
 /// The parts of [`Renderer::frame_key`] that are the same for every frame of one comp in one
@@ -256,14 +261,24 @@ impl FrameKeys {
     /// time and whether it is on.
     pub(super) fn layer(&self, ctx: &EvalCtx, layer: &Layer) -> u128 {
         self.part(Part::Layer(ctx.comp_id, layer.id.0), |h| {
-            let mut form = layer.picture_form(false).unwrap_or_else(|| layer.clone());
-            // Read by expressions alone, excluded above.
-            form.markers.clear();
-            (form.start_time, form.in_point, form.out_point) = (Tick::ZERO, Tick::ZERO, Tick::ZERO);
+            let mut form = placeless(layer);
             leave_out_keys(&mut form.props);
             hash_debug(h, &form);
             hash_fonts(h, layer);
         })
+    }
+
+    /// `layer` over all of its own time: only its place in the comp's is left out.
+    pub(super) fn moving(&self, ctx: &EvalCtx, layer: &Layer) -> u128 {
+        self.part(Part::Moving(ctx.comp_id, layer.id.0), |h| {
+            hash_debug(h, &placeless(layer));
+            hash_fonts(h, layer);
+        })
+    }
+
+    /// The whole content of a comp shown inside this one.
+    pub(super) fn content(&self, r: &Renderer, id: ItemId) -> u128 {
+        self.part(Part::Content(id), |h| FrameKeys::new(r, id).whole(r.project).hash(h))
     }
 
     /// The whole content of the comp, for a picture that depends on other times.
@@ -314,6 +329,15 @@ fn hash_fonts(h: &mut WideHasher, layer: &Layer) {
         };
         hash_debug(h, &(&info.family, &info.style, info.index, file, r.synth_bold, r.synth_italic, r.missing, r.instance));
     }
+}
+
+/// `layer` without its place in time, and its markers: only expressions read those, and a comp that
+/// has any has no keys.
+fn placeless(layer: &Layer) -> Layer {
+    let mut form = layer.picture_form(false).unwrap_or_else(|| layer.clone());
+    form.markers.clear();
+    (form.start_time, form.in_point, form.out_point) = (Tick::ZERO, Tick::ZERO, Tick::ZERO);
+    form
 }
 
 /// Without the keyframes of `g`'s properties, but for whether there are none, one or more: some

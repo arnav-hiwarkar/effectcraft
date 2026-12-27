@@ -248,6 +248,44 @@ fn an_edit_at_a_time_a_frame_looks_at_changes_its_key() {
     }
 }
 
+/// A frame with motion in its shutter depends on the layers the shutter reaches, not on the rest of
+/// the comp, and moves with them.
+#[test]
+fn a_moving_shutter_counts_only_what_it_reaches() {
+    let (mut p, cid) = stack(|_, _| {});
+    layer(&mut p, cid, 0).switches.motion_blur = true;
+    let far: Vec<i64> = (0..=5).chain(20..FRAMES).collect();
+    let rest = kept(&p, cid, "a short layer's place", true, |p| prop(p, cid, 1, "transform/position").value = Value::Vec3([20.0, 20.0, 0.0]));
+    assert!(far.iter().all(|k| rest.contains(k)), "{rest:?}");
+
+    // What does show in the shutter: the moving layer's own keyframes, its parent's, its matte.
+    for key in 0..4 {
+        kept(&p, cid, "a keyframe", true, |p| prop(p, cid, 0, "transform/position").keys[key].value = Value::Vec3([60.0, 90.0, 0.0]));
+    }
+    let short = layer(&mut p, cid, 1).id;
+    let mut child = p.clone();
+    layer(&mut child, cid, 0).parent = Some(short);
+    position(layer(&mut child, cid, 1), &[(at(0), 25.0), (at(29), 60.0)]);
+    let mut matted = p.clone();
+    layer(&mut matted, cid, 0).track_matte = Some(TrackMatte { layer: short, kind: MatteKind::Alpha });
+    (layer(&mut matted, cid, 1).in_point, layer(&mut matted, cid, 1).out_point) = (at(0), at(23));
+    kept(&child, cid, "the parent's move", true, |p| prop(p, cid, 1, "transform/position").keys[1].value = Value::Vec3([90.0, 50.0, 0.0]));
+    kept(&matted, cid, "the matte's end", true, |p| layer(p, cid, 1).out_point = at(22));
+    kept(&matted, cid, "the matte's place", true, |p| prop(p, cid, 1, "transform/position").value = Value::Vec3([70.0, 50.0, 0.0]));
+
+    let before = frames(&p, cid);
+    let comp = p.comp_mut(cid).unwrap();
+    comp.duration += at(4);
+    for l in comp.layers.iter_mut().take(2) {
+        l.start_time += at(4);
+        l.in_point += at(4);
+        l.out_point += at(4);
+    }
+    let after = frames(&p, cid);
+    // (up to frame 3 the shutter reaches the start of the still layer, which stays)
+    assert!(before[4..FRAMES as usize - 4] == after[8..], "the layers that moved over a still one");
+}
+
 /// Color Stabilizer corrects every frame by one reference frame.
 #[test]
 fn an_edit_at_a_fixed_reference_time_changes_every_key() {
