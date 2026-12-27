@@ -79,6 +79,28 @@ struct Prediction {
     trial_us: u64,
 }
 
+// Whole-export pair keys include duration and controls. Use the host's
+// separate device tag for the ladder and keep it in the winning recipe.
+fn check_recipes(codec: &str, trials: &[&str], prior: Option<&Trial>) -> Result<()> {
+    let prefix = match codec {
+        "h264" => "vtcal1:h264:high:8:",
+        "hevc" => "vtcal1:hevc:main:8:",
+        _ => return Err("unsupported VT calibration format".into()),
+    };
+    let mut device = None;
+    let mut recipes = BTreeSet::new();
+    for recipe in trials.iter().step_by(3) {
+        let (tag, name) = recipe.split_once('/').ok_or("expected calibration_device/recipe")?;
+        if !tag.strip_prefix(prefix).is_some_and(|id| super::digest(id, 16)) || device.replace(tag).is_some_and(|first| first != tag) {
+            return Err("missing, mixed or wrong-format VT calibration device".into());
+        }
+        if name.trim().is_empty() || !recipes.insert(name) || prior.is_some_and(|trial| trial.recipe != *recipe) {
+            return Err("empty, repeated or changed VT recipe or calibration device".into());
+        }
+    }
+    Ok(())
+}
+
 struct Screen<'a> {
     backend: Backend,
     models: &'a Path,
@@ -89,6 +111,8 @@ struct Screen<'a> {
 
 impl Screen<'_> {
     fn row(&mut self, line: &str) -> Result<bool> {
+        // A malformed intervening row must also consume the prediction.
+        let prediction = self.selected.take();
         let fields: Vec<_> = line.split('\t').collect();
         let &[stage, scene, codec, case, fps, frames, kind, reference, cpu_path, cpu_us, search_us, "verified-vt", ref trials @ ..] = fields.as_slice() else {
             return Err("expected a paired row with verified VT receipt".into());
@@ -102,23 +126,26 @@ impl Screen<'_> {
         }
         let key = format!("{scene}/{codec}/{case}/{fps}");
         let clip = Clip { scene, codec, fps, frames: frames.parse()?, reference };
-        match (stage, self.target, &self.selected) {
-            ("retro", None, None) if trials.len() == 3 && cpu_us == "-" && search_us == "-" => {}
-            ("sample", Some(_), None) if trials.len() >= 6 && trials.len().is_multiple_of(3) && cpu_us == "-" && search_us == "-" => {}
-            ("full", Some(_), Some(prior)) if key == prior.key && clip.frames > prior.frames && trials.len() == 3 => {}
+        match (stage, self.target, &prediction) {
+            ("retro", None, None) if trials.len() == 3 && !trials[0].trim().is_empty() && cpu_us == "-" && search_us == "-" => {}
+            ("sample", Some(_), None) if trials.len() >= 6 && trials.len().is_multiple_of(3) && cpu_us == "-" && search_us == "-" => {
+                check_recipes(codec, trials, None)?;
+            }
+            ("full", Some(_), Some(prior)) if key == prior.key && clip.frames > prior.frames && trials.len() == 3 => {
+                check_recipes(codec, trials, Some(&prior.trial))?;
+            }
             _ => return Err("expected a retro pair or a sample ladder followed by its matching full pair".into()),
         }
         let session = Session::new(self.models, &clip, self.backend)?;
         let cpu = session.score(&clip, Path::new(cpu_path))?;
         let baseline = report("cpu", &cpu);
-        let mut recipes = BTreeSet::new();
         let mut files = BTreeSet::from([Path::new(cpu_path).canonicalize()?]);
         let mut best: Option<Trial> = None;
         let mut trial_us = 0_u64;
         for point in trials.chunks_exact(3) {
             let [recipe, micros, path] = point else { return Err("incomplete VT trial".into()) };
-            if recipe.is_empty() || !recipes.insert(*recipe) || !files.insert(Path::new(path).canonicalize()?) {
-                return Err("empty or repeated recipe, or reused movie".into());
+            if !files.insert(Path::new(path).canonicalize()?) {
+                return Err("reused movie".into());
             }
             let micros = if stage == "retro" && *micros == "-" { 0 } else { super::positive(micros)? };
             trial_us = trial_us.checked_add(micros).ok_or("trial time overflow")?;
@@ -152,7 +179,7 @@ impl Screen<'_> {
                 self.selected = Some(Prediction { key, frames: clip.frames, trial: best, trial_us });
             }
             "full" => {
-                let prior = self.selected.take().ok_or("missing sample prediction")?;
+                let prior = prediction.ok_or("missing sample prediction")?;
                 let cpu_us = super::positive(cpu_us)?;
                 let search_us = super::positive(search_us)?;
                 if search_us < prior.trial_us || !prior.trial.confirmed(&best, cpu_us, search_us) {
@@ -226,6 +253,22 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prediction_cannot_cross_encoders_or_formats_even_with_the_same_recipe_name() {
+        let first = "vtcal1:hevc:main:8:0123456789abcdef/q820";
+        let second = "vtcal1:hevc:main:8:0123456789abcdef/q830";
+        let changed = "vtcal1:hevc:main:8:0123456789abcdee/q820";
+        let trial = Trial { recipe: first.into(), micros: 100, scores: Scores { mean: 99.0, tail: 98.0 } };
+        assert!(check_recipes("hevc", &[first, "100", "a", second, "110", "b"], None).is_ok());
+        assert!(check_recipes("hevc", &[second, "110", "b", changed, "100", "a"], None).is_err());
+        assert!(check_recipes("hevc", &[first, "120", "full"], Some(&trial)).is_ok());
+        assert!(check_recipes("hevc", &[changed, "120", "full"], Some(&trial)).is_err());
+        assert!(check_recipes("h264", &[first, "120", "full"], None).is_err());
+        for bad in ["q820", "videotoolbox:0/q820", "vtcal1:hevc:main:8:dead/q820", "vtcal1:hevc:main10:10:0123456789abcdef/q820"] {
+            assert!(check_recipes("hevc", &[bad, "100", "a"], None).is_err());
+        }
+    }
 
     #[test]
     fn one_bad_frame_vetoes_an_improved_average_and_a_matched_payload() {

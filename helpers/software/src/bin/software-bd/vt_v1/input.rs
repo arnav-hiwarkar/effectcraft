@@ -14,7 +14,12 @@ pub(super) struct Movie {
 }
 
 fn field<'a>(line: &'a str, key: &str) -> Result<&'a str> {
-    line.split('|').filter_map(|s| s.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v).ok_or_else(|| format!("missing {key}").into())
+    let mut values = line.split('|').filter_map(|s| s.split_once('=')).filter(|(k, _)| *k == key);
+    let (_, value) = values.next().ok_or_else(|| format!("missing {key}"))?;
+    if line.starts_with("stream|") && values.next().is_some() {
+        return Err(format!("duplicate stream {key}").into());
+    }
+    Ok(value)
 }
 
 // ffprobe emits frames in presentation order, including for the CPU H.264
@@ -22,8 +27,11 @@ fn field<'a>(line: &'a str, key: &str) -> Result<&'a str> {
 fn payload(clip: &Clip<'_>, text: &str) -> Result<u64> {
     let mut streams = text.lines().filter(|s| s.starts_with("stream|"));
     let stream = streams.next().ok_or("missing video stream")?;
-    if streams.next().is_some() || field(stream, "codec_name")? != clip.codec {
-        return Err("wrong codec or multiple video streams".into());
+    if streams.next().is_some()
+        || field(stream, "codec_name")? != clip.codec
+        || !matches!((clip.codec, field(stream, "profile")?), ("h264", "High") | ("hevc", "Main"))
+    {
+        return Err("expected one AVC High or HEVC Main video stream matching the requested codec".into());
     }
     let (num, den) = field(stream, "time_base")?.split_once('/').ok_or("missing time base")?;
     let (num, den) = (num.parse::<u32>()?, den.parse::<u32>()?);
@@ -132,7 +140,7 @@ impl Session {
             return Err("expected a separate regular movie file".into());
         }
         let entries = concat!(
-            "stream=codec_name,time_base,avg_frame_rate:",
+            "stream=codec_name,profile,time_base,avg_frame_rate:",
             "frame=pts,duration,pkt_duration,pkt_size,width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries"
         );
         let start = Instant::now();
@@ -238,10 +246,18 @@ mod tests {
         let clip = Clip { scene: "title4k", codec: "hevc", frames: 2, fps: "30000/1001", reference: "r.yuv" };
         let frame = "duration=1001|width=3840|height=2160|pix_fmt=yuv420p|color_range=tv|color_space=bt709|color_transfer=bt709|color_primaries=bt709";
         let log = format!(
-            "frame|pts=0|pkt_size=500|{frame}\nframe|pts=1001|pkt_size=250|{frame}\nstream|codec_name=hevc|avg_frame_rate=30000/1001|time_base=1/30000\n"
+            "frame|pts=0|pkt_size=500|{frame}\nframe|pts=1001|pkt_size=250|{frame}\nstream|codec_name=hevc|profile=Main|avg_frame_rate=30000/1001|time_base=1/30000\n"
         );
         assert_eq!(payload(&clip, &log).unwrap(), 750);
+        let avc = Clip { codec: "h264", ..clip };
+        let high = log.replace("hevc|profile=Main", "h264|profile=High");
+        assert_eq!(payload(&avc, &high).unwrap(), 750);
+        assert!(payload(&avc, &high.replace("High", "Main")).is_err());
         for bad in [
+            log.replace("profile=Main|", ""),
+            log.replace("Main", "Main 10"),
+            log.replace("Main", "Main|profile=High"),
+            log.replace("hevc", "hevc|codec_name=h264"),
             log.replace("pts=1001", "pts=0"),
             log.replace("1001|width", "1000|width"),
             log.replace("3840", "1920"),

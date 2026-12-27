@@ -177,7 +177,9 @@ stage scene codec case_sha256 fps frames original|proxy reference.yuv cpu.mp4 cp
   these facts and must supply `verified-vt` only after checking the actual
   hardware session and absence of fallback. Label a fallback differently
   to make it hold. Retain failed trials.
-* Use `h264` or `hevc`. Use `24/1`, `25/1`, `30/1`, `24000/1001` or
+* Use `h264` High or `hevc` Main. Both the software and VT movie must
+  report that exact stream codec and profile in FFprobe, including in
+  retro mode. Use `24/1`, `25/1`, `30/1`, `24000/1001` or
   `30000/1001`. Movies must contain a single native video track, one
   compressed video sample per picture, constant cadence starting at zero
   and unrotated progressive 4:2:0 SDR pictures. Verify rotation, scan and
@@ -202,14 +204,25 @@ stage scene codec case_sha256 fps frames original|proxy reference.yuv cpu.mp4 cp
 
 Use mode `93` or `95` in place of `retro`. Choose the challenging interval
 before scoring. Export it with the CPU baseline and at least two distinct
-VT settings using the hardware example above. Use stage `sample`, dashes
+VT settings using [exact VT trials](tessera/proc-vt-intent.md#operator-selection)
+with a machine-specific `EFFECTCRAFT_HW_PAIR_GENERATION`. Use stage `sample`, dashes
 for cpu_us and search_us, and repeat the last three fields once per VT
 setting. Supply a unique recipe name, positive integer elapsed microseconds
 and the movie path for each serial trial. The fastest eligible point wins
 (ties keep input order). Both mean and worst-5% mean must also meet the
 chosen target. A sample row alone prints the choice and holds.
 
-Export the full movie at that setting. Feed the sample row followed by
+Prefix **each** sample and full recipe with the `calibration_device`
+reported for that successful export and a slash. For example,
+`vtcal1:hevc:main:8:0123456789abcdef/q825` illustrates the syntax.
+AVC uses `vtcal1:h264:high:8:` and the same 16 lowercase hex digits
+format. Every entry must identify one common device and format. The
+scorer rejects a mixed ladder or changed full recipe before opening the
+movies. The producer still binds these observations to each actual file
+in the manifest. Legacy untagged trials can only use `retro`.
+
+Export the full movie at that setting with the selected device pinned in
+the exact point. Feed the sample row followed by
 a `full` row with the same scene, codec, case, fps and winning recipe,
 more frames, a full reference, a CPU movie and just one VT movie. Use
 measured full CPU and VT whole-export times in microseconds. Supply the
