@@ -148,10 +148,7 @@ impl Session {
     pub(super) fn submit(&mut self, input: Input<'_>, limits: Limits<'_>, samples: &mut Samples) -> Result<(), Failure> {
         limits.check()?;
         if let Self::Held(held) = self {
-            if held.submit(input, |cache| cache.encode_one(input, limits, samples))? {
-                return Ok(());
-            }
-            let tail = Request { frames: held.request.frames - held.next, ..held.request };
+            let Some(tail) = held.submit_or_tail(input, limits, |cache| cache.encode_one(input, limits, samples))? else { return Ok(()) };
             *self = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
         }
         let Self::Pipe { stream, .. } = self else { return Err(invalid("missing HEVC tail session")) };
@@ -266,7 +263,31 @@ impl Holds {
         Ok(None)
     }
 
-    /// False leaves this picture unconsumed for the continuous encoder.
+    /// A returned request starts on the still-unconsumed input. A single
+    /// remaining picture needs the mandatory tail encode, but no asynchronous
+    /// coordinator, owned upload or speculative restart credit.
+    fn submit_or_tail(
+        &mut self,
+        input: Input<'_>,
+        limits: Limits<'_>,
+        mut encode: impl FnMut(&Self) -> Result<Vec<u8>, Failure>,
+    ) -> Result<Option<Request>, Failure> {
+        if self.submit(input, &mut encode)? {
+            return Ok(None);
+        }
+        // An unsuccessful lookup can have scanned two complete pictures.
+        limits.check()?;
+        let remaining = self.request.frames - self.next;
+        if remaining > 1 {
+            return Ok(Some(Request { frames: remaining, ..self.request }));
+        }
+        let sample = encode(self)?;
+        self.pending = Some(sample);
+        self.next += 1;
+        Ok(None)
+    }
+
+    /// False leaves this picture unconsumed for the mandatory tail.
     fn submit(&mut self, input: Input<'_>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
         self.submit_with(input, encode, |entry| Alternate::retain(entry, EXTRA_BYTES, resources::enabled() || effectcraft_export::credits::enabled()))
     }
@@ -370,6 +391,61 @@ mod tests {
         assert_eq!(Holds::convert_idr(&mut trial, &unit(4, 19)).unwrap(), expected);
         assert!(Holds::convert_idr(&mut trial, &unit(5, 19)).is_err());
         assert!(Holds::convert_idr(&mut trial, &unit(4, 1)).is_err());
+    }
+
+    #[test]
+    fn exhausted_credit_streams_only_when_there_is_another_picture_to_overlap() {
+        let limits = Limits { stop: None, by: None };
+        let c = [128; 1024];
+        for frames in [3, 4] {
+            let mut held = held_session();
+            held.request.frames = frames;
+            for level in [32, 80] {
+                assert!(held.submit_or_tail(Input::Planes([&[level; 4096], &c, &c]), limits, |_| Ok(vec![level])).unwrap().is_none());
+                assert_eq!(held.take().unwrap()[0].data, [level]);
+            }
+            let mut starts = 0;
+            let third = Input::Planes([&[160; 4096], &c, &c]);
+            let tail = held
+                .submit_or_tail(third, limits, |_| {
+                    starts += 1;
+                    Ok(vec![160])
+                })
+                .unwrap();
+            assert_eq!((held.starts_left, held.reused), (0, 0));
+            assert!(held.primary.is_none() && held.alternate.is_none());
+            if frames == 3 {
+                assert!(tail.is_none());
+                assert_eq!(starts, 1);
+                let packet = held.take().unwrap().pop().unwrap();
+                assert_eq!(packet.data, [160]);
+                assert_eq!(packet.pts, 2 * i64::from(held.request.fps_den));
+                assert_eq!(packet.dts, packet.pts);
+                assert!(packet.key && held.take().unwrap().is_empty());
+            } else {
+                assert_eq!(starts, 0);
+                assert_eq!(held.next, 2);
+                assert_eq!(tail, Some(Request { frames: frames - held.next, ..held.request }));
+                assert!(held.take().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_or_failed_tail_never_commits_the_last_picture() {
+        let mut held = held_session();
+        held.starts_left = 0;
+        held.next = held.request.frames - 1;
+        let before = held.next;
+        let c = [128; 1024];
+        let input = Input::Planes([&[96; 4096], &c, &c]);
+        let stop = AtomicBool::new(true);
+        let limits = Limits { stop: Some(&stop), by: None };
+        assert!(matches!(held.submit_or_tail(input, limits, |_| panic!("cancelled tail")), Err(Failure::Stopped)));
+        stop.store(false, Ordering::Relaxed);
+        assert!(held.submit_or_tail(input, limits, |_| Err(invalid("failed drain"))).is_err());
+        assert_eq!(held.next, before);
+        assert!(held.take().unwrap().is_empty());
     }
 
     #[test]
