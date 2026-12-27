@@ -54,7 +54,7 @@ prove effective controls or a quality win.
 
 * **Pipe** uses [rawvideo](https://ffmpeg.org/ffmpeg-formats.html#rawvideo)
   with explicit size, format and frame rate, passthrough timing, zero lag,
-  one second of requested rate buffer and
+  bounded input analysis, one second of requested rate buffer and
   [libaom options](https://ffmpeg.org/ffmpeg-codecs.html#libaom_002dav1)
   for colour. A short disposable trial checks key spacing and configuration.
   The live process receives tight Y, U, V through stdin. Separate pipe workers
@@ -131,7 +131,9 @@ A 10× whole-export result from encoding alone requires other serial work below
 10% of baseline time. Reduced transport bytes cannot establish that.
 
 Run the transport oracle with trusted absolute tool paths and Python 3.11+.
-It uses original generated YUV, a fractional grid, alternating poses, cross-row
+It requires a complete packet before closing stdin with at most 32 raw frames
+at 120 fps. Default probing can otherwise stall at the input credit limit even
+when a short trial succeeds. It uses generated YUV, a fractional grid, alternating poses, cross-row
 edits, chroma changes and exact repeats. The optional peer check compares full
 and sparse uploads by hashing the entire independent dav1d reconstruction.
 It exercises the binaries directly, outside the Rust host.

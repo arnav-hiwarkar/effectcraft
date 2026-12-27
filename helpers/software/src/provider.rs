@@ -79,6 +79,13 @@ impl Request {
                     ("-video_size", &format!("{width}x{height}")),
                     ("-framerate", &fps),
                     ("-threads", "1"),
+                    // A raw 120 fps stream can otherwise exhaust WINDOW
+                    // before the demuxer ends its initial stream analysis.
+                    // Every input property is already fixed above.
+                    ("-probesize", "32"),
+                    ("-analyzeduration", "1"),
+                    ("-fpsprobesize", "0"),
+                    ("-filter_threads", "1"),
                     ("-i", "pipe:0"),
                     ("-map", "0:v:0"),
                     ("-fps_mode", "passthrough"),
