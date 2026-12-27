@@ -55,8 +55,18 @@ actual fusion, full/patch/hold, logical pack texture reads in bytes,
 staging copies and mapped bytes. The counters exclude drawing, cache
 traffic and encoder input copies. Check pixels and paired whole-export
 time with tracing off. A run with no fused frames provides no evidence
-of a gain. A hardware BGRA input requires a separate endpoint comparison.
-Do not infer that comparison or change defaults from this control.
+of a gain. For a third run, set only `EFFECTCRAFT_GPU_BGRA_FIRST=1` on a native
+unresized NV12 hardware export. This draws into a BGRA8Unorm attachment
+before packing with the existing NV12 compute shader. Both commands share
+one command buffer. One attachment per context is cached up to 32 MiB
+and released on trim. A 3840 × 2160 run should report `bgra_bytes=33177600`
+and map 12,441,600 bytes per frame. Relative to the RGBA32F control, this
+adds one 4-byte write and read per pixel on device. Reject any run with
+a missing receipt or different NV12 bytes. P010 and resized exports keep
+their original precision and filters. This isolates the GPU intermediate
+while holding encoder input and lease delivery fixed. Direct hardware BGRA
+ingest requires a separate endpoint comparison. No hardware timing or
+preferred default has been established.
 
 ## Pixel-boundary shutter gate
 

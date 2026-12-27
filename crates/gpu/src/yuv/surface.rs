@@ -218,7 +218,11 @@ impl crate::Gpu {
         // readback itself instead of allocating and filling three host planes.
         let target = if Target::movie(&g.device).staged() { Target::StagedSurface } else { Target::Surface };
         let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
-            if resize.is_some() {
+            let bgra = pipe.bgra.is_some() && resize.is_none() && matches!(format, Format::Nv12 { .. });
+            if pipe.bgra.is_some() && !bgra {
+                log::warn!(target: "effectcraft_gpu", "BGRA control requires unresized NV12, keeping the requested surface");
+            }
+            if resize.is_some() || bgra {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
             composite::render(e, pipe, r, comp, t, size, composite::Output::Surface)
@@ -244,6 +248,38 @@ mod tests {
         assert!(bytes(65, 34, Codes420::Ten).is_none());
         assert_eq!(bytes(66, 34, Codes420::Ten), Some(66 * 34 * 3));
         assert_eq!(bytes(68, 34, Codes420::Eight), Some(68 * 34 * 3 / 2));
+    }
+
+    #[test]
+    fn bgra_control_preserves_nv12_bytes_and_never_rounds_deep_surfaces() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut ordinary = YuvPipe::new(&g.device).unwrap();
+        ordinary.bgra = None;
+        let mut control = YuvPipe::new(&g.device).unwrap();
+        control.bgra = Some(Default::default());
+        let size = (68, 34);
+        let src = g.upload_image(&noise(size.0, size.1, 83)).unwrap();
+        for format in [Format::Nv12 { dither: false }, Format::Nv12 { dither: true }, Format::P010Le] {
+            let run = |pipe: &YuvPipe| {
+                let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+                let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
+                let before = *pipe.traffic.lock().unwrap();
+                let pending = start_for(&mut Enc::new(g), pipe, size, [0.71, 0.11, 0.32], conversion(format), packing, |_| Some(src.clone())).unwrap();
+                let lease = pending.lease(format).unwrap();
+                let after = *pipe.traffic.lock().unwrap();
+                (lease, after.texture_reads - before.texture_reads, after.storage_writes - before.storage_writes, after.map_bytes - before.map_bytes)
+            };
+            let (expected, reads, writes, mapped) = run(&ordinary);
+            let (actual, via_reads, via_writes, via_mapped) = run(&control);
+            assert_eq!(actual.bytes(), expected.bytes());
+            assert_eq!(mapped, via_mapped, "only the final surface should cross the map");
+            let extra = if matches!(format, Format::Nv12 { .. }) { u64::from(size.0 * size.1) * 4 } else { 0 };
+            assert_eq!((via_reads, via_writes), (reads + extra, writes + extra));
+        }
+        assert!(control.bgra.as_ref().unwrap().bytes() > 0);
+        control.trim();
+        assert_eq!(control.bgra.as_ref().unwrap().bytes(), 0);
     }
 
     #[test]
