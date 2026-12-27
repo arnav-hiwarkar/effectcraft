@@ -108,7 +108,7 @@ impl ByteSurface {
         Some(dst)
     }
 
-    fn write(self, dst: &mut [u8], rgba: &[u8], rect: PxRect, w: u32) -> Option<()> {
+    pub(in crate::encode) fn write(self, dst: &mut [u8], rgba: &[u8], rect: PxRect, w: u32) -> Option<()> {
         let PxRect { x0, y0, x1, y1 } = rect;
         if x0 >= x1 || y0 >= y1 || x1 > w || [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) {
             return None;
@@ -212,6 +212,29 @@ mod tests {
             let Pixels::ByteSurface(_, old) = held else { panic!("missing held surface") };
             assert_eq!(old, reference(layout, &rgba, w, h));
             assert_ne!(bytes, old);
+        }
+    }
+
+    #[test]
+    fn separated_patches_share_a_canvas_without_touching_the_queued_picture() {
+        let (w, h) = (70, 10);
+        let rgba: Vec<_> = (0..w * h).flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255]).collect();
+        let left = PxRect { x0: 0, y0: 0, x1: 18, y1: 4 };
+        let right = PxRect { x0: 36, y0: 4, x1: w, y1: h };
+        let erase = [11, 12, 13, 255].repeat(18 * 4);
+        let paint = [166, 168, 0, 255].repeat(34 * 6);
+        let mut full = rgba.clone();
+        crate::pipeline::patch(&mut full, &erase, left, w, 4);
+        crate::pipeline::patch(&mut full, &paint, right, w, 4);
+        for layout in [ByteSurface::Nv12, ByteSurface::P010Le] {
+            let old = Input::ByteSurface(layout).of_rgba8(rgba.clone(), w, h);
+            let parts = vec![(left, erase.clone()), (right, paint.clone())];
+            let Some(Pixels::ByteSurface(mode, bytes)) = old.patched_parts(parts, w) else { panic!("missing split surface") };
+            assert_eq!(mode, layout);
+            assert_eq!(bytes, reference(layout, &full, w, h));
+            assert!(old.patched_parts(vec![(left, erase.clone()), (right, paint[1..].to_vec())], w).is_none());
+            let Pixels::ByteSurface(_, queued) = old else { panic!() };
+            assert_eq!(queued, reference(layout, &rgba, w, h));
         }
     }
 
