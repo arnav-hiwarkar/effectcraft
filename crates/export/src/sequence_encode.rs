@@ -174,6 +174,8 @@ mod tests {
             let a = (i % 1024) as f32 / 1023.0;
             *p = [a * 2.0, a * 0.25, a * a, a];
         }
+        img.data[0] = [0.0, 0.0, 0.0, 1.0]; // Opaque black.
+        img.data[1] = [1.0, 0.5, 0.25, 0.0]; // Hidden color.
         let mut project = Project::default();
         project.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
         let mut comp = Comp::new(size.0, size.1, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
@@ -202,14 +204,26 @@ mod tests {
                 options: Default::default(),
             };
             let cx = Cx::new(&job);
+            let still = StillOutput { format, channels, size, quality: output.quality, png: Png::Fast, parallel: false };
             let encode = |parallel| -> Result<Vec<u8>> {
                 let mut buf = std::io::Cursor::new(Vec::new());
-                let still = StillOutput { format, channels, size, quality: output.quality, png: Png::Fast, parallel };
-                write_still(&cx, &mut buf, img.clone(), cx.comp().ok_or(ExportError::NoComp)?, still)?;
+                write_still(&cx, &mut buf, img.clone(), cx.comp().ok_or(ExportError::NoComp)?, StillOutput { parallel, ..still })?;
                 Ok(buf.into_inner())
             };
             let packed = encode(true)?;
             assert!(encode(false)? == packed, "different bytes for {format:?} {channels:?}");
+            if format == OutputFormat::PngSequence && channels == Channels::Alpha {
+                // Both scheduling modes now bypass RGBA staging. Keep the
+                // packed partial-draw writer as an independent reference.
+                let px = img.packed(effectcraft_raster::Pack::Alpha);
+                let mut reference = std::io::Cursor::new(Vec::new());
+                crate::write_pixels(&cx, &mut reference, &px, still)?;
+                assert!(packed == reference.into_inner(), "direct PNG differs from packed matte");
+                let gray = image::load_from_memory(&packed)?.into_luma8();
+                assert_eq!(gray.dimensions(), size);
+                assert_eq!(&gray.as_raw()[..2], &[255, 0]);
+                assert!(gray.as_raw().iter().zip(px.chunks_exact(4)).all(|(&v, p)| v == p[0]));
+            }
             if format == OutputFormat::TargaSequence && channels == Channels::Alpha {
                 let decoded = image::load_from_memory_with_format(&packed, image::ImageFormat::Tga)?.into_luma8();
                 assert_eq!(decoded.dimensions(), size);

@@ -1074,12 +1074,12 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
                 let (data, ct) = deep::Source { img: &img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
                 return write_samples(file, &data, ct, output);
             }
-            if matches!(fmt, OutputFormat::PngSequence | OutputFormat::TargaSequence)
-                && output.parallel
+            // PNG needs only coverage even without frame overlap. The ordinary
+            // Pack::Alpha path also uses Rayon but stages [v, v, v, 255] first.
+            if (fmt == OutputFormat::PngSequence || (fmt == OutputFormat::TargaSequence && output.parallel))
                 && channels == Channels::Alpha
                 && (img.width, img.height) == (w, h)
             {
-                // A full matte needs one coverage byte. Keep the format-specific writer and header.
                 use rayon::prelude::*;
                 let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(sequence_matte::coverage8).collect();
                 return write_samples(file, &matte, image::ExtendedColorType::L8, output);
