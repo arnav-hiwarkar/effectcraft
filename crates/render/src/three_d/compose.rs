@@ -156,6 +156,29 @@ fn geo(cam: &CameraState, world: Mat4, b: [f64; 4], comp: (f64, f64), scale: f64
     Some(Geo { hinv, depth, world, normal, bbox, cam: *cam })
 }
 
+/// Only the evaluated camera and world transform vary inside one plane's
+/// shutter. Check the last two surviving samples for holds and alternation.
+/// Always retain the current camera metadata, including depth of field.
+fn shutter_geometry(poses: impl Iterator<Item = (CameraState, Mat4)>, mut project: impl FnMut(CameraState, Mat4) -> Option<Geo>) -> Vec<Geo> {
+    let same_matrix = |a: &Mat4, b: &Mat4| a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits());
+    let mut geos: Vec<Geo> = Vec::new();
+    for (cam, world) in poses {
+        let previous = geos.iter().rev().take(2).find(|g| {
+            g.cam.ortho == cam.ortho
+                && g.cam.zoom.to_bits() == cam.zoom.to_bits()
+                && same_matrix(&g.world, &world)
+                && same_matrix(&g.cam.view, &cam.view)
+                && [g.cam.eye.x, g.cam.eye.y, g.cam.eye.z].map(f64::to_bits) == [cam.eye.x, cam.eye.y, cam.eye.z].map(f64::to_bits)
+        });
+        if let Some(g) = previous {
+            geos.push(Geo { cam, ..*g });
+        } else if let Some(g) = project(cam, world) {
+            geos.push(g);
+        }
+    }
+    geos
+}
+
 /// Layer-space rectangle covered by a buffer.
 fn buf_bounds(buf: &Buf) -> [f64; 4] {
     let s = buf.scale.max(1e-9);
@@ -380,14 +403,14 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         let fd = ctx.comp.frame_duration().seconds();
         let angle = ctx.comp.shutter_angle / 360.0;
         let phase = ctx.comp.shutter_phase / 360.0;
-        (0..n)
-            .filter_map(|i| {
-                let f = phase + angle * i as f64 / (n - 1) as f64;
-                let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
-                let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
-                geo(&c, outer * r.world_matrix(&sub, layer) * local, bounds, comp, s, out, r.out_offset())
-            })
-            .collect()
+        let poses = (0..n).map(|i| {
+            let f = phase + angle * i as f64 / (n - 1) as f64;
+            let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
+            let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
+            (c, outer * r.world_matrix(&sub, layer) * local)
+        });
+        let project = |c, m| geo(&c, m, bounds, comp, s, out, r.out_offset());
+        if r.defer_dof { poses.filter_map(|(c, m)| project(c, m)).collect() } else { shutter_geometry(poses, project) }
     };
     if geos.is_empty() && in_run {
         return None;
@@ -1352,6 +1375,35 @@ pub(crate) fn draw_sky(r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut 
 #[cfg(test)]
 mod coverage_tests {
     use super::{FRAGMENT_SPAN, index_row};
+
+    #[test]
+    fn held_geometry_preserves_camera_cuts_and_dropped_samples() {
+        use super::{Mat4, geo, shutter_geometry, vec3};
+        use crate::three_d::default_camera;
+
+        let a = default_camera(65.0, 33.0);
+        let mut b = a;
+        b.zoom *= 1.25;
+        let still = Mat4::IDENTITY;
+        let moved = Mat4::translate(vec3(9.0, 2.0, 0.0));
+        let behind = Mat4::translate(vec3(0.0, 0.0, a.eye.z - 10.0));
+        let poses = [(a, still), (a, still), (a, moved), (a, behind), (a, still), (b, still), (b, moved), (b, still)];
+        let project = |cam, world| geo(&cam, world, [0.0, 0.0, 30.0, 21.0], (65.0, 33.0), 1.0, (65, 33), (0.0, 0.0));
+        let scalar: Vec<_> = poses.iter().filter_map(|&(c, w)| project(c, w)).collect();
+        let mut calls = 0;
+        let reused = shutter_geometry(poses.into_iter(), |c, w| {
+            calls += 1;
+            project(c, w)
+        });
+        assert!(calls < poses.len() && scalar.len() < poses.len());
+        assert_eq!(reused.len(), scalar.len());
+        for (g, expected) in reused.iter().zip(scalar) {
+            assert_eq!(g.cam, expected.cam);
+            assert_eq!(g.bbox, expected.bbox);
+            assert_eq!(g.depth.map(f64::to_bits), expected.depth.map(f64::to_bits));
+            assert_eq!(g.hinv.0.map(|r| r.map(f64::to_bits)), expected.hinv.0.map(|r| r.map(f64::to_bits)));
+        }
+    }
 
     #[test]
     fn repeated_lit_shutter_matches_scalar_shading_through_a_tinted_shadow_and_matte() {
