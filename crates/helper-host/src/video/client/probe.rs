@@ -125,6 +125,39 @@ pub(super) fn named_object<'de, D: serde::Deserializer<'de>, T: serde::Deseriali
     d.deserialize_map(Object::<T>(std::marker::PhantomData))
 }
 
+// These bridges never negotiate regional maps or per-picture quantizers.
+// A claim can be attached to a delayed packet, not just the input ack.
+// Inspect the original JSON before extensions disappear from VideoReply.
+// Unit fields allow only absent/null readback. Typed decoding also rejects
+// duplicates, including an affirmative claim followed by null.
+pub(super) fn claims_picture_controls(json: &str) -> bool {
+    // Ordinary frame acks contain none of these strings. Escaped keys must
+    // still go through the decoder. Never keep a second copy of frame JSON.
+    if !json.contains("roi") && !json.contains("qp") && !json.contains('\\') {
+        return false;
+    }
+    #[derive(serde::Deserialize)]
+    struct Evidence {
+        #[serde(default, rename = "roi", alias = "requested_roi")]
+        _roi: (),
+        #[serde(default, rename = "applied_roi", alias = "roi_applied")]
+        _applied: (),
+        #[serde(default, rename = "roi_readback", alias = "roi_evidence")]
+        _readback: (),
+        #[serde(default, rename = "qp_map", alias = "applied_qp_map")]
+        _map: (),
+        #[serde(default, rename = "qp_map_readback")]
+        _map_readback: (),
+        #[serde(default, rename = "picture_qp", alias = "applied_picture_qp")]
+        _picture: (),
+        #[serde(default, rename = "picture_qp_readback")]
+        _picture_readback: (),
+        #[serde(default, rename = "packets")]
+        _packets: Vec<Evidence>,
+    }
+    serde_json::from_str::<Evidence>(json).is_err()
+}
+
 // Never downgrade a malformed extension to a legacy reply. Check the raw
 // receipt first with typed deserialization so duplicate fields also fail.
 pub(super) fn claims_bridge(json: &str) -> bool {
@@ -519,6 +552,20 @@ mod tests {
     use super::*;
     use crate::video::wire::{Colour, ColourRange};
     use serde_json::json;
+
+    #[test]
+    fn a_slice_or_rate_probe_cannot_attest_regional_controls_on_movie_packets() {
+        for claim in [
+            r#"{"op":"encode.opened","applied_roi":true}"#,
+            r#"{"op":"encode.packets","frame":8,"packets":[{"pts":0,"qp_map":[]}]}"#,
+            r#"{"op":"encode.packets","frame":null,"packets":[{},{"r\u006fi_readback":{"delta":-1}}]}"#,
+            r#"{"op":"encode.flushed","picture_qp":23,"picture_qp":null}"#,
+        ] {
+            assert!(claims_picture_controls(claim));
+        }
+        assert!(!claims_picture_controls(r#"{"requested_rate":{"hevc_cqp":22},"applied_roi":null,"roi_readback":null}"#));
+        assert!(!claims_picture_controls(r#"{"frame":null,"packets":[{"pts":7,"note":"roi"}]}"#));
+    }
 
     #[test]
     fn tail_receipt_binds_physical_input_count_to_the_exact_movie_and_final_run() {
