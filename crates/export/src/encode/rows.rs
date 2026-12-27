@@ -82,6 +82,14 @@ fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f3
 }
 
 fn write_planes<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, write: impl Fn(&[[u8; 4]], usize, usize, [&mut [T]; 3]) + Sync) -> Option<Planes<T>> {
+    write_planes_mode(rows, write, std::env::var_os("EFFECTCRAFT_PLANAR_GAPS").is_some_and(|v| v == "1"))
+}
+
+fn write_planes_mode<T: Default + Copy + Send + Sync>(
+    rows: &ByteRows<'_>,
+    write: impl Fn(&[[u8; 4]], usize, usize, [&mut [T]; 3]) + Sync,
+    gaps: bool,
+) -> Option<Planes<T>> {
     let (w, h) = rows.size();
     let w = w as usize;
     let n = w.checked_mul(h as usize)?;
@@ -89,14 +97,28 @@ fn write_planes<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, write: imp
     let (mut luma, mut cb, mut cr) = ([T::default(); 4], [T::default()], [T::default()]);
     let fill = rows.background();
     write(&[fill; 4], 2, 2, [&mut luma, &mut cb, &mut cr]);
-    // Initialize untouched margins directly to their final codes.
-    let mut p = Planes { y: vec![luma[0]; n], u: vec![cb[0]; n / 4], v: vec![cr[0]; n / 4] };
+    // For u8/u16 zeroed allocations can use demand-zero pages. Avoid
+    // touching every page serially before the worker that owns its rows.
+    let plane = |value, len| if gaps { vec![T::default(); len] } else { vec![value; len] };
+    let mut p = Planes { y: plane(luma[0], n), u: plane(cb[0], n / 4), v: plane(cr[0], n / 4) };
     let pairs = p.y.par_chunks_exact_mut(2 * w).zip(p.u.par_chunks_exact_mut(w / 2)).zip(p.v.par_chunks_exact_mut(w / 2));
     pairs.enumerate().for_each_init(Vec::new, |scratch, (i, ((y, u), v))| {
+        let mut end = 0;
+        let background = |start: usize, stop: usize, y: &mut [T], u: &mut [T], v: &mut [T]| {
+            if gaps && start < stop {
+                y[start..stop].fill(luma[0]);
+                y[w + start..w + stop].fill(luma[0]);
+                u[start / 2..stop / 2].fill(cb[0]);
+                v[start / 2..stop / 2].fill(cr[0]);
+            }
+        };
         for (cols, pixels) in packed_runs(rows, i, scratch, fill) {
+            background(end, cols.start, y, u, v);
+            end = cols.end;
             let uv = cols.start / 2..cols.end / 2;
             write(pixels, cols.len(), w, [&mut y[cols.start..], &mut u[uv.clone()], &mut v[uv]]);
         }
+        background(end, w, y, u, v);
     });
     Some(p)
 }
@@ -172,6 +194,24 @@ mod tests {
                 let [a, b] = rows.draw_pair_runs(8, &mut scratch);
                 assert!(!a.is_empty() && !b.is_empty() && a.end < b.start);
                 assert!(scratch.len() < 2 * (b.end - a.start));
+                if let Input::Yuv420(to) = input {
+                    let candidate = match to.codes {
+                        Codes420::Eight => Frame420::Bits8(write_planes_mode(
+                            rows,
+                            |px, _, stride, [y, u, v]| yuv420_row_pair_strided(px.as_flattened(), y, stride, u, v, |c| whole(c + 0.5) as u8),
+                            true,
+                        )?),
+                        Codes420::Ten => Frame420::Bits10(write_planes_mode(
+                            rows,
+                            |px, _, stride, [y, u, v]| yuv420_row_pair_strided(px.as_flattened(), y, stride, u, v, |c| whole(4.0 * c + 0.5) as u16),
+                            true,
+                        )?),
+                        Codes420::EightMean => unreachable!(),
+                    };
+                    assert_eq!(candidate, to.convert(&rgba, w as usize, h as usize));
+                    let vp9 = write_planes_mode(rows, mean_rows, true)?;
+                    assert_eq!(Frame420::Bits8(vp9), mean.convert(&rgba, w as usize, h as usize));
+                }
                 pack(input, rows, (w, h))
             });
             match (result.unwrap(), input.of_rgba8(rgba.clone(), w, h)) {
