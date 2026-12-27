@@ -447,10 +447,10 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// What this render reads lacks a picture it needs (a preview shows a frame blend's available
-    /// neighbour): noted in [`Renderer::reads`], so neither the buffer being made nor any buffer
+    /// What this render reads lacks a picture or sound it needs (a preview shows a frame blend's
+    /// available neighbour): noted in [`Renderer::reads`], so neither the buffer being made nor any buffer
     /// made from it is kept ([`ReadFiles::is_partial`]).
-    fn note_partial(&self) {
+    pub(crate) fn note_partial(&self) {
         if let Some(partial) = self.partial {
             partial.store(true, std::sync::atomic::Ordering::Relaxed);
         }
