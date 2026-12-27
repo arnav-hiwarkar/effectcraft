@@ -18,6 +18,8 @@ pub(crate) mod lease;
 #[cfg(not(target_arch = "wasm32"))]
 mod surface;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod bgra;
 mod damage;
 mod master;
 mod movie8;
@@ -30,6 +32,8 @@ pub(crate) struct YuvPipe {
     composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 9],
     #[cfg(not(target_arch = "wasm32"))]
     materialize_tail: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    bgra: Option<bgra::Control>,
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     master: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -90,6 +94,8 @@ impl YuvPipe {
                 composite: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 materialize_tail: std::env::var_os("EFFECTCRAFT_GPU_MATERIALIZE_TAIL").is_some_and(|v| v == "1"),
+                #[cfg(not(target_arch = "wasm32"))]
+                bgra: std::env::var_os("EFFECTCRAFT_GPU_BGRA_FIRST").is_some_and(|v| v == "1").then(bgra::Control::default),
                 master: Default::default(),
                 movie8: Default::default(),
                 pool: Arc::default(),
@@ -390,10 +396,17 @@ impl Slot {
 
 impl YuvPipe {
     pub(crate) fn bytes(&self) -> u64 {
-        self.pool.lock().map_or(0, |p| p.bytes())
+        let bytes = self.pool.lock().map_or(0, |p| p.bytes());
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = bytes + self.bgra.as_ref().map_or(0, bgra::Control::bytes);
+        bytes
     }
 
     pub(crate) fn trim(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(control) = &self.bgra {
+            control.trim();
+        }
         if let Ok(mut pool) = self.pool.lock() {
             pool.generation = pool.generation.wrapping_add(1);
             pool.free.clear();
@@ -496,6 +509,8 @@ fn parameters(layout: Layout, bg: [f32; 3], conversion: Conversion) -> [u8; 32] 
 }
 
 struct Dispatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    bgra: Option<bgra::Pass>,
     extent: Layout,
     readers: usize,
 }
@@ -511,16 +526,27 @@ fn record<'e>(
 ) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
+    let readers = dispatch.readers;
+    #[cfg(not(target_arch = "wasm32"))]
+    let readers = readers + usize::from(dispatch.bgra.is_some());
+    let enc = e.record_conversion(img, readers);
+    let source = &view;
+    #[cfg(not(target_arch = "wasm32"))]
+    let source = if let Some(pass) = &dispatch.bgra {
+        pass.record(&g.device, enc, &output.uniform, source);
+        &pass.view
+    } else {
+        source
+    };
     let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("yuv420"),
         layout: &yp.bgl,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: output.uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
             wgpu::BindGroupEntry { binding: 2, resource: output.storage.as_entire_binding() },
         ],
     });
-    let enc = e.record_conversion(img, dispatch.readers);
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
@@ -678,8 +704,24 @@ fn submit<'a, I: Into<MovieInput>>(
         Some(c) => (&c.pipeline, Some(c), (c.loads - c.float_inputs) * c.bytes_per_load + c.float_inputs * 16),
         None => (pipe, None, loads * 16),
     };
-    // A fused layer contributes more than the canvas. Never stamp it.
-    let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
+    // Only the native, unresized, byte NV12 path already rounds to RGB8.
+    // Deep exports must retain sub-byte information all the way to P010.
+    #[cfg(not(target_arch = "wasm32"))]
+    let bgra =
+        yp.bgra.as_ref().filter(|_| matches!(path, Path::Surface) && layout.sample == 1 && kernel.patch.is_some() && extra.is_none()).and_then(|control| {
+            let pass = control.prepare(&g.device, (w, h));
+            if pass.is_none() {
+                log::warn!(target: "effectcraft_gpu", "BGRA control declined {w}x{h}, packing from the regular canvas");
+            }
+            pass
+        });
+    #[cfg(not(target_arch = "wasm32"))]
+    let intermediate = if bgra.is_some() { u64::from(w) * u64::from(h) * 4 } else { 0 };
+    #[cfg(target_arch = "wasm32")]
+    let intermediate = 0;
+    let read_bytes = read_bytes + intermediate;
+    // Neither a fused layer nor a BGRA control can inherit a canvas-only stamp.
+    let frame = if extra.is_none() && intermediate == 0 { crate::damage::Frame::for_canvas(e, &img) } else { None };
     let (packed, work) = damage::plan(frame, cached.as_ref(), &kernel);
     let mut staged = 0;
     let mut buffers = if let damage::Work::Hold = work {
@@ -692,7 +734,12 @@ fn submit<'a, I: Into<MovieInput>>(
         let buffers =
             Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
         let bands = work.bands(layout, target);
-        let dispatch = Dispatch { extent, readers: bands.as_ref().map_or(1, Vec::len) };
+        let dispatch = Dispatch {
+            #[cfg(not(target_arch = "wasm32"))]
+            bgra,
+            extent,
+            readers: bands.as_ref().map_or(1, Vec::len),
+        };
         let encoder = record(e, yp, &img, dispatch, &buffers.output, pipe, extra);
         if let Some(staging) = &buffers.staging {
             let all = [(0, size)];
@@ -715,7 +762,7 @@ fn submit<'a, I: Into<MovieInput>>(
     match work {
         damage::Work::Hold => yp.held(path, pixels),
         damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads * 16, pixels, staged),
-        damage::Work::Full => yp.submitted(path, size, active, read_bytes, pixels, staged),
+        damage::Work::Full => yp.submitted(path, size + intermediate, active + intermediate, read_bytes, pixels, staged),
     }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
@@ -724,7 +771,7 @@ fn submit<'a, I: Into<MovieInput>>(
     yp.map_requested(path, size);
     let done = g.work_done()?;
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-    log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, {kind} fused={} reads={reads} map={size} staged={staged} reused={reused}", extra.is_some());
+    log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, {kind} fused={} bgra_bytes={intermediate} reads={reads} map={size} staged={staged} reused={reused}", extra.is_some());
     Some(Pending { g, pipe: yp, path, map, buffers, slot, layout })
 }
 
