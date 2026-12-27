@@ -88,7 +88,7 @@ pub(crate) fn render_with_tail<'a>(
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
-    let visible = r.visible_layers(&ctx);
+    let visible = r.gpu_draw_layers(&ctx, (w, h));
     // A hidden prefix needs no backdrop. A cached prefix does, even
     // when the movie tail is the only remaining layer to draw.
     let mut run = first_seen(r, &ctx, &visible, (w, h));

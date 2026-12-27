@@ -1389,6 +1389,50 @@ mod tests {
     }
 
     #[test]
+    fn opaque_panels_skip_blurred_uploads_only_when_the_last_pixel_is_hidden() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let mut s = Scene::new(BitDepth::Bpc8);
+        let size = (s.comp.width, s.comp.height);
+        let back = s.solid([0.91, 0.33, 0.21], size.0, size.1);
+        s.push(back);
+        let mut blur = s.solid([0.18, 0.87, 0.41], 23, 17);
+        s.effect(&mut blur, "ec.blur.gaussian", &[("blurriness", Value::Scalar(4.0))]);
+        s.push(blur);
+        // Two panels cover all but the final pixel of this odd canvas.
+        for (w, h, x, y) in [(97, 60, 48.5, 30.0), (96, 1, 48.0, 60.5), (1, 1, 96.5, 60.5)] {
+            let mut panel = s.solid([0.11, 0.27, 0.64], w, h);
+            set(&mut panel, "transform/position", v3(x, y));
+            s.push(panel);
+        }
+        let pack = |scene: &Scene, export| {
+            let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            r.gpu_export = export;
+            let mode = Conversion::Rgb8(Codes420::EightMean.into());
+            let before = g.transfer_stats();
+            let result = crate::yuv::start(&mut Enc::new(g), pipe, size, [0.1; 3], mode, |e| planar(e, pipe, &r, scene.cid, Tick::ZERO, size, mode))
+                .unwrap()
+                .finish()
+                .unwrap();
+            (result, g.transfer_stats().uploads - before.uploads)
+        };
+        let (reference, all) = pack(&s, false);
+        let (covered, kept) = pack(&s, true);
+        assert_eq!(covered, reference);
+        assert!(kept < all, "a covered blur should never upload");
+        for mode in [BlendMode::Screen, BlendMode::Normal] {
+            let corner = &mut s.p.comp_mut(s.cid).unwrap().layers[0];
+            corner.blend_mode = mode;
+            corner.switches.video = mode == BlendMode::Screen;
+            let ordinary = pack(&s, false);
+            assert_ne!(ordinary.0, covered, "the last pixel has to reveal the background");
+            assert_eq!(pack(&s, true), ordinary, "a gap or Screen must retain the original draws");
+        }
+    }
+
+    #[test]
     fn opaque_movie_cover_reuses_its_proof_and_has_no_backdrop_load() {
         use effectcraft_project::{AlphaMode, FootageKind, ItemKind};
         use effectcraft_render::Accelerator;

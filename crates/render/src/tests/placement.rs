@@ -178,6 +178,46 @@ fn fixed_local_blurs_skip_shutter_keys_but_returning_radii_and_turns_do_not() {
 }
 
 #[test]
+fn gpu_panels_must_cover_each_pixel_of_an_inset_and_overwrite_its_colour() {
+    let (mut p, cid, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let background = solid(&mut p, &comp, [0.1; 3], 200, 100);
+    let inset = solid(&mut p, &comp, [0.9, 0.2, 0.1], 100, 50);
+    let hidden = inset.id;
+    let mut panel = |x, y, w, h| {
+        let mut l = solid(&mut p, &comp, [0.1, 0.5, 0.7], w, h);
+        l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, y, 0.0]);
+        l
+    };
+    // The inset occupies [50,150) × [25,75). The last panel fills
+    // exactly its lower right pixel and cuts away at the next frame.
+    let upper = panel(100.0, 49.5, 100, 49);
+    let lower = panel(99.5, 74.5, 99, 1);
+    let mut corner = panel(149.5, 74.5, 1, 1);
+    let reveal = comp.frame_rate.tick_of(1);
+    corner.out_point = reveal;
+    p.comp_mut(cid).unwrap().layers.extend([corner, lower, upper, inset, background]);
+    let draws = |p: &Project, t, export| {
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts { backend: crate::Backend::Gpu, ..Default::default() });
+        r.gpu_export = export;
+        let ctx = r.eval_ctx(cid, t).unwrap();
+        r.gpu_draw_layers(&ctx, (200, 100)).into_iter().map(|l| l.id).collect::<Vec<_>>()
+    };
+    let mut expected = draws(&p, Tick::ZERO, false);
+    assert!(expected.contains(&hidden));
+    expected.retain(|&id| id != hidden);
+    assert_eq!(draws(&p, Tick::ZERO, true), expected);
+    assert!(draws(&p, reveal, true).contains(&hidden));
+    let corner = &mut p.comp_mut(cid).unwrap().layers[0];
+    corner.blend_mode = BlendMode::Screen;
+    assert!(draws(&p, Tick::ZERO, true).contains(&hidden));
+    let corner = &mut p.comp_mut(cid).unwrap().layers[0];
+    corner.blend_mode = BlendMode::Normal;
+    corner.props.prop_mut("transform/position").unwrap().value = Value::Vec3([149.25, 74.5, 0.0]);
+    assert!(draws(&p, Tick::ZERO, true).contains(&hidden));
+}
+
+#[test]
 fn only_coincident_opaque_solids_skip_sources_during_a_strict_export() {
     use crate::pipeline::MASKED_SOURCE_BUILDS;
     use effectcraft_raster::Pack;

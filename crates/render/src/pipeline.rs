@@ -1156,16 +1156,41 @@ impl<'a> Renderer<'a> {
             })
     }
 
-    /// Which visible layers must draw on a blank CPU export canvas. Keep the cheap
-    /// coincident case by default. Only try other unions on explicit opt-in.
-    fn required_solids(&self, ctx: &EvalCtx, visible: &[&Layer], canvas: &Canvas) -> Option<u64> {
-        if self.job.is_none()
+    /// Visible layers for a fresh GPU canvas, before damage history or uploads.
+    /// Keep ordinary visibility for previews and nested or collapsed draws.
+    pub fn gpu_draw_layers(&self, ctx: &EvalCtx<'a>, size: (u32, u32)) -> Vec<&'a Layer> {
+        let mut visible = self.visible_layers(ctx);
+        if self.gpu_export && self.depth == 0 {
+            self.retain_solid_writers(ctx, &mut visible, size, Backend::Gpu);
+        }
+        visible
+    }
+
+    /// Remove fully overwritten draws from a blank canvas. Return whether
+    /// the original bottom layer remains first for CPU depth rounding.
+    fn retain_solid_writers(&self, ctx: &EvalCtx, visible: &mut Vec<&Layer>, size: (u32, u32), backend: Backend) -> bool {
+        let Some(mut writers) = self.required_solids(ctx, visible, size, backend) else { return true };
+        let first = writers & 1 != 0;
+        visible.retain(|_| {
+            let keep = writers & 1 != 0;
+            writers >>= 1;
+            keep
+        });
+        first
+    }
+
+    /// Static opaque solids only. The CPU keeps its strict export and opt-in
+    /// union policy. GPU export is selected independently of strict media checks.
+    fn required_solids(&self, ctx: &EvalCtx, visible: &[&Layer], (width, height): (u32, u32), backend: Backend) -> Option<u64> {
+        let gpu = backend == Backend::Gpu;
+        // Every half-pixel centre must survive the shader's f32 translation.
+        if self.opts.backend != backend
+            || (gpu && (self.collapse3d.is_some() || width.max(height) > 1 << 23))
+            || (!gpu && (self.job.is_none() || self.vector_failure.is_none() || self.accel.is_some()))
             || !(2..=MAX_SOLID_LAYERS).contains(&visible.len())
             || ctx.comp.layers.len() > MAX_SOLID_LAYERS
-            || self.vector_failure.is_none_or(|failure| failure.get().is_some())
+            || self.vector_failure.is_some_and(|failure| failure.get().is_some())
             || !self.top
-            || self.opts.backend != Backend::Cpu
-            || self.accel.is_some()
             || self.profile.is_some()
             || self.reads.is_some()
             || self.partial.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
@@ -1185,8 +1210,8 @@ impl<'a> Renderer<'a> {
         if has_effects(front) {
             return None;
         }
-        let blurred = below.iter().any(has_effects);
-        // Only the unfiltered front solid can prove full coverage here.
+        let last_blur = below.iter().rposition(has_effects);
+        let blurred = last_blur.is_some();
         let mut rects = [color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 }; MAX_SOLID_LAYERS];
         let mut count = 0;
         let mut coincident = true;
@@ -1198,19 +1223,19 @@ impl<'a> Renderer<'a> {
                 || h == 0
                 || x < 0.0
                 || y < 0.0
-                || x + f64::from(w) > f64::from(canvas.width)
-                || y + f64::from(h) > f64::from(canvas.height)
+                || x + f64::from(w) > f64::from(width)
+                || y + f64::from(h) > f64::from(height)
             {
                 return false;
             }
-            if blurred {
-                return !std::ptr::eq(layer, *front) || (x == 0.0 && y == 0.0 && w == canvas.width && h == canvas.height);
+            if blurred && !gpu {
+                return !std::ptr::eq(layer, *front) || (x == 0.0 && y == 0.0 && w == width && h == height);
             }
             // aligned_solids proved integral translations, and both ends fit above.
             let (x0, y0) = (x as u32, y as u32);
             let rect = color::PxRect { x0, y0, x1: x0 + w, y1: y0 + h };
             if coincident && count > 0 && rect != rects[0] {
-                if std::env::var_os("EFFECTCRAFT_TESSERA_GRAPH").is_none_or(|v| v != "1") {
+                if !gpu && std::env::var_os("EFFECTCRAFT_TESSERA_GRAPH").is_none_or(|v| v != "1") {
                     return false;
                 }
                 coincident = false;
@@ -1231,6 +1256,13 @@ impl<'a> Renderer<'a> {
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
+        if gpu && let Some(i) = last_blur {
+            // The entire prefix, including every blur halo, is one potential
+            // full-frame writer. Only the plain panels above it may hide it.
+            rects[i] = color::PxRect { x0: 0, y0: 0, x1: width, y1: height };
+            let writers = solid_writers(&rects[i..count]);
+            return (writers & 1 == 0).then_some(writers << i);
+        }
         Some(if blurred || coincident { 1u64 << (visible.len() - 1) } else { solid_writers(&rects[..count]) })
     }
 
@@ -1250,16 +1282,10 @@ impl<'a> Renderer<'a> {
             // A spatial adjustment has already consumed and rounded the canvas.
             return self.draw_visible(ctx, canvas, &visible[end..], false, false);
         }
-        if blank && let Some(mut writers) = self.required_solids(ctx, &visible, canvas) {
-            // Only the original bottom layer may skip first-layer rounding.
-            blank = writers & 1 != 0;
-            visible.retain(|_| {
-                let keep = writers & 1 != 0;
-                writers >>= 1;
-                keep
-            });
-        }
         let size = (canvas.width, canvas.height);
+        if blank {
+            blank = self.retain_solid_writers(ctx, &mut visible, size, Backend::Cpu);
+        }
         let hidden = self.covered_below(ctx, &visible, size);
         let (below, visible) = visible.split_at(hidden);
         self.read_hidden(ctx, below);
