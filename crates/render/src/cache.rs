@@ -405,6 +405,12 @@ impl LayerCache {
         Some(whole)
     }
 
+    /// Whether `buf`, kept under `key`, was asked for again: a layer that holds still across
+    /// frames, which stays here once its frame is drawn.
+    pub(crate) fn retains(&self, key: u64, buf: &Arc<Buf>) -> bool {
+        self.inner.lock().is_ok_and(|g| g.map.get(&key).is_some_and(|e| e.reused && e.pixels.layer().is_some_and(|layer| Arc::ptr_eq(layer, buf))))
+    }
+
     /// The clear tiles of `buf`, kept under `key`: each is looked at once, by whichever frame needs
     /// it first.
     pub(crate) fn clear_tiles_of(&self, key: u64, buf: &Arc<Buf>) -> Option<Arc<ClearTiles>> {

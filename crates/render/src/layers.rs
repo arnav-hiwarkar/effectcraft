@@ -946,7 +946,8 @@ impl<'a> Renderer<'a> {
             && let Some(warp) = self.later((buf, key), canvas, &pl, blend, footprint)
         {
             if let Some(warp) = warp {
-                canvas.draw(*warp);
+                let kept = key.is_some_and(|key| self.cache.is_some_and(|cache| cache.retains(key, buf)));
+                canvas.draw(*warp, kept);
             }
             return Region::Empty;
         }

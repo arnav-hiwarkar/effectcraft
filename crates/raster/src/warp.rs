@@ -1129,7 +1129,12 @@ impl<S: AsRef<Image>> Warp<S> {
     /// Bytes of the source it keeps.
     pub fn bytes(&self) -> usize {
         let px = |img: &Image| std::mem::size_of_val(img.data.as_slice());
-        self.reduced.as_ref().map_or(0, px) + px(self.src.as_ref())
+        self.reduced.as_ref().map_or(0, px) + self.source_bytes()
+    }
+
+    /// Those of them that the caller's source takes, without what was made of it.
+    pub fn source_bytes(&self) -> usize {
+        std::mem::size_of_val(self.src.as_ref().data.as_slice())
     }
 
     /// Whether what it draws is rounded to bytes.

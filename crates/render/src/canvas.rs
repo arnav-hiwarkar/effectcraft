@@ -32,8 +32,10 @@ pub(crate) struct Canvas {
     px: Option<Vec<[u8; 4]>>,
     img: Option<Image>,
     waiting: Vec<Warp<Source>>,
-    /// Bytes of the layers that wait.
+    /// Bytes of the layers that wait, which drawing them would free.
     bytes: usize,
+    /// Bytes of those the layer cache keeps in any case.
+    kept: usize,
 }
 
 /// Writable rows of the current backing store, after pending draws.
@@ -184,12 +186,15 @@ impl<'a> ByteRows<'a> {
 /// Layers that may wait: they hold at most this part of a float canvas, as each would be freed once
 /// it is drawn, and every band of rows looks at all of them.
 const WAITING_PART: usize = 4;
+/// Drawing a layer the cache keeps frees nothing, so a full-size background need not force out a
+/// canvas of its own. Still bounded, in float canvases: the cache may drop them meanwhile.
+const WAITING_KEPT: usize = 4;
 const WAITING_LAYERS: usize = 512;
 
 impl Canvas {
     /// A clear one.
     pub fn new(width: u32, height: u32) -> Canvas {
-        Canvas { width, height, window: None, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0 }
+        Canvas { width, height, window: None, shared: None, px: None, img: None, waiting: Vec::new(), bytes: 0, kept: 0 }
     }
 
     pub fn clipped(width: u32, height: u32, rect: PxRect) -> Canvas {
@@ -252,15 +257,17 @@ impl Canvas {
         (self.width as usize).saturating_mul(self.height as usize)
     }
 
-    /// Draw a layer on top, now or later.
-    pub fn draw(&mut self, warp: Warp<Source>) {
+    /// Draw a layer on top, now or later. `kept`: the layer cache holds its source too.
+    pub fn draw(&mut self, warp: Warp<Source>, kept: bool) {
         if self.window.is_some_and(|r| !warp.writes_inside([r.x0, r.y0, r.x1, r.y1])) {
             self.expand_window();
         }
-        self.bytes = self.bytes.saturating_add(warp.bytes());
+        let shared = if kept { warp.source_bytes() } else { 0 };
+        self.kept = self.kept.saturating_add(shared);
+        self.bytes = self.bytes.saturating_add(warp.bytes().saturating_sub(shared));
         self.waiting.push(warp);
         let canvas = self.pixels().saturating_mul(size_of::<effectcraft_raster::Px>());
-        if self.bytes >= canvas / WAITING_PART || self.waiting.len() >= WAITING_LAYERS {
+        if self.bytes >= canvas / WAITING_PART || self.kept > canvas.saturating_mul(WAITING_KEPT) || self.waiting.len() >= WAITING_LAYERS {
             self.draw_waiting(None);
         }
     }
@@ -268,7 +275,7 @@ impl Canvas {
     /// Draw the layers that wait. With `to`, bytes become those of the image they were.
     fn draw_waiting(&mut self, to: Option<Pack>) {
         let waiting = std::mem::take(&mut self.waiting);
-        self.bytes = 0;
+        (self.bytes, self.kept) = (0, 0);
         if waiting.is_empty() && to.is_none() {
             return;
         }
@@ -583,7 +590,7 @@ fn finishing_a_span_matches_finishing_the_entire_deferred_canvas() {
                     let Planned::Later(warp) = Warp::plan((w, h), Source(layer.clone()), known, &matrix, &opts, depth) else {
                         panic!("the test placement must be deferred")
                     };
-                    canvas.draw(*warp);
+                    canvas.draw(*warp, false);
                 }
                 assert!(!canvas.waiting.is_empty());
                 canvas
@@ -598,6 +605,43 @@ fn finishing_a_span_matches_finishing_the_entire_deferred_canvas() {
                 assert_eq!(build().pack_part(rect, to), expected.packed(to), "{backdrop}, {levels:?}, {to:?}");
             }
         }
+    }
+}
+
+/// Full-size sources the cache keeps wait together, and draw what they draw one by one.
+#[test]
+fn cached_full_size_layers_wait_and_draw_the_same() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::warp::{Known, Planned, WarpOpts};
+
+    let (w, h) = (97, 65);
+    let mut img = Image::new(w, h);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        *p = if i % 7 < 3 { [0.0; 4] } else { [0.11, 0.2, (i % 53) as f32 / 90.0, 0.6] };
+    }
+    let source = Arc::new(Buf { img, scale: 1.0, offset: [0.0; 2] });
+    let build = |kept: bool, layers: usize| {
+        let mut canvas = Canvas::new(w, h);
+        for i in 0..layers {
+            let mode = if i % 2 == 0 { BlendMode::Normal } else { BlendMode::Add };
+            let m = Mat3::translate(vec2(i as f64 * 1.25, 3.0)) * Mat3::rotate_deg(i as f64 * 9.0);
+            let known = Known { bytes: || None, clear: || None };
+            let opts = WarpOpts { mode, ..Default::default() };
+            let Planned::Later(warp) = Warp::plan((w, h), Source(source.clone()), known, &m, &opts, Some(255.0)) else { panic!("expected a deferred warp") };
+            canvas.draw(*warp, kept);
+        }
+        canvas
+    };
+    assert!(build(false, 1).waiting.is_empty());
+    assert_eq!(build(true, 3).waiting.len(), 3);
+    // What they hold stays bounded even so.
+    assert!(build(true, 40).waiting.len() < 10);
+    let rect = PxRect { x0: 13, y0: 11, x1: 90, y1: 60 };
+    let to = Pack::Over([0.2, 0.5, 0.8]);
+    for layers in [3, 40] {
+        assert_eq!(build(true, layers).pack_part(rect, to), build(false, layers).pack_part(rect, to));
+        assert_eq!(build(true, layers).pack(to), build(false, layers).pack(to));
     }
 }
 
@@ -655,7 +699,7 @@ fn backed_runs_keep_both_rows_and_a_single_deferred_layer_across_a_wide_gap() {
     let at = Mat3::translate(vec2(992.5, 3.25)) * Mat3::rotate_deg(9.0);
     let known = Known { bytes: || None, clear: || None };
     let Planned::Later(warp) = Warp::plan(size, Source(source), known, &at, &opts, Some(255.0)) else { panic!("expected deferred placement") };
-    canvas.draw(*warp);
+    canvas.draw(*warp, false);
     for to in [Pack::Premultiplied, Pack::Alpha, Pack::Over([0.8, 0.1, 0.3])] {
         let rows = canvas.byte_rows(to).unwrap();
         let (mut full, mut scratch) = (Vec::new(), Vec::new());
@@ -717,7 +761,7 @@ fn packed_damage_keeps_the_backdrop_and_dissolve_phase_across_odd_edges() {
             }
             let known = Known { bytes: || None, clear: || None };
             let Planned::Later(warp) = Warp::plan(size, Source(Arc::clone(&source)), known, &at, &opts, levels) else { panic!("expected a deferred warp") };
-            canvas.draw(*warp);
+            canvas.draw(*warp, false);
             canvas
         };
         for backdrop in 0..=2 {
@@ -760,7 +804,7 @@ mod window_tests {
         let opts = WarpOpts { mode, seed: 83, opacity: 0.72, clip: clip.map(PxRect::to_rect), ..Default::default() };
         let m = Mat3::translate(vec2(7.25, -6.75)) * Mat3::rotate_deg(11.0) * Mat3::scale(vec2(0.83, 1.32));
         let Planned::Later(warp) = Warp::plan(SIZE, source, known, &m, &opts, levels) else { panic!("expected affine draw") };
-        canvas.draw(*warp);
+        canvas.draw(*warp, false);
     }
 
     #[test]
