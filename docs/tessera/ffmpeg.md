@@ -187,6 +187,30 @@ cross it. This dialect differs from SVT1, which keeps four-byte input commands.
    the original message deadline before retrying. The host kills and reaps
    the child on abandoned work.
 
+## Helper deployment and input ownership
+
+For a reproducible deployment, record the absolute executable path and
+`@sha256:HEX` pin for each recipe alongside its build and licence inventory.
+The FFmpeg recipes also accept `installed` to resolve a sibling under the
+CLI's `helpers` directory. Direct encoder recipes require explicit paths.
+
+| Selected recipe | Executable | Host handoff |
+| --- | --- | --- |
+| `svt-av1`, `svt-av1-scene`, grain variants and `svt-av1-offline` | SvtAv1EncApp | I420 pipe. Scene grain reads the first real luma plane before live startup. |
+| `aom-av1`, `aom-av1-good6`, `kvazaar`, `kvazaar-wpp` | aomenc or kvazaar | I420 pipe |
+| `ffmpeg-aom-rt8` | ffmpeg | I420 pipe |
+| `ffmpeg-x265`, `ffmpeg-x265-10` | ffmpeg | NV12 or P010 pipe |
+| `ffmpeg-shm-rt8`, `ffmpeg-shm-rt8-hold` | effectcraft-ffmpeg | FAV1 slots with their own ownership rules |
+
+On successful pipe drain, `borrowed I420` counts immutable pictures received
+by the writer adapter. Eligible inputs have even dimensions and tight 8-bit
+planes with exact allocation capacities. A writer credit holds the original
+owner in place of a staging buffer. Other pictures use the existing copy path.
+Each loan avoids staging 3,110,400 bytes at 1920×1080 or 12,441,600 bytes at
+3840×2160. The full picture still crosses stdin. Compare this count with
+pipe pictures and input bytes before attributing any timing change to lending.
+Keep shared-memory SVT1 and FAV1 measurements separate.
+
 ## Licence and delivery review
 
 This matrix records review boundaries. Separate processes alone do not grant

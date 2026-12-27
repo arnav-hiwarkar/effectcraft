@@ -775,11 +775,15 @@ impl Stream {
         let cancelled = Arc::clone(&cancel);
         let worker = std::thread::Builder::new().name("software-encoder".into()).spawn(move || {
             let install = Install { executable: &program, expected_sha256: sha256 };
+            let mut loans = 0u32;
             let source = |index: u32, previous: Upload| {
                 issue_credits(&recycle, index, request.frames, previous)?;
                 loop {
                     match next.recv_timeout(POLL) {
-                        Ok(frame) => return Ok(frame.at(u64::from(index) * u64::from(request.fps_den))),
+                        Ok(frame) => {
+                            loans += u32::from(matches!(frame, Upload::Shared(..)));
+                            return Ok(frame.at(u64::from(index) * u64::from(request.fps_den)));
+                        }
                         Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the export gave too few frames")),
                         Err(RecvTimeoutError::Timeout) if cancelled.load(Ordering::Relaxed) => return Err(io::ErrorKind::Interrupted.into()),
                         Err(RecvTimeoutError::Timeout) => {}
@@ -790,7 +794,7 @@ impl Stream {
             let drain = effectcraft_software::encode_pictures(request, install, digest, &cancelled, source, stage)?;
             let settings = drain.reported_settings.as_deref().unwrap_or("effective codec settings unavailable");
             Ok(Some(format!(
-                "{settings}, pipe {} pictures, {} input bytes, {} elementary payload bytes, peak {} outstanding, first packet after {} writer starts",
+                "{settings}, pipe {} pictures, {} input bytes, {} elementary payload bytes, peak {} outstanding, first packet after {} writer starts, {loans} borrowed I420",
                 drain.frames_written, drain.input_bytes, drain.payload_bytes, drain.peak_outstanding, drain.starts_at_first_packet
             )))
         })?;
@@ -925,6 +929,26 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    // Resolve scene grain from the actual first luma plane before either
+    // input representation can start the live encoder or consume a credit.
+    fn submit_planar(&mut self, input: holds::Input<'_>) -> Result<(), ExportError> {
+        self.usable()?;
+        let limits = Limits { stop: self.stop, by: None };
+        if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
+            limits.check()?;
+            let [y, _, _] = input.planes()?;
+            let noise = effectcraft_software::SceneNoise::estimate(request.width, request.height, y)
+                .ok_or_else(|| ExportError::Encode("scene grain declined: no consistent noise in flat areas of the first frame".into()))?;
+            let provider = Provider::SvtAv1SceneGrain(noise);
+            limits.check()?;
+            let stream = holds::Session::start(Request { provider, ..*request }, program.clone(), *sha256).map_err(Failure::Io)?;
+            // From here onward even an uncertain submission is terminal.
+            self.stream = Session::Running(stream);
+            self.samples.provider = provider;
+        }
+        Ok(self.stream.active()?.submit(input, limits, &mut self.samples)?)
+    }
+
     fn packets(&mut self, batch: holds::Batch) -> Result<Vec<HardwarePacket>, ExportError> {
         let from = match batch {
             holds::Batch::Encoded(packets) => packets,
@@ -1022,38 +1046,18 @@ impl HardwareJob for Job<'_> {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn accepts_shared_i420(&self) -> bool {
-        if self.accepts_surface() {
-            return false;
-        }
-        // Held HEVC compares the immutable input itself. AV1 lending
-        // requires the ordinary pipe, outside loop and SVT transports.
-        let svt = matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_));
-        matches!(self.stream, Session::Running(_))
-            && (self.samples.provider.is_hevc() || (!svt && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
+        // SVT1, FAV1 and loop replay have separate HardwareJob implementations.
+        // Here both the pipe and held HEVC can retain an immutable picture.
+        !self.accepts_surface()
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
-        self.usable()?;
-        self.stream.active()?.submit(holds::Input::Shared(&picture), Limits { stop: self.stop, by: None }, &mut self.samples)?;
-        Ok(())
+        self.submit_planar(holds::Input::Shared(&picture))
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         if self.accepts_surface() {
             return self.submit_packed(packed::Input::Eight([y, u, v]));
         }
-        self.usable()?;
-        let limits = Limits { stop: self.stop, by: None };
-        if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
-            limits.check()?;
-            let noise = effectcraft_software::SceneNoise::estimate(request.width, request.height, y)
-                .ok_or_else(|| ExportError::Encode("scene grain declined: no consistent noise in flat areas of the first frame".into()))?;
-            let provider = Provider::SvtAv1SceneGrain(noise);
-            limits.check()?;
-            let stream = holds::Session::start(Request { provider, ..*request }, program.clone(), *sha256).map_err(Failure::Io)?;
-            // From here onward even an uncertain submission is terminal.
-            self.stream = Session::Running(stream);
-            self.samples.provider = provider;
-        }
-        Ok(self.stream.active()?.submit(holds::Input::Planes([y, u, v]), limits, &mut self.samples)?)
+        self.submit_planar(holds::Input::Planes([y, u, v]))
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.usable()?;
@@ -1137,6 +1141,8 @@ mod tests {
             Provider::FfmpegX265P010,
             Provider::AomAv1Good6,
             Provider::SvtAv1P10,
+            Provider::SvtAv1P10Screen,
+            Provider::SvtAv1P10Grain8,
             Provider::SvtAv1Offline(19),
             Provider::KvazaarHevcFast,
         ] {
@@ -1175,6 +1181,7 @@ mod tests {
                     probe: None,
                     rejected: false,
                 };
+                assert_eq!(job.accepts_shared_i420(), recipe.surface_depth().is_none());
                 assert_eq!(job.no_input_dispatched(), !accepted);
             }
         }
@@ -1428,6 +1435,7 @@ mod tests {
             probe: None,
             rejected: false,
         };
+        assert!(job.accepts_shared_i420());
         let chroma = [128; 64 * 40];
         let result = job.submit(&[96; 128 * 80], &chroma, &chroma);
         assert!(matches!(result, Err(ExportError::Encode(reason)) if reason.contains("scene grain declined")));
