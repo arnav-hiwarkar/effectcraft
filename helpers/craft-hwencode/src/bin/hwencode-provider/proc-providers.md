@@ -94,6 +94,13 @@ before reading or reusing the picture. The job ends without a packet
 acknowledgement. Cancel and close remain available. No scalar fallback is
 allowed after submission. Other unknown frame fields remain protocol errors.
 
+On NVENC, AMF, QSV and VAAPI the host also rejects non-null ROI, QP map
+and picture QP claims on an accepted open, packet batch, individual packet
+or final drain receipt. A packet may belong to an earlier input than its
+acknowledgement, so neither its position in a batch nor the input index
+can certify a regional effect. Ordinary fixed-QP probe samples still
+require independent validation of the coded slice headers.
+
 For experimental HEVC target quality, keep the trusted `EFFECTCRAFT_HW_FFMPEG`
 setting above. Leave `EFFECTCRAFT_HW_RATE`, `EFFECTCRAFT_HW_BFRAMES` and
 `EFFECTCRAFT_NVENC_TRIAL` unset. The host pins the provider. Example render options

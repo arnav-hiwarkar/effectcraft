@@ -378,6 +378,7 @@ pub struct EncodedPacket {
 
 struct Incoming {
     reply: VideoReply,
+    picture_claim: bool,
     // Only opened and flushed can have a rate receipt. Never retain frame JSON.
     receipt: String,
 }
@@ -439,6 +440,7 @@ pub struct VideoHelper<'a> {
     conn: Option<Conn>,
     adapter: Option<isolation::Adapter>,
     active_device: Option<String>,
+    reject_picture_claims: bool,
     calibration: Option<Arc<InstalledCalibration>>,
     pair_frames: Option<u64>,
     pair_key: Option<u64>,
@@ -537,6 +539,7 @@ impl<'a> VideoHelper<'a> {
             conn: Some(conn),
             adapter,
             active_device: None,
+            reject_picture_claims: false,
             calibration: None,
             pair_frames: None,
             pair_key: None,
@@ -746,6 +749,7 @@ impl<'a> VideoHelper<'a> {
         let process_bridge =
             self.adapter.is_some() && device.api.eq_ignore_ascii_case(&p.device) && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
         let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
+        let reject_picture_claims = nvenc || patch_api || device.api.eq_ignore_ascii_case("vaapi");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
@@ -780,6 +784,7 @@ impl<'a> VideoHelper<'a> {
         }
         let plan = probe.as_ref().map(|probe| probe.plan);
         self.active_device = probe.map(|probe| probe.block_id);
+        self.reject_picture_claims = reject_picture_claims;
         self.vt_settings = videotoolbox.then(|| vt::Settings::new(p, vt.as_ref()));
         self.vt = vt;
         self.last_pressure = None;
@@ -1335,7 +1340,7 @@ impl<'a> VideoHelper<'a> {
             if spent {
                 return Ok(None);
             }
-            let Some(Incoming { reply, receipt }) = self.next(left)? else { return Ok(None) };
+            let Some(Incoming { reply, receipt, picture_claim }) = self.next(left)? else { return Ok(None) };
             match self.jobs.receive(&reply) {
                 Verdict::Dropped => {
                     dropped += 1;
@@ -1343,6 +1348,11 @@ impl<'a> VideoHelper<'a> {
                 }
                 Verdict::Break(why) => return Err(self.broke(why)),
                 verdict => {
+                    // Only live replies count. Reject before copying even a
+                    // delayed packet out of its slot or accepting a drain.
+                    if self.reject_picture_claims && picture_claim {
+                        return Err(self.broke("unnegotiated ROI or picture QP claim from the video helper".into()));
+                    }
                     self.apply(&verdict)?;
                     if matches!(&verdict, Verdict::Opened { .. } | Verdict::Flushed { .. }) {
                         let flush = matches!(&verdict, Verdict::Flushed { .. });
@@ -1715,7 +1725,9 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                                 VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
                                 _ => String::new(),
                             };
-                            Incoming { reply, receipt }
+                            let picture_claim = matches!(&reply, VideoReply::EncodeOpened { .. } | VideoReply::EncodePackets { .. } | VideoReply::EncodeFlushed { .. })
+                                && probe::claims_picture_controls(json);
+                            Incoming { reply, receipt, picture_claim }
                         });
                         let broken = reply.is_err();
                         if tx.send(Line::Reply(reply)).is_err() || broken {

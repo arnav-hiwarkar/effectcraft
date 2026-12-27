@@ -277,6 +277,14 @@ impl Fake {
             self.write(out.offset, &bytes);
             packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
+        if self.is("roi_delayed") && frame == 1 {
+            // The first packet belongs to frame zero, not this ack.
+            let mut reply = serde_json::json!({"op":"encode.packets","job":job,"frame":frame,"packets":packets});
+            reply["packets"][0]["roi_readback"] = serde_json::json!({"frame":0,"applied":true});
+            println!("{MAGIC}{reply}");
+            std::io::stdout().flush().unwrap();
+            return;
+        }
         let reply = VideoReply::EncodePackets { job, frame: Some(frame), packets };
         if self.paired() && frame.is_multiple_of(2) {
             self.unsent = Some(reply);
@@ -311,7 +319,19 @@ impl Fake {
             packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
         }
         let frames = packets.first().map(|p| p.pts + 1).unwrap_or_default();
+        if self.is("roi_drain") {
+            let reply = serde_json::json!({"op":"encode.packets","job":job,"frame":null,"packets":packets,"applied_roi":true});
+            println!("{MAGIC}{reply}");
+            std::io::stdout().flush().unwrap();
+            return;
+        }
         say(&VideoReply::EncodePackets { job, frame: None, packets: packets.clone() });
+        if self.is("roi_flushed") {
+            let reply = serde_json::json!({"op":"encode.flushed","job":job,"qp_map_readback":{"frames":frames}});
+            println!("{MAGIC}{reply}");
+            std::io::stdout().flush().unwrap();
+            return;
+        }
         if self.is("double_batch") {
             say(&VideoReply::EncodePackets { job, frame: None, packets });
         }
@@ -402,6 +422,7 @@ impl Fake {
                         "cqp_short" => reply["live_probe"]["checked_packets"] = 2.into(),
                         "cqp_delay" => reply["probe_frames"] = 5.into(),
                         "cqp_preset" => reply["requested_mode"] = "speed-cqp".into(),
+                        "cqp_roi" => reply["applied_roi"] = true.into(),
                         _ => {}
                     }
                 }
@@ -1037,7 +1058,7 @@ fn check_capabilities(exe: &Path) -> bool {
         all &= check("video: a matching CQP echo still requires acceptance of the actual probe", seen && outcome, &result);
     }
 
-    for scenario in ["cqp_live", "cqp_missing", "cqp_stale", "cqp_short", "cqp_delay", "cqp_preset", "cqp_override"] {
+    for scenario in ["cqp_live", "cqp_missing", "cqp_stale", "cqp_short", "cqp_delay", "cqp_preset", "cqp_override", "cqp_roi"] {
         let mut cmd = command(exe, scenario);
         cmd.env_remove("EFFECTCRAFT_HW_RATE").env_remove("EFFECTCRAFT_NVENC_TRIAL");
         if scenario == "cqp_override" {
@@ -1054,6 +1075,8 @@ fn check_capabilities(exe: &Path) -> bool {
         });
         let ok = if scenario == "cqp_live" {
             seen && result.is_ok()
+        } else if scenario == "cqp_roi" {
+            !seen && matches!(&result, Err(VideoError::Helper(why)) if why.contains("unnegotiated ROI"))
         } else {
             !seen && matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))
         };
@@ -1348,6 +1371,9 @@ pub fn run_checks(exe: &Path) -> bool {
     let breaks = [
         ("holds_too_many", "may wait"),
         ("wrong_order", "oldest unanswered"),
+        ("roi_delayed", "unnegotiated ROI"),
+        ("roi_drain", "unnegotiated ROI"),
+        ("roi_flushed", "unnegotiated ROI"),
         ("oob_packet", "outside its"),
         ("never_issued", "never issued"),
         ("double_batch", "nobody asked for"),
