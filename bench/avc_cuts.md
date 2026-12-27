@@ -52,3 +52,19 @@ or a shot with no complete group refuses the whole job, even if other
 shots would copy. `aligned_only` excludes all bridges. `including_bridge`
 is the hypothetical coverage if experimental heads passed quality review.
 Neither counts EffectCraft route hits. No bridge is enabled by this screen.
+
+## Capture phase sensitivity
+
+Run `python3 -B bench/avc_cuts.py --phase-census` for an aligned-only
+screen. Seven scripted timelines cover selects, cutaways, replay, dialogue,
+a one-frame ripple trim, half-second beats and jump cuts. Shift all source
+ranges together by 0–29 frames to vary the capture clock without changing
+the edit. A suffix is the shift in frames. These are correlated scenarios,
+not 210 independent observations of editor behaviour.
+
+Divide `admitted_frames` by `total_frames` for duration coverage under
+uniform phase weighting. `intact_frames` includes stranded groups in
+refused jobs. A partial head would need the bridge that failed the quality
+gate, so this mode refuses it without encoding or moving any cut. Only
+admitted jobs have paired measurements. The report cannot estimate wall
+time for refused jobs or a mixed workload.

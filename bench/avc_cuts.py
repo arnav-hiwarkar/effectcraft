@@ -199,7 +199,45 @@ def screen(work, spans, entry, original, packets, pictures):
     return dict(pairs=rows, speedup=median(r["fresh"] / r["copy"] for r in rows))
 
 
-def main(work, size):
+def phase_census():
+    """Shift each edit as a unit, preserving shot lengths, gaps and reuse."""
+    edits = {
+        "selects": [(240, 330), (0, 150), (180, 240)],
+        "cutaways": [(0, 90), (240, 270), (90, 180), (300, 330), (180, 240)],
+        "replay": [(34, 154), (94, 154), (214, 304)],
+        "dialogue": [(8, 141), (171, 319)],
+        "ripple_trim": [(0, 90), (121, 240), (270, 330)],
+        "beat_montage": [(n, n + 15) for n in range(0, 330, 15)],
+        "jump_cuts": [(4, 30), (43, 60), (76, 90), (100, 120)],
+    }
+    jobs = {}
+    for name, shots in edits.items():
+        for phase in range(FPS):
+            spans = [(a + phase, b + phase) for a, b in shots]
+            row = eligibility(spans)
+            if row["route"] == "experimental_bridge":
+                row["route"] = "refuse_bridge_quality"
+            jobs[f"{name}_{phase}"] = dict(spans=spans, **row)
+    return jobs
+
+
+def screen_corpus(work, entry, original, packets, pictures):
+    jobs = phase_census()
+    admitted = 0
+    for row in jobs.values():
+        if row["route"] != "aligned":
+            continue
+        result = screen(work, row["spans"], entry, original, packets, pictures)
+        require(all(pair["verified_copied"] == row["total"] for pair in result["pairs"]),
+                "incomplete aligned delivery")
+        row.update(result)
+        admitted += row["total"]
+    return dict(jobs=jobs, admitted_frames=admitted,
+                total_frames=sum(row["total"] for row in jobs.values()),
+                intact_frames=sum(row["intact"] for row in jobs.values()))
+
+
+def main(work, size, corpus=False):
     start = perf_counter()
     ffmpeg(work, "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={FPS}",
            "-frames:v", str(FPS * GROUPS), *ENCODE, "source.mp4")
@@ -208,21 +246,27 @@ def main(work, size):
     capture = perf_counter() - start
     pictures = frame_hashes(work, "source.mp4")
     require(len(pictures) == len(packets), "source decode count")
-    result = dict(size=size, capture_s=capture, short=census(MONTAGE), modelled_mix=edit_mix())
-    for name, spans in (("aligned", ALIGNED), ("trimmed", TRIMMED), ("intercut", INTERCUT)):
-        result[name] = census(spans)
-        result[name].update(screen(work, spans, entry, original, packets, pictures))
+    result = dict(size=size, capture_s=capture)
+    if corpus:
+        result["phase_census"] = screen_corpus(work, entry, original, packets, pictures)
+    else:
+        result.update(short=census(MONTAGE), modelled_mix=edit_mix())
+        for name, spans in (("aligned", ALIGNED), ("trimmed", TRIMMED), ("intercut", INTERCUT)):
+            result[name] = census(spans)
+            result[name].update(screen(work, spans, entry, original, packets, pictures))
+        loss = max(result[key]["pairs"][0]["max_seam_loss_db"] for key in ("trimmed", "intercut"))
+        result["bridge_quality_veto"] = loss > 0.5
     if sys.platform == "linux":
         import resource
         result["max_child_rss_kib"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    loss = max(result[key]["pairs"][0]["max_seam_loss_db"] for key in ("trimmed", "intercut"))
-    result["bridge_quality_veto"] = loss > 0.5
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size", choices=["160x90", "960x540"], default="960x540")
+    parser.add_argument("--phase-census", action="store_true",
+                        help="time only whole aligned edits across all capture phases")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        main(Path(directory), args.size)
+        main(Path(directory), args.size, args.phase_census)

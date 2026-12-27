@@ -1,8 +1,10 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
-from avc_cuts import ALIGNED, TRIMMED, FPS, admit, census, deliver, digest, eligibility
+from avc_cuts import (ALIGNED, TRIMMED, FPS, admit, census, deliver, digest, eligibility,
+                      screen_corpus)
 
 
 class AvcCutsTest(unittest.TestCase):
@@ -42,3 +44,20 @@ class AvcCutsTest(unittest.TestCase):
         shots = [(1, 90), (122, 180)]
         self.assertEqual(eligibility(shots)["route"], "experimental_bridge")
         self.assertEqual(eligibility(shots)["intact"], 3 * FPS)
+
+    def test_phase_sweep_times_only_exact_whole_edits(self):
+        def measure(work, spans, *args):
+            self.assertTrue(all(a % FPS == b % FPS == 0 for a, b in spans))
+            return dict(pairs=[dict(verified_copied=sum(b - a for a, b in spans))])
+
+        with patch("avc_cuts.screen", side_effect=measure) as timed:
+            report = screen_corpus(None, None, None, None, None)
+        rows = report["jobs"].values()
+        exact = [r for r in rows if all(a % FPS == b % FPS == 0 for a, b in r["spans"])]
+        self.assertGreater(len(exact), 0)
+        self.assertEqual(timed.call_count, len(exact))
+        self.assertEqual(report["admitted_frames"], sum(r["total"] for r in exact))
+        self.assertEqual(report["total_frames"], sum(r["total"] for r in rows))
+        self.assertLess(report["admitted_frames"], report["intact_frames"])
+        self.assertTrue(any(r["route"] == "refuse_bridge_quality" and r["intact"]
+                            for r in rows))
