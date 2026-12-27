@@ -90,6 +90,46 @@ fn planned_visibility_resamples_trims_and_rejects_changed_switches_and_snapshots
 }
 
 #[test]
+fn overlapping_stack_preserves_order_inside_and_outside_the_shared_trim() {
+    let (mut p, id) = scene("ec.channel.invert");
+    let comp = p.comp_mut(id).unwrap();
+    comp.layers[0].in_point = Tick(-10);
+    comp.layers[0].out_point = Tick(20);
+    let template = comp.layers[0].clone();
+    for _ in 1..20 {
+        comp.layers.push(template.clone());
+    }
+    // Without guides the remaining spans coincide. With guides the entire
+    // stack is active only from tick 2 through tick 6.
+    comp.layers[5].switches.guide = true;
+    comp.layers[5].in_point = Tick(2);
+    comp.layers[5].out_point = Tick(7);
+    for guides in [false, true] {
+        let (cache, plan) = (LayerCache::new(0), EffectPlan::default());
+        let mut r = renderer(&p, &cache, &plan);
+        r.opts.guides = guides;
+        r.prepare_effects(id, &[Tick(3), Tick(4)]);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        for time in [2, 7, 6, 1, -11, -10, 19, 20] {
+            let ctx = r.eval_ctx(id, Tick(time)).unwrap();
+            let planned = r.planned_visible(&ctx).unwrap();
+            let live = reference.visible_layers(&ctx);
+            assert_eq!(planned.len(), live.len(), "at {time}, guides {guides}");
+            assert!(planned.iter().zip(live).all(|(a, b)| std::ptr::eq(*a, b)), "stack order at {time}, guides {guides}");
+        }
+
+        // The edit keeps the job, layer IDs, layer count and every trim.
+        let mut edited = p.clone();
+        edited.comp_mut(id).unwrap().layers.swap(5, 12);
+        let mut stale = renderer(&edited, &cache, &plan);
+        stale.opts = r.opts;
+        let ctx = stale.eval_ctx(id, Tick(3)).unwrap();
+        assert!(stale.planned_visible(&ctx).is_none());
+        assert_eq!(stale.visible_layers(&ctx), Renderer::new(&edited, &NoFootage, r.opts).visible_layers(&ctx));
+    }
+}
+
+#[test]
 fn sparse_visibility_matches_the_live_stack_at_cuts_and_out_of_order() {
     let (mut p, id) = scene("ec.channel.invert");
     let comp = p.comp_mut(id).unwrap();
