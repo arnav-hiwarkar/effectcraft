@@ -39,17 +39,20 @@ impl Tracks {
         Self { color, alpha, screen }
     }
 
-    pub(super) fn description(&self, codes: &impl std::fmt::Debug) -> String {
+    pub(super) fn description(&self, codes: &impl std::fmt::Debug) -> Option<String> {
+        // Screen workers can independently lose their scratch grant, including
+        // when a later fresh range creates new workers. Ordinary inter packets
+        // and display-LAST packets cannot share one disk recipe.
+        if self.screen {
+            return None;
+        }
         let mut description = format!("{codes:?}{:?}", self.color);
         if let Some(alpha) = &self.alpha
             && alpha != &self.color
         {
             description.push_str("|lossless-alpha-v1");
         }
-        if self.screen {
-            description.push_str("|screen-last-v1");
-        }
-        description
+        Some(description)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -363,6 +366,24 @@ mod tests {
             y[152] = 255;
         }
         [y, u, v]
+    }
+
+    #[test]
+    fn a_worker_grant_can_change_coverage_packets_under_the_same_screen_request() {
+        let cfg = EncoderConfig { width: 17, height: 9, quality: 70, keyframe_interval: 7, ..Default::default() };
+        let tracks = Tracks::new(cfg.clone(), true, true, true);
+        let alpha = tracks.alpha.as_ref().unwrap();
+        let mut granted = Lane::new(alpha, false, true);
+        let mut denied = Lane::new(alpha, false, false);
+        let [y, u, v] = screen_source(0);
+        let next = |lane: &mut Lane| lane.encode(&y, &u, &v).unwrap().data;
+        assert_eq!(next(&mut granted), next(&mut denied));
+        assert_ne!(next(&mut granted), next(&mut denied));
+        assert!(tracks.description(&()).is_none());
+
+        // With lossy coverage too, the request has no effect on either track.
+        let regular = Tracks::new(cfg.clone(), true, false, false).description(&()).unwrap();
+        assert_eq!(Tracks::new(cfg, true, false, true).description(&()), Some(regular));
     }
 
     #[test]
