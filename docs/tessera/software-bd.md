@@ -518,6 +518,8 @@ The point columns are arm, index, bytes and pooled Y, U, V PSNR in dB.
 Positive BD-rate means more candidate bytes at equal PSNR. Positive worst
 loss means lower candidate PSNR at equal bytes anywhere on the fitted
 overlap, including between samples. Exit 2 flags either regression on any
-plane above numerical tolerance (1e-10 in rate ratio or dB). Exit 1 holds
-invalid evidence. Exit 0 clears this diagnostic alone. It cannot establish
-perceptual parity, speed, corpus coverage or eligibility for a default.
+plane above numerical tolerance (1e-10 in rate ratio or dB). A reversed quality
+ladder holds that plane while other planes can still flag a regression.
+Exit 1 holds incomplete evidence when no regression was established.
+Exit 0 clears this diagnostic alone. It cannot establish perceptual parity,
+speed, corpus coverage or eligibility for a default.

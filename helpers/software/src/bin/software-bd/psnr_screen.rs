@@ -25,12 +25,23 @@ fn screen(args: &[String], input: impl BufRead) -> Result<bool, Box<dyn std::err
         }
     }
     let mut loss = false;
+    let mut held = false;
     for (plane, name) in ["Y", "U", "V"].into_iter().enumerate() {
-        let delta = curve::compare(&base, &candidate, plane)?;
+        let delta = match curve::compare(&base, &candidate, plane) {
+            Ok(delta) => delta,
+            Err(reason) => {
+                eprintln!("{name} HOLD {reason}");
+                held = true;
+                continue;
+            }
+        };
         let (worst, bytes) = curve::worst_psnr_loss(&base, &candidate, plane)?;
         let rate = delta.rate.mean_log.exp_m1();
         loss |= rate > EPS || worst > EPS;
         println!("{name} BD-rate={:.10}% shared={:.5}..{:.5}dB worst_loss={worst:.10}dB at={bytes:.2}B", rate * 100., delta.low, delta.high);
+    }
+    if held && !loss {
+        return Err("incomplete plane coverage".into());
     }
     Ok(loss)
 }
@@ -77,6 +88,11 @@ mod tests {
             rows.push_str(&format!("{i}\t{bytes}\t{}\t{bytes}\t{}\n", base.display(), candidate.display()));
         }
         assert!(screen(&args, rows.as_bytes()).unwrap());
+        // A reversed luma ladder cannot hide the independent V regression.
+        std::fs::write(dir.join("b2"), [135, 135, 135, 135, 120, 121]).unwrap();
+        assert!(screen(&args, rows.as_bytes()).unwrap());
+        std::fs::write(dir.join("b2"), [135, 135, 135, 135, 120, 120]).unwrap();
+        assert!(screen(&args, rows.as_bytes()).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
