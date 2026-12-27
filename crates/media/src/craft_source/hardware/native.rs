@@ -15,6 +15,37 @@ const MAX_SEEK_INPUTS: usize = 512;
 const MAX_SEEK_OUTPUTS: usize = 16;
 
 impl Route {
+    pub(super) fn native_jump(&self, target: usize) -> bool {
+        !self.frames.is_empty() && target != self.first + self.frames.len() && target + 1 != self.first
+    }
+
+    // A return across an IDR can alternate two full-capacity batches, even
+    // when the requested pictures alone fit. Charge only the consecutive
+    // used pictures touching the seam, and only on a demonstrated return.
+    // Pass the original budget to replace_native so it can keep that edge.
+    pub(super) fn native_slots(&self, track: &Track, target: usize, format: Format, room: usize, slots: usize) -> usize {
+        let len = self.frames.len();
+        let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / format.bytes());
+        if capacity < 2 || len == 0 || self.native_jump(target) {
+            return slots;
+        }
+        let reverse = target + 1 == self.first;
+        let seam = if reverse { self.first } else { target };
+        if !track.samples.get(seam).is_some_and(|sample| sample.is_sync) {
+            return slots;
+        }
+        let Some(distance) = self.scrub.reuse_distance(target, 1) else { return slots };
+        if distance >= capacity {
+            return slots;
+        }
+        let touched = if reverse {
+            self.used.trailing_ones()
+        } else {
+            (self.used << (u64::BITS as usize - len)).leading_ones()
+        };
+        capacity - distance.min(touched as usize)
+    }
+
     pub(super) fn native_long_seek(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
         let pool = self.ready.as_ref().is_some_and(|(_, install)| install.pool);
         self.native_window(format, track, target, room, slots, pool)
@@ -32,12 +63,13 @@ impl Route {
         let consumed = len > 1 && self.used.count_ones() as usize == len;
         let sustained = consumed && ((reverse && self.descending) || (self.forward && target == self.first + len));
         let (transfer, bytes) = if sustained { (Transfer::SequentialGop, 4 * WINDOW_LIMIT) } else { (Transfer::SingleGopSurface, WINDOW_LIMIT) };
-        let capacity = slots.min(MAX_SEEK_OUTPUTS).min(room.min(bytes) / format.bytes());
+        let available = if pool { self.native_slots(track, target, format, room, slots) } else { slots };
+        let capacity = available.min(MAX_SEEK_OUTPUTS).min(room.min(bytes) / format.bytes());
         // A backwards step needs the same compressed prefix. Keep its
         // last pictures instead of speculatively reading past the request.
         // A disjoint jump gives no evidence for reading a forward suffix.
         // One exact picture also leaves room for a return to the old position.
-        let isolated = pool && len != 0 && target != self.first + len;
+        let isolated = pool && self.native_jump(target);
         let keep = if reverse || isolated { capacity.min(1) } else { capacity };
         let mut run = Batch::plan_bounded(format, track, target, room, keep, transfer, MAX_SEEK_INPUTS)?;
         if reverse {
@@ -45,11 +77,9 @@ impl Route {
             run.download = run.target;
         }
         if pool {
-            self.park_native(run, room, slots);
-            self.clear_active();
-        } else {
-            self.clear();
+            return Some(self.replace_native(run, reverse, room, slots));
         }
+        self.clear();
         self.descending = reverse;
         Some(run)
     }

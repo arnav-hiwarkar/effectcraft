@@ -128,15 +128,59 @@ impl Batch {
 }
 
 impl Route {
-    // Reserve the incoming run before retaining any verified CPU frames.
-    // Walk from the active window out through recent neighbors, so a short
-    // ping-pong loop can cross more than one decoder launch in either order.
-    pub(super) fn park_native(&mut self, batch: Batch, room: usize, slots: usize) {
+    // The ordinary planner gets the first 120 inputs of each GOP. Native
+    // pooling must survive this path too, including SequentialSurface (which
+    // otherwise bypasses the generic pool altogether).
+    fn native_short(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
+        let stride = self.scrub.reverse_stride(format, room, slots);
+        let reverse = !self.frames.is_empty() && target < self.first && (target + 1 == self.first || stride);
+        let available = self.native_slots(track, target, format, room, slots);
+        let batch = if reverse {
+            let sustained = stride || (self.descending && self.used.count_ones() as usize == self.frames.len());
+            Batch::reverse(format, track, target, room, available, sustained)?
+        } else {
+            let keep = if self.native_jump(target) { available.min(1) } else { available };
+            Batch::plan(format, track, target, room, keep, transfer)?
+        };
+        let mut run = self.replace_native(batch, reverse, room, slots);
+        if reverse && run.download > batch.download {
+            // A sustained reverse scan can include complete earlier GOPs.
+            // After clipping against a verified neighbor, submit only the
+            // IDR chain needed by the first remaining output. The input
+            // builder still checks that the new start really is an IDR.
+            run.start = track.sync_sample_before(run.download);
+        }
+        Some(run)
+    }
+
+    pub(super) fn replace_native(&mut self, mut batch: Batch, reverse: bool, room: usize, slots: usize) -> Batch {
+        // A demand miss can bridge a gap between verified runs. Stop at
+        // the closest occupied ordinal without cutting the IDR prefix. The
+        // request itself is at the opposite end and already missed lookup.
+        let mut neighbor = None;
+        for (i, window) in self.parked.iter().enumerate() {
+            let end = window.first + window.frames.len();
+            if reverse && batch.target < end && end < batch.end {
+                batch.target = end;
+                batch.download = end;
+                neighbor = Some(i);
+            } else if !reverse && batch.target < window.first && window.first < batch.end {
+                batch.end = window.first;
+                neighbor = Some(i);
+            }
+        }
+
+        // Reserve the incoming run first. A neighbor that shortened the
+        // download has priority even when only one spare slot remains.
         let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / batch.format.bytes());
         let mut free = capacity.saturating_sub(batch.retained().len());
+        let next = neighbor.map(|index| self.parked.remove(index));
         if !self.frames.is_empty() {
             let mut window = Window::default();
             window.exchange(&mut self.first, &mut self.used, &mut self.frames);
+            self.parked.insert(0, window);
+        }
+        if let Some(window) = next {
             self.parked.insert(0, window);
         }
 
@@ -170,6 +214,9 @@ impl Route {
             remaining -= 1;
             true
         });
+        self.clear_active();
+        self.descending = reverse;
+        batch
     }
 
     pub(super) fn mac_transfer(&self, target: usize, pool: bool) -> Transfer {
@@ -403,6 +450,9 @@ impl Route {
 
     // Called on a demand miss after the old prediction has been retired.
     pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
+        if self.ready.as_ref().is_some_and(|(_, install)| install.native && install.pool) {
+            return self.native_short(format, track, target, room, slots, transfer);
+        }
         let pool = matches!(transfer, Transfer::PooledSurface);
         let stride = pool && self.scrub.reverse_stride(format, room, slots);
         let reverse = pool && !self.frames.is_empty() && target < self.first && (target + 1 == self.first || stride);
@@ -428,11 +478,7 @@ impl Route {
         if !pool {
             self.parked.clear();
         } else {
-            // Stepping back across the long-seek threshold uses the ordinary
-            // planner. Protect the same edge without displacing other layers.
-            if reverse && self.parked.is_empty() && self.ready.as_ref().is_some_and(|(_, install)| install.native) {
-                self.park_native(batch, room, slots);
-            } else if !self.frames.is_empty() && !reverse && !exhausted {
+            if !self.frames.is_empty() && !reverse && !exhausted {
                 let mut window = Window::default();
                 window.exchange(&mut self.first, &mut self.used, &mut self.frames);
                 self.parked.insert(0, window);
@@ -475,7 +521,7 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Batch, Format, Route, Tick, Track, Transfer, VideoFrame, WINDOW_LIMIT};
-    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, isobmff, output, prefetch::Pending};
+    use crate::craft_source::hardware::{Codec, INPUT_LIMIT, MAX_FRAMES, isobmff, output, prefetch::Pending};
     use crate::craft_source::tests::generated_h264_movie;
     use craft_frame::PixelData;
 
@@ -491,6 +537,106 @@ mod tests {
         assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
         let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
         assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn native_reverse_bridge_omits_whole_gops_but_preserves_required_references() {
+        let movie = generated_h264_movie(80, 8, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        // Bridge to an existing frame just before an IDR or partway
+        // through either of the final two GOPs in the expanded run.
+        for anchor in [39, 41, 50] {
+            let mut route = Route::default();
+            let request = |route: &mut Route, target, slots| {
+                assert!(route.lookup(target, true).is_none());
+                let transfer = route.mac_transfer(target, true);
+                let run = route.native_short(format, track, target, WINDOW_LIMIT, slots, transfer).unwrap();
+                let frame = publish(route, track, run, target);
+                check(track, target, &frame);
+                (run, Arc::downgrade(&frame))
+            };
+            let (_, parked) = request(&mut route, anchor, 1);
+            request(&mut route, 64, 64);
+            let (previous, _) = request(&mut route, 63, 64);
+            for target in (previous.target..63).rev() {
+                check(track, target, &route.lookup(target, true).unwrap().0);
+            }
+            let target = previous.target - 1;
+            let expanded = Batch::reverse(format, track, target, WINDOW_LIMIT, 64, true).unwrap();
+            let (bridge, _) = request(&mut route, target, 64);
+            assert!(bridge.start > expanded.start);
+            assert_eq!(bridge.start, track.sync_sample_before(anchor + 1));
+            assert_eq!(bridge.download..bridge.end, anchor + 1..target + 1);
+            for ordinal in (anchor + 1..target).rev() {
+                check(track, ordinal, &route.lookup(ordinal, true).unwrap().0);
+            }
+            assert!(Arc::ptr_eq(&parked.upgrade().unwrap(), &route.lookup(anchor, true).unwrap().0));
+        }
+    }
+
+    #[test]
+    fn native_repeated_idr_crossings_displace_speculation_before_verified_seam_pictures() {
+        let movie = generated_h264_movie(144, 128, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let bytes = format.bytes();
+        // Enter from either side. The first turn has no history and can
+        // fill the pool. The return must keep the opposite edge resident.
+        for (sequence, width) in [(&[127, 127, 128, 127][..], 2), (&[128, 127, 128], 2), (&[126, 127, 128, 129, 128, 127], 4)] {
+            for (slots, room) in [(width, WINDOW_LIMIT), (64, (width + 1) * bytes - 1)] {
+                let mut route = Route::default();
+                for &target in sequence {
+                    let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                        hit
+                    } else {
+                        let transfer = route.mac_transfer(target, true);
+                        let run = route
+                            .native_short(format, track, target, room, slots, transfer)
+                            .or_else(|| route.native_window(format, track, target, room, slots, true))
+                            .unwrap();
+                        assert_eq!(run.start, track.sync_sample_before(target));
+                        let parked = route.parked.iter().map(|w| w.frames.len()).sum::<usize>();
+                        assert!(parked + run.retained().len() <= width);
+                        publish(&mut route, track, run, target)
+                    };
+                    check(track, target, &frame);
+                }
+                let edge = 128 - width / 2..128 + width / 2;
+                let originals: Vec<_> = edge.clone().map(|target| route.lookup(target, true).expect("seam fits").0).collect();
+                for target in edge.clone().rev().chain(edge.clone()) {
+                    let (hit, _) = route.lookup(target, true).unwrap();
+                    check(track, target, &hit);
+                    assert!(Arc::ptr_eq(&hit, &originals[target - edge.start]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_first_crossing_and_one_slot_still_request_the_available_run() {
+        let movie = generated_h264_movie(32, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for slots in [1, 2] {
+            let mut route = Route::default();
+            for target in [16, 16, 16, 15, 16] {
+                if let Some((hit, _)) = route.lookup(target, true) {
+                    check(track, target, &hit);
+                    continue;
+                }
+                let transfer = route.mac_transfer(target, true);
+                let run = route.native_short(format, track, target, WINDOW_LIMIT, slots, transfer).unwrap();
+                if target == 15 || slots == 1 {
+                    assert_eq!(run.retained().len(), slots);
+                }
+                check(track, target, &publish(&mut route, track, run, target));
+            }
+            assert_eq!(route.lookup(15, true).is_some(), slots > 1);
+        }
     }
 
     #[test]
@@ -638,6 +784,71 @@ mod tests {
         assert!(route.lookup(124, true).is_none());
         let resumed = route.native_window(format, track, 172, WINDOW_LIMIT, 3, true).unwrap();
         assert!(resumed.end > 173);
+    }
+
+    #[test]
+    fn native_turns_survive_both_planners_and_forward_window_growth() {
+        let movie = generated_h264_movie(160, 160, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let miss = |route: &mut Route, target| {
+            assert!(route.lookup(target, true).is_none());
+            let transfer = route.mac_transfer(target, true);
+            let batch = route
+                .native_short(format, track, target, WINDOW_LIMIT, 96, transfer)
+                .or_else(|| route.native_window(format, track, target, WINDOW_LIMIT, 96, true))
+                .unwrap();
+            let frame = publish(route, track, batch, target);
+            check(track, target, &frame);
+            (batch, Arc::downgrade(&frame))
+        };
+        let (_, high) = miss(&mut route, 136);
+        let (back, edge) = miss(&mut route, 135);
+        for target in (back.target..135).rev() {
+            check(track, target, &route.lookup(target, true).unwrap().0);
+        }
+        let (ordinary, _) = miss(&mut route, back.target - 1);
+        assert!(ordinary.end - ordinary.start <= MAX_FRAMES);
+        for target in back.target..=136 {
+            check(track, target, &route.lookup(target, true).unwrap().0);
+        }
+        assert!(edge.upgrade().is_some() && high.upgrade().is_some());
+
+        route.clear();
+        let (first, original) = miss(&mut route, 40);
+        for target in 41..first.end {
+            check(track, target, &route.lookup(target, true).unwrap().0);
+        }
+        let (grown, _) = miss(&mut route, first.end);
+        assert!(grown.retained().len() > first.retained().len());
+        assert!(Arc::ptr_eq(&original.upgrade().unwrap(), &route.lookup(40, true).unwrap().0));
+        let (jump, _) = miss(&mut route, 13);
+        assert_eq!(jump.download..jump.end, 13..14);
+    }
+
+    #[test]
+    fn native_gap_download_stops_at_the_verified_endpoint_in_either_direction() {
+        let movie = generated_h264_movie(170, 170, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for (anchor, other, target) in [(150, 135, 136), (135, 150, 149)] {
+            let mut route = Route::default();
+            let seed = route.native_window(format, track, anchor, WINDOW_LIMIT, 1, true).unwrap();
+            let original = Arc::downgrade(&publish(&mut route, track, seed, anchor));
+            let jump = route.native_window(format, track, other, WINDOW_LIMIT, 15, true).unwrap();
+            publish(&mut route, track, jump, other);
+            let bridge = route.native_window(format, track, target, WINDOW_LIMIT, 15, true).unwrap();
+            assert_eq!(bridge.download..bridge.end, 136..150);
+            assert_eq!(bridge.start, track.sync_sample_before(target));
+            check(track, target, &publish(&mut route, track, bridge, target));
+            assert!(route.lookup(other, true).is_none());
+            let hit = route.lookup(anchor, true).unwrap().0;
+            assert!(Arc::ptr_eq(&original.upgrade().unwrap(), &hit));
+            check(track, anchor, &hit);
+        }
     }
 
     #[test]
