@@ -625,7 +625,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     };
     let beside = Beside::shared();
     let plan = StreamPlan::vp9(cfg, alpha, total);
-    let stream = Stream::new(job, comp, plan, || tracks.description(&codes));
+    let stream = job.kept.get().and_then(|_| tracks.description(&codes)).and_then(|about| Stream::new(job, comp, plan, || about));
     let mut runs = Runs::new(stream.as_ref(), total, 1);
     runs.repeat(gops.encoders().len());
     let mut cycles = if can_retain && stream.is_none() && job.splice_replay {
