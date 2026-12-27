@@ -24,13 +24,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let [_, mode, program, pin, source, destination, width, height, num, den, count, kbps, gop, threads]: [String; 14] =
-        std::env::args().collect::<Vec<_>>().try_into().map_err(|_| {
-            "expected uniform|adaptive AOMENC SHA256 INPUT.i420 OUTPUT.ivf WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES KBPS GOP THREADS"
-        })?;
+        std::env::args().collect::<Vec<_>>().try_into().map_err(
+            |_| "expected uniform|adaptive|screen|screen-control AOMENC SHA256 INPUT.i420 OUTPUT.ivf WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES KBPS GOP THREADS",
+        )?;
     let policy = match mode.as_str() {
         "uniform" => Policy::Uniform,
         "adaptive" => Policy::Adaptive,
-        _ => return Err("expected uniform or adaptive".into()),
+        "screen" => Policy::Screen,
+        "screen-control" => Policy::ScreenControl,
+        _ => return Err("expected uniform, adaptive, screen or screen-control".into()),
     };
     let request = Request {
         provider: Provider::AomAv1Good6,
@@ -66,9 +68,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("could not remove staging link: {error}");
     }
     for run in result? {
-        println!("requested\t{}\t{}\t{}", run.start, run.frames, run.denominator);
+        if matches!(policy, Policy::Screen | Policy::ScreenControl) {
+            println!("classified\t{}\t{}\t{}", run.start, run.frames, u8::from(run.graphics));
+        } else {
+            println!("requested\t{}\t{}\t{}", run.start, run.frames, run.denominator);
+        }
     }
-    eprintln!("IVF drained. Scale signaling, decode and seam quality remain unverified.");
+    eprintln!("IVF drained. Tool use, scale signaling, decode and seam quality remain unverified.");
     Ok(())
 }
 
