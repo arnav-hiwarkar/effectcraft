@@ -5,6 +5,43 @@ use craft_video::hevc::decode::dpb::PocState;
 
 use super::{HardwareCodec, HardwarePacket, HardwareRequest, Headers, Readback, Samples, picture};
 
+impl HardwareRequest {
+    /// Check one independently drained, zero-origin, low-delay shot before
+    /// the caller can retain or mux it. This cannot prove pixel fidelity.
+    pub fn closed_shot_entry(&self, config: &[u8], packets: &[HardwarePacket]) -> Result<super::SampleEntry, String> {
+        if !matches!(self.codec, HardwareCodec::Av1 | HardwareCodec::Hevc)
+            || self.quality.is_some()
+            || self.rate.contains(&0)
+            || !(1..=100_000).contains(&self.keyint)
+            || !(1..=u64::from(self.keyint)).contains(&self.frames)
+            || self.frames != packets.len() as u64
+        {
+            return Err("invalid closed shot clock, format or length".into());
+        }
+        let (mut entry, headers) = self.configuration(config, 0, false)?;
+        let mut poc = PocState::default();
+        let mut readback = Readback::default();
+        for (index, packet) in packets.iter().enumerate() {
+            let at = index as i64 * i64::from(self.rate[1]);
+            let key = index == 0;
+            if packet.pts != at || packet.dts != at || packet.key != key || picture(self.codec, &packet.data)? != key {
+                return Err("shot needs exactly one initial sync sample and consecutive local times".into());
+            }
+            let slice = headers.parse(&packet.data, &mut readback, None, false)?;
+            if let Headers::Hevc { sps, .. } = &headers {
+                let slice = slice.ok_or("missing HEVC shot slice")?;
+                let order = poc.compute(&slice, sps.max_poc_lsb(), key);
+                if sps.max_sub_layers_minus1 != 0 || slice.is_b() || order != index as i32 {
+                    return Err("reordered or layered HEVC shot".into());
+                }
+                poc.update(&slice, order);
+            }
+        }
+        super::tag_nclx_limited(&mut entry, super::Codes { primaries: self.primaries, transfer: self.transfer, matrix: self.matrix });
+        Ok(entry)
+    }
+}
+
 /// One visible picture per sample, no leading pictures, POC zero at
 /// each IDR and unit increments in presentation order within each group.
 pub struct HevcOrder {

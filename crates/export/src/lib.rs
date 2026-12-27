@@ -113,6 +113,7 @@ pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
+pub use plan::{Currency, Decision, DeliveryPlan, ExportPlan, ExportRequest, Platform, Receipt, Refusal, Segment, Segments, compile};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
@@ -542,7 +543,7 @@ impl Drop for RemoveOutputs<'_, '_> {
 }
 
 async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t0: Instant, companions: Fanout<'_>) -> Result<Report> {
-    use plan::{ExportPlan, Writer};
+    use plan::Writer;
 
     let comp = cx.comp().ok_or(ExportError::NoComp)?;
     let plan = ExportPlan::resolve(comp, cx.settings, cx.output, cx.project.settings.bit_depth);

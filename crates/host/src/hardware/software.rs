@@ -10,6 +10,7 @@
 
 mod aom_loop;
 mod holds;
+pub(super) mod link;
 mod packed;
 mod screen;
 mod svt;
@@ -1430,6 +1431,7 @@ mod tests {
         let config = craft_media::isobmff::HevcConfig::parse(&enc.hvcc()).expect("hvcC");
         let mut samples = Samples::new(Provider::KvazaarHevcFast);
         let mut first = Vec::new();
+        let mut shot = Vec::new();
         for (i, v) in [40u16, 90, 200].into_iter().enumerate() {
             let (y, c) = (vec![v; 128 * 80], vec![128u16; 64 * 40]);
             let sample = enc.encode(&hevc::Frame { y: &y, u: &c, v: &c, y_stride: 128, uv_stride: 64 }).expect("picture");
@@ -1446,12 +1448,22 @@ mod tests {
                 units.extend_from_slice(nal);
                 rest = tail;
             }
+            let at = i as i64 * i64::from(r.rate[1]);
+            shot.push(HardwarePacket { data: sample.data.clone(), pts: at, dts: at, key: sample.keyframe });
             assert_eq!(samples.convert_hevc(&units), Ok((sample.data, sample.keyframe)), "picture {i}");
             if i == 0 {
                 first = units;
             }
         }
         let (record, _) = samples.configuration(std::iter::once(first.as_slice()), &r).expect("configuration");
+        r.closed_shot_entry(&record, &shot).unwrap();
+        assert!(r.closed_shot_entry(&record, &shot[..2]).is_err());
+        shot[1].pts += 1;
+        assert!(r.closed_shot_entry(&record, &shot).is_err());
+        shot[1].pts -= 1;
+        shot[1].data = shot[0].data.clone();
+        shot[1].key = true;
+        assert!(r.closed_shot_entry(&record, &shot).is_err());
         // A helper that silently ignored the grid request must fail admission.
         assert!(r.validate_hevc_parallelism(&record, Some([2, 2])).is_err());
         let record = craft_media::isobmff::HevcConfig::parse(&record).expect("hvcC");

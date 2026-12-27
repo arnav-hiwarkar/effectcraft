@@ -20,6 +20,10 @@ pub(crate) enum Exact {
     Tiles,
     /// Draw separated CPU damage footprints independently.
     SplitDamage,
+    /// Share CPU pictures whose moving layers are fully covered.
+    CoveredHolds,
+    /// Fuse pointwise adjustments inside retained damage windows.
+    WindowGrades,
     /// Clip CPU artwork to a small output crop before compositing.
     Crop,
     /// A picture covered by a still, opaque layer is drawn once.
@@ -40,6 +44,8 @@ pub(crate) enum Exact {
     Vp9Shared,
     /// Repeated ProRes slices share conversion and compression within a picture.
     ProResSlices,
+    /// Draw up to four disjoint groups of moving footprints.
+    DamageBands,
 }
 
 impl Exact {
@@ -49,6 +55,8 @@ impl Exact {
             Self::SequenceRepeats => "EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS",
             Self::RevisionInputs => "EFFECTCRAFT_TESSERA_REVISION_INPUTS",
             Self::CardHolds => "EFFECTCRAFT_TESSERA_CARD_HOLDS",
+            Self::WindowGrades => "EFFECTCRAFT_TESSERA_WINDOW_GRADES",
+            Self::CoveredHolds => "EFFECTCRAFT_TESSERA_COVERED_HOLDS",
             Self::SplitDamage => "EFFECTCRAFT_TESSERA_SPLIT_DAMAGE",
             Self::Tiles => "EFFECTCRAFT_TESSERA_TILES",
             Self::Crop => "EFFECTCRAFT_TESSERA_CROP",
@@ -60,6 +68,7 @@ impl Exact {
             Self::PngCycle => "EFFECTCRAFT_PNG_CYCLE",
             Self::MatteReuse => "EFFECTCRAFT_SEQUENCE_MATTE_REUSE",
             Self::Vp9Shared => "EFFECTCRAFT_VP9_SHARED",
+            Self::DamageBands => "EFFECTCRAFT_TESSERA_DAMAGE_BANDS",
             Self::ProResSlices => "EFFECTCRAFT_PRORES_SLICES",
         }
     }

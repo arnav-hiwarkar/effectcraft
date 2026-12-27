@@ -1,4 +1,52 @@
-# Explicit hardware video helpers
+# Hardware video helpers
+
+## Automatic selection for native sessions
+
+The desktop app, CLI and native automation sessions look for the bundled
+`effectcraft-helper-video` executable in the application’s `helpers`
+directory or macOS `Contents/Helpers`. Windows uses the `.exe` suffix.
+With a matching local calibration, ordinary bitrate H.264 and HEVC exports
+try a live probe by default. Set `EFFECTCRAFT_AUTO_HARDWARE=0` to stay on
+software. Explicit CLI providers override automatic selection. Browser
+exports, private timelines, other codecs and the standalone file exporter
+retain their existing paths. No helper is downloaded. Discovery cannot
+read a project-specified program or search PATH.
+
+The installer must place a regular `effectcraft-hardware-v1.json` file
+next to the installed helper. Limit it to 256 KiB. Supply an array of
+one to five objects in preference order, with each API listed once.
+
+- `api` is one of `VideoToolbox`, `nvenc`, `amf`, `qsv` or `vaapi`.
+  The last four use the bundled `hwencode-provider` installed under the
+  helper name and the adjacent `ffmpeg` or `ffmpeg.exe`. For Linux QSV
+  and VAAPI, `render_node` can supply the numeric suffix of the calibrated
+  DRM render node. The provider checks its vendor before opening.
+- `generation` identifies the machine, driver, host build, render path
+  and tested workload. During calibration set `EFFECTCRAFT_HW_PAIR_GENERATION`
+  to this value. Run `hardware_export --probe` on the final installation
+  with the same encoder path, driver revision, node and controls. Use the
+  emitted hex `calibration_key` for each tested request. The installed
+  generation supplies the default at runtime. A conflicting override
+  invalidates the table.
+- `quality` holds one to 256 measured objects in the same format as the
+  [pair quality evidence](#admit-a-measured-pair-for-independent-exports).
+  Use the key for the requested bitrate, depth, geometry, timing and frame
+  count. Require a matching four-point curve against patched software,
+  all three worst-scene plane losses at most +2%, at least 1.5× median
+  throughput and successful independent decode and metadata checks.
+  Never infer these results from a provider name or a packet probe.
+
+An absent or malformed table prevents helper launch. After hello, a changed
+installation, advertised device or encode request declines before the live
+open. Successful selection reports installed calibration and the live probe.
+Unsupported quality modes stay on the original software settings. Each
+movie still uses one encoder through drain. The pair gate is separate.
+
+**Unmeasured.** No device calibration ships with this source change. A local
+installation must qualify before selection can succeed. The installer must
+regenerate the evidence when a driver or workload changes without changing
+the advertised device information. The bridge can report a generic driver
+name. Its receipt cannot independently detect every external driver update.
 
 ## Hypothesis before implementation
 
@@ -28,9 +76,19 @@ drain. A first-submit failure can already mean the helper consumed input.
 Any such failure must abort and preserve the old destination. Never splice
 streams, infer concurrency from slot count or substitute cached packets.
 
+## Device-only input
+
+The exchange protocol accepts host bytes. A negotiated NV12 or P010LE
+layout, including a lease on a mapped readback, cannot identify the render
+device or signal completion of a device import. An operator can set
+`EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE=1` to exclude host-byte helpers.
+All current helpers then decline before launch. The ordinary software
+fallback policy still applies and the refusal is reported. This switch
+does not enable zero-copy encoding.
+
 ## Process bridge concurrency
 
-The named NVENC, AMF, QSV, VAAPI and MF process bridges share one
+By default the named NVENC, AMF, QSV, VAAPI and MF process bridges share one
 nonblocking reservation per host process. Their API names cannot establish
 independent hardware capacity. A competing export can complete discovery
 but declines before exchange reservation and the live `encode.open` probe.
@@ -77,6 +135,47 @@ engine use, device overlap, output timing, decoded quality, rate, memory and
 thermal stability before considering any production concurrency change.
 The example cannot prove that a driver ran two engines, and never changes
 session admission or authorizes segment parallelism.
+
+### Admit a measured pair for independent exports
+
+**Unmeasured on hardware.** The host can admit two independent movies already
+scheduled concurrently in one process. It tries the configured adapters in
+order, so put the faster solo provider first. A busy provider declines before
+the live probe and allows the next adapter to try. No movie is split and
+no additional render workers start. The existing VT process and machine
+locks still apply. Two VT sessions cannot qualify. MF stays exclusive.
+
+1. Set `EFFECTCRAFT_HW_PAIR_GENERATION` to a local identifier for the host
+   build, driver stack, physical devices, rendering path and tested workload.
+   Change it when any of those change. Run the trial above with
+   `EFFECTCRAFT_HW_PAIR_V1` unset. The last JSON line includes `pair_trial`.
+   Its two hex `keys` follow the command order. Each of five `seconds` rows
+   contains solo A, solo B, concurrent A, concurrent B and enclosing wall.
+   Keys also depend on helper installation, settings, advertised device,
+   wire request and movie frame count. Null or equal keys cannot qualify.
+2. On the same machine confirm simultaneous work on distinct physical
+   engines with device telemetry. Add `physical_engines` to `pair_trial` as
+   an ordered array of two distinct local identifiers. Two API names alone
+   are insufficient. Reject thermal, memory or worst-frame regressions.
+3. Add a `quality` array in the same order. Each object needs its matching
+   `key`, minimum measured RD `points` per scene (at least four),
+   `worst_scene_bd_pct_yuv` (three numbers, one worst BD-rate percentage
+   per plane, each at most +2), `median_speed_vs_patched_sw` (at least 1.5)
+   and `independent_decode_and_metadata_passed` (true only after checking
+   decoded pictures, colour, timestamps, seek and drain). Compare both
+   providers to patched software on the same pre-encode source frames.
+4. Supply the completed `pair_trial` object as inline JSON in
+   `EFFECTCRAFT_HW_PAIR_V1` to the host using the same generation and
+   explicit bitrate probe adapters. The operator supplies the physical and
+   quality evidence. The host checks the reported limits and recomputes
+   whether concurrent calls overlapped in all rounds and won at least
+   three against twice the faster solo. It still validates each live open.
+   Missing, malformed or unmatched evidence keeps exclusive admission.
+   Remove the variable to disable the experiment.
+
+This profile is trusted local configuration. It cannot establish physical
+identity or verify measurements independently. Its scope is the calibrated
+workload, with no automatic detection of changes to source content.
 
 ## Kill criteria
 

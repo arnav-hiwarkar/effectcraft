@@ -204,3 +204,27 @@ fn a_long_hd_group_fits_idle_work_without_expanding_the_render_window() {
     assert!(ahead.horizon((3840, 2160), start, total) < end);
     assert!(render_window(size, interval, 4) < render_window((320, 180), interval, 4));
 }
+
+#[test]
+fn unrelated_grade_does_not_block_idle_work_but_a_nested_grade_does() {
+    use effectcraft_project::{LayerSource, build};
+
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let scene = || Comp::new(64, 48, rate, rate.tick_of(5));
+    let root = project.add_item("Delivery", Label::Sandstone, None, ItemKind::Comp(scene().into()));
+    let mut graded = scene();
+    let mut layer = build::layer(&mut project, &graded, "Grade", LayerSource::Shape, (64, 48), None);
+    let spec = effectcraft_effects::find("ec.color.tint").unwrap();
+    let fx = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), spec.name, [64.0, 48.0]);
+    layer.props.sub_mut("effects").unwrap().children.push(fx.into());
+    graded.layers.push(layer);
+    let item = project.add_item("Separate", Label::Sandstone, None, ItemKind::Comp(graded.into()));
+    assert!(effect_free(&project, root));
+    assert!(!effect_free(&project, item));
+
+    let mut nested = build::layer(&mut project, &scene(), "Nested", LayerSource::Comp { item }, (64, 48), None);
+    nested.switches.video = false;
+    project.comp_mut(root).unwrap().layers.push(nested);
+    assert!(!effect_free(&project, root));
+}

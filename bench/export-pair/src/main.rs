@@ -51,9 +51,15 @@ fn effect(p: &mut Project, l: &mut Layer, id: &str, param: &str, value: f64, (w,
 }
 
 fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
-    if name == "demo" {
+    let demo_name = match name {
+        "demo" => Some(demo::MAIN_COMP),
+        "demo-lower" => Some("Lower Third"),
+        "demo-3d" => Some(demo::SHOWCASE_3D),
+        _ => None,
+    };
+    if let Some(target) = demo_name {
         let p = demo::demo_project();
-        let id = p.items.values().find(|i| i.name == demo::MAIN_COMP).unwrap().id;
+        let id = p.items.values().find(|i| i.name == target && p.comp(i.id).is_some()).expect("missing demo composition").id;
         return (p, id);
     }
     let mut p = Project::default();
@@ -141,6 +147,22 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
                 }
                 c.layers.push(l);
             }
+        }
+        "graded-cover" | "graded-patch" => {
+            // Same two full-size pointwise adjustments. A still opaque
+            // panel hides the moving patch in only the first control.
+            for white in [0.72, 0.84] {
+                let mut grade = solid(&mut p, &c, size, [1.0; 3]);
+                grade.switches.adjustment = true;
+                effect(&mut p, &mut grade, "ec.color.levels", "outWhite", white, size);
+                c.layers.push(grade);
+            }
+            if name == "graded-cover" {
+                c.layers.push(solid(&mut p, &c, size, [0.1, 0.5, 0.3]));
+            }
+            let mut patch = solid(&mut p, &c, (120, 90), [0.9, 0.3, 0.1]);
+            motion(&mut patch, w as f64 / 3.0, h as f64 / 2.0);
+            c.layers.push(patch);
         }
         "hidden" | "exposed" => {
             if name == "hidden" {

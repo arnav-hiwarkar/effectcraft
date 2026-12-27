@@ -105,7 +105,7 @@ use effectcraft_render::{Accelerator, FxStep, MovieBytes, MoviePack, Pending420,
 use effectcraft_time::Tick;
 pub use wgpu;
 #[cfg(not(target_arch = "wasm32"))]
-pub use yuv::lease::{PackedConsumer, PackedError, PackedFormat, PackedSubmission};
+pub use yuv::lease::{DeviceSurfaceSubmission, PackedConsumer, PackedError, PackedFormat, PackedSubmission};
 pub use yuv::{PackedPathTraffic, PackedTraffic};
 
 use crate::context::Enc;
@@ -612,6 +612,7 @@ impl Accelerator for Gpu {
                     ("resized planar", packed.resized_planar),
                     ("surface", packed.surface),
                     ("temporary surface", packed.temporary_surface),
+                    ("device surface", packed.device_surface),
                     ("RGBA", packed.rgba),
                     ("VP9 alpha", packed.vp9_alpha),
                     ("master 4:2:2", packed.master_422),

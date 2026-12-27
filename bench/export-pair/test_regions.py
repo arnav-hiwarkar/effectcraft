@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 
 from regions import inspect, parse_trace
+from visibility import screen
 
 
 class Regions(unittest.TestCase):
@@ -33,6 +34,46 @@ class Regions(unittest.TestCase):
         self.assertEqual(shots[1]["unknown"], 1)
         self.assertEqual(shots[1]["missing"], 1)
         self.assertEqual(shots[1]["union_px"], 3 * 32)
+
+    def test_a_full_canvas_lookup_does_not_count_as_window_fusion(self):
+        _, events = parse_trace([
+            "cpu_grade layers=2 pixels=76800 window=false",
+            "cpu_grade layers=1 pixels=5100 window=true",
+            "cpu_hold job=Some(3) comp=2 tick=40 hidden=20",
+        ], 320, 240, 6)
+        self.assertEqual(events["window_fused_runs"], 0)
+        self.assertEqual(events["canvas_fused_runs"], 1)
+        self.assertEqual(events["cover_keys"], 1)
+        self.assertEqual(events["passes"], 0)
+
+    def test_only_completed_draws_inside_shots_count(self):
+        trace = ["cpu_band_batch job=7 frames=[2, 3]", "cpu_band_batch job=7 frames=[0, 1]"]
+        for k in (1, 2):
+            trace.extend([
+                f"cpu_regions job=7 frame={k} count=2 pixels=8",
+                f"split_census job=7 frame={k} box_px=16 planned_px=8 size=8x4 rects=Some([[0,0,2,2],[6,0,8,2]])",
+            ])
+        _, counts = parse_trace(trace, 8, 4, 4, bands=True, cuts=[2])
+        self.assertEqual(counts["transitions"], 2)
+        self.assertEqual(counts["split_draws"], 1)
+        self.assertEqual(counts["saved_box_pixels"], 8)
+        for invalid in (trace[1:], trace[:-1], trace[:-2] + trace[-1:], trace + [trace[2]],
+                        [trace[0], trace[0], *trace[2:]], [line.replace("pixels=8", "pixels=4") for line in trace]):
+            with self.assertRaises(ValueError):
+                parse_trace(invalid, 8, 4, 4, bands=True)
+
+    def test_visible_gaps_account_for_cold_cuts_and_a_bridge(self):
+        old = np.zeros((512, 512, 3), dtype=np.uint8)
+        rows = old.copy()
+        rows[::128, :] = 1
+        bridge = rows.copy()
+        bridge[:, 0] = 1
+        stats = screen([old, rows, rows, old, bridge], [3])
+        self.assertEqual(stats["transitions"], 3)
+        self.assertEqual(stats["grouped"], 1)
+        self.assertEqual(stats["unchanged"], 1)
+        self.assertLess(stats["grouped_px"], stats["box_px"])
+        self.assertGreaterEqual(stats["grouped_px"], 2 * 512 * 512)
 
     def test_truncated_or_duplicate_proofs_are_not_holds(self):
         row = "split_census job=1 frame=1 box_px=0 planned_px=0 size=8x4 rects=Some([])"

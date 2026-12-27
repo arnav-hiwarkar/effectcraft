@@ -2,14 +2,17 @@
 //! software encoder the operator installed (`hardware/software.rs`).
 //!
 //! Native CLI renders can explicitly name trusted executables in preference order.
-//! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
+//! Native sessions can use a calibrated bundled helper. Projects cannot supply programs.
 
+pub(crate) mod automatic;
 mod hold;
 mod intel;
 mod intent;
 mod nvenc;
 #[cfg(target_os = "linux")]
 mod software;
+#[cfg(target_os = "linux")]
+pub use software::link::{HelperLinker, LinkedShot, PreparedShot, ShotInput};
 mod vt;
 
 use std::collections::HashSet;
@@ -101,6 +104,7 @@ enum RatePolicy {
 /// A trusted native helper. The command must name an absolute path and speak
 /// the video helper protocol. No executable is discovered or fetched.
 pub struct VideoAdapter {
+    calibration: Option<std::sync::Arc<effectcraft_helper_host::video::client::InstalledCalibration>>,
     probe: bool,
     mf_compact: bool,
     mf_b1: bool,
@@ -131,6 +135,7 @@ impl VideoAdapter {
 
     fn unnamed(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         Self {
+            calibration: None,
             probe: false,
             mf_compact: false,
             mf_b1: false,
@@ -226,6 +231,7 @@ impl VideoAdapter {
             VideoError::Stopped => return HardwareRefusal::Stopped,
             e if self.provider.is_none() => e.to_string(),
             VideoError::Job { code, .. } => format!("refused ({code:?})"),
+            VideoError::Uncalibrated => "no matching hardware quality calibration".into(),
             VideoError::EngineBusy => "hardware video bridge already reserved".into(),
             VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
             VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
@@ -358,6 +364,9 @@ impl std::str::FromStr for VideoAdapter {
 pub struct VideoHelperEncoder {
     adapters: Vec<VideoAdapter>,
     pub options: Options,
+    /// Restrict helper admission to direct imports from the render device.
+    /// The current exchange-file protocol cannot satisfy this requirement.
+    pub require_device_surface: bool,
     /// Opt in to the VT helper experiment. The original bitrate remains the software fallback.
     pub vt_quality_permille: Option<u16>,
     /// Allow cached software video after a pre-render open refusal, including
@@ -391,6 +400,7 @@ impl VideoHelperEncoder {
         let fallback_history = std::env::var_os("EFFECTCRAFT_FALLBACK_HISTORY").is_none_or(|v| v == "1");
         Self {
             adapters,
+            require_device_surface: std::env::var_os("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE").is_some_and(|v| v == "1"),
             options: Options { load_timeout, ..Options::default() },
             start_timeout: Duration::from_secs(30),
             vt_quality_permille: None,
@@ -494,6 +504,14 @@ impl VideoHelperEncoder {
         hints: SceneHints<'_>,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
+        if self.adapters.is_empty() {
+            return Err(HardwareRefusal::Declined("bundled video helper lacks a valid quality calibration".into()));
+        }
+        // A packed layout or a host-readable lease proves neither device
+        // identity nor a release fence. Decline before even probing a helper.
+        if self.require_device_surface {
+            return Err(HardwareRefusal::Declined("video helpers require host bytes and cannot import a render-device surface".into()));
+        }
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
         }
@@ -603,6 +621,9 @@ impl VideoHelperEncoder {
         }
         if adapter.movie_hold {
             job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
+        }
+        if adapter.calibration.is_some() {
+            job.description.push_str(", automatic selection with installed BD-rate calibration");
         }
         job.description.push_str(earlier);
         job.helper.dedicate_to_export(job.opened.job);
@@ -747,6 +768,12 @@ impl VideoHelperEncoder {
             VideoHelper::start_for_export(command, self.options, by.saturating_duration_since(Instant::now()), stop)
         }
         .map_err(|e| adapter.refusal(e))?;
+        if adapter.probe && adapter.provider != Some(VideoProvider::MediaFoundation) {
+            helper.set_pair_frames(r.frames);
+        }
+        if let Some(table) = &adapter.calibration {
+            helper.require_calibration(table.clone());
+        }
         // encode.open addresses only an id. Duplicate ids could combine one
         // device's advertised API with a different device's capabilities.
         let mut ids = HashSet::new();
@@ -815,7 +842,7 @@ impl VideoHelperEncoder {
                 Err(VideoError::Job { .. }) if cqp.is_some() && !helper.is_running() => {
                     return Err(HardwareRefusal::Declined("could not verify the fixed-QP receipt and IDR/P/IDR probe".into()));
                 }
-                Err(e @ (VideoError::Job { .. } | DeviceBlocked | CachedUnsupported | CachedTimeout)) if helper.is_running() => {
+                Err(e @ (VideoError::Job { .. } | VideoError::Uncalibrated | DeviceBlocked | CachedUnsupported | CachedTimeout)) if helper.is_running() => {
                     why = adapter.refusal(e);
                     continue;
                 }
@@ -965,7 +992,7 @@ impl VideoHelperEncoder {
             } else {
                 (description, None)
             };
-            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay });
+            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay, pair_key: helper.pair_key() });
             let amf_qsv = matches!(api, Some(VideoProvider::Amf | VideoProvider::Qsv));
             return Ok(Job {
                 helper,
@@ -1149,13 +1176,14 @@ impl HardwareJob for Job<'_> {
 
 /// [`FileExporter`] with H.264, HEVC and AV1 through `hardware` where it takes the whole request.
 pub struct HardwareExporter {
+    automatic: bool,
     files: FileExporter,
     hardware: VideoHelperEncoder,
 }
 
 impl HardwareExporter {
     pub fn new(hardware: VideoHelperEncoder) -> Self {
-        Self { files: FileExporter::default(), hardware }
+        Self { files: FileExporter::default(), hardware, automatic: false }
     }
 }
 
@@ -1169,7 +1197,27 @@ impl Exporter for HardwareExporter {
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
+    fn export_fanout(
+        &self,
+        job: &ExportJob,
+        followers: &[effectcraft_engine::render_queue::PlannedOutput],
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Option<Result<(ExportResult, Vec<effectcraft_engine::render_queue::Publication>), String>> {
+        if !self.automatic {
+            return None;
+        }
+        self.files.export_fanout(job, followers, progress)
+    }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
+        // Automatic selection must not replace an explicit request for
+        // independent groups with a continuous hardware rate history.
+        if self.automatic
+            && (job.staged_timeline
+                || !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc)
+                || std::env::var_os("EFFECTCRAFT_TESSERA_EVEN_GROUPS").is_some_and(|value| value == "1"))
+        {
+            return self.files.export_async(job, progress);
+        }
         #[cfg(target_os = "linux")]
         let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
         #[cfg(not(target_os = "linux"))]
@@ -1330,5 +1378,28 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
             let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
             assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
         }
+    }
+}
+
+#[test]
+fn device_only_input_never_opens_a_byte_exchange() {
+    let mut encoder = VideoHelperEncoder::new(|| panic!("a host-byte helper must not launch"));
+    encoder.require_device_surface = true;
+    for bit_depth in [8, 10] {
+        let request = HardwareRequest {
+            codec: HardwareCodec::Hevc,
+            bit_depth,
+            quality: None,
+            frames: 120,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            bitrate_kbps: 12000,
+            keyint: 60,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
+        assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(reason)) if reason.contains("host bytes")));
     }
 }

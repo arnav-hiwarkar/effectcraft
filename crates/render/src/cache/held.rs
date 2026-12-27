@@ -71,6 +71,68 @@ impl Renderer<'_> {
         self.opts.motion_blur && blurred && comp.layers.iter().any(|l| l.switches.motion_blur || mask_motion_blur(l, true))
     }
 
+    /// A job-local key for a still solid cover and any still pointwise
+    /// adjustments above it. Never use this key across projects or edits.
+    /// The ordinary key still owns every other case, including external reads.
+    pub fn covered_hold_key(&self, comp: ItemId, t: Tick) -> Option<u64> {
+        if self.opts.backend != crate::Backend::Cpu
+            || self.job.is_none()
+            || self.depth != 0
+            || self.opts.roi.is_some()
+            || self.clip.is_some()
+            || self.pipe.levels != Some(255.0)
+            || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed))
+            || self.project.item(comp)?.proxy.is_some()
+        {
+            return None;
+        }
+        let ctx = self.ctx(comp, self.project.comp(comp)?, t);
+        let visible = self.visible_layers(&ctx);
+        let size = crate::frame_size(ctx.comp.width, ctx.comp.height, self.opts.scale);
+        let hidden = self.covered_below(&ctx, &visible, size);
+        if hidden == 0 {
+            return None;
+        }
+        // Do not erase dependencies through mattes, parents, expressions,
+        // nonlocal effects or files, even if a later draw would hide them.
+        if !ctx.comp.layers.iter().all(|l| {
+            matches!(l.source, LayerSource::Solid { item } if self.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_))))
+                && self.independent_2d(&ctx, l)
+                && !l.switches.collapse
+                && l.track_matte.is_none()
+                && l.layer_styles().is_none()
+                && l.masks().is_none_or(|m| m.children.is_empty())
+                && !l.props.any_prop(&mut |p| p.has_expression())
+                && l.effects().is_none_or(|fx| !fx.any_animated())
+                && (crate::pipeline::local_blur_stack(l) || super::pointwise(l))
+        }) {
+            return None;
+        }
+        let cover = *visible.get(hidden)?;
+        let mut key = KeyHasher::start();
+        "static cover".hash(&mut key);
+        let solo = ctx.comp.any_solo();
+        for (index, layer) in ctx.comp.layers.iter().enumerate() {
+            if !layer.is_active_at(t) || !self.includes_video(layer, solo) {
+                continue;
+            }
+            if layer.props.any_animated() || !fixed_source(layer, false) || layer.switches.motion_blur {
+                return None;
+            }
+            // The stack position, not just the ID, distinguishes two covers
+            // even on a malformed project with duplicate layer IDs.
+            index.hash(&mut key);
+            if std::ptr::eq(layer, cover) {
+                log::trace!(target: "effectcraft_cover", "cpu_hold job={:?} comp={} tick={} hidden={hidden}", self.job, comp.0, t.0);
+                return Some(key.key());
+            }
+            if !layer.switches.adjustment || !super::pointwise(layer) {
+                return None;
+            }
+        }
+        None
+    }
+
     /// A key of the picture `comp` shows at `t`: two times with the same key render the same
     /// pixels with this renderer's project and options. `None`: not known (render the frame).
     pub fn held_key(&self, comp: ItemId, t: Tick) -> Option<u64> {

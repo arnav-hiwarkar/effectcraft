@@ -123,7 +123,7 @@ fn even(r: PxRect, w: u32, h: u32) -> PxRect {
 
 const MAX_BOUNDS: usize = 32;
 // A 40-layer scene already has 80 old/new landings. Keep the quadratic
-// split search capped independently from this linear diagnostic list.
+// split search capped independently from the bounded footprint list.
 const MAX_CENSUS: usize = 128;
 
 /// One outer damage walk. A missing list means unknown, never zero damage.
@@ -167,6 +167,41 @@ fn separate(full: PxRect, bounds: &[PxRect]) -> Option<[PxRect; 2]> {
                 cost = area(a) + area(b);
                 best = Some([a, b]);
             }
+        }
+    }
+    best
+}
+
+/// Sweep the projections of complete, padded footprints. A gap is a safe
+/// boundary along the entire axis. A fifth group rejects that axis outright.
+fn bands(full: PxRect, bounds: &[PxRect]) -> Option<Vec<PxRect>> {
+    if !(2..=MAX_CENSUS).contains(&bounds.len()) || area(full) < 256 * 256 {
+        return None;
+    }
+    let mut sorted = bounds.to_vec();
+    let mut best = None;
+    let mut cost = u128::from(area(full)) * 2;
+    'axis: for horizontal in [false, true] {
+        let edges = |r: PxRect| if horizontal { (r.y0, r.y1) } else { (r.x0, r.x1) };
+        sorted.sort_unstable_by_key(|&r| edges(r).0);
+        let mut groups = Vec::with_capacity(4);
+        for &r in &sorted {
+            if let Some(last) = groups.last_mut()
+                && edges(r).0 <= edges(*last).1
+            {
+                *last = crate::layers::join_rect(*last, r);
+                continue;
+            }
+            if groups.len() == 4 {
+                continue 'axis;
+            }
+            groups.push(r);
+        }
+        // Save at least a third of the box to pay for repeated stack walks.
+        let pixels = groups.iter().map(|&r| u128::from(area(r))).sum::<u128>();
+        if groups.len() >= 2 && pixels * 3 < cost {
+            cost = pixels * 3;
+            best = Some(groups);
         }
     }
     best
@@ -225,6 +260,14 @@ impl<'a> Renderer<'a> {
             _ => None,
         };
         DamageRegions { damage: if bounds.wide { Damage::Whole } else { damage }, pair, footprints: (bounds.rects.len() <= MAX_CENSUS).then_some(bounds.rects) }
+    }
+
+    /// Extend the two-region plan only for complete, local transitions.
+    /// Whole-frame fallbacks cannot establish a safe footprint list here.
+    pub fn damage_bands(&self, comp: effectcraft_project::ItemId, plan: &DamageRegions) -> Option<Vec<PxRect>> {
+        let Damage::Rect(full) = plan.damage else { return None };
+        let clips = bands(full, plan.footprints.as_deref()?)?;
+        self.can_split(comp, full).then_some(clips)
     }
 
     // Each half revisits the stack. Require the fixed crop proof too,
@@ -628,6 +671,18 @@ mod tests {
         let mut crowded = vec![left; MAX_BOUNDS];
         crowded.push(right);
         assert!(separate(full, &crowded).is_none());
+    }
+
+    #[test]
+    fn bands_reject_a_bridge_and_never_return_an_overflow_prefix() {
+        let full = PxRect { x0: 0, y0: 0, x1: 512, y1: 512 };
+        let row = |y| PxRect { y0: y, y1: y + 20, ..full };
+        let mut rows = [row(300), row(100), row(0), row(200)];
+        let clips = bands(full, &rows).unwrap();
+        rows.sort_by_key(|r| r.y0);
+        assert_eq!(clips, rows);
+        assert!(bands(full, &[rows[0], rows[1], rows[2], rows[3], row(400)]).is_none());
+        assert!(bands(full, &[rows[0], rows[1], rows[2], rows[3], full]).is_none());
     }
 
     /// An effect of the list gives a part of a picture what it gives that part of the whole.

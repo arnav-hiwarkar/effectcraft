@@ -355,6 +355,7 @@ impl<'a> Renderer<'a> {
             accel: None,
             gpu_export: false,
             gpu_cover_union: false,
+            fuse_window_grades: false,
             clip: None,
             part: None,
             compact: None,

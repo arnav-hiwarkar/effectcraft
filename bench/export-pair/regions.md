@@ -39,3 +39,69 @@ movies qualify. Keep timing runs separate with all instrumentation disabled.
   skipped after the opaque picture succeeds. `opacity` and `outside` count
   individual early returns. A pass served by the backdrop cache can bypass
   these checks. These totals do not count unique layers or saved wall time.
+
+## Covered pictures and window grades
+
+For an isolated comparison, pass the same new binary twice. The first run
+clears all experiment switches. For the release comparison, stage the same
+driver in the 0.27.1 archive and use that executable first.
+
+```sh
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" hidden 640 360 6 --covered-holds
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" exposed 640 360 6 --covered-holds
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" graded-cover 640 360 6 --covered-holds
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" graded-patch 640 360 6 --window-grades
+```
+
+The positive controls fail if the requested proof or window fusion never
+runs. `cover_keys` counts successful key evaluations, which may be repeated
+by different passes. `unique_rgb` counts distinct decoded pictures.
+`window_fused_runs` requires at least two adjustments on one retained
+window. A whole-canvas lookup and a single grade are separate events.
+Use `EFFECTCRAFT_TESSERA_COVERED_HOLDS=1` or
+`EFFECTCRAFT_TESSERA_WINDOW_GRADES=1` individually without the census for
+paired timing. Neither switch is enabled by default.
+
+## Completed damage bands
+
+Stage this caller on both revisions. The demo selectors use the original
+Intro, Lower Third and 3D Showcase compositions at their native resolution.
+The paired driver starts at source frame 12. These are bundled workloads.
+Report external project movies separately.
+
+```sh
+for scene in demo demo-lower demo-3d moving cards; do
+    python3 -B bench/export-pair/regions.py "$OUT/base" "$OUT/head" "$scene" 1920 1080 60 --bands --work "$OUT" || exit 1
+done
+```
+
+With `--bands`, the candidate executes the pair and band planner. The reader
+requires a shared-render batch receipt for every output index, exactly once.
+It reconciles completed region draws against the proposed area per frame
+before counting any savings. A bypass or an old binary without the receipts
+cannot produce a zero-hit result. A verified hold contributes a transition
+without a split. The diagnostic still prices missing proof rows conservatively.
+
+Divide `cpu_events.split_draws` by `cpu_events.transitions` for the executed
+frequency. Sum both counts separately across scenes before dividing. A shot
+with no transitions has no frequency. `regions_2`, `regions_3` and
+`regions_4` count draws by clip count. Two clips may come from either planner.
+`saved_box_pixels` counts the difference from the original box on those
+transitions. All these counts exclude transitions across supplied cuts.
+
+## Visible changes in an existing raw export
+
+```sh
+python3 -B bench/export-pair/visibility.py "$OUT/intro.mov" 1920 1080 60
+```
+
+The independent screen accepts RGB24 raw movies and the same optional
+`--cuts`. Each changed 2×2 cell grows by one cell per side. On each axis
+the screen groups touching projections, rejecting more than four groups,
+boxes below 65,536 pixels and savings of one third or less. It charges a
+full canvas per shot start and zero pixels for unchanged transitions.
+`visible_model.grouped` counts transitions with a qualifying gap. Both area
+totals include cold starts. Changed pixels can hide covered layers or leave
+gaps inside a larger layer footprint. This model cannot prove clip safety,
+predict renderer admissions or establish a timing improvement. Measure
+wall time separately with logging off.

@@ -3,6 +3,8 @@
 
 use std::sync::Mutex;
 
+mod admission;
+pub(super) use admission::Admission;
 pub(super) mod composite;
 pub(super) use composite::CompositePipe;
 
@@ -29,7 +31,7 @@ impl Layout {
 }
 
 impl YuvPipe {
-    fn surface_pipeline(&self, device: &wgpu::Device, resize: Option<SurfaceResize>) -> Option<&wgpu::ComputePipeline> {
+    pub(super) fn surface_pipeline(&self, device: &wgpu::Device, resize: Option<SurfaceResize>) -> Option<&wgpu::ComputePipeline> {
         self.packing_pipeline(device, resize, true)
     }
 
@@ -134,7 +136,7 @@ impl Pending<'_> {
     }
 }
 
-fn conversion(format: Format) -> Conversion {
+pub(super) fn conversion(format: Format) -> Conversion {
     match format {
         Format::Nv12 { dither } => Conversion::Rgb8(Yuv420 { codes: Codes420::Eight, dither }),
         Format::P010Le => Conversion::Main10,
@@ -154,7 +156,7 @@ impl crate::Gpu {
         let g = &self.ctx;
         let size = self.surface_source(r, comp, t, bg, Some(resize))?;
         let pipe = g.yuv_pipe()?;
-        let pipeline = pipe.packing_pipeline(&g.device, Some(resize), false)?;
+        let pipeline = pipe.admitted(g, Some(resize), conversion, None)?;
         let packing = Packing { target: Target::movie(&g.device), pipeline, resize: Some(resize) };
         let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion, packing, |e| crate::walk::render(e, r, comp, t))?;
         Some(Pending420::new(move || pending.finish()))
@@ -217,7 +219,7 @@ impl crate::Gpu {
         if matches!(target, Target::TemporarySurface { .. }) && pipe.pool.lock().ok()?.can_lease(target.charge(bytes)?) {
             return None;
         }
-        let pipeline = pipe.surface_pipeline(&g.device, resize)?;
+        let pipeline = pipe.admitted(g, resize, conversion(format), Some(format))?;
         super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
             let bgra = pipe.bgra.is_some() && resize.is_none() && matches!(format, Format::Nv12 { .. });
             if pipe.bgra.is_some() && !bgra {

@@ -4,10 +4,10 @@
 
 use effectcraft_project::render_queue::GroupMissStage;
 
-use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Read, Sources, Stream, TrackClock, history, lock};
+use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Read, Sources, Stream, TrackClock, lock};
 
-/// Charge streamed lists by their serialized size and buffered ones by their
-/// entries and paths. Bound the number of snapshots separately.
+/// Charge retained entries and paths for both replay modes. Bound the
+/// number of snapshots separately.
 const LIST_BUDGET: u64 = 16 << 20;
 const MAX_SNAPSHOTS: usize = 1 << 16;
 
@@ -42,14 +42,24 @@ impl Proofs {
         self.snapshots.len() < MAX_SNAPSHOTS && bytes <= LIST_BUDGET - self.charged && self.snapshots.try_reserve(1).is_ok()
     }
 
+    // Alternate shots often revisit the same footage. Bound comparisons
+    // even on a timeline with a different source for every group.
+    fn recent(&self, sources: &Sources) -> Option<usize> {
+        self.snapshots.iter().enumerate().rev().take(8).find_map(|(i, saved)| (saved == sources).then_some(i))
+    }
+
+    fn can_retain(&mut self, sources: &Sources) -> bool {
+        self.recent(sources).is_some() || self.reserve(sources.list_bytes() as u64)
+    }
+
     /// Parallel readers must book their proof before releasing the packets.
     /// The returned index stays valid until publication. A held sequence
     /// rechecks this exact list even if the cache overwrites its entry.
     pub(super) fn retain(&mut self, sources: Sources) -> Option<usize> {
         // Even different pictures can depend on the same footage. Compare
         // every stamp and both generations, never just a path or cache key.
-        if self.snapshots.last() == Some(&sources) {
-            return self.snapshots.len().checked_sub(1);
+        if let Some(index) = self.recent(&sources) {
+            return Some(index);
         }
         let bytes = sources.list_bytes() as u64;
         if !self.reserve(bytes) {
@@ -72,7 +82,6 @@ impl Proofs {
 
 pub(super) struct Segment {
     cursor: HistoryReader,
-    bytes: u64,
     count: usize,
     per_frame: usize,
 }
@@ -210,11 +219,6 @@ impl Stream<'_, '_> {
 
     pub(super) fn segment(&self, Read { key, bytes, packets: count }: Read) -> Option<Box<Segment>> {
         let cache = self.kept.cache;
-        // Only one movie cursor advances at a time. Reserve its worst list
-        // before submitting a packet and settle its charge on completion.
-        if !lock(&self.kept.segments).reserve(history::MAX_LIST as u64) {
-            return None;
-        }
         // Avoid retaining snapshots of in-flight drop lists for every group.
         let generation = cache.drop_generation();
         if cache.is_dropping() {
@@ -229,7 +233,12 @@ impl Stream<'_, '_> {
         }
         // Even oversized groups can fall back before submitting a prefix.
         self.preflight_group(cursor.timings())?;
-        Some(Box::new(Segment { cursor, bytes, count, per_frame: self.per_frame }))
+        // The open cursor already owns its bounded list. Only charge a new
+        // snapshot, and recheck admission after the last packet.
+        if !lock(&self.kept.segments).can_retain(cursor.source_snapshot()) {
+            return None;
+        }
+        Some(Box::new(Segment { cursor, count, per_frame: self.per_frame }))
     }
 }
 
@@ -237,23 +246,15 @@ impl Segment {
     /// Direct MP4 replay has already committed to this group. Propagate any
     /// read, dependency or mux failure to the staged export without retry.
     fn consume(mut self, kept: &Kept, mut write: impl FnMut(u64, &EncodedPacket) -> crate::Result<()>) -> crate::Result<()> {
-        let mut payload = 0u64;
         for i in 0..self.count {
             let p = self.cursor.packet().map_err(crate::io)?;
-            payload += p.data.len() as u64;
             write(i as u64, p)?;
         }
         let sources = self.cursor.finish(kept.cache).map_err(crate::io)?;
         if !kept.replay_valid_revision() {
             return Err(crate::io("cached segment revision changed during replay"));
         }
-        // The smaller of two upper bounds on the serialized source list.
-        // Overcharging for packet headers can only turn later hits cold.
-        let mut proofs = lock(&kept.segments);
-        if proofs.snapshots.last() != Some(&sources) {
-            proofs.charged += (self.bytes - payload).min(history::MAX_LIST as u64);
-            proofs.snapshots.push(sources);
-        }
+        lock(&kept.segments).retain(sources).ok_or_else(|| crate::io("cached segment source proof exceeded its budget"))?;
         Ok(())
     }
 }
@@ -286,7 +287,7 @@ mod tests {
     use effectcraft_time::{FrameRate, Tick};
 
     use super::*;
-    use crate::kept::{RepeatFile, Runs, StreamPlan};
+    use crate::kept::{RepeatFile, Runs, StreamPlan, history};
     use crate::{Cx, Job, JobOptions};
 
     #[test]
@@ -784,6 +785,37 @@ mod tests {
     }
 
     #[test]
+    fn streamed_alternating_dependencies_fit_at_capacity_but_new_generations_miss() {
+        with_stream(|stream, source| {
+            let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
+            capture(stream, Some(files));
+            let pieces = stream.pieces();
+            let first = stream.group_read(pieces[0]).unwrap();
+            let tail = stream.group_read(pieces[1]).unwrap();
+            let replay = |read| stream.segment(read).unwrap().consume(stream.kept, |_, _| Ok(())).unwrap();
+            replay(first);
+            replay(tail);
+            {
+                let mut proofs = lock(&stream.kept.segments);
+                assert_eq!(proofs.snapshots.len(), 2);
+                assert!(proofs.charged > 0);
+                proofs.charged = LIST_BUDGET;
+            }
+            replay(first);
+            replay(tail);
+            assert_eq!(lock(&stream.kept.segments).snapshots.len(), 2);
+
+            let cache = stream.kept.cache;
+            cache.drop_files(["unrelated"]);
+            cache.flush();
+            assert!(stream.segment(first).is_none());
+            assert!(lock(&stream.kept.segments).valid(cache));
+            fs::write(source, b"changed after delivery").unwrap();
+            assert!(!lock(&stream.kept.segments).valid(cache));
+        });
+    }
+
+    #[test]
     fn repeated_sources_share_a_charge_but_replacement_cannot_erase_the_old_stamp() {
         with_stream(|stream, source| {
             let files = || [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
@@ -912,7 +944,7 @@ mod tests {
                     assert!(!cfg!(unix));
                     return;
                 }
-                runs.segment = Some(Box::new(Segment { cursor, bytes, count: 3, per_frame: 1 }));
+                runs.segment = Some(Box::new(Segment { cursor, count: 3, per_frame: 1 }));
                 let mut written = 0;
                 let result = runs.next(0).write_packets(|i, _| {
                     written += 1;

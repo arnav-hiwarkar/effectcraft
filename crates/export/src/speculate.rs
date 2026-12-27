@@ -481,10 +481,29 @@ fn eligible(job: &Job<'_>, start: u64) -> Option<Range<u64>> {
     if end - start > MAX_GROUP_FRAMES || u64::from(w) * u64::from(h) > WINDOW_PIXELS {
         return None;
     }
-    // LUT dependencies may appear only in the frame-key walk, including
-    // effects on layers of a nested composition.
-    let effects = |l: &effectcraft_project::Layer| l.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled));
-    (!job.project.comps().any(|(_, c)| c.layers.iter().any(effects))).then_some(start..end)
+    effect_free(job.project, job.comp).then_some(start..end)
+}
+
+// LUT dependencies may appear only in the frame-key walk. Follow all
+// reachable compositions, including layers outside the predicted span.
+// Effects on a disconnected timeline cannot contribute to this export.
+fn effect_free(project: &crate::Project, root: crate::ItemId) -> bool {
+    let mut seen = std::collections::HashSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        let Some(comp) = project.comp(id) else { return false };
+        for layer in &comp.layers {
+            if layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
+                return false;
+            }
+            if let effectcraft_project::LayerSource::Comp { item } = layer.source
+                && seen.insert(item)
+            {
+                pending.push(item);
+            }
+        }
+    }
+    true
 }
 
 fn private<'a>(job: &Job<'a>, cache: &'a DiskCache, settings: &'a RenderSettings, output: &'a crate::render_queue::OutputModule) -> Job<'a> {

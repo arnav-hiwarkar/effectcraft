@@ -1,16 +1,25 @@
 # Mapped GPU input for hardware export
 
-**Status** — opt-in source experiment, unbuilt and unmeasured. At the
-starting revision b3ea0f47c, a native GPU already supported directly
-mappable packed buffers. The v1 helper already accepted NV12 and P010LE
-from the CPU. The GPU path still materialized three vectors and used
-planar transport. This experiment connects those paths.
+**Status** — opt-in for eligible native exports. Hardware throughput and
+rate-distortion parity remain unmeasured. This route still transfers host
+bytes to the helper.
 
 ## Admission and ownership
 
-Use a native CLI render with `--gpu` and an explicit trusted
-`--video-helper`. Use a GPU-enabled project and confirm which renderer
-actually ran. Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` for the export.
+Use a native CLI render with `--gpu` and a trusted `--video-helper`.
+Confirm the selected renderer and hardware API in the job report.
+Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` to enable borrowing.
+Before the first picture in a new mode, a synthetic 24×10 output must
+match CPU packing byte for byte. The probe uses the selected filter,
+dither, depth, plane layout and mapping mode. Each GPU pipe remembers
+both acceptance and refusal. A refusal preserves the ordinary fallback.
+The probe reads only its own generated test surface. It never submits
+encoder input. Its transfers appear in device totals and are excluded
+from movie frame counts. The probe checks the packing shader, not the
+full compositor, individual source frames or encoder quality. The resize
+probe exercises a two-to-one reduction. Other filter phases, upscaling,
+edge lanes and the fused compositor still need separate comparisons.
+
 Devices without MAPPABLE_PRIMARY_BUFFERS copy tight packed storage into
 a readback buffer and borrow it for the exchange write. To request direct
 storage mapping on a supported headless device, also set
@@ -101,7 +110,8 @@ and an unavailable fused pipeline use the prepared layer in the
 original warp.
 
 For a native GPU render with progressive RGB and an encoder taking
-separate planes, try `EFFECTCRAFT_GPU_PLANAR_RESIZE=1`. This is independent
+separate planes, enable GPU resize with
+`EFFECTCRAFT_GPU_PLANAR_RESIZE=1`. This is independent
 of surface leases and hardware acceleration in the encoder. The first
 batch, queued submissions and packed GOP draws use the same admission.
 Require the visible and coded sizes to agree, no cropping, no persistent
