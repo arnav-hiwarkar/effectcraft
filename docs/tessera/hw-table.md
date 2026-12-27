@@ -1,7 +1,25 @@
 # Building the installed hardware table from raw measurements
 
-**Unbuilt and unmeasured.** This tool ships no device rows. It has not run on
-any hardware evidence.
+**No VideoToolbox profile approved.** This tool ships no device rows.
+Automatic selection still requires a separately installed matching table.
+
+## VideoToolbox evidence
+
+| Profile or control | Evidence | Decision |
+| --- | --- | --- |
+| H.264 High, historical average bitrate | [Virtual M1 trial](../vt-rate.md), proxy PSNR −4.591 dB on title and −2.023 dB on moving | Reject this evidence. One rate, lossy reference, unpatched control. |
+| HEVC Main, historical average bitrate | Same trial, −3.969 dB on title and −1.173 dB on moving. No 4K title reference. | Reject this evidence. The 13.097× geometric mean against historical software includes 4K title and does not establish parity. |
+| Current H.264 High and HEVC Main sweeps | No verified paired Mac ladders here | Hold both. No equal-quality whole-export measurement against 0.27.1. |
+| Main10 | The builder accepts only 8-bit I420 | Unsupported. A native-depth comparison is required. |
+| Synthetic cards, 400 kbps, mean VMAF down 0.01 points | Five knots, other targets spend 5% less than software. Y, U and V unchanged. | At 5% savings exclude the key. At equal bytes reject the ladder. Neither control qualifies a device. |
+
+For a new decision, collect paired Mac exports against patched software
+with the same original frames. Apply the checks below, inspect worst frames
+and measure whole-export time and process-tree memory against 0.27.1.
+Regenerate any locally installed VT table before relying on these checks.
+The runtime cannot infer which offline checks produced an older table.
+
+## Building a table
 
 The host reads `effectcraft-hardware-v1.json` beside the installed helper and
 [uses hardware by default](hardware.md) when a request matches. Its numbers were
@@ -64,18 +82,18 @@ device. It trusts the operator for provenance and nothing for arithmetic.
    curve. The host checks the average. A key admits one bitrate, so an average
    gain must not hide a loss at that bitrate.
    VideoToolbox also requires nonpositive BD-rate for every metric in
-   every scene. For Y, U and V the builder fits PSNR against log video
+   every scene. The builder fits Y, U and V PSNR and mean VMAF against log video
    bytes and checks the worst software-minus-hardware difference across
    the shared payload range, including extrema between samples. A loss
-   above 1e-9 dB (roundoff tolerance) refuses the table. Each encoder
+   above 1e-9 dB or 1e-9 VMAF points (roundoff) refuses the table. Each encoder
    needs four distinct samples inside that range. Extend the sweep if
    the hardware underspends. Equal requested kbps alone proves nothing.
    For each screened VT bitrate, the builder also compares the actual
-   decoded Y, U and V PSNR with patched software at that requested kbps.
+   decoded scores for all four metrics with patched software at that kbps.
    A device can spend fewer bytes and win on the fitted curves while
-   losing chroma at the selected setting. A loss above the same tolerance
+   losing quality at the selected setting. A loss above the same tolerance
    in any scene excludes that key and reports the first failing scene,
-   plane and loss on stderr. Both samples stay in the fitted curves.
+   metric and loss on stderr. Both samples stay in the fitted curves.
    These checks do not establish a whole-export speedup against 0.27.1.
 5. At least 1.5 times software speed at the slowest matched quality.
 6. A bitrate whose hardware picture lies outside any scene's shared quality
