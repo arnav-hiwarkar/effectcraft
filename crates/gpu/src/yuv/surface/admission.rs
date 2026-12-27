@@ -17,8 +17,9 @@ use crate::yuv::{Dispatch, parameters, record};
 pub(in crate::yuv) struct Admission([[[OnceLock<bool>; 7]; 3]; 2]);
 
 const BG: [f32; 3] = [0.125, 0.625, 0.375];
-// Whole words on every plane so the comparison covers the complete allocation.
-const W: u32 = 24;
+// Exercise the final partial chroma word when a tight NV12 row cannot fit.
+const PLANAR_WIDTH: u32 = 22;
+const SURFACE_WIDTH: u32 = 24;
 const H: u32 = 10;
 
 impl YuvPipe {
@@ -60,7 +61,8 @@ impl YuvPipe {
         format: Option<Format>,
     ) -> Option<bool> {
         let factor = if resize.is_some() { 2 } else { 1 };
-        let mut image = Image::new(factor * W, factor * H);
+        let width = if format.is_some() { SURFACE_WIDTH } else { PLANAR_WIDTH };
+        let mut image = Image::new(factor * width, factor * H);
         for (i, pixel) in image.data.iter_mut().enumerate() {
             let a = (i % 5) as f32 * 0.25;
             let channel = |n: usize| ((i * n) % 1024) as f32 * (a / 1024.0);
@@ -70,7 +72,7 @@ impl YuvPipe {
         let data = bytemuck::cast_slice(&image.data);
         g.transfers.count(true, data.len());
         g.write_texture(&src.texture, data, image.width * 16);
-        let layout = Layout::new(W, H, mode.output(), &g.device.limits())?.movie();
+        let layout = Layout::new(width, H, mode.output(), &g.device.limits())?.movie();
         let bytes = if format.is_some() { layout.surface_bytes()? } else { layout.size() };
         let target = Target::movie(&g.device);
         let buffers = Buffers::prepare(&g.device, bytes, parameters(layout, BG, mode), None, target).ok()?;
@@ -83,32 +85,57 @@ impl YuvPipe {
         e.submit();
         let scaled = match resize.map(|r| r.quality) {
             None => image,
-            Some(ResizeQuality::Low) => effectcraft_raster::warp::resample(&image, W, H),
-            Some(ResizeQuality::High) => image.resize_bicubic(W, H),
+            Some(ResizeQuality::Low) => effectcraft_raster::warp::resample(&image, width, H),
+            Some(ResizeQuality::High) => image.resize_bicubic(width, H),
         };
         let expected = reference(&scaled, mode, format)?;
         g.transfers.count(false, bytes as usize);
-        let equal = g.read_mapped(buffers.mapped_buffer(), |actual| Ok(actual == expected.as_slice())).ok()?;
+        let equal = g
+            .read_mapped(buffers.mapped_buffer(), |actual| {
+                if format.is_some() {
+                    return Ok(actual == expected.as_slice());
+                }
+                // Use the movie reader, including its independent chroma pitch.
+                // Padding may be arbitrary and must never reach the consumer.
+                let planes = if layout.sample == 1 {
+                    Frame420::Bits8(layout.read_counted(actual, &mut 0)?)
+                } else {
+                    Frame420::Bits10(layout.read_counted(actual, &mut 0)?)
+                };
+                Ok(active_bytes(planes) == expected)
+            })
+            .ok()?;
         g.check_health().ok()?;
         Some(equal)
     }
 }
 
+fn active_bytes(planes: Frame420) -> Vec<u8> {
+    match planes {
+        Frame420::Bits8(p) => [p.y, p.u, p.v].concat(),
+        Frame420::Bits10(p) => p.y.into_iter().chain(p.u).chain(p.v).flat_map(u16::to_le_bytes).collect(),
+    }
+}
+
 fn reference(image: &Image, mode: Conversion, format: Option<Format>) -> Option<Vec<u8>> {
     if let (None, Conversion::Rgb8(to)) = (format, mode) {
-        return Some(match to.over(image, BG) {
-            Frame420::Bits8(p) => [p.y, p.u, p.v].concat(),
-            Frame420::Bits10(p) => p.y.into_iter().chain(p.u).chain(p.v).flat_map(u16::to_le_bytes).collect(),
-        });
+        return Some(active_bytes(to.over(image, BG)));
     }
     let wire = format.unwrap_or(Format::P010Le);
-    let stride = W as usize * if wire == Format::P010Le { 2 } else { 1 };
+    let stride = image.width as usize * if wire == Format::P010Le { 2 } else { 1 };
     let len = stride * H as usize;
     let mut data = vec![0; len + len / 2];
     let (y, uv) = data.split_at_mut(len);
-    Surface { format: wire, colour: Colour::BT709_LIMITED, width: W, height: H, y: Plane { bytes: &mut *y, stride }, uv: Plane { bytes: &mut *uv, stride } }
-        .write_over(image, BG)
-        .ok()?;
+    Surface {
+        format: wire,
+        colour: Colour::BT709_LIMITED,
+        width: image.width,
+        height: H,
+        y: Plane { bytes: &mut *y, stride },
+        uv: Plane { bytes: &mut *uv, stride },
+    }
+    .write_over(image, BG)
+    .ok()?;
     if format.is_some() {
         return Some(data);
     }

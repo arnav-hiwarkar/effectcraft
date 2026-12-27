@@ -1,6 +1,6 @@
 # Mapped GPU input for hardware export
 
-**Status** — opt-in for eligible native exports. Hardware throughput and
+**Status** — mapped leases are opt-in. Half-size planar resize is automatic on eligible native exports. Hardware throughput and
 rate-distortion parity remain unmeasured. This route still transfers host
 bytes to the helper.
 
@@ -9,8 +9,9 @@ bytes to the helper.
 Use a native CLI render with `--gpu` and a trusted `--video-helper`.
 Confirm the selected renderer and hardware API in the job report.
 Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` to enable borrowing.
-Before the first picture in a new mode, a synthetic 24×10 output must
-match CPU packing byte for byte. The probe uses the selected filter,
+Before the first picture in a new mode, a synthetic 24×10 surface or
+22×10 planar output must match CPU packing for every active byte.
+The planar probe includes the padded end of each chroma row. The probe uses the selected filter,
 dither, depth, plane layout and mapping mode. Each GPU pipe remembers
 both acceptance and refusal. A refusal preserves the ordinary fallback.
 The probe reads only its own generated test surface. It never submits
@@ -46,7 +47,10 @@ the packing shader when each reduction is at most 2× and the requested
 size matches the visible output exactly. If both leases are pinned or
 a lease exceeds its budget, a temporary slot can run the same filter,
 copy the tight result and unmap before delivery. If that also fails,
-preserve the output-module filter on fallback. Never deliver an unscaled
+try the separately probed resized planes before CPU filtering. For even
+NV12 widths that are not multiples of four, go directly to those planes.
+A submitted map that fails validation retries through the ordinary render
+and output filter. Never deliver an unscaled
 picture at the requested size.
 
 The packing shader writes tight Y followed by CbCr. Each invocation owns
@@ -110,8 +114,10 @@ and an unavailable fused pipeline use the prepared layer in the
 original warp.
 
 For a native GPU render with progressive RGB and an encoder taking
-separate planes, enable GPU resize with
-`EFFECTCRAFT_GPU_PLANAR_RESIZE=1`. This is independent
+separate planes, an exact 2× reduction on both axes to an even width and
+height is automatic after the packing probe. Set
+`EFFECTCRAFT_GPU_PLANAR_RESIZE=0` to disable it or use `1` to try
+other supported ratios and odd edges. This is independent
 of surface leases and hardware acceleration in the encoder. The first
 batch, queued submissions and packed GOP draws use the same admission.
 Require the visible and coded sizes to agree, no cropping, no persistent
