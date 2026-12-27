@@ -44,3 +44,13 @@ speed or positive BD-rate on Y, U, V, mean VMAF or worst 5% VMAF.
 Inspect the reducer's matched-quality speeds as well. A candidate is
 evidence for that case only. Missing hardware, unstable streams, mismatched
 sync schedules and invalid curves give no positive verdict.
+
+Each timing row hashes both Annex B and the muxed MP4. Repeated movies
+must match within an arm and rate, including container metadata. Before
+accepting a score the runner checks the retained MP4 hash before and after
+scoring. A separate decode verifies packet and picture timestamps on the
+30 Hz grid and keyframe positions against the timed sync schedule.
+Per-scene rows use half-open frame ranges for MP4 packet bytes, luma SSE
+and VMAF. Compare the last and first VMAF values across each join. These
+are diagnostics. Aggregate BD-rate can still hide local losses, and a
+sync flag alone does not prove independent decoding from a random seek.

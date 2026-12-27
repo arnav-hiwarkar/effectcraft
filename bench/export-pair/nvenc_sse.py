@@ -1,10 +1,11 @@
 """H100. Compare one continuous HEVC session with concurrent closed scenes."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 import json
 from pathlib import Path
 import shutil
-from statistics import median
+from statistics import mean, median
 import subprocess
 import tempfile
 import time
@@ -70,6 +71,49 @@ def trial(args, rate, arm, scenes, root):
     return elapsed, movie, digest(stream), sync
 
 
+def scene_scores(probe, scenes, sync, result):
+    stream, = probe["streams"]
+    step = Fraction(stream["time_base"]) * 30
+    records = probe["packets_and_frames"]
+    packets = [row for row in records if row["type"] == "packet"]
+    frames = [row for row in records if row["type"] == "frame"]
+    count = sum(length for _, length in scenes)
+    vmaf, errors = result["vmaf_frames"], result["luma_sse"]
+    if step <= 0 or any(len(rows) != count for rows in (packets, frames, vmaf, errors)):
+        raise ValueError("incomplete scene evidence")
+    keys = set(sync)
+    sizes = []
+    for i, (packet, frame) in enumerate(zip(packets, frames, strict=True)):
+        # B pictures are disabled. Sorting packets here could attach a cut
+        # to the wrong displayed picture while preserving the total bytes.
+        if packet["pts"] * step != i or frame["pts"] * step != i:
+            raise ValueError("packet or decoded frame out of presentation order")
+        if ("K" in packet["flags"]) != (i in keys) or frame["key_frame"] != (i in keys):
+            raise ValueError("decoded keyframe differs from timed sync schedule")
+        sizes.append(int(packet["size"]))
+    if min(sizes) <= 0 or sum(sizes) != result["video_bytes"]:
+        raise ValueError("scene payload differs from scored movie")
+    rows = []
+    for start, length in scenes:
+        end = start + length
+        rows.append(dict(start=start, end_exclusive=end, video_bytes=sum(sizes[start:end]),
+                         mean_vmaf=mean(vmaf[start:end]), luma_sse=sum(errors[start:end]),
+                         first_vmaf=vmaf[start], last_vmaf=vmaf[end - 1]))
+    return rows
+
+
+def scored_movie(movie, args, root, scenes, sync, expected):
+    if digest(movie) != expected:
+        raise ValueError("retained movie changed before scoring")
+    probe = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-threads", "1", "-select_streams", "v:0", "-show_entries",
+        "stream=time_base:packet=pts,size,flags:frame=pts,key_frame", "-of", "json", movie], timeout=600))
+    result = score(movie, args, root, None)
+    if digest(movie) != expected:
+        raise ValueError("retained movie changed during scoring")
+    return dict(**result, movie_sha256=expected, scenes=scene_scores(probe, scenes, sync, result))
+
+
 def verdict(times, metrics):
     slow = [rate for rate, (base, head) in times.items() if base * 10 < head * 13]
     loss = [name for name, row in metrics.items() if row["bd_pct"] > 0]
@@ -87,19 +131,22 @@ def measure(args, scenes, emit):
             for arm in ORDER:
                 with tempfile.TemporaryDirectory(dir=root) as run:
                     wall, movie, fingerprint, sync = trial(args, rate, arm, scenes, Path(run))
-                    emit(target=rate, arm=arm, wall_us=wall, hevc_sha256=fingerprint, sync=sync)
+                    movie_hash = digest(movie)
+                    emit(target=rate, arm=arm, wall_us=wall, hevc_sha256=fingerprint,
+                         movie_sha256=movie_hash, sync=sync)
                     if expected_sync is None:
                         expected_sync = sync
                     elif sync != expected_sync:
                         raise ValueError("unmatched keyframe schedule")
-                    if hashes.setdefault(arm, fingerprint) != fingerprint:
+                    identity = fingerprint, movie_hash
+                    if hashes.setdefault(arm, identity) != identity:
                         raise ValueError("unstable bitstream across repeats")
                     if not samples[arm]:
                         movie.rename(root / f"{arm}.mp4")
                     samples[arm].append(wall)
             times[rate] = [median(values) for values in samples.values()]
             for arm, values in samples.items():
-                result = score(root / f"{arm}.mp4", args, root, None)
+                result = scored_movie(root / f"{arm}.mp4", args, root, scenes, expected_sync, hashes[arm][1])
                 wall = round(median(values))
                 emit(target=rate, arm=arm, median_wall_us=wall, **result)
                 points.append(" ".join(map(str, [arm, rate, result["video_bytes"], wall, *result["quality"]])))

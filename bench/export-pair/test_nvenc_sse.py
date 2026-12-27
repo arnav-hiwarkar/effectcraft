@@ -59,3 +59,45 @@ class Scenes(unittest.TestCase):
                 keys = iter([[0, 4], [0, 4], sync])
                 with patch.object(sse, "trial", trial), self.assertRaisesRegex(ValueError, "keyframe|unstable"):
                     sse.measure(args, [], lambda **row: None)
+
+    def test_scene_bytes_and_quality_share_display_boundaries(self):
+        packets = [dict(type="packet", pts=i * 512, size=str(size), flags="K" if i < 2 else "_")
+                   for i, size in enumerate((10, 30, 20))]
+        frames = [dict(type="frame", pts=i * 512, key_frame=int(i < 2)) for i in range(3)]
+        probe = dict(streams=[dict(time_base="1/15360")], packets_and_frames=packets + frames)
+        result = dict(video_bytes=60, vmaf_frames=[95, 60, 90], luma_sse=[1, 12, 4])
+
+        def scores():
+            return sse.scene_scores(probe, sse.plan(3, [1], 2), [0, 1], result)
+
+        first, second = scores()
+        self.assertEqual(first["video_bytes"] + second["video_bytes"], result["video_bytes"])
+        self.assertEqual(second["first_vmaf"], 60)
+        self.assertEqual(second["mean_vmaf"], 75)
+        self.assertEqual(second["luma_sse"], 16)
+        self.assertEqual(second["video_bytes"], 50)
+        for rows in (packets, frames):
+            rows[1]["pts"], rows[2]["pts"] = 1024, 512
+            with self.assertRaisesRegex(ValueError, "presentation order"):
+                scores()
+            rows[1]["pts"], rows[2]["pts"] = 512, 1024
+        frames[1]["key_frame"] = 0
+        with self.assertRaisesRegex(ValueError, "keyframe"):
+            scores()
+        frames[1]["key_frame"] = 1
+        packets[1]["size"] = "29"
+        with self.assertRaisesRegex(ValueError, "payload"):
+            scores()
+
+    def test_same_elementary_stream_different_mux_cannot_reuse_score(self):
+        with tempfile.TemporaryDirectory() as td:
+            args = argparse.Namespace(receipt=Path(td) / "report", kbps=[500])
+            contents = iter([b"base", b"head", b"changed head"])
+
+            def trial(args, rate, arm, scenes, root):
+                path = root / "movie.mp4"
+                path.write_bytes(next(contents))
+                return 100, path, "same", [0, 4]
+
+            with patch.object(sse, "trial", trial), self.assertRaisesRegex(ValueError, "unstable"):
+                sse.measure(args, [], lambda **row: None)
