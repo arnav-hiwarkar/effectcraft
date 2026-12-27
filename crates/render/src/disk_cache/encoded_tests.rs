@@ -481,3 +481,67 @@ fn purge_revokes_an_already_verified_history_without_source_files() {
     let _purged = dc.clear();
     assert!(!sources.unchanged(&dc));
 }
+
+#[test]
+fn shrinking_the_limit_during_staging_does_not_resurrect_an_evicted_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    store(&dc, 1, 1, &files);
+    let cache = Arc::downgrade(&dc);
+    *dc.hook.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == At::WriteBeforePublish {
+            cache.upgrade().unwrap().set_max_bytes(0);
+        }
+    }));
+    assert!(dc.put_encoded(1, unit(2), &files, dc.drop_generation(), SystemTime::now()));
+    dc.flush();
+    assert!(!dc.has_encoded());
+    assert_eq!(dc.encoded_bytes(1), None);
+    assert_eq!(dc.stats().bytes, 0);
+    assert!(!dc.path(Kind::Encoded, 1).exists());
+}
+
+#[test]
+fn late_eviction_preserves_a_republished_segment_and_its_single_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    store(&dc, 1, 1, &files);
+    let victims = dc.index.lock().unwrap().evict(0);
+    assert!(!dc.has_encoded());
+    store(&dc, 1, 2, &files);
+    dc.unlink_victims(victims);
+    assert_eq!(dc.get_encoded(1), Some(unit(2)));
+    assert_eq!(dc.stats().bytes, fs::metadata(dc.path(Kind::Encoded, 1)).unwrap().len());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn memory_pressure_releases_only_the_queued_replacement() {
+    use crate::memory::MemoryHolder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    store(&dc, 1, 1, &files);
+    let booked = dc.encoded_bytes(1).unwrap();
+    let cache = Arc::downgrade(&dc);
+    let (send, received) = std::sync::mpsc::channel();
+    // The writer is busy with key 2, so the replacement cannot race the accountant.
+    *dc.hook.lock().unwrap() = Some(Arc::new(move |at| {
+        if at == At::WriteBeforePublish {
+            let dc = cache.upgrade().unwrap();
+            let replacement = unit(3);
+            let queued = dc.put_encoded(1, replacement, &ReadFiles::default(), dc.drop_generation(), SystemTime::now());
+            let before = dc.bytes();
+            let released = dc.drop_oldest();
+            let _ = send.send((queued, before, released, dc.bytes(), dc.drop_oldest()));
+        }
+    }));
+    store(&dc, 2, 2, &files);
+    let bytes = unit(3).len();
+    assert_eq!(received.try_recv().unwrap(), (true, bytes, bytes, 0, 0));
+    assert_eq!(dc.get_encoded(1), Some(unit(1)));
+    assert_eq!(dc.stats().bytes, booked + dc.encoded_bytes(2).unwrap());
+}

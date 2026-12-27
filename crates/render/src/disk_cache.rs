@@ -639,6 +639,9 @@ pub struct DiskCache {
     pub previews: Option<PreviewCache>,
     dir: PathBuf,
     index: Mutex<DiskIndex>,
+    // Serialize encoded rename and index replacement with victim selection
+    // and unlink, without holding the reader-facing index over filesystem I/O.
+    publication: Mutex<()>,
     max_bytes: AtomicU64,
     /// The size free disk space allows (`u64::MAX` = unknown), see [`DiskCache::set_disk_space`].
     disk_cap: AtomicU64,
@@ -1218,6 +1221,7 @@ impl DiskCache {
             previews: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_PREVIEW_SHARE").is_ok_and(|v| v == "1")).then(PreviewCache::default),
             dir,
             index: Mutex::new(DiskIndex::default()),
+            publication: Mutex::new(()),
             max_bytes: AtomicU64::new(max_bytes),
             disk_cap: AtomicU64::new(u64::MAX),
             space_limited: AtomicBool::new(false),
@@ -1922,21 +1926,33 @@ impl DiskCache {
         };
         #[cfg(test)]
         self.at(At::WriteBeforePublish);
+        // The effective limit may have shrunk while the writer streamed the
+        // packets. A later shrink waits for this publication before evicting.
+        let publication = (kind == Kind::Encoded).then(|| self.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let limit = self.limit_bytes();
+        if kind == Kind::Encoded && written.is_ok() && size as u64 > limit {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
         if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
             let _ = std::fs::remove_file(&tmp);
             self.write_failed(&e);
             return;
         }
-        if kind == Kind::Encoded {
-            // The old index record now names the newly published file. Never
-            // select that path as a victim while making room for its new size.
-            self.forget(kind, key);
-            self.evict_to(self.limit_bytes().saturating_sub(size as u64));
-        }
         self.writes.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut g) = self.index.lock() {
-            g.insert(kind, key, size as u64);
-        }
+        let Ok(mut index) = self.index.lock() else { return };
+        // Remove the old charge before selecting victims. Never select the
+        // just-renamed file or expose a transient miss between replacements.
+        let victims = if kind == Kind::Encoded {
+            index.remove(kind, key);
+            index.evict(limit - size as u64)
+        } else {
+            Vec::new()
+        };
+        index.insert(kind, key, size as u64);
+        drop(index);
+        drop(publication);
+        self.unlink_victims(victims);
     }
 
     /// Count a failed write; the first one is logged (a full disk shouldn't go unnoticed).
@@ -1953,13 +1969,25 @@ impl DiskCache {
 
     /// Remove least recently used entries until the cache fits `max` bytes.
     fn evict_to(&self, max: u64) {
+        let publication = self.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let victims = match self.index.lock() {
             Ok(mut g) => g.evict(max),
             Err(_) => return,
         };
+        drop(publication);
+        self.unlink_victims(victims);
+    }
+
+    fn unlink_victims(&self, victims: Vec<(Kind, u128)>) {
         for (kind, key) in victims {
             if self.purging() {
                 break;
+            }
+            // A new publication may have reclaimed a selected path while
+            // earlier victims were being deleted.
+            let _publication = (kind == Kind::Encoded).then(|| self.publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if kind == Kind::Encoded && self.contains(kind, key) {
+                continue;
             }
             let _ = std::fs::remove_file(self.path(kind, key));
             self.evictions.fetch_add(1, Ordering::Relaxed);
