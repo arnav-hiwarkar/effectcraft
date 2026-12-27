@@ -309,12 +309,14 @@ pub struct Packet {
     pub bytes: Vec<u8>,
 }
 
-/// Proof of transport completion only. No effective settings or quality claim.
+/// Transport receipt. Child-reported controls do not establish decoded quality.
 #[derive(Debug)]
 pub struct DrainReceipt {
     pub requested: Request,
     pub executable_sha256: [u8; 32],
     pub argv: Vec<String>,
+    /// Sanitized child-reported settings, distinct from requested argv.
+    pub reported_settings: Option<String>,
     pub frames_written: u32,
     pub input_bytes: u64,
     pub ring: Option<RingUsage>,
@@ -419,6 +421,7 @@ impl DrainReceipt {
             requested: request,
             executable_sha256: digest,
             argv: request.argv(),
+            reported_settings: None,
             frames_written: 0,
             input_bytes: 0,
             ring,

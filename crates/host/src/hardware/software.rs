@@ -324,7 +324,9 @@ impl Software {
                     return Err(HardwareRefusal::Stopped);
                 }
                 if !proven || Instant::now() >= by {
-                    return Err(declined("Shared AV1 hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
+                    return Err(declined(
+                        "Shared AV1 hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into(),
+                    ));
                 }
             }
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing shared helper pin".into()))?;
@@ -778,9 +780,9 @@ impl Stream {
             };
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
             let drain = effectcraft_software::encode_pictures(request, install, digest, &cancelled, source, stage)?;
-            Ok(matches!(request.provider, Provider::SvtAv1Offline(_)).then(|| {
+            Ok(drain.reported_settings.map(|settings| {
                 format!(
-                    "offline SVT peak {} outstanding pipe pictures, first packet after {} writer starts",
+                    "{settings}, peak {} outstanding pipe pictures, first packet after {} writer starts",
                     drain.peak_outstanding, drain.starts_at_first_packet
                 )
             }))
