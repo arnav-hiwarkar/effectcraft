@@ -1,0 +1,49 @@
+# One device and one operating-point sweep
+
+Run from this directory. Use one trusted, installed helper and a single
+machine for all timed exports. Use the same patched build for both arms
+when measuring hardware eligibility. A comparison against 0.27.1 belongs
+in a separate diagnostic run. Each plan covers one API and one codec at
+30 fps in limited-range BT.709 I420. A plan has these JSON fields.
+
+| Field | Value |
+| --- | --- |
+| head | Full lowercase commit of the measured build |
+| api | VideoToolbox, nvenc, amf, qsv or vaapi |
+| generation | Identifier for this installation, workload and driver stack |
+| render_node | Integer such as 128 for Linux QSV or VAAPI only |
+| codec | h264 or hevc |
+| size | Two even integers, width then height |
+| frames | Same positive frame count for every composition |
+| kbps | Increasing integer targets from 50 to 100000, e.g. [1000,2000,3000,4500,6000,9000,12000,18000] |
+| scenes | Object mapping each required scene to project, comp and reference |
+
+Use demo, title, cards, moving, footage and heavy. At 3840×2160 use
+cards4k, moving4k and footage4k instead. For example, the demo entry
+can be `{"project":"demo.ec","comp":"Demo","reference":"demo.i420"}`.
+Input paths are relative to the plan. Capture copies the originals, so
+transfer the entire result directory and retain its printed cohort digest
+separately. Leave external media and fonts fixed throughout capture.
+
+```sh
+python3 hardware_corpus.py capture plan.json /installed/hardware_export \
+  /installed/hardware_export /installed/video-helper trial
+python3 hardware_corpus.py score trial "$COHORT_SHA256" /tools/main10-bd
+# Complete each scene's verification.json using the checks in README.md.
+EFFECTCRAFT_VMAF_FFMPEG=/tools/ffmpeg python3 hardware_corpus.py table \
+  trial "$COHORT_SHA256" /tools/software-bd
+```
+
+Capture pins the generation for child processes and uses the packaged
+FFmpeg beside a non-Apple helper, matching automatic selection. A missing
+key, a repeated key at two rates, or a device or renderer switch stops
+the sweep. The session identifier links captures made in one invocation.
+The operator still verifies build provenance and physical device identity.
+The score stage continues collecting diagnostics on other scenes after a
+quality refusal, then exits unsuccessfully if any scene failed.
+
+The table stage runs the existing builder with all measured rates. A
+refusal cannot write a candidate. VideoToolbox additionally keeps only
+admitted rates meeting the same-target screen on **every** scene.
+`candidate.json` is an offline result. The driver never installs it,
+enables a device, or relaxes automatic selection.

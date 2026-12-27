@@ -137,7 +137,7 @@ def verify_run(row, arm, index, frames, renderer):
         raise ValueError("unexpected encoder choice, probe or passthrough")
 
 
-def capture(args, directory):
+def capture(args, directory, *, env=None, calibration=None, observe=None):
     validate(args)
     helper = Path(args.probe.partition("=")[2])
     if not helper.is_absolute():
@@ -154,7 +154,8 @@ def capture(args, directory):
             print(json.dumps(data, allow_nan=False), file=output, flush=True)
 
         emit(sha256=hashes, comp=args.comp, codec=args.codec, size=args.size, frames=args.frames,
-             kbps=args.kbps, clock=CLOCK, schema=1, adapter=args.probe.partition("=")[0])
+             kbps=args.kbps, clock=CLOCK, schema=1, adapter=args.probe.partition("=")[0],
+             calibration=calibration)
         for target in args.kbps:
             runs = {"base": [], "head": []}
             for index, arm in enumerate(ORDER):
@@ -163,13 +164,15 @@ def capture(args, directory):
                        else [args.hardware.resolve(), "--probe", args.probe])
                 cmd += [args.project.resolve(), args.comp, movie, args.codec, str(target)]
                 start = time.monotonic_ns()
-                receipt = subprocess.check_output(cmd, timeout=3600)
+                receipt = subprocess.check_output(cmd, timeout=3600, env=env)
                 wall = (time.monotonic_ns() - start) // 1000
                 row = json.loads(receipt)
                 renderer = renderer or row["renderer_identity"]
                 row.update(wall_us=wall, movie_sha256=digest(movie), index=index)
                 verify_run(row, arm, index, args.frames, renderer)
                 emit(arm=arm, target=target, run=row)
+                if observe is not None:
+                    observe(target, arm, row)
                 runs[arm].append(row)
                 if index > 1:
                     movie.unlink()

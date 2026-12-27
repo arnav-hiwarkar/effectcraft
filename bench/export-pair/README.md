@@ -235,3 +235,6 @@ with these conservative medians. Each passing VideoToolbox target uses
 requires the same screen result in every required scene before its key
 can be installed. The builder independently checks corpus
 coverage and recomputes the curves. No command here installs a table.
+
+Use the [corpus runner](hardware_corpus.md) to capture and score a complete
+calibration sweep and report the operating points admitted by the builder.

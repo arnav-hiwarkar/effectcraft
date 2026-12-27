@@ -57,7 +57,7 @@ class DeferredEvidence(unittest.TestCase):
         from unittest.mock import patch
         from hardware_rd import capture, read_capture
 
-        def fake_export(command, timeout):
+        def fake_export(command, timeout, env=None):
             control = command[1] == "--control"
             Path(command[5]).write_bytes(command[1].encode())
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=command[1],
