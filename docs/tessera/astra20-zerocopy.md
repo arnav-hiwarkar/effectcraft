@@ -1,6 +1,6 @@
 # Mapped GPU input for hardware export
 
-**Status** — automatic for eligible native exports. Hardware throughput and
+**Status** — opt-in for eligible native exports. Hardware throughput and
 rate-distortion parity remain unmeasured. This route still transfers host
 bytes to the helper.
 
@@ -8,7 +8,7 @@ bytes to the helper.
 
 Use a native CLI render with `--gpu` and a trusted `--video-helper`.
 Confirm the selected renderer and hardware API in the job report.
-Set `EFFECTCRAFT_GPU_SURFACE_LEASE=0` to disable borrowing for comparison.
+Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` to enable borrowing.
 Before the first picture in a new mode, a synthetic 24×10 output must
 match CPU packing byte for byte. The probe uses the selected filter,
 dither, depth, plane layout and mapping mode. Each GPU pipe remembers
@@ -16,7 +16,9 @@ both acceptance and refusal. A refusal preserves the ordinary fallback.
 The probe reads only its own generated test surface. It never submits
 encoder input. Its transfers appear in device totals and are excluded
 from movie frame counts. The probe checks the packing shader, not the
-full compositor, individual source frames or encoder quality.
+full compositor, individual source frames or encoder quality. The resize
+probe exercises a two-to-one reduction. Other filter phases, upscaling,
+edge lanes and the fused compositor still need separate comparisons.
 
 Devices without MAPPABLE_PRIMARY_BUFFERS copy tight packed storage into
 a readback buffer and borrow it for the exchange write. To request direct
@@ -39,7 +41,7 @@ ordinary packed GPU route at unchanged dimensions. A bad map or invalid
 completed input takes the existing render retry before submission.
 After dispatch, preserve the hardware job’s error and drain policy.
 
-Unless `EFFECTCRAFT_GPU_FUSED_RESIZE=0`, an output resize can run in
+With `EFFECTCRAFT_GPU_FUSED_RESIZE=1`, an output resize can run in
 the packing shader when each reduction is at most 2× and the requested
 size matches the visible output exactly. If both leases are pinned or
 a lease exceeds its budget, a temporary slot can run the same filter,
@@ -108,8 +110,8 @@ and an unavailable fused pipeline use the prepared layer in the
 original warp.
 
 For a native GPU render with progressive RGB and an encoder taking
-separate planes, GPU resize is automatic. Disable it with
-`EFFECTCRAFT_GPU_PLANAR_RESIZE=0`. This is independent
+separate planes, enable GPU resize with
+`EFFECTCRAFT_GPU_PLANAR_RESIZE=1`. This is independent
 of surface leases and hardware acceleration in the encoder. The first
 batch, queued submissions and packed GOP draws use the same admission.
 Require the visible and coded sizes to agree, no cropping, no persistent

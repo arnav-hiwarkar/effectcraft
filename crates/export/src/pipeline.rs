@@ -48,10 +48,10 @@ const AHEAD_MAX_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
 /// at least 1.
 pub(crate) const GPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_GPU_INFLIGHT";
 
-/// Native packing is automatic where a renderer and an encoder agree on
-/// the exact input. Explicit overrides other than 1 decline the route.
+/// The generated packing probe covers one resize ratio and one shader.
+/// It cannot establish parity for arbitrary phases or fused composition.
 pub(crate) fn gpu_packing_enabled(name: &str) -> bool {
-    !cfg!(target_arch = "wasm32") && std::env::var_os(name).is_none_or(|value| value == "1")
+    !cfg!(target_arch = "wasm32") && std::env::var_os(name).is_some_and(|value| value == "1")
 }
 
 /// GPU frames in flight from the `EFFECTCRAFT_GPU_INFLIGHT` value: a positive whole number, or
