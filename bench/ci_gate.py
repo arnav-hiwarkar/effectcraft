@@ -55,6 +55,38 @@ REGIMES = ORIGINAL | {name: regime for name, (_, regime) in EXTRA.items()}
 LIMITS = {"ns": 10, "kib": 20}
 
 
+def with_cpu_usage(export):
+    # Linux CI runs one export subprocess tree at a time. The pinned driver
+    # waits for /usr/bin/time and the CLI here. Input generation, decoding
+    # and comparisons run outside this call and must not count against it.
+    import resource
+
+    def measure(plan, root, side):
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        row = export(plan, root, side)
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        user = after.ru_utime - before.ru_utime
+        system = after.ru_stime - before.ru_stime
+        row["child_cpu_ns"] = round((user + system) * 1e9)
+        return row
+
+    return measure
+
+
+def cpu_cost(rows):
+    # A missing process counter is unknown, never evidence of a free export.
+    if not rows or any(row.get("child_cpu_ns", 0) <= 0 for pair in rows for row in pair.values()):
+        return None
+    cost = {}
+    for side in census.SIDES:
+        arm = [pair[side] for pair in rows]
+        cost[side] = dict(
+            ms_per_frame=statistics.median(row["child_cpu_ns"] / row["timing"]["frames"] / 1e6 for row in arm),
+            cores=statistics.median(row["child_cpu_ns"] / row["ns"] for row in arm))
+    cost["ratio"] = statistics.median(pair["base"]["child_cpu_ns"] / pair["plain"]["child_cpu_ns"] for pair in rows)
+    return cost
+
+
 def hold_environment(side):
     require(side in census.SIDES, "unknown hold comparison arm")
     # The CPU sink prevents card reuse. Keep it and the umbrella switch off
@@ -158,7 +190,7 @@ def compare(data, regime, holds, environment):
     decoded = {receipt["decoded"] for receipt in data["checks"].values()}
     output = ("identical bytes" if len(data["checks"]) == 1 else
               "identical decode" if len(decoded) == 1 else "different decode")
-    return dict(regime=regime, output=output, elimination=elimination_model(rows), **scores), holds
+    return dict(regime=regime, output=output, cpu=cpu_cost(rows), elimination=elimination_model(rows), **scores), holds
 
 
 def subset_summary(scenes, metric, names):
@@ -235,6 +267,18 @@ def summary(report):
         status = "HOLD" if name in report["held"] else "PASS"
         lines.append(f"| {name} | {regime} | {wall['base']/1e9:.3f} | {wall['head']/1e9:.3f} | "
                      f"{wall['ratio']:.4f} | {scene['kib']['ratio']:.4f} | {scene['output']} | {status} |")
+    cpu = [(name, scene["cpu"]) for name, scene in report["scenes"].items() if scene.get("cpu")]
+    if cpu:
+        lines += ["", "### CPU work per export process",
+                  "Median user plus system CPU, including startup and the timing wrapper. "
+                  "Cores are CPU time divided by elapsed time for each trial. "
+                  "Diagnostics include held scenes and exclude independent decoding.",
+                  "", "| Scene | Base CPU ms/frame | Head CPU ms/frame | Base cores | Head cores | Paired CPU × |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for name, work in cpu:
+            left, right = work["base"], work["plain"]
+            lines.append(f"| {name} | {left['ms_per_frame']:.3f} | {right['ms_per_frame']:.3f} | "
+                         f"{left['cores']:.2f} | {right['cores']:.2f} | {work['ratio']:.3f} |")
     if report["errors"]:
         lines.append("\nIncomplete corpus. Aggregate scores withheld.")
     else:
@@ -301,7 +345,12 @@ def run(holds_profile=False, codec_profile=False, *, comparison_label=None):
         try:
             # Only consume final rows from a successful invocation in this run.
             # A partial file may exist if the exporter or input recheck failed.
-            census.run_scene(scene)
+            original = census.export
+            try:
+                census.export = with_cpu_usage(original)
+                census.run_scene(scene)
+            finally:
+                census.export = original
             data = read(census.REPORT / f"{scene}.json")
             result, issues = evaluate(scene, data, holds_profile)
             if scene in expression_scenes.RIGS:

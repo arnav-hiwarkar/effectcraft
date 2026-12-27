@@ -316,10 +316,14 @@ dedicated to that export can instead be stopped immediately, dropping the whole 
   the helper and configured encoder executable paths, sizes and modification times, render
   node and optional `EFFECTCRAFT_HW_DRIVER_REVISION`. Change that revision after a driver
   upgrade when the bridge advertises only “operator installation”, or retry in Settings.
-  A bridge that contradicts the launched VBR or CBR request, or reports a
+  A bridge that contradicts the launched VBR, CBR or B-frame request, or reports a
   live probe inconsistent with the requested session, counts toward that
   device's limit. An absent legacy probe declines the live trial without a
-  strike. Bitrate intent requires the same forced-IDR evidence as a live
+  strike. The process bridge defaults to zero reordering. An explicit B1
+  trial implies one reordered picture. A conflicting `EFFECTCRAFT_HW_BFRAMES`
+  setting, changed reorder depth or reordered session without VBR and a
+  key interval of at least three disqualifies the open before movie input.
+  Bitrate intent requires the same forced-IDR evidence as a live
   probe. These receipts describe the helper's observations and requests.
   They cannot certify hardware execution or effective driver controls.
 - **Repeated unsupported probes.** Named adapters still run a fresh child and hello.

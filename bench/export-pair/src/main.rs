@@ -21,7 +21,7 @@ struct Frames;
 impl FootageSource for Frames {
     fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
         let mut img = Image::new(f.width, f.height);
-        let k = RATE.frame_at(t) as u32;
+        let k = if f.kind == FootageKind::Still { 0 } else { RATE.frame_at(t) as u32 };
         for (i, pixel) in img.data.iter_mut().enumerate() {
             let (x, y) = (i as u32 % f.width, i as u32 / f.width);
             let noise = (i as u32 ^ k).wrapping_mul(0x9e3779b9).rotate_left(11);
@@ -58,7 +58,8 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
     }
     let mut p = Project::default();
     let (w, h) = size;
-    let mut c = Comp::new(w, h, RATE, RATE.tick_of(90));
+    let census = matches!(name, "corners" | "scroll" | "scroll-odd" | "scroll-half" | "dense");
+    let mut c = Comp::new(w, h, RATE, RATE.tick_of(if census { 312 } else { 90 }));
     c.enable_motion_blur = matches!(name, "matte-blur" | "motion-blur");
     let background = solid(&mut p, &c, size, [0.2, 0.25, 0.3]);
     match name {
@@ -69,7 +70,49 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
             motion(&mut l, 45.0, h as f64 * 0.5);
             c.layers.push(l);
         }
-        "footage" => {
+        "corners" => {
+            for (left, half_period, color) in [(true, 8, [1.0, 0.0, 0.0]), (false, 10, [0.0, 1.0, 0.0])] {
+                let mut l = solid(&mut p, &c, (32, 32), color);
+                let y = if left { 20.0 } else { h as f64 - 20.0 };
+                l.props.prop_mut("transform/position").unwrap().keys = (0..=320)
+                    .step_by(half_period)
+                    .enumerate()
+                    .map(|(i, frame)| {
+                        let inset = 20.0 + (i % 2 * half_period * 2) as f64;
+                        let x = if left { inset } else { w as f64 - inset };
+                        Keyframe::new(RATE.tick_of(frame), Value::Vec3([x, y, 0.0]))
+                    })
+                    .collect();
+                c.layers.push(l);
+            }
+        }
+        "scroll" | "scroll-odd" | "scroll-half" => {
+            let step = match name {
+                "scroll-odd" => 3.0,
+                "scroll-half" => 2.5,
+                _ => 2.0,
+            };
+            // Extra rows at both ends keep sampling away from the transparent edge.
+            let height = h + 944;
+            let source = Footage {
+                path: "texture.png".into(),
+                kind: FootageKind::Still,
+                has_video: true,
+                width: w,
+                height,
+                duration: c.duration,
+                frame_rate: RATE,
+                ..Default::default()
+            };
+            let item = p.add_item("Texture", Label::Aqua, None, ItemKind::Footage(source));
+            let mut l = build::layer(&mut p, &c, "Texture", LayerSource::Footage { item }, (w, height), None);
+            l.props.prop_mut("transform/position").unwrap().keys = [0, 312].map(|frame| {
+                let y = height as f64 / 2.0 - 4.0 - step * frame as f64;
+                Keyframe::new(RATE.tick_of(frame), Value::Vec3([w as f64 / 2.0, y, 0.0]))
+            }).into();
+            c.layers.push(l);
+        }
+        "footage" | "dense" => {
             let f = Footage {
                 path: "synthetic.mp4".into(),
                 kind: FootageKind::Video,
@@ -147,7 +190,33 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
     (p, id)
 }
 
+// Keep instrumentation out of timed runs. Only the renderer census and
+// confirmed culls go to stderr, separately from the timing receipt.
+struct Census;
+
+impl log::Log for Census {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        matches!(metadata.target(), "effectcraft_export" | "effectcraft_cover")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        use std::io::Write;
+        if self.enabled(record.metadata()) {
+            let message = record.args().to_string();
+            if message.starts_with("split_census ") || message.starts_with("cpu_") {
+                let _ = writeln!(std::io::stderr().lock(), "{message}");
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1") {
+        log::set_logger(&Census).map_err(|_| "census logger already in use")?;
+        log::set_max_level(log::LevelFilter::Trace);
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [name, codec, width, height, count, path] = args.as_slice() else { return Err("scene codec width height frames path".into()) };
     let (mut project, comp) = scene(name, (width.parse()?, height.parse()?));
@@ -175,8 +244,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let rate = project.comp(comp).ok_or("missing comp")?.frame_rate;
     let frames: i64 = count.parse()?;
-    if !(1..=60).contains(&frames) {
-        return Err("expected 1 to 60 frames".into());
+    if !(1..=300).contains(&frames) || rate.tick_of(12 + frames) > project.comp(comp).ok_or("missing comp")?.duration {
+        return Err("expected 1 to 300 frames within the composition".into());
     }
     let settings = RenderSettings {
         time_span: TimeSpan::Custom { start: rate.tick_of(12), end: rate.tick_of(12 + frames) },

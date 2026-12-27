@@ -79,3 +79,29 @@ pair is diagnostic. Alternate order and repeat for any speed claim.
 - Alpha, 10-bit and odd geometry are outside this helper's contract.
 
 No timing, quality, scale readback or interoperability result is claimed.
+
+## Full-width screen experiment
+
+Use the same source and arguments with the verifier's `--screen` flag.
+Add `--text` for titles, cards and any mixed source containing text,
+including ordinary adaptive super-resolution runs. Any frame with
+lower VMAF than its control rejects a text trial. A good mean can hide
+a single damaged glyph.
+
+The Linux trial has two additional modes. `screen-control` classifies
+each key interval and starts plain good6 at each change of decision.
+`screen` uses the same boundaries and requests good6 screen tuning,
+palette and intra block copy for graphics intervals. Both keep full
+resolution. The classifier looks for a sharp edge and a small palette
+with sparse transitions on every picture. A complex late frame on any
+plane vetoes the whole interval. The decision is a heuristic, never
+permission to skip drawing or copy a coded picture. Adjacent intervals
+with the same decision share a process. Each `classified` row records
+start, length and the graphics flag, including on the control. The
+verifier compares the schedules and decodes every independent segment.
+Actual use of palette and intra block copy still requires encoder evidence.
+
+A single run measures video-only cost at one target. Require the separate
+[screen gate](software-bd.md) across the full ladder and actual exports.
+Drop the speed hypothesis below 1.3× at matched VMAF on either graphics
+case. These experiments never change the application's default encoder.

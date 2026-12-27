@@ -184,12 +184,7 @@ async fn calibrate<'a>(
             shared_frames += receipt.shared_frames;
             retained = Some(pictures);
         }
-        trials.push(Trial {
-            setting: Setting::read(&output).ok_or_else(unsupported)?,
-            samples: receipt.observations,
-            wall,
-            encode_us,
-        });
+        trials.push(Trial { setting: Setting::read(&output).ok_or_else(unsupported)?, samples: receipt.observations, wall, encode_us });
     }
     run.remaining(source)?;
     drop(retained);

@@ -55,11 +55,24 @@ def decode(path, geometry, codec, alpha):
     return info, hashes
 
 
-def measure(exe, case, root, threads):
-    scene, codec, w, h, n = case
-    suffix = "mov" if codec in ("raw", "prores") else "mp4"
+def job_env(threads, *, tessera=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("EFFECTCRAFT_")}
     env["RAYON_NUM_THREADS"] = str(threads)
+    if tessera:
+        env["EFFECTCRAFT_TESSERA"] = "1"
+    return env
+
+
+def cpu_metrics(row):
+    """Use the same process boundary for CPU and elapsed time, including startup."""
+    return dict(process_cpu_ms_per_frame=1000 * row["cpu_s"] / row["case"][-1],
+                process_average_cores=row["cpu_s"] / row["process_s"])
+
+
+def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None):
+    scene, codec, w, h, n = case
+    suffix = "mov" if codec in ("raw", "prores") else "mp4"
+    env = job_env(threads, tessera=tessera)
     with tempfile.TemporaryDirectory(dir=root) as work:
         movie = Path(work) / f"render.{suffix}"
         with tempfile.TemporaryFile(dir=work) as log:
@@ -88,7 +101,12 @@ def measure(exe, case, root, threads):
         info, hashes = decode(movie, (w, h), codec, scene == "alpha")
         if len(hashes) != n:
             raise ValueError(f"decoded {len(hashes)} of {n}")
-        return dict(wall_s=float(wall), render_s=float(render),
+        extra = {}
+        if inspect_raw is not None:
+            if codec != "raw" or info["pix_fmt"] != "rgb24":
+                raise ValueError("transition check requires native RGB24")
+            extra["transitions"] = inspect_raw(movie, case, hashes)
+        return dict(**extra, wall_s=float(wall), render_s=float(render),
                     encode_s=None if encode == "None" else float(encode[5:-1]),
                     process_s=elapsed, cpu_s=usage.ru_utime + usage.ru_stime,
                     max_rss_kib=usage.ru_maxrss, size=int(size), file_sha256=digest(movie),
@@ -101,6 +119,7 @@ def main():
     parser.add_argument("binaries", nargs="+", type=Path)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--cpu", action="store_true", help="include process CPU milliseconds per frame and average core use")
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--codecs-only", action="store_true")
     args = parser.parse_args()
@@ -118,6 +137,8 @@ def main():
                                threads=args.threads, load=os.getloadavg())
                     try:
                         row.update(measure(exe, case, args.results.parent, args.threads))
+                        if args.cpu:
+                            row.update(cpu_metrics(row))
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
                         row["error"] = str(err)
                         failed = True

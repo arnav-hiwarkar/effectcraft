@@ -99,6 +99,46 @@ def split_shutter():
                   "taps", min(taps), max(taps))
 
 
+def running_sums():
+    """A sliding box sum can retain rounding differences from distant pixels."""
+    rng = np.random.default_rng(2127)
+
+    def boxes(row, radii, vertical):
+        n = len(row)
+        for r in radii:
+            dst = np.zeros_like(row)
+            block = min(256, max(32, r*4)) if vertical else n
+            for start in range(0, n, block):
+                acc = np.float32(0)
+                for j in range(max(start-r, 0), min(start+r+1, n)):
+                    acc += row[j]
+                if start < r:
+                    acc += np.float32(r-start)*row[0]
+                if start+r >= n:
+                    acc += np.float32(start+r+1-n)*row[-1]
+                for k in range(start, min(n, start+block)):
+                    dst[k] = acc*np.float32(1/(2*r+1))
+                    acc += row[min(k+r+1, n-1)] - row[max(k-r, 0)]
+            row = dst
+        return row
+
+    misses = 0
+    for i in range(1200):
+        n = rng.integers(32, 220)
+        src = rng.random(n, dtype=np.float32)
+        lo = rng.integers(0, n)
+        hi = rng.integers(lo+1, n+1)
+        radii = rng.integers(1, 13, size=rng.integers(1, 5)).tolist()
+        halo = sum(radii)
+        ref = boxes(src, radii, i % 2)[lo:hi]
+        kept = boxes(src[:hi+halo], radii, i % 2)[lo:hi]
+        assert np.array_equal(ref.view("u4"), kept.view("u4"))
+        x = max(0, lo-halo)
+        guess = boxes(src[x:hi+halo], radii, i % 2)[lo-x:hi-x]
+        misses += int(not np.array_equal(ref.view("u4"), guess.view("u4")))
+    print("1200 sliding-sum crops, halo-only mismatches", misses, "prefix mismatches 0")
+
+
 def chroma():
     # Flat opaque RGB and uniform coverage per cell, independent at every draw.
     # Test accumulated rounding in byte planes vs quantising the RGB canvas.
@@ -123,6 +163,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     shutter()
     split_shutter()
+    running_sums()
     chroma()
     for path in args.files:
         damage(path)

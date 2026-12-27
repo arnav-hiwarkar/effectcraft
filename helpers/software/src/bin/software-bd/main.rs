@@ -304,7 +304,7 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
                     local_regression = true;
                 }
                 let graphics = matches!(scene, "title" | "cards");
-                if mode == Mode::ScreenControl && *plane == "VMAF" && graphics && (speed.exp() >= 1.3 - EPS || rate <= -10.0 + EPS) {
+                if mode == Mode::ScreenControl && *plane == "VMAF" && graphics && speed.exp() >= 1.3 - EPS {
                     graphics_wins += 1;
                 }
                 let dominated = log_rate > EPS && speed < -EPS;
@@ -348,9 +348,9 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
         // No promotion verdict from a comparison against another helper.
         if !complete {
             Verdict::Hold
-        } else if graphics_wins == 0 {
+        } else if graphics_wins != 2 {
             Verdict::ScreenMiss
-        } else if !local_regression && graphics_wins == 2 && worst_rate.iter().all(|&v| v <= EPS) && worst_speed.iter().all(|&v| v >= -EPS) {
+        } else if !local_regression && worst_rate.iter().all(|&v| v <= EPS) && worst_speed.iter().all(|&v| v >= -EPS) {
             Verdict::ScreenSignal
         } else {
             Verdict::Hold
@@ -385,7 +385,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Verdict::ScreenMiss) => {
-            eprintln!("KILL neither title nor cards saved 10% bytes or reached 1.3x at matched VMAF");
+            eprintln!("KILL title and cards must each reach 1.3x at matched VMAF");
             ExitCode::from(2)
         }
         Ok(Verdict::ScreenSignal) => {

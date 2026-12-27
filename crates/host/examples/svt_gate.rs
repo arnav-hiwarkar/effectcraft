@@ -9,6 +9,8 @@ use serde_json::Value;
 // This example also runs on platforms where the Linux provider is unavailable.
 #[path = "../../../helpers/software/src/bin/software-bd/curve.rs"]
 mod curve;
+#[path = "svt_gate/encoder.rs"]
+mod encoder;
 use curve::Point;
 
 const SCENES: [(&str, u64); 12] = [
@@ -184,8 +186,21 @@ fn gate(input: &Value) -> Result<bool> {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let encoder_only = match (args.next(), args.next()) {
+        (None, None) => false,
+        (Some(flag), None) if flag == "--encoder" => true,
+        _ => {
+            eprintln!("usage: svt_gate [--encoder]");
+            return ExitCode::from(2);
+        }
+    };
     let input = serde_json::from_reader(std::io::stdin().lock()).map_err(|_| "invalid JSON report");
-    match input.and_then(|v| gate(&v)) {
+    match input.and_then(|v| if encoder_only { encoder::gate(&v) } else { gate(&v) }) {
+        Ok(true) if encoder_only => {
+            println!("REVIEW encoder-only result for this source. Whole export and perceptual checks still required.");
+            ExitCode::SUCCESS
+        }
         Ok(true) => {
             println!("PASS for this measured preset and build only");
             ExitCode::SUCCESS

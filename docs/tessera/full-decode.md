@@ -34,6 +34,39 @@ The debug `hardware raw pipe` line tracks actual host reads on every returning r
 
 Cache publication logs give input frame count, preroll removed before download, verified raw bytes, cached frames and elapsed microseconds on the demand path through cache insertion, including the remaining wait for prefetched results. Clearing a window logs its distinct frame use. These counters omit failed batches and work on unused predictions. Use whole-export wall for the decision. A successful receipt alone cannot prove physical acceleration or pixel parity.
 
+### Repeated decode from the same IDR
+
+For a synchronous VAAPI trial set `EFFECTCRAFT_HW_SEQUENTIAL_GOP=1`.
+For CUDA or D3D11VA also set `EFFECTCRAFT_HW_TRIM_PREROLL=1` in both
+arms. Leave prefetch off. Compare with the same source and trim settings
+without the sequential switch. Mac and prefetch policies are unchanged.
+
+After consuming a dense multi-picture window in order, the next adjacent
+request inside that GOP may keep up to 64 frames or 256 MiB within the
+source budget. The decoder still starts at the preceding sync sample and
+stops before the next one. Jumps, a held offset and incomplete windows do
+not earn growth. A turn after growth can waste the extra download.
+
+**Model only.** One 60-picture closed GOP, one layer, one request per
+output in source order, 3840×2160, ample cache room and compressed input
+within the fragment limit. NV12 fits five pictures at 64 MiB and 21 at
+256 MiB. Replaying the prefix on each miss costs 390 input pictures with
+fixed windows and 138 with growth. P010 fits two and ten respectively,
+giving 930 versus 222. The counts include each requested picture. Both
+arms download 60 pictures. These counts predict neither device time nor
+whole-export speed.
+
+For a single isolated export, compare the delta in `gop_stats().decoded`
+with output frames and check the debug `hardware fragment verified` lines.
+The hardware contribution counts the entire verified input fragment once
+at completion, including preroll and ready predictions later discarded.
+It excludes failed or interrupted fragments. Process-wide counters can
+include concurrent work and late completions. Separate layers, retiming,
+cache reuse and software fallback when interpreting a ratio. Drop the
+trial where the baseline is already near one input per output, where
+memory pressure outweighs saved work, or where whole-export time fails
+to improve. Verify identical decoded planes and times before comparison.
+
 ### Decision on real hardware, still pending
 
 Compare fresh software and opt-in runs on the same Mac, alternating order with identical source, export settings, cache state, concurrency and encoder. Include startup, fallbacks and final drain. Use several paired runs per cell. Report the ratio of summed per-cell median cold software times to summed candidate times, each cell's ratio, and the eligible fraction. Include fallback jobs in the overall number. Report warm runs separately.

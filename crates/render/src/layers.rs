@@ -679,9 +679,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// Placement and source dimensions for a white adjustment matte with
-    /// no coverage inputs besides its geometry. Only pointwise stacks can
-    /// consume a cropped backdrop without changing neighbourhoods or seeds.
-    pub fn point_adjustment_placement(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Placement, (u32, u32))> {
+    /// no coverage inputs besides its geometry. The caller must separately
+    /// prove the effect stack's input reach before cropping the backdrop.
+    pub fn white_adjustment_placement(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Placement, (u32, u32))> {
         if !layer.switches.adjustment
             || layer.blend_mode != BlendMode::Normal
             || !self.independent_2d(ctx, layer)
@@ -691,7 +691,6 @@ impl<'a> Renderer<'a> {
             || layer.layer_styles().is_some()
             || !self.single_placement(ctx, layer)
             || layer.props.any_prop(&mut |p| p.has_expression())
-            || !cache::pointwise(layer)
         {
             return None;
         }
@@ -998,12 +997,14 @@ impl<'a> Renderer<'a> {
             return Region::Full;
         }
         if opacity <= 0.0 && !layer.switches.adjustment {
+            log::trace!(target: "effectcraft_cover", "cpu_skip job={:?} comp={} tick={} reason=opacity", self.job, ctx.comp_id.0, ctx.time.0);
             return Region::Empty;
         }
         if layer.switches.adjustment {
             return self.draw_adjustment(ctx, layer, canvas, opacity);
         }
         if self.out_of_sight(ctx, layer, (canvas.width, canvas.height)) {
+            log::trace!(target: "effectcraft_cover", "cpu_skip job={:?} comp={} tick={} reason=outside", self.job, ctx.comp_id.0, ctx.time.0);
             return Region::Empty;
         }
         if self.paired_effect_motion(ctx, layer) {

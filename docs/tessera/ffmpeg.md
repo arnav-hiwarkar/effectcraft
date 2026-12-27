@@ -216,3 +216,47 @@ Setup, conversion, rendering, encoding, pipelining and muxing are excluded.
 The formats describe payload size only. Scheduling can dominate the wall
 measurement. Retain the simpler pipe unless a paired cold export shows at
 least 5% whole-job savings and passes the movie and quality checks above.
+
+### Raw encoder comparison
+
+Run one recipe per source, with two distinct trusted builds of the
+`encbench CODEC SOURCE WIDTH HEIGHT FPS FRAMES OUTPUT kKBPS` driver
+and a trusted FFmpeg installation. Each driver must print its codec,
+target, geometry, bit depth and frame count in its normal receipt.
+Use the same compiler, flags, threads and host for stock and patched
+Craft. Keep the build manifests and library versions with the results.
+The recorded file hashes identify tools, they cannot establish build
+provenance. No driver is built or installed by this experiment.
+
+```sh
+python3 -B helpers/ffmpeg/encoder_oracle.py --recipe svt8 --regime moving \
+  --ffmpeg /usr/bin/ffmpeg --ffprobe /usr/bin/ffprobe \
+  --stock /opt/stock/encbench --patched /opt/patched/encbench \
+  --source /data/moving.yuv --width 1920 --height 1080 --fps 30 --frames 60 \
+  --rates 1000 1500 2200 3300 5000 7500 11000 16500 > moving.json
+svt_gate --encoder < moving.json
+```
+
+The host example reuses the whole-export gate's linear and cubic
+integrators. The input is an exact-length limited BT.709 I420 file
+without a header. A private copy feeds every process. The reported
+wall time includes process startup, file reads, encoding, mux and
+close. It excludes preparation, measurement and rendering. Five cold
+processes per point run in rotating order. Require identical movie
+hashes across repetitions. The first copy supplies packet bytes, key
+and presentation checks and pooled PSNR for each decoded plane.
+Missing tags hold the result even when raw sample ratios are available.
+
+Recipes are `x264`, `x265`, `svt8`, `svt10`, `svt12`, `libaom` (good),
+`libvpx` (VP9), `rav1e`, `kvazaar` (FFmpeg libkvazaar) and diagnostic
+`openh264`. Random-access SVT VQ is distinct from low-delay shared
+memory. For one candidate-only trial per rate use `--smoke` without
+the Craft binaries. Smoke rows can never qualify for review.
+
+Require four or more samples from each ladder inside every shared
+quality interval, covering at least half the larger span. The weaker
+mean speed and larger mean BD loss across both fits must meet 1.5×
+and ≤2% against patched Craft on **every** plane. Kvazaar needs 2×
+and ≤5%. Report stock separately. A review result still needs whole
+exports, perceptual quality, seek and visual controls. No hidden
+retry, automatic fallback or backend selection occurs here.

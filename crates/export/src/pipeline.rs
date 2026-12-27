@@ -1763,7 +1763,7 @@ impl<'a> Cx<'a> {
             }
             let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return (Damage::Whole, None) };
             if split {
-                let (damage, pair) = r.split_damage(self.job.comp, then, now, &held.rects);
+                let effectcraft_render::cache::DamageRegions { damage, pair, footprints } = r.damage_regions(self.job.comp, then, now, &held.rects);
                 if self.damage_census {
                     let area = |r: PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
                     let box_px = match damage {
@@ -1772,7 +1772,10 @@ impl<'a> Cx<'a> {
                         Damage::Rect(rect) => area(rect),
                     };
                     let planned_px = pair.map_or(box_px, |[a, b]| area(a) + area(b));
-                    log::debug!(target: "effectcraft_export", "split_census job={} frame={first} box_px={box_px} planned_px={planned_px}", self.number);
+                    if log::log_enabled!(target: "effectcraft_export", log::Level::Debug) {
+                        let rects = footprints.map(|list| list.into_iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect::<Vec<_>>());
+                        log::debug!(target: "effectcraft_export", "split_census job={} frame={first} box_px={box_px} planned_px={planned_px} size={w}x{h} rects={rects:?}", self.number);
+                    }
                 }
                 let pair = pair.filter(|_| self.split_damage);
                 // A proved split can recover a transition beyond the usual

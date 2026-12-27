@@ -434,6 +434,7 @@ pub struct VideoHelper<'a> {
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
     bridge_rate: Option<std::ffi::OsString>,
+    bridge_reorder: Option<u32>,
     vt_sparse_input: bool,
     nvenc_tail: Option<String>,
     devices: Vec<Device>,
@@ -501,6 +502,7 @@ impl<'a> VideoHelper<'a> {
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
         let bridge_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
+        let bridge_reorder = isolation::bridge_reorder(&cmd);
         let vt_depth = vt_layout::Depth::from_command(&cmd);
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
@@ -522,6 +524,7 @@ impl<'a> VideoHelper<'a> {
             bridge: None,
             nvenc_trial,
             bridge_rate,
+            bridge_reorder,
             vt_sparse_input,
             nvenc_tail,
             devices: vec![],
@@ -738,6 +741,13 @@ impl<'a> VideoHelper<'a> {
             && !opened.matches_bridge_rate(self.bridge_rate.as_deref(), p, picture.bit_depth)
         {
             return Err(self.broke("the bridge reported a different bitrate request".into()));
+        }
+        if process_bridge
+            && opened.bridge.is_some()
+            && (self.bridge_reorder != Some(reorder)
+                || (reorder != 0 && (p.keyint < 3 || p.bitrate_kbps == 0 || self.bridge_rate.as_deref().is_some_and(|mode| mode != "vbr"))))
+        {
+            return Err(self.broke("the bridge reported incompatible frame reordering".into()));
         }
         // Only the opened reply tells us how many outputs the encoder can hold.
         // Reserve the exact region finish will use before accepting the first input.
