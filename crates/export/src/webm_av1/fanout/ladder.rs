@@ -664,16 +664,7 @@ impl Ladder<'_> {
                 }
             }
         }
-        // The primary's own log has closed. Charge the remaining file work
-        // to its returned batch report, including cleanup of a refused suffix.
-        let elapsed = start.elapsed().as_secs_f64();
-        report.seconds += elapsed;
-        let timing = &mut report.timing;
-        timing.wall_seconds += elapsed;
-        *timing.write_seconds.get_or_insert(0.0) += elapsed;
-        if timing.wall_seconds > 0.0 {
-            timing.frames_per_second = timing.frames as f64 / timing.wall_seconds;
-        }
+        super::charge_trailers(report, start);
         (ready, shared)
     }
 }

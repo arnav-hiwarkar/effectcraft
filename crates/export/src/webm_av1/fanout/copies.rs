@@ -159,7 +159,7 @@ impl<'a> Copies<'a> {
         Self { targets, stop, mirrors: vec![], ready: vec![] }
     }
 
-    pub(super) fn completed(mut self, leader: &Report) -> Vec<StagedMovie> {
+    pub(super) fn completed(&mut self, leader: &Report) -> Vec<StagedMovie> {
         // Only successful leader validation and publication reach this point.
         for stage in &mut self.ready {
             if stage.recipe.format == OutputFormat::WebM {
@@ -181,6 +181,6 @@ impl<'a> Copies<'a> {
                 .into();
             }
         }
-        self.ready
+        std::mem::take(&mut self.ready)
     }
 }
