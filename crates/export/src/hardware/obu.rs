@@ -69,9 +69,10 @@ pub(super) fn picture(sample: &[u8]) -> Result<bool, String> {
     }
 }
 
-/// Offline AV1 admission only. All current live providers still call
-/// `picture`. A repeat carries a slot index, never a standalone frame type.
+/// Explicit offline AV1 admission only. A repeat carries a slot index,
+/// never a standalone frame type. Existing providers still call `picture`.
 pub struct ReorderedAv1 {
+    request: HardwareRequest,
     geometry: geometry::Geometry,
     sequence: Vec<u8>,
     config: Vec<u8>,
@@ -91,6 +92,7 @@ impl ReorderedAv1 {
         let entry = configuration(first, request, false)?;
         let geometry = geometry::Geometry::new(&entry.config_obus, (request.width, request.height), 8)?;
         let mut state = Self {
+            request: *request,
             config: entry.to_bytes(),
             sequence: entry.config_obus,
             geometry,
@@ -116,6 +118,30 @@ impl ReorderedAv1 {
         self.hidden = hidden;
         self.count += 1;
         Ok(key)
+    }
+
+    /// Keep the verified state for the eventual hand-off to Export.
+    pub fn trial_config(&self) -> Result<&[u8], String> {
+        if !self.complete() {
+            return Err("incomplete reordered AV1 trial".into());
+        }
+        Ok(&self.config)
+    }
+
+    pub(super) fn admit(&mut self, movie: &HardwareRequest, crf: u8, config: &[u8]) -> Result<(), String> {
+        if movie.offline_av1_crf() != Some(crf) || self.request != movie.reordered_av1_trial()? || self.count != self.frames || config != self.config {
+            return Err("offline AV1 trial does not match movie, quality or configuration".into());
+        }
+        self.hidden = 0;
+        self.count = 0;
+        self.frames = movie.frames;
+        self.keyint = movie.keyint.into();
+        self.request = *movie;
+        Ok(())
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.count == self.frames
     }
 
     /// Return the AV1 configuration record only after the expected count.
@@ -281,6 +307,30 @@ mod tests {
             let (y, c) = (vec![v; w * h], vec![128; w.div_ceil(2) * h.div_ceil(2)]);
             enc.encode(&av1::Frame { y: &y, u: &c, v: &c, y_stride: w, uv_stride: w.div_ceil(2) }).expect("sample").data
         })
+    }
+
+    #[test]
+    fn an_offline_trial_cannot_authorize_a_different_request_or_seed_movie_references() {
+        let mut enc = encoder(64, 64, |_| ());
+        let [key, inter] = two_samples(&mut enc);
+        let movie = HardwareRequest { frames: 90, quality: Some(70), ..request(64, 64) };
+        let plan = movie.reordered_av1_trial().unwrap();
+        let crf = movie.offline_av1_crf().unwrap();
+        let mut trial = ReorderedAv1::start(&plan, &key).unwrap();
+        assert!(trial.trial_config().is_err());
+        for i in 1..plan.frames {
+            trial.push(if i == u64::from(plan.keyint) { &key } else { &inter }).unwrap();
+        }
+        let config = trial.trial_config().unwrap().to_vec();
+        assert!(trial.admit(&movie, crf, &[]).is_err());
+        assert!(trial.admit(&movie, crf + 1, &config).is_err());
+        let different = HardwareRequest { rate: [25, 1], ..movie };
+        assert!(trial.admit(&different, crf, &config).is_err());
+        trial.admit(&movie, crf, &config).unwrap();
+        assert!(trial.push(&inter).is_err());
+        assert!(trial.push(&key).unwrap());
+        assert!(trial.push(&[0x1a, 1, 0x88]).is_err());
+        assert!(trial.finish().is_err());
     }
 
     #[test]

@@ -190,6 +190,9 @@ fn pump<F: InputPicture>(
             })?;
             sent += 1;
             receipt.peak_outstanding = receipt.peak_outstanding.max(sent - receipt.packets);
+            if matches!(request.provider, crate::Provider::SvtAv1Offline(_)) && receipt.peak_outstanding >= WINDOW {
+                return Err(io::Error::other("offline SVT reached the 32-picture pipe window"));
+            }
             if let Some(ring) = &mut receipt.ring
                 && sent as usize > ring.slots
             {

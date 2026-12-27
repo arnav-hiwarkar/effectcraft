@@ -8,7 +8,9 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
         Provider::FfmpegAomRealtime8 | Provider::FfmpegX265Nv12 | Provider::FfmpegX265P010 => "ffmpeg",
-        Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => "SvtAv1EncApp",
+        Provider::SvtAv1Offline(_) | Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => {
+            "SvtAv1EncApp"
+        }
         Provider::AomAv1Realtime8
         | Provider::AomAv1LumaGrain
         | Provider::AomAv1Realtime10
@@ -138,6 +140,31 @@ impl Request {
                 args.insert(0, "-nostdin".into());
                 args.push("pipe:1".into());
             }
+            Provider::SvtAv1Offline(crf) => pairs(&[
+                ("-i", "stdin"),
+                ("-b", "/dev/stdout"),
+                ("--progress", "0"),
+                ("-w", &width.to_string()),
+                ("-h", &height.to_string()),
+                ("-n", &frames.to_string()),
+                ("--fps-num", &fps_num.to_string()),
+                ("--fps-denom", &fps_den.to_string()),
+                ("--input-depth", "8"),
+                ("--lp", &threads.to_string()),
+                ("--preset", "10"),
+                ("--pred-struct", "2"),
+                ("--hierarchical-levels", "3"),
+                ("--lookahead", "0"),
+                ("--enable-overlays", "0"),
+                ("--rc", "0"),
+                ("--crf", &crf.to_string()),
+                ("--keyint", &keyint.to_string()),
+                ("--irefresh-type", "2"),
+                ("--color-primaries", "1"),
+                ("--transfer-characteristics", "1"),
+                ("--matrix-coefficients", "1"),
+                ("--color-range", "0"),
+            ]),
             Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => pairs(&[
                 ("-i", "stdin"),
                 ("-b", "/dev/stdout"),

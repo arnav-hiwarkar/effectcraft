@@ -2,20 +2,13 @@
 //! strict admission, or treat a parsed stream as a live capability.
 use std::io::{self, BufRead};
 
-use effectcraft_export::{HardwareCodec, HardwareRequest, ReorderedAv1};
+use effectcraft_export::{HardwareRequest, ReorderedAv1};
 use effectcraft_software::{Av1Grid, Picture, read_reordered_ivf};
 
 /// Keep a complete key plus two 16-frame groups, and probe a second
 /// key when the movie has one. The live low-delay trial stays separate.
 pub fn reordered_av1_trial(movie: HardwareRequest) -> Result<HardwareRequest, String> {
-    if movie.codec != HardwareCodec::Av1 || movie.frames < 33 || !(33..=100_000).contains(&movie.keyint) || movie.rate.contains(&0) {
-        return Err("reordered AV1 needs a key and two complete 16-frame groups".into());
-    }
-    if movie.frames <= u64::from(movie.keyint) {
-        return Ok(HardwareRequest { frames: movie.frames.min(65), ..movie });
-    }
-    let keyint = movie.keyint.min(64);
-    Ok(HardwareRequest { frames: u64::from(keyint) + 1, keyint, ..movie })
+    movie.reordered_av1_trial()
 }
 
 /// Validate a whole IVF movie or the output for `reordered_av1_trial`.
@@ -51,6 +44,7 @@ pub fn inspect_reordered_av1(request: HardwareRequest, stream: impl BufRead) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use effectcraft_export::HardwareCodec;
 
     #[test]
     fn trial_keeps_two_complete_groups_and_never_extends_a_short_movie() {

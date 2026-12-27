@@ -178,6 +178,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            experimental ultrafast all-intra HEVC for proxies. Output bytes may change.
                                            Linux kvazaar-holds@sha256:HEX requires --keyint 1 and HEVC quality mode.
                                            It can reuse up to two exact input states as independent fixed-QP pictures.
+                                           Linux svt-av1-offline@sha256:HEX requests experimental SVT random
+                                           access CRF on 8-bit AV1 quality jobs. Needs at least 33 pictures and
+                                           --keyint 33 or greater. Quality and speed remain unmeasured.
                                            Linux svt-av1-scene@sha256:HEX requests palette and intra block copy
                                            for simple graphics spans, otherwise standard P10. Experimental.
                                            Encoded bytes may change. The installed preset controls actual tool use.
