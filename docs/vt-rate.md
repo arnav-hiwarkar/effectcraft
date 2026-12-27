@@ -27,6 +27,53 @@ much distortion remains at comparable sizes. A quality target might allow more
 bits for detailed frames and sharp text. A uniform multiplier derived from the
 old file sizes would assume the same response across content and codecs.
 
+## What the archived movies show at equal quality
+
+The movies of that run were scored again later, against a software quality ladder
+of the same pictures. Bytes and quality are measured. Speed at equal quality is a
+model. VideoToolbox stays off unless an installed calibration admits it.
+
+**The hardware was not short of bits.** It spent 1.8 to 19% of the requested
+bitrate on all six movies and settled at one low picture QP, 18 to 20 for HEVC
+and 23 or 24 for H.264. Software met the same request by going down to QP 1. A higher
+`AverageBitRate` therefore cannot improve these scenes. Sweep low bitrates to get
+distinct points, or use the quality control described below.
+
+Bytes the hardware movie used, relative to software bytes at the same PSNR:
+
+| Scene, codec | Built-in encoder, Y / U / V | x264 or x265 medium, Y / U / V |
+| --- | ---: | ---: |
+| Moving, HEVC | 0.92 / 1.19 / 1.16 | 1.01 / 1.43 / 1.41 |
+| Title, HEVC | 1.29 / 1.23 / 1.18 | 2.18 / 1.96 / 1.89 |
+| Moving, H.264 | 0.56 / 0.62 / 0.58 | 1.12 / 1.59 / 1.45 |
+| Title, H.264 | 0.70 / 0.68 / 0.80 | 1.94 / 1.97 / 2.48 |
+
+- **HEVC fails** a budget of 15% more bytes on both scenes.
+- **H.264 passes** it against the built-in encoder, but was only 1.5 to 1.7 times
+  as fast before correcting for quality.
+- Software saves just 3 to 14% of its encoder time at the hardware's luma quality.
+  Scaling the median export times by that gives about 9.4 (moving) and 11.1 (title)
+  times for HEVC, and 1.4 and 1.6 times for H.264.
+
+Limits: one virtual M1, two 1080p scenes, one hardware point each, PSNR only, and
+no quality result for the 4K title. The reference is the software movie at QP 1,
+within 63 to 66 dB of the other codec's, because the exact input planes were not
+kept. The ProRes proxy above has an error of its own near 54 dB on the moving
+scene, so it understates both encoders. The built-in ladder uses fixed QP and the
+unpatched encoder. The optional encoder patches make software HEVC faster, so they
+shrink its hardware advantage. None of this can produce an installed table.
+
+[`operating_point.py`](../bench/export-pair/operating_point.py) repeats the check
+on one hardware movie. Give it the I420 reference, size, rate, requested kbps, the
+movie, and four or more software movies with their encoder time in microseconds:
+
+```sh
+python3 bench/export-pair/operating_point.py source.i420 1920x1080 30 15000 vt.mp4 \
+  qp26.mp4=40310000 qp22.mp4=41950000 qp18.mp4=43330000 qp14.mp4=45460000
+```
+
+It prints `within`, `over`, or `hold` when the quality lies outside the ladder.
+
 ## Requesting one point
 
 The headless example accepts an optional final argument after the software
