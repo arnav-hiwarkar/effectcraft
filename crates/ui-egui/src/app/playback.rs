@@ -182,8 +182,7 @@ impl EffectcraftApp {
     /// Cut the caching preview down to the frames cached from its first frame on and play them.
     fn play_cached(&mut self, now: f64) -> bool {
         let (Some(mut pl), Some(cid)) = (self.playback.plan, self.session.active_comp_id()) else { return false };
-        let scale = self.viewer_shown.as_ref().map(|(_, k)| k.scale as f64 / 1000.0).unwrap_or(1.0);
-        let series = self.frame_series(cid, scale);
+        let series = self.shown_series(cid);
         let mut last = None;
         let mut f = pl.first;
         while f <= pl.end && self.frames.is_cached(&FrameKey { frame: f, ..series }) {

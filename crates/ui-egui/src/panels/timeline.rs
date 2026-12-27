@@ -3375,7 +3375,7 @@ fn cache_bars(app: &mut EffectcraftApp, g: &Tl) {
     // Disk-cached frames not in RAM (blue), like After Effects.
     if app.session.disk_cache.is_some() || app.frames.remote_disk() {
         let frames = comp.frame_rate.frame_at(comp.duration);
-        let opts = app.frame_opts(cid, series.scale as f64 / 1000.0);
+        let opts = app.frame_opts(cid, app.shown_scale(cid));
         let range = disk_bar_range(&tm, clip, fd, frames);
         let disk = app.frames.disk_frames(&app.render_source(), &series, range, &opts);
         let blue_painter = p.with_clip_rect(clip);

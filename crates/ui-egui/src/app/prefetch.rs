@@ -147,7 +147,7 @@ impl EffectcraftApp {
         self.wake_silent_preview();
         self.pump_meters(ctx, now);
         if !self.playback.playing {
-            self.cache_when_idle(ctx, &c, &series, now, input_active, (wa, wb));
+            self.cache_when_idle(&pass, input_active);
             return;
         }
         let fit = self.frames_that_fit(&c, scale);
@@ -599,16 +599,10 @@ impl EffectcraftApp {
     /// Composition ▸ Preview ▸ Cache Frames When Idle: after a second without input or edits,
     /// render the work area's frames (from the current time on, then from its start) in the
     /// background, a few at a time, until it is cached or the RAM preview budget is full.
-    fn cache_when_idle(
-        &mut self,
-        ctx: &egui::Context,
-        comp: &effectcraft_engine::project::Comp,
-        series: &FrameKey,
-        now: f64,
-        input_active: bool,
-        (wa, wb): (i64, i64),
-    ) {
-        let active = input_active;
+    fn cache_when_idle(&mut self, pass: &PlaybackPass<'_>, active: bool) {
+        // Persist with exactly the options that produced the RAM series.
+        let PlaybackPass { ctx, comp, scale, now, window: FrameWindow { first: wa, last: wb }, .. } = *pass;
+        let series = &pass.series;
         if active || self.last_activity.1 != self.session.revision {
             self.last_activity = (now, self.session.revision);
         }
@@ -623,7 +617,7 @@ impl EffectcraftApp {
         // Frames an edit kept in RAM are on disk under the comp's previous content only.
         // Again soon while frames wait to be written (a refused write is retried then).
         #[cfg(not(target_arch = "wasm32"))]
-        if self.frames.persist_missing(&self.render_source(), series, &self.frame_opts(ItemId(series.comp), series.scale as f64 / 1000.0)) {
+        if self.frames.persist_missing(&self.render_source(), series, &self.frame_opts(ItemId(series.comp), scale)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         // An empty work area has nothing to cache.
@@ -632,8 +626,6 @@ impl EffectcraftApp {
             return;
         }
         let cur = comp.frame_rate.frame_at(self.session.time()).clamp(wa, wb);
-        // The viewer's exact factor (1/3, not the key's 0.333): it shows these frames.
-        let scale = frames::render_scale(series.scale, comp.resolution.factor());
         let fit = self.frames_that_fit(comp, scale).min(n);
         // One thread each (`Frames::request_background`), so every frame thread takes one.
         let slots = self.frames_parallelism().max(1);

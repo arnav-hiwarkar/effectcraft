@@ -13,6 +13,29 @@ fn render_scales_are_the_factors_the_thousandths_stand_for() {
 }
 
 #[test]
+fn viewer_pixels_stay_separate_across_custom_scales_quality_and_proxy_switches() {
+    use effectcraft_engine::project::{Resolution, render_queue::ProxyUse};
+
+    let (frames, src, base, opts, _, _) = disk_fixture(&[]);
+    let mut disk = HashSet::new();
+    // 34 and 35 share 29 thousandths, yet a 1190-wide comp renders at different widths.
+    for factor in 1..=40 {
+        let scale = Resolution::from_factor(factor).scale(1.0, 1.0);
+        for draft in [false, true] {
+            for proxy in ProxyUse::ALL {
+                let opts = RenderOpts { scale, draft, proxy, ..opts };
+                let key = FrameKey { scale: (scale * 1000.0).round() as u32, opts: opts_hash(&opts), ..base };
+                assert!(!frames.is_cached(&key), "RAM alias at {opts:?}");
+                insert(&frames, key);
+                assert!(frames.is_cached(&key));
+                let address = frame_disk_key(&frames.content_keys, &src.project, &key, opts_hash(&opts));
+                assert!(disk.insert(address), "disk alias at {opts:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn converting_a_frame_with_nan_alpha_keeps_the_viewer_alive() {
     let image = effectcraft_engine::render::Image::filled(1, 1, [0.5, 0.25, 0.1, f32::NAN]);
     assert_eq!(to_color_image(&image).pixels, [egui::Color32::TRANSPARENT]);
