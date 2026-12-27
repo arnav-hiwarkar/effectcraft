@@ -18,6 +18,7 @@ const METRICS: [&str; 4] = ["Y", "U", "V", "VMAF"];
 // The same limits the host applies to an installed table.
 const MAX_RATE_PCT: f64 = 2.0;
 const MIN_SPEED: f64 = 1.5;
+const PSNR_ROUNDOFF_DB: f64 = 1e-9;
 const MAX_ROWS: usize = 256;
 
 struct Request<'a> {
@@ -160,8 +161,16 @@ impl<'a> Evidence<'a> {
                         }
                         if plane < 3 {
                             let (loss, bytes) = super::curve::worst_psnr_loss(&pair.base, &pair.candidate, plane).map_err(why)?;
-                            if loss > 1e-9 {
+                            if loss > PSNR_ROUNDOFF_DB {
                                 return Err(why(&format!("loses {loss:.6} dB at equal payload near {bytes:.0} bytes")));
+                            }
+                            // Paired targets were checked by compare. A device can
+                            // underspend and win at equal bytes yet lose at this key.
+                            for (sw, vt) in pair.base.iter().zip(&pair.candidate) {
+                                let drop_db = sw.quality[plane] - vt.quality[plane];
+                                if drop_db > PSNR_ROUNDOFF_DB && eligible.remove(&vt.target) {
+                                    eprintln!("{label}: {scene} {} excludes {} kbps, loses {drop_db:.9} dB at requested rate", METRICS[plane], vt.target);
+                                }
                             }
                         }
                     }
@@ -324,6 +333,23 @@ mod tests {
         assert!(run("qsv").is_ok());
         let reason = run("VideoToolbox").unwrap_err();
         assert!(reason.contains("cards U") && reason.contains("equal payload"), "{reason}");
+    }
+
+    #[test]
+    fn vt_underspend_can_pass_both_curves_but_lose_chroma_at_requested_rate() {
+        let output = table_for("VideoToolbox", |scene, hw, level, row| {
+            if hw {
+                row[5] = "vt-screened".into();
+                if scene == "cards" && level == 2 {
+                    // Five percent fewer bytes buys a favourable curve, but
+                    // the user asking for 400 kbps still loses 0.01 dB on U.
+                    row[14] = "32/31.99/32/32/cards/hw".into();
+                }
+            }
+        })
+        .unwrap();
+        assert!(!output.contains(&key(2)));
+        assert!((0..LEVELS).filter(|&n| n != 2).all(|n| output.contains(&key(n))));
     }
 
     #[test]
