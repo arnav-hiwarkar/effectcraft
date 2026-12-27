@@ -324,6 +324,26 @@ struct Order {
 }
 
 impl Order {
+    // After the live probe, the remaining probe tail and each scheduled
+    // movie group are separate closed intervals. Check the anchor before
+    // exposing its bytes, even if its B picture would arrive on a later call.
+    fn check_window(index: u64, pts: i64, preroll: u64, sent: u64, interval: u64) -> Result<()> {
+        let shown = u64::try_from(pts).map_err(|_| invalid("negative presentation time"))?;
+        match (index.checked_sub(preroll), shown.checked_sub(preroll)) {
+            (None, None) => Ok(()),
+            (Some(n), Some(p)) if n < sent && p < sent && interval != 0 && n / interval == p / interval => Ok(()),
+            _ => Err(invalid("reordered picture crosses the probe, closed group or submitted movie boundary")),
+        }
+    }
+
+    fn drained(&self, received: u64, preroll: u64, sent: u64) -> Result<()> {
+        if self.missing.is_some() || received.checked_sub(preroll) != Some(sent) {
+            return Err(invalid("incomplete picture order at drain"));
+        }
+        Ok(())
+    }
+
+
     fn accept(&mut self, index: u64, pts: i64, key: bool, b: bool, forced: bool) -> Result<()> {
         let shown = u64::try_from(pts).map_err(|_| invalid("negative presentation time"))?;
         if (forced && !key) || (key && (shown != index || self.missing.is_some())) {
@@ -332,10 +352,11 @@ impl Order {
         if key {
             self.last_key = index;
         }
-        if let Some(missing) = self.missing.take() {
+        if let Some(missing) = self.missing {
             if !b || shown != missing {
                 return Err(invalid("missing B picture after its anchor"));
             }
+            self.missing = None;
             self.first_b_pts.get_or_insert(pts);
         } else if b {
             return Err(invalid("unexpected B picture without a future anchor"));
@@ -431,7 +452,9 @@ impl Job {
     // status before reusing just the input picture in the next session.
     fn drain_probe(mut self, file: &File, by: Instant) -> Result<Picture> {
         let drain = self.encoder.close_input(by).and_then(|()| self.deliver(file, Region { offset: 0, len: 0 }, 0, by));
-        let result = drain.and_then(|_| self.encoder.finish(by));
+        let result = drain
+            .and_then(|_| self.order.drained(self.received, self.preroll, 0))
+            .and_then(|_| self.encoder.finish(by));
         result.map_err(|error| self.encoder.probe_error(error, by))?;
         Ok(self.picture)
     }
@@ -573,9 +596,7 @@ impl Job {
             None => self.encoder.close_input(by)?,
         }
         let batch = self.deliver(file, out, self.sent, by)?;
-        if self.order.missing.is_some() {
-            return Err(invalid("unfinished B picture pair at drain"));
-        }
+        self.order.drained(self.received, self.preroll, self.sent)?;
         self.encoder.finish(by)?;
         Ok(batch)
     }
@@ -592,6 +613,9 @@ impl Job {
             // Preserve the existing maximum-gap policy for zero-B jobs.
             // Reordered jobs also require every scheduled cut at its exact PTS.
             let interval = u64::from(self.plan.keyint);
+            if self.reorder {
+                Order::check_window(index, packet.pts, self.preroll, self.sent, interval)?;
+            }
             if frame.is_none() && self.plan.nvenc_cq.is_some() && sample.key && index - self.order.last_key != interval {
                 return Err(invalid("unexpected IDR in trailing NVENC target quality probe"));
             }
@@ -878,6 +902,32 @@ mod tests {
         order.accept(3, 3, true, false, true).unwrap();
         assert!(order.first_b_pts.is_some());
         assert!(order.accept(4, 3, false, true, false).is_err());
+    }
+
+    #[test]
+    fn early_anchor_cannot_borrow_the_first_picture_of_the_next_group() {
+        let check = |index, pts| Order::check_window(index, pts, 12, 8, 3);
+        assert!(check(11, 12).is_err());
+        assert!(check(12, 11).is_err());
+        assert!(check(14, 15).is_err());
+        assert!(check(15, 14).is_err());
+        assert!(check(19, 20).is_err());
+        assert!(check(13, 14).is_ok());
+        assert!(check(14, 13).is_ok());
+    }
+
+    #[test]
+    fn one_pending_picture_survives_a_delivery_split_but_never_a_drain() {
+        let mut order = Order::default();
+        order.accept(12, 12, true, false, true).unwrap();
+        order.accept(13, 14, false, false, false).unwrap();
+        assert!(order.drained(14, 12, 2).is_err());
+        assert!(order.accept(14, 15, false, false, false).is_err());
+        assert!(order.drained(14, 12, 2).is_err());
+        order.accept(14, 13, false, true, false).unwrap();
+        assert!(order.drained(15, 12, 3).is_ok());
+        assert!(order.drained(15, 12, 4).is_err());
+        assert!(order.drained(15, 12, 2).is_err());
     }
 
     #[test]
