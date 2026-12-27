@@ -8,10 +8,12 @@ pub use ladder::{export_av1_ladder, export_av1_superres_ladder};
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft_media::isobmff::WriteSample;
-use effectcraft_project::render_queue::{OpusApplication, WebmVideoCodec};
+use effectcraft_project::render_queue::{OpusApplication, RenderSettings, WebmVideoCodec};
+use effectcraft_project::{ItemId, Project};
 use effectcraft_time::{FrameRate, Tick};
 
 use super::Block;
@@ -66,6 +68,11 @@ fn fresh(path: &str) -> bool {
 #[must_use]
 pub struct StagedMovie {
     recipe: Box<OutputModule>,
+    project: Arc<Project>,
+    comp: ItemId,
+    settings: Box<RenderSettings>,
+    nested_switches: bool,
+    strict_footage: bool,
     written: Written,
     report: Option<Report>,
 }
@@ -75,17 +82,49 @@ pub use StagedMovie as StagedFile;
 pub use StagedMovie as StagedWebm;
 
 impl StagedMovie {
-    pub(crate) fn open(report: Report, output: &OutputModule) -> Result<(Out<'static>, Self)> {
+    pub(crate) fn open(cx: &Cx, report: Report, output: &OutputModule) -> Result<(Out<'static>, Self)> {
         let path = report.path.clone();
-        let mut stage = Self { recipe: Box::new(output.clone()), written: Written::default(), report: Some(report) };
+        let job = cx.job;
+        // cx.project may have forced depth, effects or solo overrides. The
+        // queue slot still carries the original graph and render settings.
+        let project = cx.staged_project.get_or_init(|| match job.options.project_snapshot {
+            Some(owner) if std::ptr::eq(owner.as_ref(), job.project) => Arc::clone(owner),
+            _ => Arc::new(job.project.clone()),
+        });
+        let mut stage = Self {
+            recipe: Box::new(output.clone()),
+            project: Arc::clone(project),
+            comp: job.comp,
+            settings: Box::new(job.settings.clone()),
+            nested_switches: job.nested_switches,
+            strict_footage: job.options.strict_footage,
+            written: Written::default(),
+            report: Some(report),
+        };
         let file = stage.written.fresh_stream(&path)?;
         Ok((file, stage))
     }
 
-    /// Require the original destination and output settings, then use the
-    /// queue slot's stop flag and ordinary failure diagnostic.
+    /// Check the queue slot against the immutable render snapshot. The caller
+    /// must keep external media and expression providers stable for the batch.
+    pub fn matches_slot(&self, job: &Job<'_>) -> bool {
+        self.report.as_ref().is_some_and(|r| r.path == job.path)
+            && self.recipe.as_ref() == job.output
+            && self.comp == job.comp
+            && self.settings.as_ref() == job.settings
+            && self.nested_switches == job.nested_switches
+            && self.strict_footage == job.options.strict_footage
+            && job.options.log == RenderLog::ErrorsOnly
+            && !job.options.staged_timeline
+            && job.options.fragmented_mp4.is_none()
+            && job.options.hardware.is_none()
+            && job.sink.is_none()
+            && (std::ptr::eq(self.project.as_ref(), job.project) || self.project.as_ref() == job.project)
+    }
+
+    /// Recheck the snapshot immediately before committing to the queue slot.
     pub fn publish_for(self, job: &Job<'_>) -> Result<Report> {
-        if self.report.as_ref().is_none_or(|r| r.path != job.path) || self.recipe.as_ref() != job.output || job.sink.is_some() {
+        if !self.matches_slot(job) {
             return Err(io("staged destination does not match the queue slot"));
         }
         let start = web_time::Instant::now();
@@ -96,7 +135,9 @@ impl StagedMovie {
         result
     }
 
-    /// Commit just this file. A late arrival at the destination wins.
+    /// Commit this original snapshot without rebinding it to a new job.
+    /// Queue callers should use [Self::publish_for] to reject stale slots.
+    /// A late arrival at the destination wins.
     pub fn publish(mut self, stop: Option<&AtomicBool>) -> Result<Report> {
         if let Err(error) = self.written.publish(stop) {
             let cleanup = self.written.remove();
@@ -142,7 +183,7 @@ impl Writer {
         let (head, size_pos, start) = webm_head(audio.duration_ms(rate, total), video, &audio);
         let (width, height) = output.output_size(comp, job.settings);
         let report = Report { path: path.into(), width, height, frames: total, audio: audio.enabled(), ..Default::default() };
-        let (mut file, stage) = StagedFile::open(report, output)?;
+        let (mut file, stage) = StagedFile::open(job, report, output)?;
         file.write_all(&head).map_err(io)?;
         let soundtrack = audio.enabled().then_some((output.audio_channels, output.opus_bitrate_kbps, output.opus_application));
         Ok(Self { file, stage, audio, soundtrack, pending: None, size_pos, len: head.len() as u64 - start })
@@ -381,6 +422,7 @@ fn file_targets<'a>(
     let options = &job.options;
     let mut targets: Vec<(&OutputModule, &str)> = Vec::new();
     if total > 0
+        && options.fragmented_mp4.is_none()
         && (options.strict_footage || ladder::generated_queue(job))
         && options.log == RenderLog::ErrorsOnly
         && !job.settings.skip_existing

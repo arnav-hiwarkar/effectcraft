@@ -647,6 +647,8 @@ pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
     pub(crate) source_link: Option<Box<crate::intermediate::avc::Link>>,
+    // All queue siblings share the original project, before render overrides.
+    pub(crate) staged_project: std::sync::OnceLock<Arc<Project>>,
     pub(crate) linked_samples: std::sync::OnceLock<u64>,
     pub(crate) cut_groups: Option<crate::cuts::Cuts>,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
@@ -997,6 +999,7 @@ impl<'a> Cx<'a> {
             phases: Phases::default(),
             even_groups: false,
             source_link: None,
+            staged_project: Default::default(),
             linked_samples: Default::default(),
             cut_groups: None,
             intermediate: None,

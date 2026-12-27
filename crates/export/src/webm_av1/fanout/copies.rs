@@ -25,7 +25,7 @@ impl Av1Muxes for Copies<'_> {
                 break;
             }
             let report = Report { path: path.into(), ..Default::default() };
-            match StagedMovie::open(report, output) {
+            match StagedMovie::open(job, report, output) {
                 Ok((file, stage)) => {
                     files.push(file);
                     self.stages.push(stage);
