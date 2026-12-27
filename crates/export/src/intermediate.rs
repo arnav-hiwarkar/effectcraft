@@ -2,13 +2,15 @@
 //! Keep its exact settings alongside its bytes: a MOV cannot tell us, for example,
 //! the working depth of the composition that produced it.
 
+pub(crate) mod avc;
+
 use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use craft_media::isobmff::{self, Brand, Mp4Writer, SampleEntry, TrackConfig, TrackKind, WriteSample, WriterOptions};
-use effectcraft_project::{Comp, ItemKind, Layer, LayerSource, Project, ProjectSettings, build};
+use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project, ProjectSettings, build};
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::pipeline::Stage;
@@ -27,7 +29,10 @@ struct SampleIndex {
 /// A video-only ProRes MOV and the recipe used to make it. The host owns its
 /// lifetime and can share the bytes with its media pool without a second copy.
 #[derive(Clone)]
-pub struct ProResIntermediate {
+pub struct ProResIntermediate(Movie);
+
+#[derive(Clone)]
+struct Movie {
     movie: Arc<[u8]>,
     index: Arc<OnceLock<Option<SampleIndex>>>,
     output: OutputModule,
@@ -47,35 +52,11 @@ impl ProResIntermediate {
         if job.output.format != OutputFormat::ProRes || crate::wants_audio(&job) || job.sink.is_some() {
             return Err(ExportError::Unsupported("An intermediate requires a video-only ProRes job without another sink".into()));
         }
-        let rate = job.settings.rate(job.project.comp(job.comp).ok_or(ExportError::NoComp)?);
-        let movie = Arc::new(OnceLock::new());
-        let captured = movie.clone();
-        let sink = move |_: &str, bytes: Vec<u8>| {
-            let _ = captured.set(Arc::<[u8]>::from(bytes));
-        };
-        let mut capture = Job { sink: Some(&sink), ..job };
-        capture.options.strict_footage = true;
-        capture.options.strict_sink_budget = Some(limit.min(capture.options.strict_sink_budget.unwrap_or(limit)));
-        capture.options.log = RenderLog::ErrorsOnly;
-        capture.options.kept = None;
-        capture.options.storage = None;
-        let report = crate::export_async(&capture, progress).await?;
-        let movie = movie.get().filter(|m| m.len() as u64 == report.bytes).ok_or_else(|| io("Missing intermediate movie"))?;
-        Ok(Self {
-            movie: movie.clone(),
-            index: Arc::default(),
-            output: capture.output.clone(),
-            settings: capture.settings.clone(),
-            project: capture.project.settings.clone(),
-            nested_switches: capture.nested_switches,
-            size: (report.width, report.height),
-            rate,
-            frames: report.frames,
-        })
+        Movie::capture(job, limit, None, progress).await.map(Self)
     }
 
     pub fn bytes(&self) -> Arc<[u8]> {
-        self.movie.clone()
+        self.0.movie.clone()
     }
 
     /// Export an imported intermediate. A strict job with an untouched source
@@ -96,11 +77,48 @@ impl ProResIntermediate {
         .await
     }
 
+    pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
+        self.0.try_copy(cx, comp, st)
+    }
+}
+
+impl Movie {
+    async fn capture(job: Job<'_>, limit: u64, cuts: Option<&[Tick]>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Self> {
+        let rate = job.settings.rate(job.project.comp(job.comp).ok_or(ExportError::NoComp)?);
+        let movie = Arc::new(OnceLock::new());
+        let captured = movie.clone();
+        let sink = move |_: &str, bytes: Vec<u8>| {
+            let _ = captured.set(Arc::<[u8]>::from(bytes));
+        };
+        let mut capture = Job { sink: Some(&sink), ..job };
+        capture.options.strict_footage = true;
+        capture.options.strict_sink_budget = Some(limit.min(capture.options.strict_sink_budget.unwrap_or(limit)));
+        capture.options.log = RenderLog::ErrorsOnly;
+        capture.options.kept = None;
+        capture.options.storage = None;
+        let report = match cuts {
+            Some(times) => crate::export_cut_groups_async(&capture, times, progress).await?,
+            None => crate::export_async(&capture, progress).await?,
+        };
+        let movie = movie.get().filter(|m| m.len() as u64 == report.bytes).ok_or_else(|| io("Missing intermediate movie"))?;
+        Ok(Self {
+            movie: movie.clone(),
+            index: Arc::default(),
+            output: capture.output.clone(),
+            settings: capture.settings.clone(),
+            project: capture.project.settings.clone(),
+            nested_switches: capture.nested_switches,
+            size: (report.width, report.height),
+            rate,
+            frames: report.frames,
+        })
+    }
+
     fn matches_picture(&self, footage: &effectcraft_project::Footage) -> bool {
         // With full chroma there is no subsampling grid to align at odd edges.
         // Keep the existing even-size restriction for 4:2:2.
         let (w, h) = self.size;
-        let full = self.output.effective_prores_profile().is_4444();
+        let full = self.output.format == OutputFormat::ProRes && self.output.effective_prores_profile().is_4444();
         match self.output.channels {
             Channels::Rgb => full || (w.is_multiple_of(2) && h.is_multiple_of(2)),
             Channels::Rgba => {
@@ -115,11 +133,15 @@ impl ProResIntermediate {
     }
 
     fn matches_recipe(&self, job: &Job<'_>) -> bool {
+        self.matches_video_recipe(job, job.output)
+    }
+
+    fn matches_video_recipe(&self, job: &Job<'_>, output: &OutputModule) -> bool {
         job.options.strict_footage
             && !job.options.staged_timeline
             && job.options.hardware.is_none()
             && job.options.log != RenderLog::PlusPerFrameInfo
-            && *job.output == self.output
+            && *output == self.output
             && *job.settings == (RenderSettings { time_span: job.settings.time_span, ..self.settings.clone() })
             && job.project.settings == self.project
             && job.nested_switches == self.nested_switches
@@ -135,6 +157,10 @@ impl ProResIntermediate {
     fn matches_source(&self, job: &Job<'_>, comp: &Comp) -> bool {
         let Some(layer) = comp.layers.first() else { return false };
         let LayerSource::Footage { item } = layer.source else { return false };
+        self.matches_item(job, item)
+    }
+
+    fn matches_item(&self, job: &Job<'_>, item: ItemId) -> bool {
         let Some(source) = job.project.item(item).filter(|i| i.proxy.is_none()) else { return false };
         let ItemKind::Footage(f) = &source.kind else { return false };
         if (f.width, f.height) != self.size
@@ -155,8 +181,10 @@ impl ProResIntermediate {
 
     fn plain_layers(&self, job: &Job<'_>, comp: &Comp) -> bool {
         let Some(first) = comp.layers.first() else { return false };
-        let LayerSource::Footage { item } = first.source else { return false };
-        let Some(source) = job.project.item(item) else { return false };
+        comp.layers.iter().all(|layer| layer.source == first.source) && self.plain_footage(job, comp)
+    }
+
+    fn plain_footage(&self, job: &Job<'_>, comp: &Comp) -> bool {
         let mut expected = Comp::new(self.size.0, self.size.1, self.rate, comp.duration);
         expected.work_area = comp.work_area;
         // Rebuild each layer against the same empty comp. Only its timing
@@ -164,7 +192,9 @@ impl ProResIntermediate {
         // effects, expressions and any future additions to the layer model.
         let mut project = Project::default();
         for layer in &comp.layers {
-            if layer.source != first.source || layer.id.0 > u64::MAX / 2 {
+            let LayerSource::Footage { item } = layer.source else { return false };
+            let Some(source) = job.project.item(item) else { return false };
+            if layer.id.0 > u64::MAX / 2 {
                 return false;
             }
             project.next_id = layer.id.0;
@@ -204,6 +234,22 @@ impl ProResIntermediate {
     }
 
     fn cuts(&self, comp: &Comp, span: (Tick, Tick), total: u64) -> Option<Vec<Range<usize>>> {
+        let mut cuts: Vec<Range<usize>> = Vec::new();
+        self.visit_cuts(comp, span, total, |layer, start, stop| {
+            let range = self.source_range(layer, start, stop)?;
+            if let Some(last) = cuts.last_mut()
+                && last.end == range.start
+            {
+                last.end = range.end;
+            } else {
+                cuts.push(range);
+            }
+            Some(())
+        })?;
+        Some(cuts)
+    }
+
+    fn visit_cuts(&self, comp: &Comp, span: (Tick, Tick), total: u64, mut visit: impl FnMut(&Layer, Tick, Tick) -> Option<()>) -> Option<()> {
         let (mut cursor, end) = span;
         let frames = self.frame(end)?.checked_sub(self.frame(cursor)?)?;
         if frames == 0 || frames as u64 != total {
@@ -211,7 +257,6 @@ impl ProResIntermediate {
         }
         let mut layers: Vec<_> = comp.layers.iter().collect();
         layers.sort_unstable_by_key(|layer| layer.in_point);
-        let mut cuts: Vec<Range<usize>> = Vec::new();
         for layer in layers {
             let start = layer.in_point.max(span.0);
             let stop = layer.out_point.min(end);
@@ -223,17 +268,10 @@ impl ProResIntermediate {
             if start != cursor {
                 return None;
             }
-            let range = self.source_range(layer, start, stop)?;
-            if let Some(last) = cuts.last_mut()
-                && last.end == range.start
-            {
-                last.end = range.end;
-            } else {
-                cuts.push(range);
-            }
+            visit(layer, start, stop)?;
             cursor = stop;
         }
-        (cursor == end).then_some(cuts)
+        (cursor == end).then_some(())
     }
 
     // A full copy needs no index. On the first cut validate the complete
@@ -294,6 +332,18 @@ impl ProResIntermediate {
         file.finish().map(Some)
     }
 
+    fn copy_file(&self, cx: &Cx<'_>, path: &str) -> Result<u64> {
+        let mut file = cx.create(path)?;
+        file.check_size(self.movie.len() as u64)?;
+        for part in self.movie.chunks(1 << 20) {
+            if stopped(cx) {
+                return Err(ExportError::Cancelled);
+            }
+            file.write_all(part).map_err(io)?;
+        }
+        file.finish()
+    }
+
     pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
         if !self.matches_recipe(cx.job) || !self.plain_layers(cx.job, comp) {
             return Ok(None);
@@ -309,15 +359,7 @@ impl ProResIntermediate {
             if !whole {
                 return self.remux(cx, &path, &cuts);
             }
-            let mut file = cx.create(&path)?;
-            file.check_size(self.movie.len() as u64)?;
-            for part in self.movie.chunks(1 << 20) {
-                if stopped(cx) {
-                    return Err(ExportError::Cancelled);
-                }
-                file.write_all(part).map_err(io)?;
-            }
-            file.finish().map(Some)
+            self.copy_file(cx, &path).map(Some)
         })?;
         let Some(bytes) = bytes else { return Ok(None) };
         st.advance(st.total)?;

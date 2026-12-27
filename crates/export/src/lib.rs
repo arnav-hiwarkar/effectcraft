@@ -110,6 +110,7 @@ pub use hardware::{
     HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key,
 };
 pub use intermediate::ProResIntermediate;
+pub use intermediate::avc::AvcIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
@@ -456,6 +457,9 @@ async fn export_with_setup(
     if r.is_ok() && cx.kept.get().is_some_and(|kept| !kept.replay_valid()) {
         r = Err(io("source changed while replaying cached video"));
     }
+    if r.is_ok() && cx.linked_samples.get().is_some() && cx.source_link.as_ref().is_some_and(|link| !link.current(job)) {
+        r = Err(io("source changed while copying AVC groups"));
+    }
     if r.is_ok()
         && (job.sink.is_none() || job.options.strict_footage)
         && let Err(e) = cx.publish_replacements()
@@ -559,10 +563,17 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let (w, h) = plan.coded_size();
     hardware::note_format(cx);
     let mut report = match plan.writer() {
-        Writer::IsoMovie => match cx.intermediate.as_ref().map(|m| m.try_copy(cx, comp, &mut st)).transpose()?.flatten() {
-            Some(copied) => copied,
-            None => encode::movie(cx, comp, w, h, &mut st, companions.packets).await?,
-        },
+        Writer::IsoMovie => {
+            let copied = if let Some(link) = &cx.source_link {
+                link.try_copy(cx, &mut st)?
+            } else {
+                cx.intermediate.as_ref().map(|m| m.try_copy(cx, comp, &mut st)).transpose()?.flatten()
+            };
+            match copied {
+                Some(copied) => copied,
+                None => encode::movie(cx, comp, w, h, &mut st, companions.packets).await?,
+            }
+        }
         Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         Writer::WebM if cx.output.webm_codec == render_queue::WebmVideoCodec::Av1 => webm_av1::webm_av1(cx, comp, w, h, &mut st, companions.ladder).await?,
         Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,

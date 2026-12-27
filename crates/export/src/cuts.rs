@@ -21,7 +21,7 @@ impl Cuts {
         let rate = settings.rate(comp);
         let total = settings.frame_count(comp);
         let limit = u64::from(job.output.keyint(rate.as_f64()));
-        if cuts.is_empty() || cuts.len() as u64 > (total - 1) / 2 {
+        if total == 0 || limit < 2 || cuts.len() as u64 > (total - 1) / 2 {
             return Err(reject("Supply interior cuts with at least two pictures before each cut"));
         }
         let mut ends = Vec::new();
@@ -54,6 +54,20 @@ impl Cuts {
         Ok(Self(ends.into()))
     }
 
+    // The linker has already intersected closed source groups with
+    // the timeline. Never invent an IDR inside a copied group.
+    pub(crate) fn linked(ends: Vec<u64>, total: u64, limit: u32) -> Option<Self> {
+        let mut start = 0;
+        for &end in &ends {
+            let len = end.checked_sub(start)?;
+            if len == 0 || len > u64::from(limit) || (len == 1 && end != total) {
+                return None;
+            }
+            start = end;
+        }
+        (start == total && total > 0 && limit >= 2).then(|| Self(ends.into()))
+    }
+
     /// Dispatch must release a worker on exactly the picture that flushes
     /// its encoder, including when a legacy run stops at a replay seam.
     pub(crate) fn finished(plan: Option<&Self>, next: u64, end: u64, interval: u64) -> bool {
@@ -75,7 +89,8 @@ impl Cuts {
 }
 
 /// Export progressive software H.264 with one closed group per shot. Supply
-/// strictly increasing interior cut times in composition time. Each starts
+/// strictly increasing interior cut times in composition time, or an empty
+/// slice for one shot within the keyframe interval. Each cut starts
 /// on the first output picture at or after that time. Each nonfinal shot
 /// needs at least two pictures and all shots must fit the keyframe interval.
 /// Invalid partitions fail before opening the output. Each shot gets a fresh
