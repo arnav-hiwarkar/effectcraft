@@ -28,7 +28,7 @@ pub struct AvcIntermediate {
 pub enum AvcEligibility {
     /// Missing registration or failed source, timeline or recipe proof.
     Unverified,
-    /// Verified timeline with no complete untouched source group.
+    /// Verified timeline with no untouched group start that can be kept.
     NoWholeGroup,
     /// Preserving a group would require an illegal independent boundary.
     NoLegalJoin,
@@ -42,6 +42,9 @@ struct Sample {
     bytes: Range<usize>,
     offset: i32,
     sync: bool,
+    /// The group up to and including this sample displays without a gap and
+    /// references nothing later, so an edit can end here without an encode.
+    closed: bool,
 }
 
 struct Index {
@@ -94,7 +97,9 @@ impl Index {
                 return None;
             }
             high = high.max(display);
-            samples.push(Sample { bytes, offset: i32::try_from(s.pts.checked_sub(s.dts)?).ok()?, sync });
+            // Every display position so far is distinct. The highest one equals
+            // the count exactly when no earlier position is still missing.
+            samples.push(Sample { bytes, offset: i32::try_from(s.pts.checked_sub(s.dts)?).ok()?, sync, closed: high == i });
         }
         ends.push(samples.len());
         Some(Self { entry: entry.clone(), edit: track.edit_offset, samples, ends })
@@ -124,7 +129,8 @@ impl AvcIntermediate {
         self.source.movie.clone()
     }
 
-    /// Preserve complete source groups through straight cuts. Trimmed
+    /// Preserve source groups through straight cuts. A group trimmed only at
+    /// its end keeps its leading samples if they display without a gap. Other
     /// fragments and groups touched by simple 2D titles, shapes or solids
     /// render anew. A failed identity proof uses ordinary Export.
     /// The current composition supplies one continuous audio mix.
@@ -329,7 +335,10 @@ impl AvcIntermediate {
                 }
                 let end = *index.ends.get(group)?;
                 let stop = end.min(range.end);
-                let copy = (index.samples.get(pos)?.sync && stop == end).then_some(CopyRun { at, item, source: pos..end });
+                // Dropping the rest of a group is lossless when what remains
+                // is both a decode and a display prefix. A cut between a
+                // reordered picture and its reference still renders anew.
+                let copy = (index.samples.get(pos)?.sync && index.samples.get(stop - 1)?.closed).then_some(CopyRun { at, item, source: pos..stop });
                 at = at.checked_add((stop - pos) as u64)?;
                 groups.push(Group { end: at, copy });
                 pos = stop;
@@ -525,14 +534,18 @@ pub(crate) struct Link {
 
 impl Link {
     /// A video-only identity edit can retain the entire container. Checking
-    /// the count alone would also accept a repeat or permutation of groups.
+    /// the count alone would also accept a repeat or permutation of groups,
+    /// and a trimmed group beside a replacement shot fills the same length.
     pub(crate) fn try_copy(&self, cx: &Cx<'_>, st: &mut State<'_>) -> Result<Option<Report>> {
         if self.clips.len() != 1 || crate::wants_audio(cx.job) {
             return Ok(None);
         }
         let Some(clip) = self.clips.values().next() else { return Ok(None) };
         let movie = &clip.source;
-        if movie.frames != st.total || self.copies.len() != clip.index.ends.len() || self.copies.iter().any(|run| run.at != run.source.start as u64) {
+        if movie.frames != st.total
+            || self.copies.iter().map(|run| run.source.len() as u64).sum::<u64>() != st.total
+            || self.copies.iter().any(|run| run.at != run.source.start as u64)
+        {
             return Ok(None);
         }
         let (w, h) = movie.size;

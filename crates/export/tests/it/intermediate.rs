@@ -963,3 +963,94 @@ fn avc_bridge_restarts_after_a_full_interval_and_refuses_changed_pictures() {
     pool.add_bytes("bridge.mp4", Arc::from([0u8]));
     assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Unverified);
 }
+
+#[test]
+fn avc_tail_trim_keeps_a_display_closed_prefix_and_never_restores_the_original() {
+    use std::collections::BTreeMap;
+
+    use craft_media::isobmff::{CodecConfig, open};
+    use craft_video::h264::decode::Decoder;
+    use effectcraft_export::render_queue::H264Preset;
+    use effectcraft_export::{AvcEligibility, AvcIntermediate};
+
+    // Decode from a fresh decoder and return displayed luma and chroma.
+    let pictures = |bytes: &[u8]| {
+        let movie = open(bytes).unwrap();
+        let track = &movie.tracks[0];
+        let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+        let mut decoder = Decoder::with_threads(1);
+        decoder.configure_avcc(&config.to_bytes()).unwrap();
+        let mut shown = Vec::new();
+        for (i, sample) in track.samples.iter().enumerate() {
+            let packet = movie.read_sample(bytes, 0, i).unwrap();
+            shown.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+        }
+        shown.extend(decoder.flush());
+        assert!(decoder.take_error().is_none());
+        assert!(shown.iter().map(|p| p.pts).eq((0..track.samples.len() as i64).map(|i| i * i64::from(track.samples[0].duration))));
+        shown.into_iter().map(|p| (p.y, p.u, p.v)).collect::<Vec<_>>()
+    };
+    let pool = MediaPool::new();
+    let (scene, scene_id) = crate::support::project(None);
+    let rate = scene.comp(scene_id).unwrap().frame_rate;
+    let settings = RenderSettings::default();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("edit.mp4");
+    let path = dest.to_str().unwrap();
+    for preset in [H264Preset::Speed, H264Preset::Balanced] {
+        let output = OutputModule { keyframe_interval: 6, audio: AudioOutput::Off, h264_preset: preset, ..OutputModule::for_format(OutputFormat::H264) };
+        let source = job(&scene, scene_id, &pool, &settings, &output, "source.mp4");
+        let clip = block_on(AvcIntermediate::render(source, &[rate.tick_of(6)], 1 << 20, &mut |_| true)).unwrap();
+        let original = clip.bytes();
+        let donor = open(original.as_ref()).unwrap();
+        let donor_pictures = pictures(&original);
+        let (mut p, id, item) = import_bytes(&pool, original.clone(), "tail.mp4");
+        let sources = BTreeMap::from([(item, clip)]);
+        for end in 7..12 {
+            let trim = RenderSettings { time_span: TimeSpan::Custom { start: Tick::ZERO, end: rate.tick_of(end) }, ..settings.clone() };
+            let target = job(&p, id, &pool, &trim, &output, path);
+            // Independent oracle from the donor's timestamps alone.
+            let track = &donor.tracks[0];
+            let last = track.samples[6..end as usize].iter().map(|s| s.pts + track.edit_offset).max().unwrap();
+            let closed = last == (end - 1) * rate.den;
+            let copied = if closed { end as u64 } else { 6 };
+            assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Eligible { copied, rendered: end as u64 - copied });
+            block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
+            let bytes = std::fs::read(&dest).unwrap();
+            let edited = open(bytes.as_slice()).unwrap();
+            assert_eq!(edited.tracks[0].samples.len(), end as usize);
+            for i in 0..copied as usize {
+                assert_eq!(edited.read_sample(bytes.as_slice(), 0, i).unwrap(), donor.read_sample(original.as_ref(), 0, i).unwrap());
+            }
+            assert_eq!(pictures(&bytes)[..copied as usize], donor_pictures[..copied as usize]);
+        }
+
+        // Replace the end of the first group with another item. The copies
+        // still start where the donor's groups do and the length matches.
+        // Returning the retained movie here would silently undo the edit.
+        let ItemKind::Footage(footage) = &p.item(item).unwrap().kind else { panic!("expected footage") };
+        let mut other = scene.clone();
+        other.comp_mut(scene_id).unwrap().background = [0.9, 0.7, 0.1];
+        let plain = job(&other, scene_id, &pool, &settings, &output, path);
+        block_on(effectcraft_export::export_async(&plain, &mut |_| true)).unwrap();
+        pool.add_bytes("other.mp4", std::fs::read(&dest).unwrap().into());
+        let footage = effectcraft_project::Footage { path: "other.mp4".into(), ..footage.clone() };
+        let insert = p.add_item("Other", Label::Aqua, None, ItemKind::Footage(footage));
+        let mut comp = Comp::new(crate::support::W, crate::support::H, rate, rate.tick_of(12));
+        for (item, start, end) in [(item, 0, 4), (insert, 4, 6), (item, 6, 12)] {
+            let mut layer = build::layer(&mut p, &comp, "shot", LayerSource::Footage { item }, (comp.width, comp.height), None);
+            layer.in_point = rate.tick_of(start);
+            layer.out_point = rate.tick_of(end);
+            comp.layers.push(layer);
+        }
+        let replaced = p.add_item("Replaced", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let target = job(&p, replaced, &pool, &settings, &output, path);
+        assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Eligible { copied: 10, rendered: 2 });
+        block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
+        let shown = pictures(&std::fs::read(&dest).unwrap());
+        assert_eq!(shown.len(), 12);
+        for (i, picture) in shown.iter().enumerate() {
+            assert_eq!(*picture == donor_pictures[i], !(4..6).contains(&i), "{preset:?} frame {i}");
+        }
+    }
+}
