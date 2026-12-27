@@ -56,7 +56,7 @@ fn point(v: &Value, backend: &str, source: &str) -> Result<Point> {
         return Err("target outside the shared encoder range");
     }
     Ok(Point {
-        kbps: kbps as u32,
+        target: kbps as u32,
         bytes: positive(&v["video_bytes"])?,
         // Both integrators use only ratios. Keep the same nanosecond scale on
         // both sides instead of rounding sub-microsecond timing differences.
@@ -91,7 +91,7 @@ fn means(points: &[Point], plane: usize, lo: f64, hi: f64) -> Result<[f64; 2]> {
 
 // Log speed (conservative across planes) and log rate ratios Y/U/V.
 fn compare(name: &str, base: &[Point], svt: &[Point]) -> Result<[f64; 4]> {
-    if base.len() != svt.len() || base.iter().zip(svt).any(|(a, b)| a.kbps != b.kbps) {
+    if base.len() != svt.len() || base.iter().zip(svt).any(|(a, b)| a.target != b.target) {
         return Err("different bitrate sweeps");
     }
     let mut result = [f64::INFINITY; 4];
@@ -129,6 +129,11 @@ fn scene(v: &Value, name: &str, frames: u64, backend: &str) -> Result<[f64; 4]> 
     }
     if uhd && u128::from(median(&v["helper_encode_ns"])?) * 10 > u128::from(median(&v["direct_encode_ns"])?) * 11 {
         return Err("4K transport overhead exceeds 10%");
+    }
+    // Compare the same renderer work with the patched native encoder and
+    // with the helper active. Keep the timings separate from export wall.
+    if u128::from(median(&v["svt_render_ns"])?) * 100 > u128::from(median(&v["native_render_ns"])?) * 105 {
+        return Err("renderer slowdown exceeds 5%");
     }
     let source = hash(&v["source"])?;
     let native = curve(&v["native"], "native", source)?;
@@ -225,6 +230,7 @@ mod tests {
             input["scenes"][name] = json!({
                 "frames":frames, "width":if uhd {3840} else {1920}, "height":if uhd {2160} else {1080},
                 "source":source, "native":points("native",150,1000), "svt":points(&backend,100,1020),
+                "native_render_ns":[20,20,20,20,20], "svt_render_ns":[21,21,21,21,21],
                 "helper_encode_ns":[11,11,11,11,11], "direct_encode_ns":[10,10,10,10,10]
             });
         }
@@ -244,6 +250,16 @@ mod tests {
             point["v"] = json!(point["v"].as_f64().unwrap() - 0.5);
         }
         assert_eq!(gate(&input), Ok(false));
+    }
+
+    #[test]
+    fn fast_encode_cannot_hide_renderer_contention_or_changed_targets() {
+        let mut input = evidence();
+        input["scenes"]["title"]["svt_render_ns"] = json!([20, 22, 22, 20, 22]);
+        assert_eq!(gate(&input), Err("renderer slowdown exceeds 5%"));
+        let mut input = evidence();
+        input["scenes"]["demo"]["svt"][2]["kbps"] = json!(3001);
+        assert_eq!(gate(&input), Err("different bitrate sweeps"));
     }
 
     #[test]
