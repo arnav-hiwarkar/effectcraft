@@ -233,6 +233,9 @@ enum HevcRate {
 /// Rate request prepared by the operator's bridge. This is not a driver measurement.
 #[derive(serde::Deserialize)]
 pub struct BridgeReceipt {
+    // Part of the original encode.opened envelope. Keep the binding when
+    // the parsed receipt is consulted again for the exchange layout.
+    job: u64,
     live_probe: Option<probe::LiveProbe>,
     #[serde(default, deserialize_with = "super::wire::nvenc_object")]
     nvenc_trial: Option<probe::NvencTrial>,
@@ -670,9 +673,7 @@ impl<'a> VideoHelper<'a> {
             let depth = if p.profile == "main10" { 10 } else { 8 };
             // Slice QP cannot identify the cadence, GOP or launch preset.
             // Bind named adapters to the live open before trusting the samples.
-            if self.adapter.is_some()
-                && (self.bridge_rate.is_some() || !opened.matches_cqp_launch(&device.api, p, depth, self.bridge_mode.as_deref(), qp))
-            {
+            if self.adapter.is_some() && (self.bridge_rate.is_some() || !opened.matches_cqp_launch(&device.api, p, depth, self.bridge_mode.as_deref(), qp)) {
                 return None;
             }
             receipt.cqp_probe(&device.api, &p.profile, depth, qp)
@@ -731,8 +732,10 @@ impl<'a> VideoHelper<'a> {
             }
         }
         let (slots, end) = layout(0, in_len, out_len, count);
-        let build = |job| EncodeOpen {
-            job,
+        // The probe key omits the transient job id. Both the preflight
+        // line and the registered request use this same immutable plan.
+        let plan = EncodeOpen {
+            job: 0,
             device: p.device.clone(),
             codec: p.codec,
             width: p.width,
@@ -749,13 +752,14 @@ impl<'a> VideoHelper<'a> {
             slots: slots.clone(),
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
-        request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
+        let job = self.jobs.next_id();
+        let open_line = request_line(&VideoRequest::EncodeOpen(EncodeOpen { job, ..plan.clone() })).map_err(VideoError::Request)?;
         let process_bridge =
             self.adapter.is_some() && device.api.eq_ignore_ascii_case(&p.device) && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
         let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
         let reject_picture_claims = nvenc || patch_api || device.api.eq_ignore_ascii_case("vaapi");
         let known_pipe = reject_picture_claims && device.api.eq_ignore_ascii_case(&p.device);
-        let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
+        let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &plan, self.start_wait())).transpose()?;
         let over_budget =
             || VideoError::Job { code: ErrorCode::Unsupported, message: format!("the video job needs more than {max_exchange_bytes} bytes of exchange space") };
         if end > max_exchange_bytes {
@@ -783,7 +787,10 @@ impl<'a> VideoHelper<'a> {
         let engine = gated.then(|| fleet::BridgePermit::acquire(key, &device.api, probe.as_ref().and_then(|p| p.physical))).transpose()?;
         self.pair_key = key;
         self.grow(end)?;
-        let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
+        if self.jobs.next_id() != job {
+            return Err(VideoError::Request("the video open changed during preflight".into()));
+        }
+        self.jobs.open(|job| EncodeOpen { job, ..plan }).map_err(|e| VideoError::Request(e.to_string()))?;
         if let Some(conn) = &mut self.conn {
             conn.engine = engine;
         }
@@ -794,9 +801,8 @@ impl<'a> VideoHelper<'a> {
         self.vt = vt;
         self.last_pressure = None;
         self.bridge = None;
-        let job = msg.job;
         NEXT_JOB.fetch_max(self.jobs.next_id(), std::sync::atomic::Ordering::Relaxed);
-        self.send(&VideoRequest::EncodeOpen(msg), self.start_wait())?;
+        self.send_line(open_line, self.start_wait())?;
         let waiting = Instant::now();
         let (config, delay, reorder, hardware, vt_quality_permille) = loop {
             match self.receive(self.start_wait())? {
@@ -812,15 +818,12 @@ impl<'a> VideoHelper<'a> {
         };
         let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
         let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
-        if !opened.matches_nvenc_trial(requested, p, picture.bit_depth)
-            || !opened.matches_nvenc_cq(nvenc_cq, p, picture.bit_depth)
-            || !opened.matches_nvenc_tail(self.nvenc_tail.as_deref(), p, picture.bit_depth)
-        {
+        let Some(launch) = opened.checked_launch(p, picture.bit_depth, requested, nvenc_cq, self.nvenc_tail.as_deref()) else {
             // A legacy bridge can ignore the setting or lack the new
             // contrast evidence. Refuse the job without blocking the device.
             self.stop(false);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent NVENC trial evidence".into() });
-        }
+        };
         if (mf || process_bridge)
             && p.bitrate_kbps > 0
             && opened.bridge.is_some()
@@ -840,11 +843,7 @@ impl<'a> VideoHelper<'a> {
         let len = out_len.saturating_mul(u64::from(delay) + 1);
         // layout() inserts padding only at 64-byte boundaries. Refuse any
         // gaps, even if another bridge claims that they are safe to write.
-        let reuse = process_bridge
-            && count == 2
-            && in_len.is_multiple_of(64)
-            && out_len.is_multiple_of(64)
-            && opened.flush_reuse_bytes(p, picture.bit_depth) == Some(len);
+        let reuse = process_bridge && count == 2 && in_len.is_multiple_of(64) && out_len.is_multiple_of(64) && launch.flush_reuse_bytes() == Some(len);
         let flush = Region { offset: if reuse { 0 } else { end }, len };
         let reserved = match flush.end().map(|size| size.max(end)).filter(|size| *size <= max_exchange_bytes) {
             Some(size) => self.grow(size),
@@ -876,9 +875,7 @@ impl<'a> VideoHelper<'a> {
             && repeat_surface
             && opened.bridge.as_ref().is_some_and(|bridge| {
                 bridge.matches_session(&p.device, &p.profile, picture.bit_depth)
-                    && bridge.picture_capabilities_v1.as_ref().is_some_and(|caps| {
-                        caps.permits_repeat(bridge.planar_repeat_v1, bridge.surface_patch_v1)
-                    })
+                    && bridge.picture_capabilities_v1.as_ref().is_some_and(|caps| caps.permits_repeat(bridge.planar_repeat_v1, bridge.surface_patch_v1))
             });
         let sparse = if self.vt_sparse_input && videotoolbox && hardware && surface && in_len >= 1 << 20 {
             slots.iter().map(|_| sparse::Slot::default()).collect()
@@ -1520,7 +1517,10 @@ impl<'a> VideoHelper<'a> {
     }
 
     fn send(&mut self, r: &VideoRequest, timeout: Duration) -> Result<(), VideoError> {
-        let line = request_line(r).map_err(VideoError::Request)?;
+        self.send_line(request_line(r).map_err(VideoError::Request)?, timeout)
+    }
+
+    fn send_line(&mut self, line: String, timeout: Duration) -> Result<(), VideoError> {
         self.alive()?;
         let end = deadline(timeout);
         let mut line = Some(line.into_bytes());
@@ -1755,8 +1755,9 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
                                 VideoReply::EncodeOpened { .. } | VideoReply::EncodeFlushed { .. } => json.to_owned(),
                                 _ => String::new(),
                             };
-                            let picture_claim = matches!(&reply, VideoReply::EncodeOpened { .. } | VideoReply::EncodePackets { .. } | VideoReply::EncodeFlushed { .. })
-                                && probe::claims_picture_controls(json);
+                            let picture_claim =
+                                matches!(&reply, VideoReply::EncodeOpened { .. } | VideoReply::EncodePackets { .. } | VideoReply::EncodeFlushed { .. })
+                                    && probe::claims_picture_controls(json);
                             Incoming { reply, receipt, picture_claim }
                         });
                         let broken = reply.is_err();
@@ -1869,7 +1870,7 @@ mod tests {
     #[test]
     fn a_bridge_receipt_binds_the_requested_profile_and_rate() {
         let mut receipt: BridgeReceipt = serde_json::from_value(serde_json::json!({
-            "provider":"vaapi", "profile":"main10", "bit_depth":10, "probe_frames":11,
+            "job":1,"provider":"vaapi", "profile":"main10", "bit_depth":10, "probe_frames":11,
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false}
         }))
         .unwrap();
@@ -1887,7 +1888,7 @@ mod tests {
     #[test]
     fn a_pipe_cannot_promote_a_rate_request_to_a_driver_observation() {
         let mut reply = serde_json::json!({
-            "provider":"qsv","profile":"main","bit_depth":8,"probe_frames":3,
+            "job":1,"provider":"qsv","profile":"main","bit_depth":8,"probe_frames":3,
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
             "applied_rate":null,"rate_readback":null
         });
@@ -1903,7 +1904,7 @@ mod tests {
     #[test]
     fn a_fixed_qp_echo_cannot_replace_probe_samples_or_claim_driver_readback() {
         let mut receipt: BridgeReceipt = serde_json::from_value(serde_json::json!({
-            "provider":"nvenc", "profile":"main", "bit_depth":8, "probe_frames":11,
+            "job":1,"provider":"nvenc", "profile":"main", "bit_depth":8, "probe_frames":11,
             "requested_rate":{"mode":"cqp","hevc_cqp":21,"average_kbps":0,"peak_kbps":0,"buffer_kbits":0,"driver_readback":false}
         }))
         .unwrap();

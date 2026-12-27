@@ -188,15 +188,46 @@ pub(super) fn claims_bridge(json: &str) -> bool {
     })
 }
 
-impl Opened {
-    pub(super) fn flush_reuse_bytes(&self, p: &EncodeParams, depth: u8) -> Option<u64> {
-        let bridge = self.bridge.as_ref()?;
+// One open only. Borrowing both inputs prevents a validated trial from
+// authorizing a different device, request or subsequent helper session.
+pub(super) struct CheckedLaunch<'a> {
+    opened: &'a Opened,
+    params: &'a EncodeParams,
+    depth: u8,
+    checked_packets: bool,
+}
+
+impl CheckedLaunch<'_> {
+    pub(super) fn flush_reuse_bytes(self) -> Option<u64> {
+        let bridge = self.opened.bridge.as_ref()?;
         let bytes = bridge.flush_reuse_bytes?;
-        if !bridge.matches_session(&p.device, &p.profile, depth) {
+        let p = self.params;
+        if !bridge.matches_session(&p.device, &p.profile, self.depth) {
             return None;
         }
-        self.live_packets(&p.device, p)?;
+        if !self.checked_packets {
+            self.opened.live_packets(&p.device, p)?;
+        }
         Some(bytes)
+    }
+}
+
+impl Opened {
+    pub(super) fn checked_launch<'a>(
+        &'a self,
+        p: &'a EncodeParams,
+        depth: u8,
+        trial: Option<&std::ffi::OsStr>,
+        cq: Option<NvencCq>,
+        tail: Option<&str>,
+    ) -> Option<CheckedLaunch<'a>> {
+        if !self.matches_nvenc_trial(trial, p, depth) || !self.matches_nvenc_cq(cq, p, depth) || !self.matches_nvenc_tail(tail, p, depth) {
+            return None;
+        }
+        // Each positive match above already checked live_packets. An
+        // absent setting only verifies the absence of unsolicited evidence.
+        let checked_packets = trial.is_some() || cq.is_some() || tail.is_some();
+        Some(CheckedLaunch { opened: self, params: p, depth, checked_packets })
     }
 
     pub(super) fn matches_nvenc_tail(&self, requested: Option<&str>, p: &EncodeParams, depth: u8) -> bool {
@@ -503,6 +534,9 @@ impl Opened {
 
     fn live_packets(&self, api: &str, p: &EncodeParams) -> Option<u32> {
         let bridge = self.bridge.as_ref()?;
+        if bridge.job != self.job || self.vt_quality_permille.is_some() {
+            return None;
+        }
         if let Some(queue) = &bridge.requested_vaapi
             && (!api.eq_ignore_ascii_case("vaapi") || !queue.matches(p, bridge.bit_depth))
         {
@@ -583,7 +617,7 @@ mod tests {
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
         };
         let receipt = json!({
-            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
+            "job":1,"provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
             "requested_rate":{"mode":"vbr","average_kbps":16000,"peak_kbps":32000,"buffer_kbits":32000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3},
             "nvenc_tail":{"frames":300,"held":282,"movie_inputs":19}
@@ -633,7 +667,7 @@ mod tests {
         };
         let bytes = u64::from(p.width) * u64::from(p.height) * 3;
         let receipt = json!({
-            "provider":"vaapi","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
+            "job":1,"provider":"vaapi","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
             "requested_rate":{"mode":"vbr","average_kbps":12000,"peak_kbps":24000,"buffer_kbits":24000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3},
             "requested_vaapi":{"async_depth":1,"extra_hw_frames":3,"extra_visible_bytes":3*bytes,"surface":"p010le","driver_readback":false,"hold_frames":120}
@@ -690,7 +724,7 @@ mod tests {
         let mode = "surface-lp4-cqp";
         let bytes = u64::from(p.width) * u64::from(p.height) * 3;
         let receipt = json!({
-            "provider":"vaapi","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,"requested_mode":mode,
+            "job":1,"provider":"vaapi","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,"requested_mode":mode,
             "requested_rate":{"mode":"cqp","average_kbps":0,"peak_kbps":0,"buffer_kbits":0,"hevc_cqp":22,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30,1],"keyint":60,"checked_packets":3},
             "requested_vaapi":{"async_depth":2,"extra_hw_frames":4,"extra_visible_bytes":4*bytes,"surface":"p010le","driver_readback":false}
@@ -742,7 +776,7 @@ mod tests {
         };
         let target = NvencCq { quality: 18, peak_kbps: 30000 };
         let receipt = json!({
-            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
+            "job":1,"provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":11,"probe_inputs":1,
             "requested_rate":{"mode":"vbr_cq","nvenc_cq":target,"average_kbps":0,"peak_kbps":30000,"buffer_kbits":30000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3},
             "nvenc_cq_probe":{"comparison_quality":49,"comparison":[101,15,100],"requested":[450,21,443]}
@@ -802,7 +836,7 @@ mod tests {
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
         };
         let mut receipt = json!({
-            "provider":"qsv","profile":"main10","bit_depth":10,"probe_frames":11, "requested_mode":"lp7-cqp",
+            "job":1,"provider":"qsv","profile":"main10","bit_depth":10,"probe_frames":11, "requested_mode":"lp7-cqp",
             "requested_rate":{"mode":"cqp","average_kbps":0,"peak_kbps":0,"buffer_kbits":0,"hevc_cqp":22,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30,1],"keyint":60,"checked_packets":3}
         });
@@ -864,7 +898,7 @@ mod tests {
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
         };
         let receipt = json!({
-            "provider":"amf","profile":"high","bit_depth":8,"probe_frames":12,"probe_inputs":12,"requested_mode":"b1-speed-vbr",
+            "job":1,"provider":"amf","profile":"high","bit_depth":8,"probe_frames":12,"probe_inputs":12,"requested_mode":"b1-speed-vbr",
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"h264","width":1280,"height":720,"rate":[30000,1001],"keyint":60,"checked_packets":4},
             "b1_probe":[[0,-1,"AQ=="],[2,0,"Ag=="],[1,1,"Aw=="],[3,2,"BA=="]]
@@ -925,7 +959,7 @@ mod tests {
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
         };
         let mut receipt = json!({
-            "provider":"mf","profile":"high","bit_depth":8,"probe_frames":11,"d3d11va_verified_frames":3,
+            "job":1,"provider":"mf","profile":"high","bit_depth":8,"probe_frames":11,"d3d11va_verified_frames":3,
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"h264","width":1918,"height":1078,"rate":[30000,1001],"keyint":60,"checked_packets":3}
         });
@@ -1010,6 +1044,66 @@ mod tests {
     }
 
     #[test]
+    fn drain_reuse_is_bound_to_the_opened_job_and_live_trial() {
+        let mut p = EncodeParams {
+            device: "nvenc".into(),
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            rate: [30000, 1001],
+            bitrate_kbps: 4000,
+            vt_quality_permille: None,
+            profile: "main10".into(),
+            keyint: 60,
+            colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
+        };
+        let drain_bytes = u64::from(p.width) * u64::from(p.height) * 3 / 4 * 9;
+        let mut receipt = json!({
+            "job":17,"provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":15,
+            "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
+            "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":7},
+            "nvenc_trial":{"requested":"control","requested_lookahead":0,"probe_sessions":1,
+                "evidence":"control_only","driver_readback":false,"quality_verified":false},
+            "flush_reuse_bytes":drain_bytes
+        });
+        let session = |value| Opened {
+            bridge: Some(serde_json::from_value(value).unwrap()),
+            job: 17,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        };
+        let mut opened = session(receipt.clone());
+        let drain = |opened: &Opened, p: &EncodeParams| opened.checked_launch(p, 10, Some("control".as_ref()), None, None)?.flush_reuse_bytes();
+        assert_eq!(drain(&opened, &p), Some(drain_bytes));
+        assert!(opened.checked_launch(&p, 10, Some("spatial".as_ref()), None, None).is_none());
+        p.device = "qsv".into();
+        assert!(drain(&opened, &p).is_none());
+        p.device = "nvenc".into();
+        opened.job += 1;
+        assert!(drain(&opened, &p).is_none());
+        opened.job -= 1;
+        opened.hardware = false;
+        assert!(drain(&opened, &p).is_none());
+
+        // No trial requested: absence alone cannot authorize an overlapping drain.
+        receipt.as_object_mut().unwrap().remove("nvenc_trial");
+        receipt["probe_frames"] = json!(11);
+        receipt["live_probe"]["checked_packets"] = json!(3);
+        let plain = session(receipt.clone());
+        let drain = |opened: &Opened, p: &EncodeParams| opened.checked_launch(p, 10, None, None, None)?.flush_reuse_bytes();
+        assert!(drain(&plain, &p).is_some());
+        p.rate = [30, 1];
+        assert!(drain(&plain, &p).is_none());
+        p.rate = [30000, 1001];
+        receipt["live_probe"]["checked_packets"] = json!(2);
+        assert!(drain(&session(receipt), &p).is_none());
+    }
+
+    #[test]
     fn seven_checked_packets_require_matching_nvenc_trial_evidence() {
         let params = EncodeParams {
             device: "nvenc".into(),
@@ -1024,7 +1118,7 @@ mod tests {
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
         };
         let receipt = json!({
-            "provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":15,
+            "job":1,"provider":"nvenc","profile":"main10","bit_depth":10,"probe_frames":15,
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":7},
             "nvenc_trial":{"requested":"lookahead","requested_lookahead":2,"probe_sessions":8,"observed_future_distance":2,
@@ -1105,7 +1199,7 @@ mod tests {
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
         };
         let mut receipt = json!({
-            "provider":"qsv","profile":"main10","bit_depth":10,"probe_frames":12,
+            "job":1,"provider":"qsv","profile":"main10","bit_depth":10,"probe_frames":12,
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":4}
         });
