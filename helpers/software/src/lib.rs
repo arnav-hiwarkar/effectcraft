@@ -29,6 +29,9 @@ pub enum Provider {
     SvtAv1SceneGrain(SceneNoise),
     /// Pinned FFmpeg CLI, raw I420 input and AV1 IVF output.
     FfmpegAomRealtime8,
+    /// Closed, low-delay HEVC over the same FFmpeg port. Tight NV12 or P010LE.
+    FfmpegX265Nv12,
+    FfmpegX265P010,
     AomAv1Realtime8,
     /// A new output texture for clean masters. No analysis or denoising.
     AomAv1LumaGrain,
@@ -67,7 +70,9 @@ impl Provider {
     pub fn is_hevc(self) -> bool {
         matches!(
             self,
-            Self::KvazaarHevcFast
+            Self::FfmpegX265Nv12
+                | Self::FfmpegX265P010
+                | Self::KvazaarHevcFast
                 | Self::KvazaarHevcScreen
                 | Self::KvazaarHevcIntra
                 | Self::KvazaarHevcFixed(_)
@@ -75,6 +80,15 @@ impl Provider {
                 | Self::KvazaarHevcWpp
                 | Self::KvazaarHevcTiles
         )
+    }
+
+    /// Packed routes consume tight Y and interleaved UV at the requested depth.
+    pub fn surface_depth(self) -> Option<u8> {
+        match self {
+            Self::FfmpegX265Nv12 => Some(8),
+            Self::FfmpegX265P010 => Some(10),
+            _ => None,
+        }
     }
 
     pub fn fixed_qp(self) -> Option<u8> {
@@ -150,7 +164,17 @@ impl Request {
         (self.width.div_ceil(2) as usize).saturating_mul(self.height.div_ceil(2) as usize)
     }
 
-    /// Only progressive, opaque, limited-range BT.709 I420 is representable.
+    // Validated dimensions are even for both semiplanar formats.
+    fn plane_bytes(self) -> [usize; 3] {
+        let n = self.width as usize * self.height as usize;
+        match self.provider.surface_depth() {
+            Some(10) => [2 * n, n, 0],
+            Some(_) => [n, n / 2, 0],
+            None => [n, self.chroma_samples(), self.chroma_samples()],
+        }
+    }
+
+    /// Only progressive, opaque, limited-range BT.709 4:2:0 is representable.
     pub fn validate(self) -> io::Result<()> {
         if !(64..=4096).contains(&self.width) || !(64..=2160).contains(&self.height) {
             return Err(invalid("expected I420 dimensions in 64..4096 by 64..2160"));
@@ -217,7 +241,8 @@ pub fn pinned_ffmpeg(install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io
     provider::pinned_program("ffmpeg", install, sha256)
 }
 
-/// One owned, tightly packed 8-bit frame. PTS units are 1/fps_num seconds.
+/// Owned frame storage. For packed FFmpeg requests, y and u hold the
+/// byte slices Y and UV and v is empty. PTS units are 1/fps_num seconds.
 #[derive(Default)]
 pub struct I420 {
     pub pts: u64,
@@ -245,13 +270,11 @@ impl InputPicture for I420 {
 
 impl InputView<'_> {
     fn validate(&self, request: Request, index: u32) -> io::Result<()> {
-        let pixels = (request.width * request.height) as usize;
         if self.pts != u64::from(index) * u64::from(request.fps_den) {
             return Err(invalid("input PTS off the zero-based frame grid"));
         }
-        let chroma = request.chroma_samples();
-        if self.planes.map(<[u8]>::len) != [pixels, chroma, chroma] {
-            return Err(invalid("incorrect I420 plane lengths"));
+        if self.planes.map(<[u8]>::len) != request.plane_bytes() {
+            return Err(invalid("incorrect plane lengths for encoder input format"));
         }
         Ok(())
     }

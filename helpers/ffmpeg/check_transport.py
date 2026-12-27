@@ -32,7 +32,7 @@ def recipe(exe, w, h, fps):
     columns = int(w >= 1280) + int(w >= 2560)
     args = f"""-nostdin -xerror -v error -f rawvideo -pixel_format yuv420p -video_size {w}x{h}
         -framerate {fps} -threads 1 -probesize 32 -analyzeduration 1 -fpsprobesize 0
-        -filter_threads 1 -i pipe:0 -map 0:v:0 -fps_mode passthrough
+        -filter_threads 1 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv -i pipe:0 -map 0:v:0 -fps_mode passthrough
         -c:v libaom-av1 -usage realtime -cpu-used 8 -lag-in-frames 0 -row-mt 1
         -tile-columns {columns} -threads 2 -b:v 2000000 -minrate 2000000 -maxrate 2000000
         -bufsize 2000000 -g 8 -color_primaries bt709 -color_trc bt709 -colorspace bt709
