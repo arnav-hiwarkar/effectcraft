@@ -999,7 +999,12 @@ impl VideoHelperEncoder {
             } else {
                 (description, None)
             };
-            let probe = checked_packets.map(|n| EncoderProbe { checked_packets: Some(n), delay_bound_frames: opened.delay, pair_key: helper.pair_key() });
+            let probe = checked_packets.map(|n| EncoderProbe {
+                checked_packets: Some(n),
+                delay_bound_frames: opened.delay,
+                pair_key: helper.pair_key(),
+                range_key: helper.range_key(),
+            });
             let amf_qsv = matches!(api, Some(VideoProvider::Amf | VideoProvider::Qsv));
             return Ok(Job {
                 helper,

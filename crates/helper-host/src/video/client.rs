@@ -434,6 +434,7 @@ pub struct VideoHelper<'a> {
     calibration: Option<Arc<InstalledCalibration>>,
     pair_frames: Option<u64>,
     pair_key: Option<u64>,
+    range_key: Option<u64>,
     shared: Option<Shared>,
     jobs: Jobs,
     state: HashMap<u64, JobState>,
@@ -529,6 +530,7 @@ impl<'a> VideoHelper<'a> {
             calibration: None,
             pair_frames: None,
             pair_key: None,
+            range_key: None,
             shared,
             jobs: Jobs::new(first),
             state: HashMap::new(),
@@ -562,7 +564,7 @@ impl<'a> VideoHelper<'a> {
         self.pair_frames = Some(frames);
     }
 
-    /// Require installation evidence for the exact device and wire plan before encode.open.
+    /// Require installation evidence that covers this device, request, bitrate and length before encode.open.
     pub fn require_calibration(&mut self, calibration: Arc<InstalledCalibration>) {
         self.calibration = Some(calibration);
     }
@@ -570,6 +572,11 @@ impl<'a> VideoHelper<'a> {
     /// Opaque settings generation for the operator's paired throughput trial.
     pub fn pair_key(&self) -> Option<u64> {
         self.pair_key
+    }
+
+    /// Identifies this device and request at any bitrate or length.
+    pub fn range_key(&self) -> Option<u64> {
+        self.range_key
     }
 
     /// The helper program's own version.
@@ -731,14 +738,17 @@ impl<'a> VideoHelper<'a> {
         let paired_vt = videotoolbox && vt.is_some();
         let generation = self.calibration.as_ref().map(|c| c.generation.as_str());
         let key = self.pair_frames.and_then(|frames| probe.as_ref()?.pair_key(frames, generation));
-        if let Some(c) = &self.calibration
-            && (!device.api.eq_ignore_ascii_case(&c.api) || !key.is_some_and(|k| c.accepts(k)))
-        {
+        let range_key = self.pair_frames.and_then(|_| probe.as_ref()?.range_key(generation));
+        let measured = |c: &InstalledCalibration| {
+            device.api.eq_ignore_ascii_case(&c.api) && range_key.zip(self.pair_frames).is_some_and(|(k, frames)| c.accepts(k, p.bitrate_kbps, frames))
+        };
+        if self.calibration.as_deref().is_some_and(|c| !measured(c)) {
             return Err(VideoError::Uncalibrated);
         }
         let gated = process_bridge || (paired_vt && std::env::var_os("EFFECTCRAFT_HW_PAIR_V1").is_some());
         let engine = gated.then(|| fleet::BridgePermit::acquire(key)).transpose()?;
         self.pair_key = key;
+        self.range_key = range_key;
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
         if let Some(conn) = &mut self.conn {

@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn the_probe_bounds_warmup_but_only_observed_pending_pictures_contribute_to_drain() {
         let mut traffic = InputTraffic::default();
-        traffic.probe = Some(EncoderProbe { checked_packets: Some(3), delay_bound_frames: 8, pair_key: None });
+        traffic.probe = Some(EncoderProbe { checked_packets: Some(3), delay_bound_frames: 8, pair_key: None, range_key: None });
         let provider = Receipt { traffic: traffic.into(), description: String::new(), quality_point: None };
         let mut job = movie(MovieContent::Graphics);
         job.select(Some(&provider), true);

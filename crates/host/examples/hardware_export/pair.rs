@@ -34,12 +34,14 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, afte
     if after.draft != before.draft {
         return Err("unexpected draft pictures during export".into());
     }
-    let calibration_key = movie.probe.and_then(|p| p.pair_key).map(|key| format!("{key:016x}"));
+    let hex = |key: u64| format!("{key:016x}");
+    let calibration_key = movie.probe.and_then(|p| p.pair_key).map(hex);
+    let range_key = movie.probe.and_then(|p| p.range_key).map(hex);
     // The legacy decoded fields counted packet feeds. Preserve that meaning
     // for existing consumers and name the two counters explicitly going forward.
     let packets_per_output = packets as f64 / timing.frames as f64;
     let row = json!({
-        "calibration_key":calibration_key,
+        "calibration_key":calibration_key, "range_key":range_key,
         "frames":timing.frames, "render_call_s":elapsed, "encoder":timing.encoder, "renderer":timing.renderer,
         "choice":movie.choice, "probe":movie.probe, "seeks":seeks,
         "decoded":packets, "decoded_per_output":packets_per_output,
