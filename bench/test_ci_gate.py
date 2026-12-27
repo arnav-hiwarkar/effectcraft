@@ -23,7 +23,7 @@ def digest(value):
 class GateTest(unittest.TestCase):
     def test_four_binary_receipts_bind_order_and_attempt(self):
         import json
-        from build_patched_cli import STACK, DIGEST, PIN
+        from build_patched_cli import STACK, DIGEST, LINK_PREFIX, PIN
         from codec_matrix import inputs
 
         revisions = dict(base="older", head="newer")
@@ -37,16 +37,28 @@ class GateTest(unittest.TestCase):
                 stock.with_suffix(".run").write_text("1.2")
                 path = dist / (side + "-stack")
                 path.mkdir()
-                (path / "effectcraft-cli").write_text(path.name)
+                source = digest("shared codec")
+                image = path.name + LINK_PREFIX.decode() + source
+                (path / "effectcraft-cli").write_text(image)
                 patches = [dict(name=p.name, sha256=d) for p, d in STACK]
                 receipt = dict(compiled=True, head=rev, codec_rev=PIN, patch_sha256=DIGEST,
-                               attempt="1.2", cli_sha256=digest(path.name), patches=patches)
+                               attempt="1.2", cli_sha256=digest(image), patches=patches,
+                               video_source_sha256=source)
                 (path / "receipt.json").write_text(json.dumps(receipt))
             self.assertEqual(inputs(dist, revisions, "1.2")["base-stack"]["revision"], "older")
-            for invalid in (dict(patches=patches[::-1]), dict(patches=patches[:1]), dict(attempt="1.1")):
+            for invalid in (dict(patches=patches[::-1]), dict(patches=patches[:1]), dict(attempt="1.1"),
+                            dict(video_source_sha256=digest("other codec")), dict(video_source_sha256=None)):
                 (path / "receipt.json").write_text(json.dumps(receipt | invalid))
                 with self.subTest(change=invalid), self.assertRaises(ValueError):
                     inputs(dist, revisions, "1.2")
+            # A coherent receipt for a second, differently built encoder
+            # still cannot isolate application changes.
+            other = digest("other codec")
+            image = path.name + LINK_PREFIX.decode() + other
+            (path / "effectcraft-cli").write_text(image)
+            (path / "receipt.json").write_text(json.dumps(receipt | dict(video_source_sha256=other, cli_sha256=digest(image))))
+            with self.assertRaisesRegex(ValueError, "different staged encoder"):
+                inputs(dist, revisions, "1.2")
 
     def test_elimination_preserves_overlapping_stages_and_process_overhead(self):
         timing = dict(wall_seconds=9, render_seconds=6, encode_seconds=8, audio_seconds=2, write_seconds=1)

@@ -1,9 +1,10 @@
 """Prevent a stock or ambiguous build from being labelled as patched."""
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
-from build_patched_cli import artifacts
+from build_patched_cli import LINK_PREFIX, artifacts, mark_encoder, verify_link
 
 
 def event(path, name="craft_video", binary=None):
@@ -16,6 +17,30 @@ class Provenance(unittest.TestCase):
     staged = "staged/crates/video/Cargo.toml"
     stock = "checkouts/crates/video/Cargo.toml"
     cli = event("cli/Cargo.toml", "effectcraft-cli", "release/effectcraft-cli")
+
+    def test_staged_source_changes_invalidate_the_link_even_with_same_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "Cargo.toml"
+            manifest.write_text("unchanged")
+            source = root / "src/hevc/encode/mod.rs"
+            source.parent.mkdir(parents=True)
+            constructor = "    pub fn new(cfg: EncoderConfig) -> Result<Encoder, Error> {"
+            source.write_text(constructor)
+            original = mark_encoder(manifest)
+            binary = root / "cli"
+            binary.write_bytes(b"binary")
+            verify_link(binary)
+            with self.assertRaises(ValueError):
+                verify_link(binary, original)
+            binary.write_bytes(b"binary" + LINK_PREFIX + original.encode())
+            verify_link(binary, original)
+            with self.assertRaises(ValueError):
+                verify_link(binary)
+            source.write_text(constructor)
+            (source.parent / "frame.rs").write_text("different")
+            with self.assertRaises(ValueError):
+                verify_link(binary, mark_encoder(manifest))
 
     def test_cli_may_follow_duplicate_cached_events(self):
         events = [event(self.staged)] * 2 + [self.cli, '{"reason":"build-finished"}']

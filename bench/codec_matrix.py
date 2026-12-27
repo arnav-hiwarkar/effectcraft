@@ -3,7 +3,7 @@ import argparse
 import os
 from pathlib import Path
 
-from build_patched_cli import STACK, sha
+from build_patched_cli import STACK, sha, verify_link
 from corpus_report import read, require
 
 # The standard gate already runs the fourth side of the square, stock vs stock.
@@ -20,12 +20,14 @@ def inputs(dist, revisions, attempt):
 
     arms = {}
     patches = [{"name": p.name, "sha256": d} for p, d in STACK]
+    sources = set()
     for side, rev in revisions.items():
         stock = dist / side
         require(stock.with_suffix(".rev").read_text().strip() == rev, "wrong stock revision")
         require(stock.with_suffix(".run").read_text().strip() == attempt, "mixed build attempts")
         stock_sha = sha(stock)
         require(stock.with_suffix(".sha256").read_text().split()[0] == stock_sha, "stock digest changed")
+        verify_link(stock)
         arms[side] = dict(revision=rev, sha256=stock_sha)
         staged = dist / (side + "-stack")
         receipt = read(staged / "receipt.json")
@@ -33,7 +35,12 @@ def inputs(dist, revisions, attempt):
         verify_codec(receipt, rev, stock_sha, digest)
         require(receipt.get("patches") == patches, "missing, reordered or substituted patch")
         require(receipt.get("attempt") == attempt, "mixed codec build attempts")
+        source = receipt.get("video_source_sha256")
+        require(source, "missing linked encoder source digest")
+        verify_link(staged / "effectcraft-cli", source)
+        sources.add(source)
         arms[staged.name] = dict(revision=rev, sha256=digest, receipt=receipt)
+    require(len(sources) == 1, "different staged encoder sources")
     require(len({arm["sha256"] for arm in arms.values()}) == 4, "four distinct binaries required")
     return arms
 

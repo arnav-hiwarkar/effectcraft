@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -26,6 +27,47 @@ STACK = [
 def sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+LINK_PREFIX = b"effectcraft-hevc-stack-v1:"
+
+
+def mark_encoder(manifest):
+    """Bind the experimental HEVC constructor to the actual staged source tree."""
+    root = manifest.parent
+    source = root / "src/hevc/encode/mod.rs"
+    original = source.read_bytes()
+    constructor = b"    pub fn new(cfg: EncoderConfig) -> Result<Encoder, Error> {"
+    if original.count(constructor) != 1 or LINK_PREFIX in original:
+        raise ValueError("cannot uniquely mark the pinned HEVC encoder")
+    files = [manifest, *sorted((root / "src").rglob("*.rs"))]
+    tree = [(p.relative_to(root).as_posix(), sha(p)) for p in files]
+    digest = hashlib.sha256(json.dumps(tree, separators=(",", ":")).encode()).hexdigest()
+    # Only in the disposable stack archive. Keep a reference live through
+    # thin LTO, once per encoder construction, outside the frame loop.
+    marker = LINK_PREFIX + digest.encode()
+    statement = b'\n        let _ = core::hint::black_box(b"' + marker + b'");'
+    source.write_bytes(original.replace(constructor, constructor + statement))
+    return digest
+
+
+def verify_link(binary, digest=None):
+    """A Cargo artifact event alone cannot prove that the CLI linked that code."""
+    with binary.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        start = image.find(LINK_PREFIX)
+        if digest is None:
+            if start >= 0:
+                raise ValueError("stock CLI contains the experimental HEVC marker")
+            return
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("invalid HEVC source digest")
+        marker = LINK_PREFIX + digest.encode()
+        if start < 0:
+            raise ValueError("staged HEVC source hash absent from linked CLI")
+        while start >= 0:
+            if image[start:start + len(marker)] != marker:
+                raise ValueError("wrong or mixed HEVC link markers")
+            start = image.find(LINK_PREFIX, start + len(marker))
 
 
 def git(root, *args):
@@ -129,7 +171,11 @@ def main():
             if git(root, "status", "--porcelain", "--untracked-files=normal"):
                 raise ValueError("build the candidate in a clean checkout")
             target = args.target_dir or root / "target/codec-experiment"
+            if args.stack:
+                receipt["video_source_sha256"] = mark_encoder(manifest)
             binary, staged = build(manifest, target.resolve(), root)
+            if args.stack:
+                verify_link(binary, receipt["video_source_sha256"])
             if rev != git(root, "rev-parse", "HEAD") or git(root, "status", "--porcelain"):
                 raise ValueError("checkout changed during build")
             args.out.parent.mkdir(parents=True, exist_ok=True)
