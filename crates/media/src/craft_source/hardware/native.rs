@@ -5,13 +5,14 @@
 use craft_media::ByteSource;
 use craft_media::isobmff::{CodecConfig, Mp4File};
 
-use super::{Batch, Codec, Format, INITIAL_FRAMES, INPUT_LIMIT, MAX_FRAMES, Route, Track, Transfer, WINDOW_LIMIT};
+use super::{Batch, Codec, Format, INPUT_LIMIT, MAX_FRAMES, Route, Track, Transfer, WINDOW_LIMIT};
 
 const MAGIC: &[u8; 8] = b"ECVTDEC1";
 
-// Mirrored in the helper's wire parser. Only the validated, uncopied
-// preroll grows. Never increase cache capacity or speculative read-ahead.
+// Mirrored in the helper's wire parser. Extended runs can only return
+// a contiguous suffix of at most 16 pictures, even on a sequential scan.
 const MAX_SEEK_INPUTS: usize = 512;
+const MAX_SEEK_OUTPUTS: usize = 16;
 
 impl Route {
     pub(super) fn native_long_seek(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
@@ -19,12 +20,18 @@ impl Route {
         if !(MAX_FRAMES..MAX_SEEK_INPUTS).contains(&target.checked_sub(start)?) {
             return None;
         }
-        let reverse = !self.frames.is_empty() && target + 1 == self.first;
-        let capacity = slots.min(INITIAL_FRAMES).min(room.min(WINDOW_LIMIT) / format.bytes());
+        let len = self.frames.len();
+        let reverse = len != 0 && target + 1 == self.first;
+        // A hold, a turn or a partially consumed window cannot justify
+        // copying a larger suffix. Preserve the scan across the 120th input.
+        let consumed = len > 1 && self.used.count_ones() as usize == len;
+        let sustained = consumed && ((reverse && self.descending) || (self.forward && target == self.first + len));
+        let (transfer, bytes) = if sustained { (Transfer::SequentialGop, 4 * WINDOW_LIMIT) } else { (Transfer::SingleGopSurface, WINDOW_LIMIT) };
+        let capacity = slots.min(MAX_SEEK_OUTPUTS).min(room.min(bytes) / format.bytes());
         // A backwards step needs the same compressed prefix. Keep its
         // last pictures instead of speculatively reading past the request.
         let keep = if reverse { capacity.min(1) } else { capacity };
-        let mut run = Batch::plan_bounded(format, track, target, room, keep, Transfer::SingleGopSurface, MAX_SEEK_INPUTS)?;
+        let mut run = Batch::plan_bounded(format, track, target, room, keep, transfer, MAX_SEEK_INPUTS)?;
         if reverse {
             run.target = run.end.checked_sub(capacity)?.max(run.start);
             run.download = run.target;
