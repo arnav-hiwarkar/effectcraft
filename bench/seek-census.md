@@ -125,3 +125,19 @@ Compare both decoder work and full export time against the pre-change
 reader. Reject any changed decoded frame, timestamp or colour metadata.
 Require substantial reduction relative to the isolated prefixes before
 crediting cursor retention. No speed estimate follows from the prefix model.
+
+### Decoder lifetime and hardware trial receipts
+
+A parked cursor expires after one read-ahead window without a successful
+handoff. Every read rechecks the frame-based budget estimate, including cache
+hits. An active auxiliary cursor can continue sequentially after its peer
+expires. At the next necessary decoder reset, it requests the original worker
+count again. Setup failure leaves the reset single-thread decoder available.
+
+The host `hardware_export --probe` receipt and its `--pair` rows also report
+`pictures`, `packets`, `pictures_per_output` and `packets_per_output`.
+Read `pictures_per_output` for emitted pictures. Legacy `decoded` and
+`decoded_per_output` remain aliases for packet feeds. The counters cover
+instrumented source decoders in that process. Zero on generated artwork
+does not establish hardware decoding. A counter reset or draft output
+invalidates a trial. These counts do not establish encoder quality parity.
