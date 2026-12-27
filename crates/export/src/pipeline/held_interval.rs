@@ -27,21 +27,20 @@ impl Cx<'_> {
         }
         let to = self.exact_input(comp, size, input)?;
         let spans = self.gop_spans.get_or_init(|| StillSpans::for_gop(self.job)).as_ref()?;
-        // Lanes often request an intro and a held tail in the same pass.
-        // Pick one interval irrespective of lane order. Other samples still
-        // benefit from ordinary within-pass sharing.
-        let k = *ks.iter().max()?;
+        // Prefer a held tail after an intro. When the tail is already
+        // moving out, the earliest lane may still be on the title.
+        let last = *ks.iter().max()?;
         let frames = self.settings.frame_count(comp);
-        if k >= frames {
+        if last >= frames {
             return None;
         }
-        let times = spans.interval(self.settings.frame_time(comp, k))?;
-        let span = Interval { times, frames, to };
-        let neighbour = span.contains(self, comp, k + 1) || (k > 0 && span.contains(self, comp, k - 1));
-        if !span.contains(self, comp, k) || !neighbour {
-            return None;
-        }
-        Some(span)
+        let candidate = |k| {
+            let times = spans.interval(self.settings.frame_time(comp, k))?;
+            let span = Interval { times, frames, to };
+            let neighbour = span.contains(self, comp, k + 1) || (k > 0 && span.contains(self, comp, k - 1));
+            (span.contains(self, comp, k) && neighbour).then_some(span)
+        };
+        candidate(last).or_else(|| ks.iter().copied().min().filter(|&k| k != last).and_then(candidate))
     }
 }
 
@@ -116,7 +115,7 @@ mod tests {
         (project, id, audio)
     }
 
-    fn audio_job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, output: &'a OutputModule) -> Job<'a> {
+    fn movie_job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, output: &'a OutputModule) -> Job<'a> {
         Job {
             project,
             comp,
@@ -138,7 +137,7 @@ mod tests {
         let settings = RenderSettings::default();
         for format in [OutputFormat::H264, OutputFormat::Hevc, OutputFormat::Av1] {
             let output = OutputModule::for_format(format);
-            let job = audio_job(&project, id, &settings, &output);
+            let job = movie_job(&project, id, &settings, &output);
             let cx = ordinary(&job);
             let comp = cx.comp().unwrap();
             let size = (Channels::Rgb, comp.width, comp.height);
@@ -169,7 +168,7 @@ mod tests {
         let (project, id, audio) = with_soundtrack();
         let settings = RenderSettings::default();
         let output = OutputModule::for_format(OutputFormat::H264);
-        let eligible = |p: &Project| StillSpans::for_gop(&audio_job(p, id, &settings, &output)).is_some();
+        let eligible = |p: &Project| StillSpans::for_gop(&movie_job(p, id, &settings, &output)).is_some();
         assert!(eligible(&project));
         let mut solo = project.clone();
         solo.comp_mut(id).unwrap().layers[1].switches.solo = true;
@@ -192,6 +191,88 @@ mod tests {
         fx.get_mut("takeMatteFromLayer").unwrap().value = Value::Layer(Some(provider.0));
         linked.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(fx.into());
         assert!(!eligible(&linked));
+    }
+
+    #[test]
+    fn equal_linear_title_keys_hold_between_subframe_boundaries_even_beside_a_moving_outro() {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(128, 64, rate, rate.tick_of(12));
+        let mut title = build::layer(&mut project, &comp, "Title", LayerSource::Text, (128, 64), None);
+        let Value::Text(doc) = &mut title.props.prop_mut("text/sourceText").unwrap().value else { panic!() };
+        doc.text = "Title".into();
+        doc.size = 16.0;
+        let offset = Tick(rate.tick_of(1).0 / 2);
+        title.start_time = offset;
+        title.props.prop_mut("transform/position").unwrap().keys = [(0, 8.0), (2, 40.0), (7, 40.0), (10, 112.0)]
+            .map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 32.0, 0.0])))
+            .into();
+        title.props.prop_mut("transform/opacity").unwrap().keys = [2, 7].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(80.0))).into();
+        comp.layers.push(title);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = movie_job(&project, id, &settings, &output);
+        let cx = ordinary(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let spans = StillSpans::new(&job, comp).unwrap();
+        let exit = offset + rate.tick_of(7);
+        assert_eq!(spans.until(rate.tick_of(3)), Some(exit));
+        let span = spans.interval(exit - Tick(1)).unwrap();
+        assert!(span.contains(&(offset + rate.tick_of(2))) && !span.contains(&exit));
+        let seed = block_on(cx.gop_frames(comp, vec![7], size, input, false));
+        let [Pixels::Held420(reference)] = seed.as_slice() else { panic!("missing title reference") };
+        let ks = vec![9, 3, 6];
+        let actual = block_on(cx.gop_frames(comp, ks.clone(), size, input, false));
+        let fresh = block_on(cx.draw_gop(comp, ks, size, input, false));
+        assert_eq!(actual.len(), fresh.len());
+        for (picture, expected) in actual.iter().zip(&fresh) {
+            assert_eq!(picture.planes(8, size.1, size.2).unwrap(), expected.planes(8, size.1, size.2).unwrap());
+        }
+        assert_ne!(actual[0].planes(8, size.1, size.2).unwrap(), actual[1].planes(8, size.1, size.2).unwrap());
+        for p in &actual[1..] {
+            assert!(matches!(p, Pixels::Held420(a) if Arc::ptr_eq(a, reference)));
+        }
+    }
+
+    #[test]
+    fn equal_endpoints_do_not_certify_spatial_loops_temporal_ease_or_expressions() {
+        use effectcraft_project::keyframe::{Ease, Interp};
+
+        let (mut project, id, _) = with_soundtrack();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let rate = FrameRate::FPS_25;
+        let middle = rate.tick_of(2);
+        let holds = |project: &Project| {
+            let job = movie_job(project, id, &settings, &output);
+            StillSpans::for_gop(&job).and_then(|s| s.interval(middle)).is_some_and(|span| span.contains(&middle))
+        };
+        let props = &mut project.comp_mut(id).unwrap().layers[0].props;
+        let position = props.prop_mut("transform/position").unwrap();
+        position.keys = [0, 4].map(|k| Keyframe::new(rate.tick_of(k), Value::Vec3([16.0, 8.0, 0.0]))).into();
+        position.keys[1].spatial_auto = false;
+        position.keys[1].spatial_in = [12.0, 0.0, 0.0];
+        assert_ne!(position.value_at(middle), position.keys[0].value);
+        assert!(!holds(&project));
+
+        let props = &mut project.comp_mut(id).unwrap().layers[0].props;
+        props.prop_mut("transform/position").unwrap().keys.clear();
+        let opacity = props.prop_mut("transform/opacity").unwrap();
+        opacity.keys = [0, 4].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(50.0))).into();
+        opacity.keys[1].in_interp = Interp::Bezier;
+        opacity.keys[1].in_ease = vec![Ease { speed: 100.0, influence: 0.5 }];
+        assert_ne!(opacity.value_at(middle), opacity.keys[0].value);
+        assert!(!holds(&project));
+
+        let opacity = project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap();
+        opacity.keys[1].in_interp = Interp::Linear;
+        assert!(holds(&project));
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().expr =
+            Some(effectcraft_project::Expression { text: "time * 100".into(), enabled: true });
+        assert!(!holds(&project));
     }
 
     #[test]
