@@ -1,9 +1,6 @@
 //! A worker may answer an actual request inside Boa if it cannot invoke Boa
 //! again. The immutable graph belongs to the export. No previous time, value
-//! or guessed branch participates in the answer. EFFECTCRAFT_EXPR_SLIDER_CACHE=1
-//! also shares uniform slider results at the identical root tick (see slider).
-
-mod slider;
+//! or guessed branch participates in the answer.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -38,7 +35,6 @@ struct CompGraph {
 type GridSlot = OnceLock<Option<SolidGrid>>;
 
 struct Planned {
-    sliders: Option<slider::Cache>,
     graph: Arc<Graph>,
 }
 
@@ -55,18 +51,13 @@ fn local(layer: &Layer) -> bool {
 }
 
 pub(super) fn plan(project: &Arc<Project>, root: ItemId) -> Option<Box<dyn ExprHost>> {
-    plan_with_sliders(project, root, std::env::var("EFFECTCRAFT_EXPR_SLIDER_CACHE").as_deref() == Ok("1"))
-}
-
-pub(super) fn plan_with_sliders(project: &Arc<Project>, root: ItemId, enabled: bool) -> Option<Box<dyn ExprHost>> {
     if project.comp(root)?.layers.len() > MAX_LAYERS {
         return None;
     }
     // The queue attaches a host to ordinary jobs too. Do not scan a
     // composition unless it actually evaluates an expression.
     let graph = Graph { project: Arc::clone(project), root, main: CompSlot::new(), others: OnceLock::new() };
-    let sliders = enabled.then(slider::Cache::default);
-    Some(Box::new(Planned { graph: Arc::new(graph), sliders }))
+    Some(Box::new(Planned { graph: Arc::new(graph) }))
 }
 
 fn compile(comp: &Comp) -> Option<CompGraph> {
@@ -215,14 +206,8 @@ impl ExprHost for Planned {
 
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
         let Some(e) = &prop.expr else { return Ok(value.clone()) };
-        let evaluate = || {
-            let out = evaluate_out(self, ctx, layer, prop, value, &e.text, Input::property(Some(&self.graph)))?;
-            runtime::to_value(&out, value)
-        };
-        match &self.sliders {
-            Some(cache) => cache.eval(&self.graph, ctx, layer, prop, value, evaluate),
-            None => evaluate(),
-        }
+        let out = evaluate_out(self, ctx, layer, prop, value, &e.text, Input::property(Some(&self.graph)))?;
+        runtime::to_value(&out, value)
     }
 
     fn cycles_through(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, watched: Uid) -> Option<bool> {
