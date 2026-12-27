@@ -1054,9 +1054,20 @@ impl<'a> VideoHelper<'a> {
         let upload = !matches!(input, Input::Repeat(_));
         let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
-            let elapsed = start.elapsed();
+            let mut elapsed = start.elapsed();
             self.undispatched = None;
-            self.send(&request, self.opts.frame_timeout).map(|()| (written, elapsed))
+            self.send(&request, self.opts.frame_timeout)?;
+            let dispatched = Instant::now();
+            if upload && let Some(st) = self.state.get_mut(&job) {
+                match (&request, patch) {
+                    (VideoRequest::SurfacePatch { spans, .. }, Some(bytes)) => st.owner.patched(bytes, spans),
+                    _ => st.owner.uploaded(surface),
+                }
+                if st.owner.surface.is_some() {
+                    elapsed = elapsed.saturating_add(dispatched.elapsed());
+                }
+            }
+            Ok((written, elapsed, dispatched))
         });
         if matches!(sent, Err(VideoError::Request(_))) {
             // A local failure precedes dispatch. A pipe failure stops the helper instead.
@@ -1065,15 +1076,8 @@ impl<'a> VideoHelper<'a> {
                 st.owner.failed_write();
             }
         }
-        let (written, mut elapsed) = sent?;
+        let (written, elapsed, dispatched) = sent?;
         if let Some(st) = self.state.get_mut(&job) {
-            let dispatched = Instant::now();
-            if upload {
-                st.owner.uploaded(surface, patch);
-                if st.owner.surface.is_some() {
-                    elapsed = elapsed.saturating_add(dispatched.elapsed());
-                }
-            }
             if upload || proven {
                 st.input_write_time = st.input_write_time.saturating_add(elapsed);
                 if upload {

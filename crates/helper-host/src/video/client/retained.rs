@@ -49,6 +49,14 @@ pub(super) struct Surface {
     literals: Vec<u8>,
 }
 
+fn append_literal(literals: &mut Vec<u8>, part: &[u8], limit: usize) -> bool {
+    if literals.len() + part.len() > limit || literals.try_reserve(part.len()).is_err() {
+        return false;
+    }
+    literals.extend_from_slice(part);
+    true
+}
+
 impl Surface {
     // Commit after dispatch only. A verified patch also supplies a full
     // picture because every omitted byte matched our previously saved copy.
@@ -68,16 +76,42 @@ impl Surface {
         let limit = MAX_LITERALS.min(bytes.len() / 8);
         for part in bytes.chunks(BLOCK) {
             let tile = pattern(part);
-            if tile.is_none() {
-                if self.literals.len() + part.len() > limit || self.literals.try_reserve(part.len()).is_err() {
-                    return;
-                }
-                self.literals.extend_from_slice(part);
+            if tile.is_none() && !append_literal(&mut self.literals, part, limit) {
+                return;
             }
             self.blocks.push(tile);
         }
         // Partial records, including allocation failures, cannot match.
         self.len = bytes.len();
+    }
+
+    // Reuse the exact span list that went to the helper. Only changed
+    // blocks need pattern detection. Repack literal islands in picture
+    // order because an edit can introduce or remove any of them.
+    fn patch(&mut self, bytes: &[u8], spans: &[[u32; 2]]) {
+        let old_len = std::mem::take(&mut self.len);
+        if old_len == 0 || old_len != bytes.len() || spans.is_empty() {
+            return;
+        }
+        for &[lo, hi] in spans {
+            let (lo, hi) = (lo as usize, hi as usize);
+            if lo >= hi || !lo.is_multiple_of(BLOCK) || (hi != old_len && !hi.is_multiple_of(BLOCK)) {
+                return;
+            }
+            let Some(data) = bytes.get(lo..hi) else { return };
+            let Some(tiles) = self.blocks.get_mut(lo / BLOCK..hi.div_ceil(BLOCK)) else { return };
+            for (tile, part) in tiles.iter_mut().zip(data.chunks(BLOCK)) {
+                *tile = pattern(part);
+            }
+        }
+        self.literals.clear();
+        let limit = MAX_LITERALS.min(old_len / 8);
+        for (tile, part) in self.blocks.iter().zip(bytes.chunks(BLOCK)) {
+            if tile.is_none() && !append_literal(&mut self.literals, part, limit) {
+                return;
+            }
+        }
+        self.len = old_len;
     }
 
     fn complete(&self) -> bool {
@@ -131,13 +165,18 @@ impl Owner {
         if self.require_upload { None } else { patch::compare(prior, next) }
     }
 
-    pub(super) fn uploaded(&mut self, full: Option<&[u8]>, patched: Option<&[u8]>) {
+    pub(super) fn uploaded(&mut self, full: Option<&[u8]>) {
         if full.is_some() {
             self.require_upload = false;
         }
         if let Some(saved) = &mut self.surface {
-            let verified = patched.filter(|_| saved.complete());
-            saved.replace(full.or(verified));
+            saved.replace(full);
+        }
+    }
+
+    pub(super) fn patched(&mut self, bytes: &[u8], spans: &[[u32; 2]]) {
+        if let Some(saved) = &mut self.surface {
+            saved.patch(bytes, spans);
         }
     }
 }
@@ -173,7 +212,7 @@ mod tests {
         let mut next = base.clone();
         next[1] ^= 1;
         next[BLOCK * 27] ^= 64;
-        owner.uploaded(Some(&base), None);
+        owner.uploaded(Some(&base));
         let changes = owner.changes(&base, &next).unwrap();
         let mut slot = vec![99; base.len()];
         let result = changes.write(&next, |at, part| {
@@ -198,11 +237,42 @@ mod tests {
             .unwrap();
         assert_ne!(slot, received);
         assert_eq!(received, next);
-        owner.uploaded(None, Some(&next));
+        owner.patched(&next, &retry.spans);
         assert!(owner.surface.as_ref().unwrap().proves(&next));
         assert!(!owner.changes(&base, &base).unwrap().spans.is_empty());
         let dense = vec![222; base.len()];
         assert!(owner.changes(&dense, &dense).is_none());
+    }
+
+    #[test]
+    fn sparse_refresh_tracks_moving_literals_and_the_final_chroma_word() {
+        let mut owner = Owner::new(true);
+        let mut prior = [64, 16, 192, 128].repeat(BLOCK * 12);
+        prior.extend([64, 128]);
+        prior[BLOCK] ^= 64;
+        owner.uploaded(Some(&prior));
+        for offset in [BLOCK * 5, BLOCK * 2, BLOCK * 29] {
+            let mut next = [64, 16, 192, 128].repeat(BLOCK * 12);
+            next.extend([prior[prior.len() - 2] ^ 64, 128]);
+            next[offset] ^= 64;
+            let changes = owner.changes(&prior, &next).unwrap();
+            owner.patched(&next, &changes.spans);
+            let saved = owner.surface.as_ref().unwrap();
+            assert!(saved.proves(&next));
+            assert!(!saved.proves(&prior));
+            prior = next;
+        }
+        // Once the literal budget is exhausted even the previous proof
+        // must be gone. Further caller-only patches cannot restore it.
+        let mut dense = prior.clone();
+        for part in dense[..BLOCK * 8].chunks_mut(BLOCK) {
+            part[0] ^= 64;
+        }
+        let changes = owner.changes(&prior, &dense).unwrap();
+        owner.patched(&dense, &changes.spans);
+        assert!(!owner.surface.as_ref().unwrap().complete());
+        owner.patched(&prior, &changes.spans);
+        assert!(!owner.surface.as_ref().unwrap().complete());
     }
 
     #[test]
@@ -211,9 +281,9 @@ mod tests {
         let bytes = vec![16; BLOCK * 16];
         owner.failed_write();
         assert!(owner.changes(&bytes, &bytes).is_none());
-        owner.uploaded(None, None);
+        owner.uploaded(None);
         assert!(owner.changes(&bytes, &bytes).is_none());
-        owner.uploaded(Some(&bytes), None);
+        owner.uploaded(Some(&bytes));
         assert!(owner.changes(&bytes, &bytes).unwrap().spans.is_empty());
     }
 
