@@ -66,6 +66,32 @@ def delivery_metrics(pairs):
     return (*times, min(ratios), max(ratios), growth)
 
 
+def delivery_screen(verdicts):
+    """Require the raw control and delivery to survive every paired trial."""
+    failures = {}
+    for case, status, pairs in verdicts:
+        reasons = []
+        if pairs is None:
+            reasons.append(status)
+        else:
+            _, _, slowest, _, growth = delivery_metrics(pairs)
+            if slowest < 10:
+                reasons.append("speed")
+            if growth > 1.05:
+                reasons.append("bytes")
+            # Comparing the two suite peaks can hide a spike in a different trial.
+            if any(b["max_rss_kib"] > 1.05 * a["max_rss_kib"] for a, b in zip(*pairs, strict=True)):
+                reasons.append("rss")
+        failures[case] = reasons
+
+    for case, reasons in failures.items():
+        scene, codec, *window = case
+        if codec == "raw":
+            continue
+        control = failures.get((scene, "raw", *window), ["INCOMPLETE"])
+        yield case, [f"raw:{r}" for r in control] + [f"{codec}:{r}" for r in reasons]
+
+
 def aggregate(verdicts):
     # One vote per complete case. No subset scores when a decoder or trial failed.
     if not verdicts or any(pairs is None for _, _, pairs in verdicts):
@@ -84,10 +110,14 @@ def main():
     parser.add_argument("baseline")
     parser.add_argument("candidate")
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--screen-10x", action="store_true",
+                        help="check every raw and compressed process pair for speed, size and RSS")
     add_suite_args(parser)
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("expected at least one measurement")
+    if args.screen_10x and (not args.delivery or args.codecs_only or args.repeat < 3):
+        parser.error("--screen-10x requires a delivery suite with raw controls and at least three pairs")
     cases = selected_cases(args)
     rows = [json.loads(line) for line in args.receipts.read_text().splitlines()]
     verdicts = list(summarize(rows, cases, args.baseline, args.candidate, args.repeat))
@@ -106,6 +136,9 @@ def main():
         if args.delivery:
             metrics.extend(delivery_metrics(pairs))
         print(*case, status, *(f"{number:.3f}" for number in metrics))
+    if args.screen_10x:
+        for case, reasons in delivery_screen(verdicts):
+            print("10x", *case, "KILLED" if reasons else "RETEST", *reasons)
     summary = aggregate(verdicts)
     if not summary:
         print("Aggregate withheld due to incomplete or changed output")
