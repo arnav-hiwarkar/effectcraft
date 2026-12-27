@@ -428,7 +428,7 @@ pub struct VideoHelper<'a> {
     last_pressure: Option<(u64, String)>,
     bridge: Option<BridgeReceipt>,
     nvenc_trial: Option<std::ffi::OsString>,
-    mf_rate: Option<std::ffi::OsString>,
+    bridge_rate: Option<std::ffi::OsString>,
     vt_sparse_input: bool,
     nvenc_tail: Option<String>,
     devices: Vec<Device>,
@@ -495,7 +495,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Request("no time left to start the video helper".into()));
         }
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
-        let mf_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
+        let bridge_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
         let vt_depth = vt_layout::Depth::from_command(&cmd);
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
@@ -516,7 +516,7 @@ impl<'a> VideoHelper<'a> {
             last_pressure: None,
             bridge: None,
             nvenc_trial,
-            mf_rate,
+            bridge_rate,
             vt_sparse_input,
             nvenc_tail,
             devices: vec![],
@@ -721,9 +721,12 @@ impl<'a> VideoHelper<'a> {
             self.stop(false);
             return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent NVENC trial evidence".into() });
         }
-        if mf && opened.bridge.is_some() && !opened.matches_mf_rate(self.mf_rate.as_deref(), p) {
-            self.stop(false);
-            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "inconsistent MF rate request".into() });
+        if (mf || process_bridge)
+            && p.bitrate_kbps > 0
+            && opened.bridge.is_some()
+            && !opened.matches_bridge_rate(self.bridge_rate.as_deref(), p, picture.bit_depth)
+        {
+            return Err(self.broke("the bridge reported a different bitrate request".into()));
         }
         // Only the opened reply tells us how many outputs the encoder can hold.
         // Reserve the exact region finish will use before accepting the first input.

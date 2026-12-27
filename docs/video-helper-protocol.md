@@ -316,6 +316,12 @@ dedicated to that export can instead be stopped immediately, dropping the whole 
   the helper and configured encoder executable paths, sizes and modification times, render
   node and optional `EFFECTCRAFT_HW_DRIVER_REVISION`. Change that revision after a driver
   upgrade when the bridge advertises only “operator installation”, or retry in Settings.
+  A bridge that contradicts the launched VBR or CBR request, or reports a
+  live probe inconsistent with the requested session, counts toward that
+  device's limit. An absent legacy probe declines the live trial without a
+  strike. Bitrate intent requires the same forced-IDR evidence as a live
+  probe. These receipts describe the helper's observations and requests.
+  They cannot certify hardware execution or effective driver controls.
 - **Repeated unsupported probes.** Named adapters still run a fresh child and hello.
   After a clean `unsupported` open refusal and successful cancellation and close, the host
   skips another identical open for five seconds. This saves the exchange reservation and
