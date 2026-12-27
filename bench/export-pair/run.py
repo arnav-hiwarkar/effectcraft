@@ -109,7 +109,7 @@ def cpu_metrics(row):
                 process_average_cores=row["cpu_s"] / row["process_s"])
 
 
-def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overrides=None):
+def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overrides=None, prefix=()):
     scene, codec, w, h, n = case
     suffix = "mov" if codec in ("raw", "prores") else "mp4"
     env = job_env(threads, tessera=tessera)
@@ -118,7 +118,7 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
         movie = Path(work) / f"render.{suffix}"
         with tempfile.TemporaryFile(dir=work) as log:
             start = time.monotonic()
-            with subprocess.Popen([exe, *map(str, case), movie], stdout=log, stderr=log, env=env) as p:
+            with subprocess.Popen([*prefix, exe, *map(str, case), movie], stdout=log, stderr=log, env=env) as p:
                 try:
                     while True:
                         pid, status, usage = os.wait4(p.pid, os.WNOHANG)

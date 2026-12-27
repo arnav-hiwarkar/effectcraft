@@ -380,3 +380,28 @@ Compare only against the same segmented rebuild.
 Encoder restarts, short clips and process overhead
 can inflate savings relative to a continuous export. This does not measure
 the app's disk-cache eligibility, a persistent key, or in-movie replay.
+
+### Cold CPU frame concurrency
+
+On Linux, run `python3 -B bench/export-pair/frame_parallel.py samples.jsonl --collect /path/to/stock`
+from the repository root. Omit `--collect` to replay the receipts. Requires
+util-linux prlimit, ffmpeg and ffprobe. Use a driver supporting
+`EFFECTCRAFT_CPU_INFLIGHT`. The screen requests one frame, two frames and
+the unset default in reversed blocks with four Rayon workers. These are
+caps, not measurements of simultaneous work. A frame can still use all
+workers. Each fresh raw MOV export has a 768 MiB address-space limit.
+A peak above 384 MiB RSS stops collection. Neither limit applies to the
+post-run decoder or changes application defaults.
+
+Eight frames at 320×180 keep the screen bounded. The three matte scenes
+and hidden blur are static controls in this window. Use the delivery suite
+for matte transitions and compressed exports. Ordered native frame hashes,
+stream descriptions and sizes must match across all six runs of a scene.
+Ratios are paired within blocks, then median per scene and across scenes.
+A ratio above one for time favours two frames. Render is the driver's
+elapsed render stage including in-batch work. Stages may overlap, so
+render/job is diagnostic and cannot be added to encode/job. Process time
+includes startup through exit and excludes validation. Reject two frames
+below 1.15× median render against either control or above 5% peak RSS
+growth in any scene versus default. A passing screen warrants a controlled
+retest at production sizes, never an automatic change to scheduling.
