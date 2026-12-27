@@ -191,46 +191,16 @@ pub(super) fn claims_bridge(json: &str) -> bool {
     })
 }
 
-// One open only. Borrowing both inputs prevents a validated trial from
-// authorizing a different device, request or subsequent helper session.
-pub(super) struct CheckedLaunch<'a> {
-    opened: &'a Opened,
-    params: &'a EncodeParams,
-    depth: u8,
-    checked_packets: bool,
-}
-
-impl CheckedLaunch<'_> {
-    pub(super) fn flush_reuse_bytes(self) -> Option<u64> {
-        let bridge = self.opened.bridge.as_ref()?;
-        let bytes = bridge.flush_reuse_bytes?;
-        let p = self.params;
-        if !bridge.matches_session(&p.device, &p.profile, self.depth) {
-            return None;
-        }
-        if !self.checked_packets {
-            self.opened.live_packets(&p.device, p)?;
-        }
-        Some(bytes)
-    }
-}
-
 impl Opened {
-    pub(super) fn checked_launch<'a>(
-        &'a self,
-        p: &'a EncodeParams,
-        depth: u8,
-        trial: Option<&std::ffi::OsStr>,
-        cq: Option<NvencCq>,
-        tail: Option<&str>,
-    ) -> Option<CheckedLaunch<'a>> {
-        if !self.matches_nvenc_trial(trial, p, depth) || !self.matches_nvenc_cq(cq, p, depth) || !self.matches_nvenc_tail(tail, p, depth) {
+    pub(super) fn flush_reuse_bytes(&self, p: &EncodeParams, depth: u8) -> Option<u64> {
+        let bridge = self.bridge.as_ref()?;
+        let bytes = bridge.flush_reuse_bytes?;
+        if !bridge.matches_session(&p.device, &p.profile, depth) {
             return None;
         }
-        // Each positive match above already checked live_packets. An
-        // absent setting only verifies the absence of unsolicited evidence.
-        let checked_packets = trial.is_some() || cq.is_some() || tail.is_some();
-        Some(CheckedLaunch { opened: self, params: p, depth, checked_packets })
+        // Overlap requires its own live packet check, even after trial admission.
+        self.live_packets(&p.device, p)?;
+        Some(bytes)
     }
 
     pub(super) fn matches_nvenc_tail(&self, requested: Option<&str>, p: &EncodeParams, depth: u8) -> bool {
@@ -1080,9 +1050,10 @@ mod tests {
             vt_quality_permille: None,
         };
         let mut opened = session(receipt.clone());
-        let drain = |opened: &Opened, p: &EncodeParams| opened.checked_launch(p, 10, Some("control".as_ref()), None, None)?.flush_reuse_bytes();
+        let drain = |opened: &Opened, p: &EncodeParams| opened.flush_reuse_bytes(p, 10);
+        assert!(opened.matches_nvenc_trial(Some("control".as_ref()), &p, 10));
         assert_eq!(drain(&opened, &p), Some(drain_bytes));
-        assert!(opened.checked_launch(&p, 10, Some("spatial".as_ref()), None, None).is_none());
+        assert!(!opened.matches_nvenc_trial(Some("spatial".as_ref()), &p, 10));
         p.device = "qsv".into();
         assert!(drain(&opened, &p).is_none());
         p.device = "nvenc".into();
@@ -1097,7 +1068,7 @@ mod tests {
         receipt["probe_frames"] = json!(11);
         receipt["live_probe"]["checked_packets"] = json!(3);
         let plain = session(receipt.clone());
-        let drain = |opened: &Opened, p: &EncodeParams| opened.checked_launch(p, 10, None, None, None)?.flush_reuse_bytes();
+        assert!(plain.matches_nvenc_trial(None, &p, 10));
         assert!(drain(&plain, &p).is_some());
         p.rate = [30, 1];
         assert!(drain(&plain, &p).is_none());
