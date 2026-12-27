@@ -7,10 +7,17 @@ The existing optional SHA-256 pin also works with either recipe.
     --video-helper kvazaar-wpp=/usr/bin/kvazaar
     --video-helper kvazaar-tiles=/usr/bin/kvazaar
 
-Both options can change output bytes. The ordinary `kvazaar` route still
-leaves parallelism to the encoder. Kvazaar already enables wavefront
-parallel processing (WPP) by default. Neither option enables B-pictures or
-overlaps frames. A worker budget below two declines both.
+Both options can change output bytes. Neither enables B-pictures or
+overlaps frames. A worker budget below two declines both. The ordinary
+`kvazaar` route leaves the layout to the encoder, which enables wavefront
+parallel processing (WPP) by default. Its worker count also respects the
+picture limit below and can fall to one. A smaller pool may change bytes.
+
+A partial 64-pixel coding tree unit counts as a column. For example, a
+258-pixel width gives five columns and at most three concurrent rows.
+Odd pixel sizes remain ineligible for these I420 recipes. Queued pictures
+and delayed B-frame output do not increase the pool. Only the overlapping
+all-intra recipe can budget for two independent pictures at once.
 
 * WPP starts each row two coding tree units behind the previous row. Cap
   requested workers at the smaller of the row count and half the column

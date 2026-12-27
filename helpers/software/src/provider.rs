@@ -270,7 +270,7 @@ impl Request {
                 // the same window for the trial and the actual movie.
                 let overlap = provider == Provider::KvazaarHevcIntra && threads > 1 && frames > 1;
                 let layout = self.hevc_parallelism();
-                let workers = layout.map_or(threads, HevcParallelism::workers);
+                let workers = layout.map_or_else(|| self.wavefront_workers(overlap), HevcParallelism::workers);
                 pairs(&[
                     ("--input", "-"),
                     ("--output", "-"),
@@ -452,10 +452,44 @@ mod tests {
     fn parallel_recipes_decline_jobs_without_two_independent_workers() {
         for provider in [Provider::KvazaarHevcWpp, Provider::KvazaarHevcTiles] {
             for (w, h, workers) in [(3840, 2160, 1), (128, 1080, 8), (1920, 64, 8), (1919, 1080, 8), (1920, 1079, 8)] {
-                assert!(request(provider, w, h, workers).validate().is_err());
+                let invalid = request(provider, w, h, workers);
+                assert!(invalid.validate().is_err());
+                assert!(invalid.hevc_parallelism().is_none());
             }
         }
         assert!(request(Provider::KvazaarHevcFast, 128, 64, 1).validate().is_ok());
+    }
+
+    #[test]
+    fn kvazaar_worker_pool_counts_partial_ctus_and_only_real_frame_overlap() {
+        let workers = |r: Request| {
+            r.validate().unwrap();
+            let args = r.argv();
+            let mut limits = args.windows(2).filter(|pair| pair[0] == "--threads");
+            let count = limits.next().unwrap()[1].parse::<u32>().unwrap();
+            assert!(limits.next().is_none());
+            count
+        };
+        for provider in [Provider::KvazaarHevcFast, Provider::KvazaarHevcScreen, Provider::KvazaarHevcB8, Provider::KvazaarHevcWpp] {
+            for threads in [2, 3, 16] {
+                for width in [256, 258, 320, 384, 386] {
+                    let r = request(provider, width, 514, threads);
+                    let columns = width.div_ceil(64);
+                    // CTUs 0, 2, 4, ... in the first row can coincide with
+                    // the start of a new row when enough workers are available.
+                    assert_eq!(workers(r), (0..columns).step_by(2).count().min(threads as usize) as u32);
+                }
+            }
+        }
+        let intra = Request { keyint: 1, ..request(Provider::KvazaarHevcIntra, 1026, 64, 16) };
+        let single = Request { frames: 1, ..intra };
+        assert_eq!(workers(single), 1);
+        assert_eq!(workers(intra), 2 * workers(single));
+        assert_eq!(workers(Request { threads: 1, ..intra }), 1);
+        // A non-power-of-two budget must round down to a complete grid.
+        let wide = request(Provider::KvazaarHevcTiles, 2048, 512, 7);
+        assert_eq!(workers(wide), 4);
+        assert_eq!(workers(Request { threads: 3, ..wide }), 2);
     }
 
     #[test]

@@ -57,6 +57,8 @@ fn main() -> io::Result<()> {
     let executable = Path::new(program);
     let expected_sha256 = sha256(&mut File::open(executable)?)?;
     let parallel = [
+        // Five CTU columns can feed three staggered rows despite a larger pool.
+        ("narrow", Provider::KvazaarHevcFast, 258, 194, 16),
         ("wpp", Provider::KvazaarHevcWpp, 1026, 514, 4),
         ("wide", Provider::KvazaarHevcTiles, 1024, 256, 2),
         ("grid", Provider::KvazaarHevcTiles, 1026, 514, 4),
