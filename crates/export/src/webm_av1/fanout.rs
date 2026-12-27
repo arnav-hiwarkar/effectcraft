@@ -283,12 +283,26 @@ struct Batch<'a> {
     group: Vec<Block>,
     permits: Vec<Permit>,
     active: Vec<Writer>,
-    ready: Vec<StagedWebm>,
     metered: bool,
     splits: u64,
 }
 
-impl Batch<'_> {
+impl<'a> Batch<'a> {
+    fn new(targets: &'a [(&'a OutputModule, &'a str)], stop: Option<&'a AtomicBool>, rate: FrameRate, total: u64) -> Self {
+        Self {
+            copies: copies::Copies::new(targets, stop),
+            rate,
+            total,
+            seen: 0,
+            bytes: 0,
+            group: vec![],
+            permits: vec![],
+            active: vec![],
+            metered: credits::enabled(),
+            splits: 0,
+        }
+    }
+
     fn reserve(&mut self, bytes: usize) -> bool {
         if self.metered {
             let Some(permit) = credits::try_acquire(Stage::Mux, bytes) else { return false };
@@ -315,12 +329,20 @@ impl Av1Muxes for Batch<'_> {
     }
 
     fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
-        self.copies.finish_copies(copies, bytes);
+        // Keep the existing bounded writers private until MP4 closes. A
+        // short sample stream cannot supply even the first WebM slot.
+        if self.seen != self.total {
+            self.active.clear();
+        }
+        let mut writers = self.active.drain(..);
+        self.copies.finish_with(copies, bytes, || {
+            writers.next().map(|writer| writer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4"))
+        });
     }
 
     fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &Window<'_>) {
         if self.seen >= self.total {
-            self.ready.clear();
+            self.active.clear();
             return;
         }
         if self.active.is_empty() {
@@ -387,17 +409,6 @@ impl Av1Muxes for Batch<'_> {
         self.bytes = 0;
         self.group.clear();
         self.permits.clear();
-        if self.seen == self.total {
-            for writer in self.active.drain(..) {
-                match writer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4") {
-                    Ok(stage) => self.ready.push(stage),
-                    Err(e) => {
-                        log::info!("queue fanout abandoned a WebM trailer: {e}");
-                        break;
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -473,37 +484,10 @@ pub async fn export_av1_fanout(
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
     let rate = job.settings.rate(comp);
-    let mut batch = Batch {
-        copies: copies::Copies::new(&targets),
-        rate,
-        total,
-        seen: 0,
-        bytes: 0,
-        group: vec![],
-        permits: vec![],
-        active: vec![],
-        ready: vec![],
-        metered: credits::enabled(),
-        splits: 0,
-    };
+    let mut batch = Batch::new(&targets, job.options.stop, rate, total);
     let mut report = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
-    // Both writers retain only their own successful prefix. Stop at the
-    // first missing slot across both, dropping all later private files.
-    let mut copies = batch.copies.completed(&report).into_iter();
-    let mut webm = batch.ready.into_iter();
-    let mut ready = Vec::with_capacity(targets.len());
-    let mut mirrored = 0;
-    for (output, _) in targets {
-        let stage = if output.format == OutputFormat::Av1 {
-            let Some(copy) = copies.next() else { break };
-            mirrored += 1;
-            copy
-        } else {
-            let Some(movie) = webm.next() else { break };
-            movie
-        };
-        ready.push(stage);
-    }
+    let ready = batch.copies.completed(&report);
+    let mirrored = ready.iter().filter(|stage| stage.recipe.format == OutputFormat::Av1).count();
     if mirrored > 0 {
         report.timing.encoder.push_str(&format!(", staged {mirrored} identical MP4 outputs"));
     }
@@ -514,4 +498,105 @@ pub async fn export_av1_fanout(
         report.timing.encoder.push_str(&format!(", {} early WebM drains under mux pressure", batch.splits));
     }
     Ok((report, ready))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Comp, JobOptions};
+    use effectcraft_project::ItemKind;
+    use effectcraft_project::render_queue::AudioOutput;
+
+    // A dropped Out::Mem is silent. Finishing it invokes this sink, even
+    // if a later prefix filter would hide the result from the caller.
+    fn unreachable_finish(path: &str, _: Vec<u8>) {
+        panic!("finished an unreachable follower {path}");
+    }
+
+    fn with_job(run: impl FnOnce(&Cx, &Window<'_>, &OutputModule, &OutputModule, &AtomicBool)) {
+        let rate = FrameRate::FPS_30;
+        let mut project = Project::default();
+        let comp = Comp::new(32, 32, rate, rate.tick_of(1));
+        let id = project.add_item("Comp", Default::default(), None, ItemKind::Comp(comp.into()));
+        let mp4 = OutputModule { audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::Av1) };
+        let webm = OutputModule { format: OutputFormat::WebM, webm_codec: WebmVideoCodec::Av1, ..mp4.clone() };
+        let stop = AtomicBool::new(false);
+        let job = Job {
+            project: &project,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &mp4,
+            path: "leader.mp4",
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        let window = crate::admission::admit(&cx, cx.comp().unwrap(), 1);
+        run(&cx, &window, &mp4, &webm, &stop);
+    }
+
+    #[test]
+    fn trailer_failure_stops_both_kinds_of_followers_before_their_finish() {
+        with_job(|cx, window, mp4, webm, stop| {
+            let sample = WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true };
+            // Use the real private file guards. Only the unreachable final
+            // output gets a trap in place of its file. No fake media is published.
+            for (outer, inner) in [(mp4, webm), (webm, mp4)] {
+                let dir = tempfile::tempdir().unwrap();
+                let paths = ["first", "broken", "later"].map(|name| dir.path().join(name));
+                let targets = [(outer, paths[0].to_str().unwrap()), (inner, paths[1].to_str().unwrap()), (outer, paths[2].to_str().unwrap())];
+                let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 1);
+                let mut mirrors = batch.start(cx, Some(&[1]));
+                let trap = crate::out::create(&unreachable_finish, None, targets[2].1);
+                if inner.format == OutputFormat::Av1 {
+                    // The middle mirror closes short. Catch even a premature
+                    // WebM finish triggered by the last sample.
+                    batch.active[1].file = trap;
+                } else {
+                    mirrors[0].write_all(&[1]).unwrap();
+                    mirrors[1] = trap;
+                }
+                batch.sample(cx, sample, window);
+                if inner.format == OutputFormat::WebM {
+                    // A length outside EBML's range fails at the final patch.
+                    batch.active[0].len = u64::MAX;
+                }
+                batch.finish_copies(mirrors, 1);
+                let ready = batch.copies.completed(&Report { frames: 1, bytes: 1, ..Default::default() });
+                assert_eq!(ready.len(), 1);
+                assert_eq!(ready[0].report.as_ref().unwrap().path, targets[0].1);
+                drop(ready);
+                assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn stop_or_incomplete_video_never_finishes_the_mixed_suffix() {
+        with_job(|cx, window, mp4, webm, stop| {
+            for samples in [0, 2, 1] {
+                stop.store(false, Ordering::Relaxed);
+                let dir = tempfile::tempdir().unwrap();
+                let paths = ["first.webm", "later.mp4"].map(|name| dir.path().join(name));
+                let targets = [(webm, paths[0].to_str().unwrap()), (mp4, paths[1].to_str().unwrap())];
+                let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 1);
+                let mut mirrors = batch.start(cx, Some(&[1]));
+                batch.active[0].file = crate::out::create(&unreachable_finish, None, targets[0].1);
+                mirrors[0] = crate::out::create(&unreachable_finish, None, targets[1].1);
+                for _ in 0..samples {
+                    batch.sample(cx, WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true }, window);
+                }
+                // In the complete case Stop arrives after the final sample,
+                // before the leader asks for any companion trailers.
+                stop.store(samples == 1, Ordering::Relaxed);
+                batch.finish_copies(mirrors, 1);
+                assert!(batch.copies.completed(&Report::default()).is_empty());
+                assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+            }
+        });
+    }
 }
