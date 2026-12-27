@@ -261,7 +261,12 @@ impl GopCache {
         // Reserve a single reusable catch-up picture with the first patch.
         let reserve = if self.frames.iter().any(|f| f.changes.is_some()) { 0 } else { full };
         let tight = full > budget / self.interval as usize;
-        let bound = source.as_ref().and_then(|owner| self.bound_frame(owner));
+        // An incoming picture can already be the last complete retained
+        // allocation, including after a successful byte-to-word comparison.
+        // Sharing a patch base never identifies its reconstructed input.
+        let bound = last
+            .filter(|f| f.changes.is_none() && std::ptr::eq(f.input.as_ref(), p))
+            .or_else(|| source.as_ref().and_then(|owner| self.bound_frame(owner)));
         let probe = bound.map_or_else(|| recurrent::Probe::read(p), |f| f.probe);
         let held = bound.or_else(|| last.filter(|f| f.probe == probe && f.matches(p))).or_else(|| if tight { self.recurrent(p, probe) } else { None });
         let (input, changes) = if let Some(held) = held {
@@ -441,6 +446,7 @@ impl Hevc<'_> {
             known.changes.is_none().then(|| Arc::clone(&known.input))
         });
         let frame;
+        let matched;
         let picture = match (pixels, &retained) {
             (_, Some(p)) => HevcPlanes::Shared(p),
             (Pixels::Hevc10(p), _) if self.bits == 10 => HevcPlanes::Shared(p),
@@ -463,12 +469,27 @@ impl Hevc<'_> {
                 let still_input = self.bits == 8
                     && (self.still.is_none() || self.gop.is_some())
                     && hints.is_some_and(|h| h.still_input && h.follows((self.w, self.h), index, previous, self.enc.config().keyint));
-                let words = if still_input {
-                    self.planes.prepare_still(&frame, still::Source::new(pixels, serial))
+                // During group fill the last full picture is also the input
+                // remember() would compare against. Verify it once, even if
+                // scratch is older because a retained owner bypassed widening.
+                let last_full = self.gop.as_ref().filter(|_| still_input).and_then(|gop| {
+                    let last = gop.frames.last()?;
+                    (gop.frames.len() < gop.interval as usize && last.changes.is_none()).then_some(&last.input)
+                });
+                if let Some(last) = last_full {
+                    if hold::same(&frame, last) {
+                        matched = Arc::clone(last);
+                        log::debug!(target: "effectcraft_export", "HEVC still prior matched retained input");
+                        HevcPlanes::Shared(&matched)
+                    } else {
+                        // Do not scan stale scratch as well on a miss.
+                        HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
+                    }
+                } else if still_input {
+                    HevcPlanes::Borrowed(self.planes.prepare_still(&frame, still::Source::new(pixels, serial)))
                 } else {
-                    self.planes.prepare(&frame, shared)
-                };
-                HevcPlanes::Borrowed(words)
+                    HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
+                }
             }
         };
         let p = picture.planes();
@@ -740,6 +761,64 @@ mod tests {
         let restored = copy.planes(8, 18, 16).unwrap();
         let actual = words.prepare_still(&restored, still::Source::new(&copy, Some(&copy)));
         assert!(hold::same(&restored, actual));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn borrowing_a_patch_base_does_not_repeat_the_patched_picture() {
+        let mut cfg = craft_video::hevc::EncoderConfig::new(64, 32, 25, 1);
+        cfg.rate = craft_video::hevc::RateControl::ConstantQp(20);
+        cfg.keyint = 6;
+        let mut gop = GopCache::new(&cfg, 12).unwrap();
+        let budget = 3 * 64 * 32 * 3;
+        let base = Arc::new(Planes { y: vec![16; 2048], u: vec![128; 512], v: vec![128; 512] });
+        let mut edit = base.as_ref().clone();
+        edit.v[17] += 1;
+        let mut packet = Packet { data: vec![1], key: true, cto: 0 };
+        assert!(gop.remember(HevcPlanes::Shared(&base), &packet, budget, None));
+        packet.key = false;
+        assert!(gop.remember(HevcPlanes::Borrowed(&edit), &packet, budget, None));
+        assert!(gop.frames[1].changes.is_some() && Arc::ptr_eq(&base, &gop.frames[1].input));
+        assert!(gop.remember(HevcPlanes::Shared(&base), &packet, budget, None));
+        assert!(gop.frames[2].matches(&base));
+        assert!(!gop.frames[2].matches(&edit));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fresh_still_after_a_retained_owner_uses_the_last_picture_and_checks_chroma() {
+        let mut om = OutputModule::for_format(effectcraft_project::render_queue::OutputFormat::Hevc);
+        om.codec.profile = CodecProfile::Main;
+        om.codec.rate_control = RateControlMode::Quality;
+        om.keyframe_interval = 6;
+        let codes = Codes { primaries: 1, transfer: 1, matrix: 1 };
+        let make = |total| Hevc::new(18, 16, FrameRate::FPS_25, &om, codes, total, None).unwrap();
+        let (mut trial, mut ordinary) = (make(12), make(6));
+        let picture = |y, cr| {
+            let mut p = Planes { y: vec![y; 18 * 16], u: vec![128; 9 * 8], v: vec![128; 9 * 8] };
+            *p.v.last_mut().unwrap() = cr;
+            Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p)))
+        };
+        let a = picture(48, 128);
+        let b = picture(192, 128);
+        // Reusing A by owner leaves B in scratch. The next A is a fresh
+        // allocation. Then only the final word of a short Cr block changes.
+        let frames = [a.clone(), b.clone(), a, picture(48, 128), picture(48, 129), picture(48, 128)];
+        for (i, px) in frames.iter().enumerate() {
+            let index = i as u64;
+            let hints = Priors { index, size: (18, 16), source: None, repeated_rows: None, still_input: i >= 3, search: Vec::new() };
+            let expected = ordinary.encode(px, index).unwrap();
+            let actual = trial.encode_shared(px, index, Some(&hints)).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!((&actual[0].data, actual[0].key, actual[0].cto), (&expected[0].data, expected[0].key, expected[0].cto));
+            assert_eq!(trial.enc.last_reconstruction(), ordinary.enc.last_reconstruction());
+            let retained = &trial.gop.as_ref().unwrap().frames;
+            assert!(hold::same(&px.planes(8, 18, 16).unwrap(), &retained[i].input));
+            if i == 3 {
+                assert!(retained[i].same_picture(&retained[i - 1]));
+                assert!(hold::same(&b.planes(8, 18, 16).unwrap(), &trial.planes.buf));
+            }
+        }
     }
 
     fn check_hevc(profile: CodecProfile, mode: RateControlMode, interval: u32, frames: &[u8], skipped: usize) {

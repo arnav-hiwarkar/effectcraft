@@ -4,6 +4,7 @@ mod search;
 
 use effectcraft_project::render_queue::{Channels, FieldRender, OutputFormat, RenderSettings, WebmVideoCodec};
 use effectcraft_project::{AutoOrient, Comp, FrameBlend, GroupKind, ItemKind, Layer, LayerSource, Property, Renderer, Value};
+use effectcraft_time::Tick;
 pub(crate) use search::Region;
 
 use super::{Arc, Cx, Frame420, Packet, Pixels, PxRect, Result, VideoEncoder};
@@ -215,6 +216,8 @@ struct StillInput<'a> {
     spans: crate::cert::still::StillSpans<'a>,
     settings: &'a RenderSettings,
     comp: &'a Comp,
+    count: u64,
+    interval: std::sync::Mutex<std::ops::Range<Tick>>,
 }
 
 impl<'a> StillInput<'a> {
@@ -223,18 +226,35 @@ impl<'a> StillInput<'a> {
             return None;
         }
         let spans = crate::cert::still::StillSpans::new(job.job, comp)?;
-        Some(Self { spans, settings: job.settings, comp })
+        let count = job.settings.frame_count(comp);
+        Some(Self { spans, settings: job.settings, comp, count, interval: std::sync::Mutex::new(Tick::ZERO..Tick::ZERO) })
     }
 
     fn covers(&self, index: u64) -> bool {
-        if index == 0 || index >= self.settings.frame_count(self.comp) {
+        if index == 0 || index >= self.count {
             return false;
         }
         // The next trim or transform event is exclusive, even when the
         // two cards on either side happen to have the same appearance.
         let previous = self.settings.frame_time(self.comp, index - 1);
         let now = self.settings.frame_time(self.comp, index);
-        previous < now && self.spans.until(previous).is_some_and(|end| now < end)
+        if previous >= now {
+            return false;
+        }
+        // A worker can jump backwards between cards. Cache both ends of a
+        // certified interval and never wait on another lane to read it.
+        let cached = self.interval.try_lock().ok();
+        if let Some(span) = cached.as_deref().filter(|span| span.contains(&previous)) {
+            return now < span.end;
+        }
+        let Some(span) = self.spans.interval(previous) else { return false };
+        let covered = now < span.end;
+        if let Some(mut slot) = cached
+            && !span.is_empty()
+        {
+            *slot = span;
+        }
+        covered
     }
 }
 
@@ -460,6 +480,16 @@ mod tests {
                 Arc::new(Pixels::Yuv420(Yuv420::default(), frame))
             };
             let (a, b) = (picture(48), picture(192));
+            if let Some(plan) = &producer.still {
+                // Query the later card first. Its end alone would incorrectly
+                // admit the transition when a different lane comes back to it.
+                for index in [4, 3, 2, 5, 1, 3] {
+                    assert_eq!(plan.covers(index), index != 3);
+                }
+                let _busy = plan.interval.lock().unwrap();
+                assert!(plan.covers(4));
+                assert!(!plan.covers(3));
+            }
             // Same artwork across a trim. Deliberately contradict the second
             // hold with a different picture, then restore the old allocation.
             for (index, px) in [a.clone(), a.clone(), a.clone(), a.clone(), b, a].iter().enumerate() {
