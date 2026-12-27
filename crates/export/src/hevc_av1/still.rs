@@ -39,6 +39,16 @@ impl Source {
             _ => false,
         }
     }
+
+    // An upgrade pins the old input only for the comparison. Never use a
+    // byte-derived conversion or a dangling address as a Main10 witness.
+    fn matches_deep(&self, p: &Planes<u16>) -> bool {
+        match self {
+            Self::Deep(w) => w.upgrade().is_some_and(|old| old.as_ref() == p),
+            Self::Packed(w) => w.upgrade().is_some_and(|old| matches!(old.as_ref(), Frame420::Bits10(q) if q == p)),
+            Self::Serial(w) => w.upgrade().is_some_and(|old| matches!(old.as_ref(), Pixels::Yuv420(_, Frame420::Bits10(q)) if q == p)),
+        }
+    }
 }
 
 struct Stable {
@@ -51,6 +61,9 @@ pub(super) struct Still {
     shown: u32,
     coded: u32,
     previous: Option<Source>,
+    // Whether every word of the previous input equalled the filtered
+    // reference that is still live. A stable lossy P need not satisfy this.
+    input_is_reference: bool,
     // Only a fresh uncached Main submission binds the widening buffer.
     widened: Option<u64>,
     stable: Option<Stable>,
@@ -89,7 +102,7 @@ impl Still {
         {
             return None;
         }
-        Some(Self { shown: 0, coded: 0, previous: None, widened: None, stable: None, budget })
+        Some(Self { shown: 0, coded: 0, previous: None, input_is_reference: false, widened: None, stable: None, budget })
     }
 
     fn repeated(&self, source: Option<&Source>) -> bool {
@@ -128,6 +141,7 @@ impl Still {
     }
 
     fn begin(&mut self, enc: &mut Encoder, source: Option<Source>) -> Result<()> {
+        self.input_is_reference = false;
         if self.shown == enc.config().keyint {
             // The physical encoder no longer knows the logical IDR position.
             // A fresh CQ encoder starts with the same parameter sets and IDR.
@@ -140,6 +154,28 @@ impl Still {
         self.previous = source;
         self.stable = None;
         Ok(())
+    }
+
+    /// Only for adjacent Main10 candidates outside group capture. If the
+    /// input owner expired, the live reference can stand in for the previous
+    /// source only after proving the other half of that equality on its turn.
+    pub(super) fn deep_candidate(&mut self, enc: &mut Encoder, p: &Planes<u16>, regions: &[Region], source: Option<Source>) -> Result<Packet> {
+        let matches_reference = |enc: &Encoder| enc.last_reconstruction().is_some_and(|r| Reference::Input(p).matches(r));
+        let equal = self.shown != 0
+            && self.shown < enc.config().keyint
+            && (self.repeated(source.as_ref())
+                || if self.input_is_reference {
+                    matches_reference(enc)
+                } else {
+                    self.previous.as_ref().is_some_and(|old| old.matches_deep(p))
+                });
+        let packet = self.encode(enc, p, regions, source, equal)?;
+        // A successful fixed-point probe already established whether its
+        // source equals the reference. Replays preserve that relationship.
+        if self.stable.is_none() {
+            self.input_is_reference = matches_reference(enc);
+        }
+        Ok(packet)
     }
 
     pub(super) fn encode(&mut self, enc: &mut Encoder, p: &Planes<u16>, regions: &[Region], source: Option<Source>, repacked: bool) -> Result<Packet> {
@@ -163,6 +199,7 @@ impl Still {
             && has_poc(&packet, self.shown)
             && packet.data.len() <= 1 << 20
         {
+            self.input_is_reference = matches!(&reference, Reference::Input(_));
             drop(reference);
             if let Some(reservation) = Reservation::admit(packet.data.len(), self.budget) {
                 self.stable = Some(Stable { packet: packet.clone(), _reservation: reservation });
@@ -328,6 +365,49 @@ mod tests {
                 3 => assert_eq!(before, after, "stable reference was encoded again"),
                 4..=9 | 12 | 13 => assert!(after > before, "low-bit edit, cut or lane gap admitted"),
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn expired_main10_owners_require_exact_input_to_reference_equality() {
+        let profile = CodecProfile::Main10;
+        let mut trial = movie(profile, 10, 12);
+        let mut plain = movie(profile, 10, 12);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        for i in 0..4 {
+            // Each allocation dies before the next comparison. A verified
+            // exact reference can still witness this flat source.
+            let before = trial.still.as_ref().unwrap().coded;
+            compare_main10(&mut trial, &mut plain, &input(profile, 0), i, true);
+            if i == 3 {
+                assert_eq!(trial.still.as_ref().unwrap().coded, before);
+            }
+        }
+        // This single-code change reconstructs as flat. Keep its first
+        // owner alive just long enough to prove an equal fresh allocation.
+        let pulse = input(profile, 1);
+        compare_main10(&mut trial, &mut plain, &pulse, 4, true);
+        compare_main10(&mut trial, &mut plain, &input(profile, 1), 5, true);
+        drop(pulse);
+        let state = trial.still.as_ref().unwrap();
+        assert!(state.stable.is_some() && !state.input_is_reference);
+        let before = state.coded;
+        // The new source equals the filtered reference, but differs from
+        // the input that generated the stable slice. It must encode afresh.
+        let [y, u, v] = trial.enc.last_reconstruction().unwrap().clone();
+        let replacement = Arc::new(Pixels::Hevc10(Arc::new(Planes { y, u, v })));
+        compare_main10(&mut trial, &mut plain, &replacement, 6, true);
+        assert!(trial.still.as_ref().unwrap().coded > before);
+        for i in 7..12 {
+            let before = trial.still.as_ref().unwrap().coded;
+            compare_main10(&mut trial, &mut plain, &input(profile, 0), i, i != 9);
+            let state = trial.still.as_ref().unwrap();
+            if i == 9 {
+                assert!(state.coded > before, "crossed a cut without a candidate");
+            }
+            if i == 10 {
+                assert!(state.coded < before && !state.input_is_reference, "carried proof across the IDR");
             }
         }
     }

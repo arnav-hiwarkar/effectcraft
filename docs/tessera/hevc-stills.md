@@ -16,6 +16,29 @@ try `EFFECTCRAFT_TESSERA_HOLDS=1` in **both** arms. For uncached 8-bit Main,
 a fresh allocation can also qualify when all three packed planes match the
 previous submission's widened input exactly.
 
+With both `EFFECTCRAFT_ENCODER_PRIORS=1` and `EFFECTCRAFT_HEVC_STILLS=1`,
+generated artwork rendered at 16 or 32 bpc into Main10 can also request a
+comparison for a fresh allocation. The project and render depths must match.
+The interval ends at the next trim or transform boundary. It only requests a
+comparison of the final Y, Cb and Cr words. Rendering and conversion still
+run at the original depth. No byte-render proof is extended to deep frames.
+
+* During group capture, compare against the preceding complete retained
+  input. A patch base, a full group from another interval or a probe match
+  alone cannot supply that input. Reuse the verified allocation in capture.
+* Outside group capture, compare with the previous owner if still live.
+  If the owner expired, the filtered reference can stand in for the old
+  source only when the encoder already checked every previous input word
+  against that reference. Check the incoming picture against it too. Each
+  physical encode clears this evidence before establishing new evidence.
+  No extra previous picture is kept.
+
+In particular a tiny chroma change may reconstruct to the original colour.
+A stable slice for that changed source cannot be used for a new allocation
+of the original colour on the strength of reconstruction equality alone.
+The same fixed-point and slice guards below apply to every comparison hit.
+The cost of full word comparisons, including failed probes, is unmeasured.
+
 1. A repeated allocation on consecutive lane submissions earns a probe.
    A weak handle keeps the allocation identity unique without retaining
    its pixel buffers. For uncached Main, another route compares every packed
