@@ -1,0 +1,55 @@
+name: Renderer cache epoch and matte replay
+on:
+  push:
+    branches: [10wh/lead-render-epoch-r2348]
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      CASE: disk_cache::tests::restart_does_not_reuse_pre_matte_frames_or_layers
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Reproduce the stale lookup with the test before the version bump
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=crates/render/src/disk_cache.rs
+          git show "b95bc8867c15946ca24d0c1fee52965d27daefbf:$file" > "$RUNNER_TEMP/before.rs"
+          trap 'git restore -- "$file"' EXIT
+          cp "$RUNNER_TEMP/before.rs" "$file"
+          log="$RUNNER_TEMP/before.log"
+          if cargo test --locked -p effectcraft-render --lib -- --exact "$CASE" > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          tail -45 "$log"
+          grep -F 'pre-matte frame survived a renderer change' "$log"
+      - name: Exercise the pushed renderer after restart and compare matte pixels
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD -- crates/render
+          cases=(
+            "$CASE"
+            disk_cache::tests::previous_renderer_frames_are_not_reused
+            disk_cache::tests::old_mpeg_blends_are_not_reused_after_restart
+            tests::track_matte_bounds_match_full_frame_bits
+            tests::separated_matte_origins_keep_the_inverted_edge_inside_a_clip
+            tests::held::mattes_that_reach_past_their_layer_are_not_patched
+          )
+          log="$RUNNER_TEMP/current.log"
+          cargo test --locked -p effectcraft-render --lib -- --exact "${cases[@]}" | tee "$log"
+          for name in "${cases[@]}"; do
+            grep -Fx "test $name ... ok" "$log"
+          done
