@@ -54,20 +54,35 @@ measurement. They have no implied zero or speedup.
   promoting a path. A firing in fewer than two distinct scenes warrants
   only a cheap check absent template evidence. Repeated trials count once.
 
-## H97 exclusive PNG encode screen
+## H92 wall split and H97 encode screen
 
-Use `png_encode.screen` independently of the adjacent-repeat verdict. Each
-representative except an RGBA or matte file hit requests one PNG encode.
-A full disk hit, carry, held follower or cycle replay needs none. Sum the
-wall of serial batches with at least one encode once each and divide by
-the same sequence's elapsed export wall. This gives `upper_share`. No
-worker times enter that sum. The receipts cannot separate compression
-from rendering, packing or publication inside a batch. The lower bound
-is zero even when all pictures are unique.
+With a current capture, `stages.wall_ns` partitions elapsed time through
+sequence completion. Each interval counts once even if multiple workers
+encode at the same time. `wall_share` uses that same export denominator.
 
-Only a ceiling strictly below 15% screens out the encoder route for the
-observed trace. At or above 15% the result remains unresolved. A 90%
-mixed batch could contain almost no exposed compression. The bounds
-describe traced wall, not a measured speedup. Reanalyze old raw traces
-to populate the field. Older JSON reports retain a null bound in the
-corpus summary.
+* `render` covers ordinary frame requests including waits and cache hits.
+  `render_convert` covers packed frame and region calls that fuse the two.
+* `convert` covers separate pixel packing, resizing to fit, channel
+  extraction and matte sample generation.
+* `encode` covers calls to the PNG encoder. `write` covers publication
+  via the frame writer, including disk hits and cycle replay. Use local
+  file exports. A streaming sink may write inside the encoder.
+* `overlap` counts concurrent distinct stages. `other` includes setup,
+  nested preparation, planning, untraced cache work, progress and logging.
+  These are elapsed intervals, not CPU usage or guaranteed savings.
+
+`stages.union_ns` includes overlaps for each stage. Never add these values.
+Use the largest disjoint slice to choose an ablation. With fixed scheduling,
+even removing 100% of a stage occupying less than 3/23 of wall cannot
+produce 1.15×. Check the inclusive union before ruling out overlapping work.
+For the historical 5.92× case, reaching 10× requires removing 40.8% of
+remaining wall. Confirm with paired untraced whole exports on the same
+revision and settings, checking decoded samples, output size and peak RSS.
+
+`png_encode.upper_share` uses the encode union. Each representative except
+an RGBA or matte file hit must have one encoder interval. A missing or
+extra encoder interval invalidates a current capture. For older captures
+`stages` is null and the upper bound still charges the entire duration of
+each batch containing an encode. Either way, the lower bound on removable
+time is zero. Only a ceiling strictly below 15% screens out H97 for the
+observed trial. This is independent of the adjacent-repeat verdict.

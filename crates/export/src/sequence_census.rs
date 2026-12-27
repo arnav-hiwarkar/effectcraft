@@ -11,6 +11,25 @@ pub(crate) fn emit(args: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr().lock(), "png_census {args}");
 }
 
+// Workers may finish out of order. Keep both endpoints on the job clock
+// and let the offline sweep count simultaneous calls only once.
+pub(crate) struct Span {
+    origin: Instant,
+    start: u128,
+    stage: &'static str,
+}
+
+pub(crate) fn span(clock: Option<Instant>, stage: &'static str) -> Option<Span> {
+    clock.map(|origin| Span { origin, start: origin.elapsed().as_nanos(), stage })
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let end = self.origin.elapsed().as_nanos();
+        emit(format_args!("span stage={} start={} end={end}", self.stage, self.start));
+    }
+}
+
 pub(crate) struct Batch {
     start: Instant,
     matte: u64,

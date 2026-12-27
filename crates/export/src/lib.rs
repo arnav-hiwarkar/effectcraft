@@ -688,7 +688,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
-        let mut census = cx.png_census.then(|| sequence_census::Batch::new(cx));
+        let mut census = cx.png_census.is_some().then(|| sequence_census::Batch::new(cx));
         // Auto may have chosen CPU in the last batch. Start one capture
         // at the next requested frame without disturbing another cache.
         if after_probe && cx.choice().is_some() {
@@ -700,7 +700,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         if let Some(seed) = cycle.take_if(|store| i == store.end())
             && let Some(replayed) = seed.replay(cx, stream.as_ref(), st, f0)?
         {
-            if cx.png_census {
+            if cx.png_census.is_some() {
                 sequence_census::emit(format_args!("cycle first={i} end={}", st.total));
             }
             bytes += replayed;
@@ -959,7 +959,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                         return Ok(n);
                     }
                     let mut data = Vec::new();
+                    let encoding = sequence_census::span(cx.png_census, "encode");
                     png.write(&mut data, &rgba, w, h, image::ExtendedColorType::Rgba8)?;
+                    drop(encoding);
                     let n = write(&data)?;
                     if Some(k) == last {
                         let fits = reuse::Reuse::<Vec<u8>>::fits(rgba.capacity(), data.capacity());
@@ -1004,9 +1006,10 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         st.advance(end - i)?;
         i = end;
     }
-    if cx.png_census {
+    if let Some(clock) = cx.png_census {
         sequence_census::emit(format_args!(
-            "done first_number={f0} total={} ns={} width={w} height={h} gpu_attached={} disk_configured={} disk_active={}",
+            "done clock_ns={} first_number={f0} total={} ns={} width={w} height={h} gpu_attached={} disk_configured={} disk_active={}",
+            clock.elapsed().as_nanos(),
             st.total,
             st.t0.elapsed().as_nanos(),
             cx.accel.is_some(),
@@ -1078,7 +1081,7 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
             let channels = pixel_channels(output).ok_or_else(|| ExportError::Unsupported(format!("{} is not a still format", fmt.label())))?;
             if cx.output.output_bits() == 16 {
                 let (data, ct) = deep::Source { img: &img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
-                return write_samples(file, &data, ct, output);
+                return write_samples(cx, file, &data, ct, output);
             }
             // PNG needs only coverage even without frame overlap. The ordinary
             // Pack::Alpha path also uses Rayon but stages [v, v, v, 255] first.
@@ -1087,8 +1090,10 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
                 && (img.width, img.height) == (w, h)
             {
                 use rayon::prelude::*;
+                let conversion = sequence_census::span(cx.png_census, "convert");
                 let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(sequence_matte::coverage8).collect();
-                return write_samples(file, &matte, image::ExtendedColorType::L8, output);
+                drop(conversion);
+                return write_samples(cx, file, &matte, image::ExtendedColorType::L8, output);
             }
             write_pixels(cx, file, &cx.pixels(&img, comp, channels, w, h), output)
         }
@@ -1117,14 +1122,18 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, px: &[
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
+            let conversion = sequence_census::span(cx.png_census.filter(|_| channels != Channels::Rgba), "convert");
             if fmt == OutputFormat::PngSequence
                 && channels == Channels::Rgb
                 && let Some(arena) = cx.png_arena.get_or_init(|| png_arena::Arena::configured(cx.options.cache_budget))
             {
-                return arena.with_rgb(px, output.parallel, |rgb| write_samples(file, rgb, ExtendedColorType::Rgb8, output));
+                return arena.with_rgb(px, output.parallel, |rgb| {
+                    drop(conversion);
+                    write_samples(cx, file, rgb, ExtendedColorType::Rgb8, output)
+                });
             }
             let (data, ct) = match channels {
-                Channels::Rgba => return write_samples(file, px, ExtendedColorType::Rgba8, output),
+                Channels::Rgba => return write_samples(cx, file, px, ExtendedColorType::Rgba8, output),
                 Channels::Rgb if output.parallel => {
                     use rayon::prelude::*;
                     let rgb: Vec<[u8; 3]> = px.as_chunks::<4>().0.par_iter().with_min_len(16 * 1024).map(|p| [p[0], p[1], p[2]]).collect();
@@ -1139,18 +1148,22 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, px: &[
                     (rgb, ExtendedColorType::Rgb8)
                 }
             };
-            write_samples(file, &data, ct, output)
+            drop(conversion);
+            write_samples(cx, file, &data, ct, output)
         }
         f => Err(ExportError::Unsupported(format!("{} is not a still format", f.label()))),
     }
 }
 
 /// Write one image file from samples in the order and depth of `ct`.
-fn write_samples<W: std::io::Write + std::io::Seek>(file: &mut W, data: &[u8], ct: image::ExtendedColorType, output: StillOutput) -> Result<()> {
+fn write_samples<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, data: &[u8], ct: image::ExtendedColorType, output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), .. } = output;
     use image::ImageEncoder;
     match fmt {
-        OutputFormat::PngSequence => output.png.write(file, data, w, h, ct),
+        OutputFormat::PngSequence => {
+            let _span = sequence_census::span(cx.png_census, "encode");
+            output.png.write(file, data, w, h, ct)
+        }
         // The shared footerless writer: uncompressed, top-left origin, the alpha bits in the
         // image descriptor: 8 for RGB + Alpha, 0 otherwise.
         OutputFormat::TargaSequence => {
