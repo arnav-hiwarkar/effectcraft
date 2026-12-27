@@ -12,6 +12,9 @@ use effectcraft_project::render_queue::{EncoderChoice, RenderTiming};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "fleet.rs"]
+pub(super) mod fleet;
+
 pub(super) fn adapter(spec: &str) -> Result<VideoAdapter, String> {
     if !matches!(spec.split_once('='), Some(("nvenc-probe" | "qsv-probe" | "amf-probe" | "vaapi-probe" | "mf-probe" | "d3d12va-probe" | "vt-probe", _))) {
         return Err("expected a single hardware API-probe=ABSOLUTE_PATH".into());
@@ -93,7 +96,7 @@ impl Trial<'_> {
     fn export(&self, api: &str, name: &str) -> Result<Value, String> {
         let path = self.directory.join(format!("{name}.mp4"));
         let output = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-            .args(["--probe", api, self.project, self.comp])
+            .args([if api == "-" { "--control" } else { "--probe" }, api, self.project, self.comp])
             .arg(&path)
             .args([self.format, self.bitrate])
             .output()

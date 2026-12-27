@@ -173,6 +173,41 @@ thermal stability before considering any production concurrency change.
 The example cannot prove that a driver ran two engines, and never changes
 session admission or authorizes segment parallelism.
 
+### Screen a heterogeneous batch
+
+Use the native example on a dedicated machine with one to three explicit
+hardware probes. Lane zero uses the built-in software encoder. Subsequent
+lanes follow argument order. Keep the project, external media, fonts,
+helper builds and driver settings fixed. All children inherit the same
+environment, including any Linux render node selection.
+
+```sh
+hardware_export --fleet project.ec Comp hevc 15000 new-fleet \
+  qsv-probe=/absolute/path/to/bridge nvenc-probe=/absolute/path/to/bridge
+```
+
+Allow space for 120 to 200 movies per scene. Each of five rounds runs
+eight identical full exports serially on **each** provider and another
+eight across the fleet. Each lane gets one job, then takes another when
+free. A slow last job counts against the fleet. The serial order rotates
+and the fleet alternates between first and last. The clocks include
+launch, project load and process exit. SHA-256 runs outside the clocks.
+Fresh processes can still share warm OS caches.
+
+Keep stdout as JSON lines. Match each movie to its receipt by `run`.
+Divide the fastest serial batch wall in each round by the fleet wall.
+A median below 1.20× kills the candidate. The overlap check requires
+summed render calls to exceed fleet wall. This shows some concurrency
+and cannot establish separate physical engines. Inspect device telemetry
+and independently decode and score every output, since encoders can
+change bytes and quality. A passing timing result grants no admission.
+
+Repeat separately for demo, title, cards, moving, footage and heavy, then
+cards4k, moving4k and footage4k from the [hardware corpus](../../bench/export-pair/hardware_corpus.md).
+Report losses per scene. This measures independent cold-process movie
+batch throughput only. Single-movie latency, concurrent sessions on one
+provider, iterative reuse, cuts-only passthrough and PNG remain untested.
+
 ### Admit a measured pair for independent exports
 
 **Unmeasured on hardware.** The host can admit two independent movies already
