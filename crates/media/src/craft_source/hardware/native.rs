@@ -16,7 +16,7 @@ const MAX_SEEK_OUTPUTS: usize = 16;
 
 impl Route {
     pub(super) fn native_jump(&self, target: usize) -> bool {
-        !self.frames.is_empty() && target != self.first + self.frames.len() && target + 1 != self.first
+        !self.frames.is_empty() && (self.native_sparse() || target != self.first + self.frames.len()) && target + 1 != self.first
     }
 
     // A return across an IDR can alternate two full-capacity batches, even
@@ -26,7 +26,7 @@ impl Route {
     pub(super) fn native_slots(&self, track: &Track, target: usize, format: Format, room: usize, slots: usize) -> usize {
         let len = self.frames.len();
         let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / format.bytes());
-        if capacity < 2 || len == 0 || self.native_jump(target) {
+        if capacity < 2 || len == 0 || self.native_sparse() || self.native_jump(target) {
             return slots;
         }
         let reverse = target + 1 == self.first;

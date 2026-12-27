@@ -13,11 +13,13 @@ use super::{Batch, Format, INITIAL_FRAMES, INPUT_LIMIT, Route, Transfer, WINDOW_
 // Larger windows and tight source budgets reduce this count.
 const MAX_PARKED: usize = 3;
 
-// Only synchronous VAAPI uses this history. Track requested source ordinals,
-// since a held picture or a hit inside a window need not start a new batch.
+// Track source ordinals for synchronous VAAPI reverse reads and native
+// forward reads. A hold does not establish or interrupt a stride.
 pub(super) struct Scan {
     last: usize,
     backward: usize,
+    // Native only. Updated on verified publication or an exact cache hit.
+    native_step: Option<usize>,
     // Source ordinals per slot in the active verified window. It can
     // differ from the latest movement as soon as the user changes speed.
     spacing: usize,
@@ -38,6 +40,11 @@ impl Drop for Held {
 impl Scan {
     fn advance(&mut self, target: usize) -> usize {
         if self.last == target {
+            return 0;
+        }
+        if let Some(step) = &mut self.native_step {
+            *step = target.saturating_sub(self.last);
+            self.last = target;
             return 0;
         }
         let step = self.last.saturating_sub(target);
@@ -128,6 +135,22 @@ impl Batch {
 }
 
 impl Route {
+    // An overlapping IDR prefix can serve multiple forward requests in one
+    // session. Only extend a step already seen between two verified pictures
+    // in this GOP. A miss after a turn, clear or rate change starts over.
+    pub(super) fn native_stride(&self, track: &Track, target: usize) -> Option<usize> {
+        let scan = self.sync_scan.as_ref()?;
+        let step = scan.native_step?;
+        if !(2..=8).contains(&step) || scan.last.checked_add(step)? != target {
+            return None;
+        }
+        (scan.last.checked_sub(step)? >= track.sync_sample_before(target)).then_some(step)
+    }
+
+    pub(super) fn native_sparse(&self) -> bool {
+        self.sync_scan.as_ref().is_some_and(|scan| scan.native_step.is_some() && scan.spacing > 1)
+    }
+
     // The ordinary planner gets the first 120 inputs of each GOP. Native
     // pooling must survive this path too, including SequentialSurface (which
     // otherwise bypasses the generic pool altogether).
@@ -138,6 +161,14 @@ impl Route {
         let batch = if reverse {
             let sustained = stride || (self.descending && self.used.count_ones() as usize == self.frames.len());
             Batch::reverse(format, track, target, room, available, sustained)?
+        } else if let Some(step) = self.native_stride(track, target) {
+            // Budget the selected outputs first. The dense planner bounds
+            // the intervening compressed samples, including the IDR prefix.
+            let count = available.min(room.min(WINDOW_LIMIT) / format.bytes()).min(4);
+            let span = count.checked_sub(1)? * step + 1;
+            let mut sparse = Batch::plan(format, track, target, span * format.bytes(), span, Transfer::SequentialGop)?;
+            sparse.step = step;
+            sparse
         } else {
             let keep = if self.native_jump(target) { available.min(1) } else { available };
             Batch::plan(format, track, target, room, keep, transfer)?
@@ -170,11 +201,24 @@ impl Route {
             }
         }
 
+        // Don't feed trailing samples that cannot yield a selected frame.
+        if batch.step > 1 {
+            batch.end -= (batch.end - batch.target - 1) % batch.step;
+            if batch.end == batch.target + 1 {
+                batch.step = 1;
+            }
+        }
+
         // Reserve the incoming run first. A neighbor that shortened the
         // download has priority even when only one spare slot remains.
         let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / batch.format.bytes());
         let mut free = capacity.saturating_sub(batch.retained().len());
         let next = neighbor.map(|index| self.parked.remove(index));
+        // Parked windows are dense. Never reinterpret a stepped active
+        // window as its intervening source ordinals on a later rollback.
+        if self.native_sparse() {
+            self.clear_active();
+        }
         if !self.frames.is_empty() {
             let mut window = Window::default();
             window.exchange(&mut self.first, &mut self.used, &mut self.frames);
@@ -216,6 +260,8 @@ impl Route {
         });
         self.clear_active();
         self.descending = reverse;
+        let last = if reverse { batch.end - 1 } else { batch.target };
+        self.sync_scan.get_or_insert(Scan { last, backward: 0, native_step: Some(0), spacing: 1, held: None });
         batch
     }
 
@@ -304,7 +350,9 @@ impl Route {
             }
             return Some((hit, self.record_hit(i)));
         }
-        if let Some(scan) = &mut self.sync_scan {
+        if let Some(scan) = &mut self.sync_scan
+            && scan.native_step.is_none()
+        {
             let held = scan.held.as_ref().filter(|h| h.ordinal == target)?;
             let hit = held.frame.clone();
             scan.advance(target);
@@ -316,11 +364,20 @@ impl Route {
         let mut window = self.parked.remove(position);
         let i = target - window.first;
         let hit = window.frames.get(i)?.clone();
+        if self.native_sparse() {
+            self.clear_active();
+        }
+        if let Some(scan) = &mut self.sync_scan {
+            scan.advance(target);
+            scan.spacing = 1;
+        }
         self.pending = None;
         self.forward = false;
         self.descending = false;
         window.exchange(&mut self.first, &mut self.used, &mut self.frames);
-        self.parked.insert(0, window);
+        if !window.frames.is_empty() {
+            self.parked.insert(0, window);
+        }
         self.used |= 1 << i;
         Some((hit, false))
     }
@@ -380,7 +437,7 @@ impl Route {
     // only the previously requested picture, never its speculative suffix.
     // The caller clears the remaining active frames before starting a decode.
     fn sync_demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
-        let scan = self.sync_scan.get_or_insert(Scan { last: target, backward: 0, spacing: 1, held: None });
+        let scan = self.sync_scan.get_or_insert(Scan { last: target, backward: 0, native_step: None, spacing: 1, held: None });
         let previous = scan.last;
         let step = scan.advance(target);
         let dense = scan.spacing == 1;
@@ -500,10 +557,13 @@ impl Route {
         }
         let offset = distance / batch.step;
         if let Some(scan) = &mut self.sync_scan {
+            if scan.native_step.is_some() {
+                scan.advance(target);
+            }
             scan.spacing = batch.step;
         }
         self.first = batch.target;
-        self.forward = !self.descending;
+        self.forward = !self.descending && !self.native_sparse();
         self.used = 1 << offset;
         self.frames = pictures
             .into_iter()
@@ -537,6 +597,94 @@ mod tests {
         assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
         let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
         assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn native_forward_steps_share_one_idr_chain_and_never_serve_a_hole() {
+        let movie = generated_h264_movie(130, 64, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for step in [3, 4, 8] {
+            let mut route = Route::default();
+            let mut inputs = 0;
+            let mut independent = 0;
+            let room = 2 * format.bytes();
+            for target in (76..128).step_by(step) {
+                let start = track.sync_sample_before(target);
+                independent += target + 1 - start;
+                let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                    hit
+                } else {
+                    let transfer = route.mac_transfer(target, true);
+                    let run = route.native_short(format, track, target, room, 64, transfer).unwrap();
+                    assert_eq!(run.start, start);
+                    assert!(run.end <= 128 && run.retained().len() * format.bytes() <= room);
+                    assert_eq!(run.downloads().last(), Some(run.end - 1));
+                    inputs += run.end - run.start;
+                    let frame = publish(&mut route, track, run, target);
+                    if run.step > 1 {
+                        assert_eq!(run.step, step);
+                        assert!(route.cached(target + 1).is_none());
+                    }
+                    frame
+                };
+                check(track, target, &frame);
+                assert!(Arc::ptr_eq(&frame, &route.lookup(target, true).unwrap().0));
+            }
+            assert!(inputs < independent);
+            assert!(route.native_stride(track, 128).is_none());
+        }
+    }
+
+    #[test]
+    fn native_sparse_rollback_restores_dense_indices_and_keeps_the_source_clock() {
+        let movie = generated_h264_movie(128, 64, 0);
+        let mut file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &mut file.tracks[0];
+        // Exercise mapping independently. Nonzero track origins are still
+        // refused by the production admission gate.
+        for sample in &mut track.samples {
+            sample.pts += 91;
+            sample.dts += 91;
+        }
+        assert!(!super::super::regular(track));
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let miss = |route: &mut Route, target, slots| {
+            assert!(route.lookup(target, true).is_none());
+            let transfer = route.mac_transfer(target, true);
+            route.native_short(format, track, target, WINDOW_LIMIT, slots, transfer).unwrap()
+        };
+        for target in [72, 76] {
+            let run = miss(&mut route, target, 1);
+            check(track, target, &publish(&mut route, track, run, target));
+        }
+        let run = miss(&mut route, 80, 6);
+        assert_eq!(run.downloads().collect::<Vec<_>>(), [80, 84, 88, 92]);
+        // The helper sees ordinals since the IDR, never movie PTS or the
+        // index into the sparse vector. Each miniature frame is six equal
+        // bytes, so its two Adler terms are 6 and 21 times the byte.
+        let bytes: Vec<_> = run.downloads().flat_map(|i| [i as u8; 6]).collect();
+        let mut receipt = String::from("#hardware 0: videotoolbox\n#tb 0: 1/25\n#codec_id 0: rawvideo\n#dimensions 0: 2x2\n#sar 0: 1/1\n");
+        for i in run.downloads() {
+            use std::fmt::Write;
+            let ordinal = i - 64;
+            let sum = ((21 * i) << 16) | (6 * i);
+            writeln!(receipt, "0,{ordinal},{ordinal},1,6,0x{sum:08x}").unwrap();
+        }
+        let verify = |text: &str| output::read(run, &bytes[..])?.verify_native(format, text.as_bytes());
+        assert!(verify(&receipt.replace("0,20,20,", "0,17,17,")).is_err());
+        let old = Arc::downgrade(&route.publish(run, track, 80, verify(&receipt).unwrap()).unwrap());
+        check(track, 84, &route.lookup(84, true).unwrap().0);
+        check(track, 76, &route.lookup(76, true).unwrap().0);
+        assert!(old.upgrade().is_none());
+        assert!(route.native_stride(track, 80).is_none());
+        let gap = miss(&mut route, 81, 6);
+        assert_eq!(gap.downloads().collect::<Vec<_>>(), [81]);
+        check(track, 81, &publish(&mut route, track, gap, 81));
+        route.clear();
+        assert!(route.lookup(81, true).is_none() && route.native_stride(track, 86).is_none());
     }
 
     #[test]
