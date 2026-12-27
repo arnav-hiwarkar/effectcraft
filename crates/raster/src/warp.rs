@@ -39,6 +39,7 @@ impl Default for WarpOpts {
 #[cfg(test)]
 thread_local! {
     static HALF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HALF_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Box-filter halving (for minification).
@@ -48,7 +49,10 @@ fn half(src: &Image) -> Image {
 
 fn half_region(src: &Image, left: u32, top: u32, w: u32, h: u32) -> Image {
     #[cfg(test)]
-    HALF_CALLS.set(HALF_CALLS.get() + 1);
+    {
+        HALF_CALLS.set(HALF_CALLS.get() + 1);
+        HALF_PIXELS.set(HALF_PIXELS.get() + u64::from(w) * u64::from(h));
+    }
     let mut out = Image::new(w, h);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -91,7 +95,12 @@ pub fn accumulate_warp(dst: &mut Image, src: &Image, m: &Mat3, sampling: Samplin
 
 /// Choose the box-filter depth and map the inverse into that level's pixel space.
 /// CPU and GPU halve once below half scale, then stop when either side reaches one.
-pub fn warp_level(m: &Mat3, inv: &mut Mat3, mut width: u32, mut height: u32) -> usize {
+pub fn warp_level(m: &Mat3, inv: &mut Mat3, width: u32, height: u32) -> usize {
+    level_geometry(m, inv, width, height).0
+}
+
+// Predict the actual odd-sized level without allocating its pixels during crop admission.
+fn level_geometry(m: &Mat3, inv: &mut Mat3, mut width: u32, mut height: u32) -> (usize, [u32; 2]) {
     let mut depth = 0;
     let mut scale = m.mean_scale();
     if scale < 0.5 && m.is_affine() {
@@ -108,7 +117,7 @@ pub fn warp_level(m: &Mat3, inv: &mut Mat3, mut width: u32, mut height: u32) -> 
         }
         *inv = Mat3::scale(vec2(factor, factor)) * *inv;
     }
-    depth
+    (depth, [width, height])
 }
 
 /// A single placement's source and lazily filtered levels. Each level has its own
@@ -176,30 +185,73 @@ impl<'a> WarpSource<'a> {
 
     /// A local level belongs to these landings alone. Never install it as
     /// a whole-image level or rebuild it over an existing complete pyramid.
-    fn local_level(&self, poses: &[ShutterPose], sampling: Sampling) -> Option<LocalLevel> {
-        if !self.reduced.is_empty() || poses.first()?.depth == 0 {
-            return None;
+    fn local_levels(&self, poses: &[ShutterPose], sampling: Sampling) -> Vec<Option<LocalLevel>> {
+        if !self.reduced.is_empty() || self.src.data.len() < 64 * 1024 {
+            return Vec::new();
         }
-        let (img, window) = window::reduce(self.src, poses.iter().map(|p| (p.depth, &p.inv, &p.at)))?;
-        let clear = poses.iter().any(|p| p.skip_clear).then(|| ClearTiles::for_filter(&img, sampling));
-        Some(LocalLevel { img, window, clear })
+        window::levels(self.src, poses, sampling).unwrap_or_default()
     }
 
-    /// Accumulate an affine shutter in row scratch and blend each row once.
+    /// Accumulate an unclipped, non-stencil affine shutter in row scratch.
     /// A refusal leaves the target unchanged. The caller still owns quantisation.
     pub fn blend_shutter(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts) -> bool {
-        opts.clip.is_none() && self.blend_shutter_changed(dst, matrices, opts, None).is_some()
+        opts.clip.is_none() && !opts.mode.is_stencil() && self.blend_shutter_changed(dst, matrices, opts, None).is_some()
     }
 
-    /// Also accepts destination clips, returning a conservative half-open rectangle
+    /// Also accepts clips and stencils, returning a conservative half-open rectangle
     /// of writes. When the canvas is already quantised to `levels`, restore that
     /// invariant after blending each row. Never quantise the individual samples.
     pub fn blend_shutter_changed(&mut self, dst: &mut Image, matrices: &[Mat3], opts: &WarpOpts, levels: Option<f32>) -> Option<[u32; 4]> {
-        if matrices.len() < 2 || opts.mode.is_stencil() {
+        let size = (dst.width, dst.height);
+        self.blend_shutter_at(dst, size, (0, 0), matrices, opts, levels)
+    }
+
+    /// Blend into a compact backdrop at a canvas origin. The returned bounds,
+    /// inverse sampling grid, clip and dissolve seed all use canvas coordinates.
+    pub fn blend_shutter_at(
+        &mut self,
+        dst: &mut Image,
+        size: (u32, u32),
+        (x, y): (u32, u32),
+        matrices: &[Mat3],
+        opts: &WarpOpts,
+        levels: Option<f32>,
+    ) -> Option<[u32; 4]> {
+        let (right, bottom) = (x.checked_add(dst.width)?, y.checked_add(dst.height)?);
+        if matrices.len() < 2 || right > size.0 || bottom > size.1 {
             return None;
         }
-        let plan = self.plan_shutter((dst.width, dst.height), matrices, opts.sampling, opts.clip)?;
-        Some(self.draw_shutter(dst, (0, 0), plan, opts, levels))
+        let mut opts = *opts;
+        if (dst.width, dst.height) != size {
+            let storage = Rect::new(f64::from(x), f64::from(y), f64::from(right), f64::from(bottom));
+            opts.clip = Some(opts.clip.map_or(storage, |c| c.intersect(&storage)));
+        }
+        let plan = self.plan_shutter(size, matrices, opts.sampling, opts.clip)?;
+        Some(self.draw_shutter(dst, (x as usize, y as usize), plan, &opts, levels))
+    }
+
+    /// Composite a single stencil onto a backdrop holding exactly its clip.
+    /// False leaves the backdrop untouched. The caller owns quantisation.
+    pub fn stencil_at(&mut self, dst: &mut Image, size: (u32, u32), (x, y): (u32, u32), m: &Mat3, opts: &WarpOpts) -> bool {
+        let (Some(right), Some(bottom)) = (x.checked_add(dst.width), y.checked_add(dst.height)) else { return false };
+        let storage = Rect::new(f64::from(x), f64::from(y), f64::from(right), f64::from(bottom));
+        if right > size.0 || bottom > size.1 || opts.clip != Some(storage) || !opts.mode.is_stencil() || !finite_affine(m) {
+            return false;
+        }
+        let Some(mut inv) = m.inverse().filter(finite_affine) else { return false };
+        if dst.is_empty() || opts.opacity <= 0.0 {
+            return true;
+        }
+        if !self.src.is_empty()
+            && let Some(at) = Landing::new(size, self.src, m, opts.clip)
+        {
+            let (img, _) = self.level(m, &mut inv);
+            sampled_rows_at(dst, (x as usize, y as usize), img, &inv, at, opts);
+        } else {
+            // The entire local image lies inside the requested clip.
+            let _ = miss(dst, opts.mode, None);
+        }
+        true
     }
 
     /// Render a moving layer or matte over transparent black. Keep only the
@@ -268,11 +320,11 @@ impl<'a> WarpSource<'a> {
             if at.cols.is_empty() || at.y.is_empty() {
                 continue;
             }
-            let depth = warp_level(m, &mut inv, self.src.width, self.src.height);
+            let (depth, dims) = level_geometry(m, &mut inv, self.src.width, self.src.height);
             if !finite_affine(&inv) {
                 return None;
             }
-            if !at.trim_corner(size, clip, &inv, self.src, depth) {
+            if !at.trim_corner(size, &inv, dims, clip) {
                 continue;
             }
             let skip_clear = ClearTiles::use_for(sampling, &inv, at.cols.len(), at.y.len());
@@ -283,13 +335,26 @@ impl<'a> WarpSource<'a> {
     }
 
     fn draw_shutter(&mut self, dst: &mut Image, (ox, oy): (usize, usize), plan: ShutterPlan, opts: &WarpOpts, levels: Option<f32>) -> [u32; 4] {
-        let ShutterPlan { poses, bounds: [left, top, right, bottom], weight } = plan;
-        if poses.is_empty() {
+        let ShutterPlan { poses, bounds, weight } = plan;
+        // Stencil multiplies the backdrop by coverage, even in empty rows and
+        // gaps between poses. Silhouette multiplies by one there, except when
+        // zero times a non-finite opacity produces NaN. Keep blend_span's
+        // actual arithmetic for signed zero, over-range and non-finite pixels.
+        let exterior = matches!(opts.mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) || (opts.mode.is_stencil() && !opts.opacity.is_finite());
+        let [left, top, right, bottom] = if exterior {
+            let mut area = destination_bounds((ox as u32 + dst.width, oy as u32 + dst.height), opts.clip);
+            area[0] = area[0].max(ox);
+            area[1] = area[1].max(oy);
+            area
+        } else {
+            bounds
+        };
+        if left >= right || top >= bottom {
             return [0; 4];
         }
-        let local = self.local_level(&poses, opts.sampling);
-        if local.is_none() {
-            for pose in &poses {
+        let local = self.local_levels(&poses, opts.sampling);
+        for pose in &poses {
+            if local.get(pose.depth).is_none_or(Option::is_none) {
                 let (img, tiles) = self.level_at(pose.depth);
                 if pose.skip_clear {
                     ClearTiles::prepare(tiles, img, opts.sampling);
@@ -299,7 +364,8 @@ impl<'a> WarpSource<'a> {
         // All mip levels are stable now. Preserve each warp's sampling origin
         // and the original matrix order, including the weight of absent samples.
         let rows: Vec<_> = poses.iter().map(|ShutterPose { at, inv, depth, skip_clear, count }| {
-            let (img, tiles) = if let Some(level) = &local {
+            let level = local.get(*depth).and_then(Option::as_ref);
+            let (img, tiles) = if let Some(level) = level {
                 (&level.img, &level.clear)
             } else if *depth == 0 {
                 (self.src, &self.clear)
@@ -308,7 +374,7 @@ impl<'a> WarpSource<'a> {
                 (img, tiles)
             };
             let row = AffineRow {
-                window: local.as_ref().map(|level| level.window),
+                window: level.map(|l| l.window),
                 img,
                 clear: if *skip_clear { tiles.as_ref() } else { None },
                 inv,
@@ -331,7 +397,7 @@ impl<'a> WarpSource<'a> {
                 || (vec![[0.0; 4]; right - left], Vec::new()),
                 |(scratch, spans), (i, dst)| {
                     let y = top + i;
-                    let mut changed = RowSpan::NONE;
+                    let mut changed = if exterior { RowSpan { a: left, b: right } } else { RowSpan::NONE };
                     for (range, row, count) in &rows {
                         if range.contains(&y) {
                             let touched = row.draw(y, scratch, left, &ShutterSum { weight, count: *count });
@@ -367,9 +433,9 @@ impl<'a> WarpSource<'a> {
         }
         let (plan, mut dst) = self.isolated_plan(size, matrices, opts.sampling, opts.clip)?;
         let ShutterPlan { poses, bounds: [left, top, _, _], weight } = plan;
-        let mut local = self.local_level(&poses, opts.sampling);
+        let mut local = self.local_levels(&poses, opts.sampling);
         for ShutterPose { at: Landing { x, y, cols }, inv, depth, count, .. } in poses {
-            let (source, tiles) = if let Some(level) = &mut local {
+            let (source, tiles) = if let Some(level) = local.get_mut(depth).and_then(Option::as_mut) {
                 ((&level.img, Some(level.window)), &mut level.clear)
             } else {
                 let (img, tiles) = self.level_at(depth);
@@ -767,11 +833,13 @@ impl Mix for ShutterSum {
 /// Samples taken before they are blended together.
 const RUN: usize = 64;
 
+// Shared by admission and drawing. Include the sampler's apron even when the
+// last source texel is only a faint halo at the edge of a padded effect.
 #[inline(always)]
-fn visible_columns(inv: &Mat3, x: std::ops::Range<usize>, cols: &std::ops::Range<usize>, size: (u32, u32), y: usize) -> (usize, usize) {
+fn visible_span(inv: &Mat3, [width, height]: [u32; 2], x: std::ops::Range<usize>, cols: &std::ops::Range<usize>, y: usize) -> (usize, usize) {
     let p0 = window::start(inv, x.start, y);
-    let (ax, bx) = span(p0.x, inv.0[0][0], -1.0, size.0 as f64 + 1.0, x.len());
-    let (ay, by) = span(p0.y, inv.0[1][0], -1.0, size.1 as f64 + 1.0, x.len());
+    let (ax, bx) = span(p0.x, inv.0[0][0], -1.0, width as f64 + 1.0, x.len());
+    let (ay, by) = span(p0.y, inv.0[1][0], -1.0, height as f64 + 1.0, x.len());
     (ax.max(ay).max(cols.start - x.start), bx.min(by).min(cols.end - x.start))
 }
 
@@ -779,14 +847,8 @@ impl AffineRow<'_> {
     /// The columns of row `y` that may show the source, counted from `x0`.
     #[inline(always)]
     fn visible(&self, y: usize) -> (usize, usize) {
-        let size = self.window.map_or((self.img.width, self.img.height), |window| window.size);
-        visible_columns(self.inv, self.x0..self.x1, &self.cols, size, y)
-    }
-
-    /// Where row `y` begins in the source.
-    #[inline(always)]
-    fn start(&self, y: usize) -> Vec2 {
-        window::start(self.inv, self.x0, y)
+        let (w, h) = self.window.map_or((self.img.width, self.img.height), |window| window.size);
+        visible_span(self.inv, [w, h], self.x0..self.x1, &self.cols, y)
     }
 
     /// For a whole shift: the columns of row `y` on the source, and the index of the first one's
@@ -858,7 +920,7 @@ impl AffineRow<'_> {
             img: self.img,
             clear: self.clear,
             sampling: self.sampling,
-            start: self.start(y),
+            start: window::start(self.inv, self.x0, y),
             steps: Steps { step, inv: vec2(1.0 / step.x, 1.0 / step.y) },
             origin: self.window.map(|window| window.origin),
         }
@@ -1017,13 +1079,13 @@ impl<S: AsRef<Image>> Warp<S> {
         }
         let Some(mut inv) = m.inverse().filter(|_| !opts.mode.is_stencil() && !img.is_empty()) else { return Planned::Now(src) };
         let Some(mut at) = Landing::new((width, height), img, m, opts.clip) else { return Planned::Nothing };
-        let depth = warp_level(m, &mut inv, img.width, img.height);
+        let (depth, dims) = level_geometry(m, &mut inv, img.width, img.height);
         // A cofactor may overflow even when the bottom row looks affine.
         // Decline before allocating any reduced pixels.
         if !finite_affine(&inv) {
             return Planned::Now(src);
         }
-        if !at.trim_corner((width, height), opts.clip, &inv, img, depth) {
+        if at.cols.len() >= 64 && at.y.len() >= 64 && !at.trim_corner((width, height), &inv, dims, opts.clip) {
             return Planned::Nothing;
         }
         let (reduced, window) = if depth > 0 && let Some((small, window)) = window::reduce(img, std::iter::once((depth, &inv, &at))) {
@@ -1462,39 +1524,30 @@ struct Landing {
 }
 
 impl Landing {
-    /// A clipped rectangle can contain only the empty corner of a rotated
-    /// source. Remove rows and columns that every sample would skip, without
-    /// moving x (the origin used by Line::place). False means a proven miss.
-    fn trim_corner(&mut self, canvas: (u32, u32), clip: Option<Rect>, inv: &Mat3, src: &Image, depth: usize) -> bool {
-        // Keep planning bounded even for an unaddressable virtual canvas.
-        if self.cols.len() < 64 || !(64..=16384).contains(&self.y.len()) || (inv.0[0][1] == 0.0 && inv.0[1][0] == 0.0) {
+    // A long rotated strip can graze a corner while its box covers the entire
+    // canvas. Scan the same conservative row intervals draw() will visit, before
+    // the area veto. Never change x, the origin of the floating-point steps.
+    fn trim_corner(&mut self, size: (u32, u32), inv: &Mat3, dims: [u32; 2], clip: Option<Rect>) -> bool {
+        if self.cols.is_empty() || self.y.is_empty() {
+            return false;
+        }
+        let interior = self.cols.start > 0 && self.cols.end < size.0 as usize && self.y.start > 0 && self.y.end < size.1 as usize;
+        // Keep virtual canvases bounded. Falling back here only costs crop area.
+        if (interior && clip.is_none()) || (inv.0[0][1] == 0.0 && inv.0[1][0] == 0.0) || self.y.len() > 16_384 {
             return true;
         }
-        if clip.is_none() && self.cols.start > 0 && self.cols.end < canvas.0 as usize && self.y.start > 0 && self.y.end < canvas.1 as usize {
-            return true;
-        }
-        // Match half() on odd dimensions, without allocating any mip yet.
-        let mut size = (src.width, src.height);
-        for _ in 0..depth {
-            size = (size.0.div_ceil(2), size.1.div_ceil(2));
-        }
-        let row = |y| {
-            let (lo, hi) = visible_columns(inv, self.x.clone(), &self.cols, size, y);
-            if lo < hi {
-                [self.x.start + lo, y, self.x.start + hi, y + 1]
-            } else {
-                [0; 4]
-            }
+        let interval = |y| {
+            let (lo, hi) = visible_span(inv, dims, self.x.clone(), &self.cols, y);
+            if lo < hi { [self.x.start + lo, y, self.x.start + hi, y + 1] } else { [0; 4] }
         };
-        // Dense fills and diagonals through opposite corners often prove
-        // all four limits with just the two outer scan lines.
-        let last = self.y.end - 1;
-        let mut bounds = union(row(self.y.start), row(last));
+        // Two populated edge rows can already prove no shrink is possible
+        // (e.g. rotated, zoomed-in footage). They can never prove a miss.
+        let mut bounds = union(interval(self.y.start), interval(self.y.end - 1));
         if bounds == [self.cols.start, self.y.start, self.cols.end, self.y.end] {
             return true;
         }
-        for y in self.y.start + 1..last {
-            bounds = union(bounds, row(y));
+        for y in self.y.start + 1..self.y.end - 1 {
+            bounds = union(bounds, interval(y));
         }
         let [left, top, right, bottom] = bounds;
         self.cols = left..right;
@@ -1519,17 +1572,22 @@ impl Landing {
     }
 }
 
+fn destination_bounds(size: (u32, u32), clip: Option<Rect>) -> [usize; 4] {
+    let (w, h) = (size.0 as f64, size.1 as f64);
+    let area = clip.map_or(Rect::from_size(w, h), |c| c.intersect(&Rect::from_size(w, h)));
+    let x0 = area.x0.clamp(0.0, w) as usize;
+    let x1 = (area.x1.clamp(0.0, w) as usize).max(x0);
+    let y0 = area.y0.clamp(0.0, h) as usize;
+    let y1 = (area.y1.clamp(0.0, h) as usize).max(y0);
+    [x0, y0, x1, y1]
+}
+
 /// What a warp that lands on no pixel of `dst` leaves there. A stencil clears what lies below it
 /// (the layer covers nothing, so nothing shows through), inside `clip` when one is set, so it
 /// changes the whole destination (`None`); any other mode keeps the destination.
 fn miss(dst: &mut Image, mode: BlendMode, clip: Option<Rect>) -> Option<[u32; 4]> {
     if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
-        let (w, h) = (dst.width as f64, dst.height as f64);
-        let area = clip.map_or(Rect::from_size(w, h), |c| c.intersect(&Rect::from_size(w, h)));
-        let x0 = area.x0.clamp(0.0, w) as usize;
-        let x1 = (area.x1.clamp(0.0, w) as usize).max(x0);
-        let y0 = area.y0.clamp(0.0, h) as usize;
-        let y1 = (area.y1.clamp(0.0, h) as usize).max(y0);
+        let [x0, y0, x1, y1] = destination_bounds((dst.width, dst.height), clip);
         let stride = dst.width as usize;
         dst.data.par_chunks_mut(stride.max(1)).enumerate().skip(y0).take(y1.saturating_sub(y0)).for_each(|(_, row)| {
             row[x0..x1].fill([0.0; 4]);
@@ -1559,7 +1617,6 @@ fn composite_warp_impl(
     let Some(Landing { x, y, cols }) = Landing::new((dst.width, dst.height), src, m, opts.clip) else { return miss(dst, opts.mode, opts.clip) };
     let (x0, x1, y0, y1) = (x.start, x.end, y.start, y.end);
     let (img, tiles) = source.level(m, &mut inv);
-    let w = dst.width as usize;
     let affine = inv.is_affine();
     let mode = opts.mode;
     let op = opts.opacity;
@@ -1609,11 +1666,24 @@ fn composite_warp_impl(
         };
         return changed(r);
     }
-    dst.data.par_chunks_mut(w).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
+    sampled_rows_at(dst, (0, 0), img, &inv, Landing { x, y, cols }, opts);
+    None
+}
+
+// Only storage is local. In particular, the affine additions before the clip
+// must still happen in order, even when the row starts outside the tile.
+fn sampled_rows_at(dst: &mut Image, (ox, oy): (usize, usize), img: &Image, inv: &Mat3, at: Landing, opts: &WarpOpts) {
+    let Landing { x, y, cols } = at;
+    let (x0, y0, y1) = (x.start, y.start, y.end);
+    let (mode, op) = (opts.mode, opts.opacity);
+    let affine = inv.is_affine();
+    let w = dst.width as usize;
+    dst.data.par_chunks_mut(w).enumerate().skip(y0 - oy).take(y1 - y0).for_each(|(i, row)| {
+        let y = i + oy;
         let fy = y as f64 + 0.5;
         let mut sp = inv.apply(vec2(x0 as f64 + 0.5, fy));
         let step = inv.apply_vec(vec2(1.0, 0.0));
-        for x in x0..x1 {
+        for x in x0..cols.end {
             let p = if affine {
                 let p = sp;
                 sp += step;
@@ -1626,7 +1696,7 @@ fn composite_warp_impl(
             }
             if p.x < -1.0 || p.y < -1.0 || p.x > img.width as f64 + 1.0 || p.y > img.height as f64 + 1.0 {
                 if mode.is_stencil() {
-                    row[x] = blend_pixel(mode, row[x], [0.0; 4], 0.5);
+                    row[x - ox] = blend_pixel(mode, row[x - ox], [0.0; 4], 0.5);
                 }
                 continue;
             }
@@ -1644,20 +1714,24 @@ fn composite_warp_impl(
                 }
             }
             let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise(x as u32, y as u32, opts.seed) } else { 0.5 };
-            row[x] = blend_pixel(mode, row[x], s, n);
+            row[x - ox] = blend_pixel(mode, row[x - ox], s, n);
         }
     });
-    // Stencil modes also clear everything outside the layer bounds.
-    if mode.is_stencil() && matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
-        for (y, row) in dst.data.chunks_mut(w).enumerate() {
-            for (x, px) in row.iter_mut().enumerate() {
-                if x < x0 || x >= x1 || y < y0 || y >= y1 {
-                    *px = [0.0; 4];
-                }
+    // A static stencil clears the exterior of the layer within the same
+    // destination window. Do not scan or overwrite unrelated canvas pixels.
+    if matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma) {
+        let size = (ox as u32 + dst.width, oy as u32 + dst.height);
+        let [left, top, right, bottom] = destination_bounds(size, opts.clip);
+        let (left, right) = (left - ox, right - ox);
+        dst.data.par_chunks_mut(w).enumerate().skip(top - oy).take(bottom - top).for_each(|(i, row)| {
+            if i + oy < y0 || i + oy >= y1 {
+                row[left..right].fill([0.0; 4]);
+            } else {
+                row[left..cols.start - ox].fill([0.0; 4]);
+                row[cols.end - ox..right].fill([0.0; 4]);
             }
-        }
+        });
     }
-    None
 }
 
 /// Resize with bilinear filtering (box pre-filter when shrinking).
@@ -2342,6 +2416,60 @@ mod tests {
     }
 
     #[test]
+    fn uhd_diagonal_only_allocates_the_visible_corner_even_for_a_static_matte() {
+        let src = Image::filled(401, 13, [0.25; 4]);
+        let m = Mat3::translate(vec2(-2300.0, 2330.0)) * Mat3::rotate_deg(-45.0) * Mat3::scale(vec2(24.0, 1.0));
+        let size = (3840, 2160);
+        let opts = WarpOpts::default();
+        let mut source = WarpSource::new(&src);
+        let (still, x, y) = source.isolated(size, &[m], &opts).unwrap();
+        assert!(still.data.iter().any(|p| p[3] > 0.0));
+        assert!(still.data.len() * 10 < (size.0 * size.1) as usize);
+        let tile = WarpOpts { clip: Some(Rect::new(11.0, 5.0, 3000.0, 1800.0)), ..opts };
+        let (moving, left, top) = source.isolated(size, &[m, m], &tile).unwrap();
+        assert!(left >= 11 && top >= 5);
+        assert!(moving.data.iter().any(|p| p[3] > 0.0));
+        assert_eq!(moving, still.crop(i64::from(left) - i64::from(x), i64::from(top) - i64::from(y), moving.width, moving.height));
+    }
+
+    #[test]
+    fn grazing_shutter_admits_a_corner_without_losing_the_outer_halo() {
+        // A bright strip with faint post-blur padding all the way to the last
+        // row. The diagonal box covers the canvas but x+y stays near the origin.
+        let mut src = Image::filled(401, 13, [0.00001; 4]);
+        for x in 0..src.width {
+            src.set(x, 6, [0.5, 0.0, 0.0, 0.5]);
+        }
+        let turn = Mat3::rotate_deg(-45.0);
+        let miss = Mat3::translate(vec2(-177.0, 110.0)) * turn;
+        let long = Mat3::translate(vec2(-136.25, 155.0)) * turn;
+        let small = Mat3::translate(vec2(69.0, -42.0)) * turn * Mat3::scale(vec2(-0.24, 0.24));
+        let poses = [miss, long, long, small, miss];
+        let size = (129, 97);
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let mut dense = Image::new(size.0, size.1);
+            for m in &poses {
+                accumulate_warp(&mut dense, &src, m, sampling, 1.0 / poses.len() as f32);
+            }
+            assert!(dense.data.iter().any(|p| p[3] > 0.0 && p[3] < 0.0001));
+            let opts = WarpOpts { sampling, ..Default::default() };
+            let mut source = WarpSource::new(&src);
+            let (crop, x, y) = source.isolated(size, &poses, &opts).unwrap();
+            assert!(crop.data.len() < dense.data.len() / 4);
+            let expanded = crop.crop(-i64::from(x), -i64::from(y), size.0, size.1);
+            assert!(dense.data.iter().zip(&expanded.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+
+            let mut expected = test_image(size.0, size.1, 9);
+            let mut actual = expected.clone();
+            expected.blend_from(&dense, BlendMode::Screen, 0.6, 0);
+            let screen = WarpOpts { mode: BlendMode::Screen, opacity: 0.6, ..opts };
+            assert!(source.blend_shutter(&mut actual, &poses, &screen));
+            assert_eq!(actual, expected);
+            assert!(source.isolated(size, &[miss, miss], &opts).unwrap().0.is_empty());
+        }
+    }
+
+    #[test]
     fn isolated_declines_unaddressable_crop_and_inverse_but_keeps_a_small_clip() {
         let src = Image::filled(1, 1, [1.0; 4]);
         let mut source = WarpSource::new(&src);
@@ -2936,6 +3064,195 @@ mod tests {
         assert!(empty.is_empty());
         assert!(source.blend_shutter(&mut dst, &[miss, miss], &WarpOpts::default()));
         assert_eq!(original, dst);
+    }
+
+    #[test]
+    fn single_stencil_tiles_match_full_rows_including_misses_and_reduced_sources() {
+        let src = test_image(89, 45, 8);
+        let mut source = WarpSource::new(&src);
+        let base = test_image(113, 61, 17);
+        let tile = base.crop(43, 13, 29, 21);
+        let clip = Some(Rect::new(43.0, 13.0, 72.0, 34.0));
+        let across = Mat3::translate(vec2(0.25, 5.5)) * Mat3::rotate_deg(11.0);
+        let reduced = Mat3::translate(vec2(61.5, 15.75)) * Mat3::scale(vec2(-0.19, 0.19));
+        let outside = Mat3::translate(vec2(81.0, 4.0));
+        for mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma] {
+            for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+                let opts = WarpOpts { mode, sampling, opacity: 0.71, ..Default::default() };
+                for pose in [across, reduced, outside] {
+                    let mut dense = base.clone();
+                    composite_warp(&mut dense, &src, &pose, &opts);
+                    let mut actual = tile.clone();
+                    assert!(source.stencil_at(&mut actual, (113, 61), (43, 13), &pose, &WarpOpts { clip, ..opts }));
+                    assert_eq!(actual, dense.crop(43, 13, 29, 21), "{mode:?} {sampling:?}");
+                }
+            }
+        }
+        let opts = WarpOpts { clip, mode: BlendMode::StencilAlpha, ..Default::default() };
+        let mut unchanged = tile.clone();
+        assert!(!source.stencil_at(&mut unchanged, (113, 61), (44, 13), &across, &opts));
+        assert!(!source.stencil_at(&mut unchanged, (113, 61), (43, 13), &Mat3::scale(vec2(0.0, 1.0)), &opts));
+        assert_eq!(unchanged, tile);
+    }
+
+    #[test]
+    fn stencil_writes_stop_at_the_consumer_even_when_a_shutter_settles() {
+        let src = test_image(19, 15, 4);
+        let base = test_image(77, 53, 63);
+        let pose = Mat3::translate(vec2(28.75, 14.5)) * Mat3::rotate_deg(19.0);
+        let missed = Mat3::translate(vec2(-150.0, 3.0));
+        let opts = WarpOpts { mode: BlendMode::StencilLuma, opacity: 0.7, ..Default::default() };
+        let limited = WarpOpts { clip: Some(Rect::new(17.0, 11.0, 58.0, 32.0)), ..opts };
+        for poses in [&[pose][..], &[pose, missed][..], &[missed, missed][..]] {
+            let mut full = base.clone();
+            let mut actual = base.crop(9, 7, 57, 35);
+            if let [matrix] = poses {
+                composite_warp(&mut full, &src, matrix, &opts);
+                let mut clipped = base.clone();
+                composite_warp(&mut clipped, &src, matrix, &limited);
+                actual = clipped.crop(9, 7, 57, 35);
+            } else {
+                let mut source = WarpSource::new(&src);
+                source.blend_shutter_changed(&mut full, poses, &opts, None).unwrap();
+                source.blend_shutter_at(&mut actual, (77, 53), (9, 7), poses, &limited, None).unwrap();
+            }
+            for y in 7..42 {
+                for x in 9..66 {
+                    let expected = if (17..58).contains(&x) && (11..32).contains(&y) { &full } else { &base };
+                    assert_eq!(actual.get(x - 9, y - 7), expected.get(x, y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_shutters_apply_stencil_exteriors_but_keep_silhouette_gaps() {
+        let src = test_image(43, 23, 9);
+        let miss = Mat3::translate(vec2(-100.0, -50.0));
+        let a = Mat3::translate(vec2(8.25, 7.75)) * Mat3::rotate_deg(31.0);
+        let b = Mat3::translate(vec2(101.5, 19.25)) * Mat3::scale(vec2(-0.23, 0.23));
+        let mut source = WarpSource::new(&src);
+        let mut base = test_image(123, 55, 23);
+        let clip = Rect::new(5.0, 4.0, 111.0, 49.0);
+        let (w, h) = (base.width, base.height);
+        // Exercise the actual multiply-by-zero semantics on untouched pixels.
+        base.set(57, 10, [-2.0, 1.5, 0.1, 0.75]);
+        for poses in [[miss, a, a, b], [miss; 4]] {
+            let mut sum = Image::new(w, h);
+            for m in &poses {
+                accumulate_warp(&mut sum, &src, m, Sampling::Bicubic, 1.0 / poses.len() as f32);
+            }
+            for levels in [None, Some(255.0), Some(32768.0)] {
+                let mut initial = base.clone();
+                if let Some(l) = levels {
+                    crate::quantize_row(&mut initial.data, l);
+                }
+                for mode in [BlendMode::StencilAlpha, BlendMode::StencilLuma, BlendMode::SilhouetteAlpha, BlendMode::SilhouetteLuma, BlendMode::Dissolve] {
+                    let opts = WarpOpts { sampling: Sampling::Bicubic, opacity: 0.69, mode, seed: 47, clip: Some(clip) };
+                    let mut full = initial.clone();
+                    full.blend_from(&sum, mode, opts.opacity, opts.seed);
+                    if let Some(l) = levels {
+                        crate::quantize_row(&mut full.data, l);
+                    }
+                    let mut actual = initial.clone();
+                    let [x0, y0, x1, y1] = source.blend_shutter_changed(&mut actual, &poses, &opts, levels).unwrap();
+                    for (i, p) in actual.data.iter().enumerate() {
+                        let (x, y) = (i as u32 % w, i as u32 / w);
+                        let inside = (5..111).contains(&x) && (4..49).contains(&y);
+                        let expected = if inside { full.data[i] } else { initial.data[i] };
+                        assert_eq!(p.map(f32::to_bits), expected.map(f32::to_bits), "{mode:?} {levels:?} at {x},{y}");
+                        if expected != initial.data[i] {
+                            assert!((x0..x1).contains(&x) && (y0..y1).contains(&y));
+                        }
+                    }
+                }
+            }
+        }
+        let opts = WarpOpts { mode: BlendMode::StencilLuma, clip: Some(clip), ..Default::default() };
+        let mut actual = base.clone();
+        assert!(source.blend_shutter_changed(&mut actual, &[a, Mat3::scale(vec2(0.0, 1.0))], &opts, None).is_none());
+        assert_eq!(actual, base);
+    }
+
+    #[test]
+    fn zooming_corner_filters_only_reached_texels_and_never_caches_partial_levels() {
+        let mut src = test_image(513, 385, 27);
+        src.set(512, 384, [1.0, 0.125, 0.5, 1.0]);
+        let a = Mat3::translate(vec2(-94.25, -70.25)) * Mat3::scale(vec2(0.2, 0.2));
+        let b = Mat3::translate(vec2(-70.25, -94.25)) * Mat3::rotate_deg(90.0) * Mat3::scale(vec2(0.2, -0.2));
+        let c = Mat3::translate(vec2(-56.0, -41.0)) * Mat3::scale(vec2(0.12, 0.12));
+        let poses = [a, a, b, c, Mat3::translate(vec2(-509.0, -380.0))];
+        let size = (47, 37);
+        let same = |a: &Image, b: &Image| {
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            assert!(a.data.iter().zip(&b.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
+        };
+        for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
+            let opts = WarpOpts { sampling, ..Default::default() };
+            let mut reference = Image::new(size.0, size.1);
+            let mut full = WarpSource::new(&src);
+            HALF_PIXELS.set(0);
+            for m in &poses {
+                full.accumulate(&mut reference, m, sampling, 1.0 / poses.len() as f32);
+            }
+            let filtered = HALF_PIXELS.get();
+            assert!(reference.data.iter().any(|p| p[3] > 0.0));
+
+            let mut source = WarpSource::new(&src);
+            HALF_PIXELS.set(0);
+            let (patch, x, y) = source.isolated(size, &poses, &opts).unwrap();
+            assert!(HALF_PIXELS.get() * 10 < filtered);
+            same(&patch.crop(-i64::from(x), -i64::from(y), size.0, size.1), &reference);
+
+            let clip = Some(Rect::new(2.0, 1.0, 7.0, 6.0));
+            let mut tile = Image::new(5, 5);
+            tile.blend_from(&reference.crop(2, 1, 5, 5), BlendMode::Normal, 0.75, 0);
+            HALF_PIXELS.set(0);
+            let (patch, x, y) = source.isolated_shutter_window(size, &poses, sampling, 0.75, clip).unwrap();
+            assert!(HALF_PIXELS.get() * 10 < filtered);
+            assert!(x >= 2 && y >= 1 && x + patch.width <= 7 && y + patch.height <= 6);
+            same(&patch.crop(2 - i64::from(x), 1 - i64::from(y), 5, 5), &tile);
+
+            let mut actual = test_image(size.0, size.1, 14);
+            let mut expected = actual.clone();
+            expected.blend_from(&reference, BlendMode::Normal, 1.0, 0);
+            HALF_PIXELS.set(0);
+            assert!(source.blend_shutter(&mut actual, &poses, &opts));
+            assert!(HALF_PIXELS.get() * 10 < filtered);
+            same(&actual, &expected);
+
+            // This time the opposite corner is visible. A partially populated
+            // level accidentally retained by either draw would read back zero.
+            let other = Mat3::scale(vec2(0.2, 0.2));
+            let mut fresh = Image::new(size.0, size.1);
+            let mut reused = fresh.clone();
+            full.accumulate(&mut fresh, &other, sampling, 1.0);
+            source.accumulate(&mut reused, &other, sampling, 1.0);
+            same(&reused, &fresh);
+        }
+    }
+
+    #[test]
+    fn distant_minified_poses_share_the_full_reduction_when_their_union_is_dense() {
+        let src = test_image(513, 385, 29);
+        let first = Mat3::scale(vec2(0.2, 0.2));
+        let last = Mat3::translate(vec2(-94.25, -70.25)) * first;
+        let mut source = WarpSource::new(&src);
+        let mut actual = Image::new(47, 37);
+        let opts = WarpOpts::default();
+        HALF_PIXELS.set(0);
+        assert!(source.blend_shutter(&mut actual, &[first, last], &opts));
+        let filtered = HALF_PIXELS.get();
+        let mut next = Image::new(47, 37);
+        source.accumulate(&mut next, &first, opts.sampling, 1.0);
+        assert!(filtered > 0 && HALF_PIXELS.get() == filtered);
+        let mut sum = Image::new(47, 37);
+        for pose in [first, last] {
+            accumulate_warp(&mut sum, &src, &pose, opts.sampling, 0.5);
+        }
+        let mut expected = Image::new(47, 37);
+        expected.blend_from(&sum, BlendMode::Normal, 1.0, 0);
+        assert_eq!(actual, expected);
     }
 
     #[test]

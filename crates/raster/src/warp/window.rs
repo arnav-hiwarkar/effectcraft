@@ -2,7 +2,7 @@
 //! dimensions for span clipping and the original inverse for every sample.
 //! Only the final array lookup lives in a smaller coordinate system.
 
-use super::{Image, Landing, Mat3, Rect, Vec2, half, half_region, is_whole_shift, vec2};
+use super::{ClearTiles, Image, Landing, LocalLevel, Mat3, Rect, Sampling, ShutterPose, Vec2, half, half_region, is_whole_shift, vec2};
 
 #[derive(Clone, Copy)]
 pub(super) struct Window {
@@ -45,9 +45,61 @@ fn include(bounds: &mut Rect, inv: &Mat3, at: &Landing) -> Option<()> {
     Some(())
 }
 
-/// One shared reduction for a clipped draw, including repeated shutter poses.
-/// Mixed depths retain the caller's ordinary shared mip pyramid.
+struct Reduction {
+    window: Window,
+    first: [u32; 4],
+    depth: usize,
+}
+
+impl Reduction {
+    fn render(self, src: &Image) -> (Image, Window) {
+        let [left, top, width, height] = self.first;
+        let mut img = half_region(src, left, top, width, height);
+        for _ in 1..self.depth {
+            img = half(&img);
+        }
+        (img, self.window)
+    }
+}
+
+/// One shared reduction for a clipped draw at one depth.
 pub(super) fn reduce<'a>(src: &Image, poses: impl Iterator<Item = (usize, &'a Mat3, &'a Landing)>) -> Option<(Image, Window)> {
+    Some(plan(src, poses)?.render(src))
+}
+
+/// Budget *all* reductions before filtering. Charge overlapping source
+/// windows separately at each depth, but repeated poses at a depth only once.
+pub(super) fn levels(src: &Image, poses: &[ShutterPose], sampling: Sampling) -> Option<Vec<Option<LocalLevel>>> {
+    let last = poses.iter().map(|p| p.depth).max()?;
+    // A shallow zoom spanning the first halving retains the common pyramid.
+    // Its first reduced level is also the input for all deeper poses.
+    if last == 0 || (last > 1 && poses.iter().any(|p| p.depth == 1)) {
+        return None;
+    }
+    let mut budget = u64::from(src.width.div_ceil(2)) * u64::from(src.height.div_ceil(2)) / 4;
+    let mut plans = Vec::with_capacity(last);
+    for depth in 1..=last {
+        let mut group = poses.iter().filter(|p| p.depth == depth).peekable();
+        if group.peek().is_none() {
+            continue;
+        }
+        let reduction = plan(src, group.map(|p| (depth, &p.inv, &p.at)))?;
+        let [_, _, w, h] = reduction.first;
+        budget = budget.checked_sub(u64::from(w) * u64::from(h))?;
+        plans.push(reduction);
+    }
+    let mut levels = Vec::with_capacity(last + 1);
+    levels.resize_with(last + 1, || None);
+    for reduction in plans {
+        let depth = reduction.depth;
+        let (img, window) = reduction.render(src);
+        let clear = poses.iter().any(|p| p.depth == depth && p.skip_clear).then(|| ClearTiles::for_filter(&img, sampling));
+        levels[depth] = Some(LocalLevel { img, window, clear });
+    }
+    Some(levels)
+}
+
+fn plan<'a>(src: &Image, poses: impl Iterator<Item = (usize, &'a Mat3, &'a Landing)>) -> Option<Reduction> {
     if src.data.len() < 64 * 1024 {
         return None;
     }
@@ -85,9 +137,6 @@ pub(super) fn reduce<'a>(src: &Image, poses: impl Iterator<Item = (usize, &'a Ma
     if u64::from(width) * u64::from(height) > full / 4 {
         return None;
     }
-    let mut img = half_region(src, left, top, width, height);
-    for _ in 1..depth {
-        img = half(&img);
-    }
-    Some((img, Window { size: (w, h), origin: vec2(f64::from(x), f64::from(y)) }))
+    let window = Window { size: (w, h), origin: vec2(f64::from(x), f64::from(y)) };
+    Some(Reduction { window, first: [left, top, width, height], depth })
 }

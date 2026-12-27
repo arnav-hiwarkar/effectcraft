@@ -895,7 +895,7 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
-            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.on(),
+            clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.allowed(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
             av1_displays: (!cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_AV1_HOLDS").is_ok_and(|v| v == "1")).then(Default::default),

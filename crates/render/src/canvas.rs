@@ -252,6 +252,14 @@ impl Canvas {
         })
     }
 
+    /// Resolve the backdrop without expanding it. The image starts at the
+    /// returned origin, so only operations local to this clip may use it.
+    pub(crate) fn window_image(&mut self, clip: Option<PxRect>) -> Option<(PxRect, &mut Image)> {
+        let rect = self.window.filter(|&r| Some(r) == clip)?;
+        self.draw_waiting(None);
+        Some((rect, self.as_image()))
+    }
+
     /// A pointwise operation reads exactly the pixels it will replace.
     /// Retain the tile only when the caller uses the same canvas clip.
     pub(super) fn point_pixels(&mut self, clip: Option<PxRect>) -> (Option<PxRect>, PointPixels<'_>) {

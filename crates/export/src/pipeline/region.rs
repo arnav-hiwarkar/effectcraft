@@ -101,6 +101,74 @@ fn strict_styled_movie_consumes_the_finished_float_image_without_a_byte_canvas()
 }
 
 #[test]
+fn short_cpu_export_uses_eligible_crops_unless_disabled() {
+    let (mut project, id) = artwork();
+    project.comp_mut(id).unwrap().work_area = (Tick::ZERO, FrameRate::FPS_25.tick_of(7));
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    let settings = RenderSettings::default();
+    let enabled = !cfg!(target_arch = "wasm32")
+        && std::env::var_os("EFFECTCRAFT_TESSERA_CROP").or_else(|| std::env::var_os("EFFECTCRAFT_TESSERA")).is_none_or(|v| v == "1");
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        project.settings.bit_depth = depth;
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        assert!(settings.frame_count(comp) < PROBE_MIN_JOB);
+        let sample = block_on(cx.render_sample(comp, 3, crate::JobRenderer::Cpu));
+        assert_eq!(matches!(sample, Sample::Cropped { .. }), enabled, "{depth:?}");
+    }
+}
+
+#[test]
+fn short_cpu_stencil_export_keeps_odd_field_crops_and_movie_planes() {
+    use effectcraft_color::BlendMode;
+
+    let (mut project, id) = artwork();
+    let solid = Solid { width: 97, height: 73, color: [0.9, 0.25, 0.42], pixel_aspect: 1.0 };
+    let item = project.add_item("Backdrop", Label::Red, None, ItemKind::Solid(solid));
+    let layout = project.comp(id).unwrap().clone();
+    let backdrop = build::layer(&mut project, &layout, "Backdrop", LayerSource::Solid { item }, (97, 73), None);
+    let comp = project.comp_mut(id).unwrap();
+    comp.layers.push(backdrop);
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 270.0;
+    comp.work_area = (Tick::ZERO, FrameRate::FPS_25.tick_of(7));
+    let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
+    let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
+    for (depth, mode, moving) in [
+        (BitDepth::Bpc8, BlendMode::StencilAlpha, true),
+        (BitDepth::Bpc16, BlendMode::StencilLuma, true),
+        (BitDepth::Bpc32, BlendMode::SilhouetteAlpha, true),
+        (BitDepth::Bpc32, BlendMode::SilhouetteLuma, true),
+        (BitDepth::Bpc16, BlendMode::StencilAlpha, false),
+        (BitDepth::Bpc8, BlendMode::DancingDissolve, true),
+    ] {
+        project.settings.bit_depth = depth;
+        let bar = &mut project.comp_mut(id).unwrap().layers[0];
+        bar.blend_mode = mode;
+        bar.switches.motion_blur = moving;
+        let settings = RenderSettings { field_render: FieldRender::LowerFirst, ..Default::default() };
+        let job = job(&project, id, &settings, &output);
+        let mut full = Cx::new(&job);
+        full.clip_crop = false;
+        let mut clipped = Cx::new(&job);
+        clipped.clip_crop = true;
+        let comp = clipped.comp().unwrap();
+        assert!(settings.frame_count(comp) < PROBE_MIN_JOB);
+        let expected = full.frame(full.comp().unwrap(), 3);
+        let Sample::Cropped { img, .. } = block_on(clipped.render_sample(comp, 3, crate::JobRenderer::Cpu)) else { panic!("crop declined for {mode:?}") };
+        assert!(expected.data.iter().any(|p| p[3] > 0.0));
+        assert_eq!(img, expected, "{depth:?} {mode:?}");
+        let (w, h) = output.output_size(comp, &settings);
+        let (input, bits) = if depth == BitDepth::Bpc8 { (Input::Yuv420(Yuv420::default()), 8) } else { (Input::Main10 { share_with_gop: false }, 10) };
+        let reference = input.pack(&full, comp, &expected, Channels::Rgb, w, h);
+        let packed = clipped.cpu_sink_frames(comp, vec![3], (w, h), input);
+        assert_eq!(packed[0].planes(bits, w, h).unwrap(), reference.planes(bits, w, h).unwrap());
+    }
+}
+
+#[test]
 fn rotated_odd_crop_agrees_with_full_canvas_before_and_after_packing() {
     let (mut project, id) = artwork();
     let edges = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };

@@ -360,9 +360,12 @@ impl<'a> Renderer<'a> {
 
     /// Is what `layer` draws bounded by its rectangle, and all it depends on in its key?
     pub(super) fn bounded(&self, layer: &Layer) -> bool {
+        !layer.blend_mode.is_stencil() && self.local_composite(layer)
+    }
+
+    fn local_composite(&self, layer: &Layer) -> bool {
         !layer.is_3d()
             && !layer.switches.collapse
-            && !layer.blend_mode.is_stencil()
             && !reads_comp_scene(layer)
             && self.quality(layer) != Quality::Wireframe
             && (!layer.switches.adjustment || pointwise(layer))
@@ -479,7 +482,11 @@ impl<'a> Renderer<'a> {
                 && effects_ok
                 && l.track_matte.is_none()
                 && !l.preserve_transparency
-                && self.bounded(l)
+                // A plain stencil affects pixels outside its source, so it
+                // still cannot bound damage. A fixed crop visits its entire
+                // requested backdrop, including transparent shutter gaps.
+                && self.local_composite(l)
+                && (!l.blend_mode.is_stencil() || (!l.switches.adjustment && l.layer_styles().is_none()))
                 && !cache::has_expression(&l.props)
         };
         if !comp.layers.iter().all(local) {

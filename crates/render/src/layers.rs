@@ -928,6 +928,27 @@ impl<'a> Renderer<'a> {
             }
             return Region::Empty;
         }
+        // Keep a fixed export crop compact even when a moving stencil
+        // settles. A single pose uses the ordinary warp's sampling order.
+        let size = (canvas.width, canvas.height);
+        if (pl.matrices.len() > 1 || layer.blend_mode.is_stencil())
+            && let Some((rect, dst)) = canvas.window_image(self.clip)
+        {
+            let opts = WarpOpts { sampling: pl.sampling, opacity, mode: layer.blend_mode, seed: pl.seed, clip: Some(rect.to_rect()) };
+            let mut source = WarpSource::new(&buf.img);
+            let origin = (rect.x0, rect.y0);
+            if let [m] = pl.matrices.as_slice() {
+                if source.stencil_at(dst, size, origin, m, &opts) {
+                    if let Some(levels) = quantize {
+                        crate::color::quantize(dst, levels);
+                    }
+                    return Region::Empty;
+                }
+            } else if source.blend_shutter_at(dst, size, origin, &pl.matrices, &opts, quantize).is_some() {
+                // The final row blend already rounded integer destinations.
+                return Region::Empty;
+            }
+        }
         match self.place_changed(&pl, buf, canvas.image(), blend) {
             Some(_) if quantize.is_some() => Region::Empty,
             drawn => narrow(footprint, drawn),
