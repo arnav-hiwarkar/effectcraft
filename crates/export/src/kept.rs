@@ -1022,7 +1022,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 // regular payload cap. It is still safe to index that movie.
                 if bytes > self.buffer_limit() as u64 {
                     let cursor = self.kept.cache.open_history(key, bytes, self.total as usize, self.cx.job.options.stop)?;
-                    self.preflight_movie(clock?, cursor.timings())?;
+                    self.preflight_movie(clock, cursor.timings())?;
                     if !self.kept.replay_valid_revision() {
                         return None;
                     }
@@ -1032,7 +1032,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             }
             let read = self.schedule(std::iter::once(Some(piece))).pop()??;
             #[cfg(not(target_arch = "wasm32"))]
-            let unit = if let Some(clock) = clock {
+            let unit = {
                 let (unit, sources) = self.kept.cache.get_encoded_with_sources(read.key, read.bytes, read.packets, MAX_PIECE)?;
                 if unit.packets.iter().any(|p| p.data.is_empty()) {
                     return None;
@@ -1043,8 +1043,6 @@ impl<'c, 'a> Stream<'c, 'a> {
                 }
                 lock(&self.kept.segments).retain(sources)?;
                 unit
-            } else {
-                self.read(read)?
             };
             #[cfg(target_arch = "wasm32")]
             let unit = self.read(read)?;
@@ -1811,8 +1809,10 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             Piece::Again { start, end } => stream.again(start..end).map_err(miss).ok()?,
             piece => piece,
         };
+        // Timeline ownership rules out direct spill, but a buffered group
+        // still needs its action, source and packet checks before delivery.
         #[cfg(not(target_arch = "wasm32"))]
-        if stream.independent() && !stream.cx.job.options.staged_timeline {
+        if stream.independent() {
             let Some(read) = stream.group_read(*piece) else {
                 miss(GroupMissStage::Admission);
                 return None;
