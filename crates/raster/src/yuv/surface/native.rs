@@ -1,4 +1,5 @@
-//! Full cells only. Enter the detected target-feature scope once per row pair.
+//! Complete horizontal blocks. Enter the detected target-feature scope once
+//! per row pair or unpaired final row.
 use crate::Px;
 pub(super) use crate::yuv::dispatch::{Cpu, WIDTH};
 use pulp::{Simd, cast};
@@ -33,6 +34,33 @@ fn row<P: Copy, const N: usize>(
         cr[i] = cpu.div_f32s(cpu.sub_f32s(r, l), cpu.splat_f32s(1.5748));
     }
     [cast(cb), cast(cr)]
+}
+
+/// A bottom edge has only two pixels per chroma sample. Repeating the row
+/// would add two extra rounded terms and can flip a half-code decision.
+pub(super) fn last_row<const N: usize>(
+    cpu: Cpu,
+    src: &[Px],
+    y: &mut [[u8; N]],
+    uv: &mut [[u8; N]],
+    row_y: u32,
+    rgb: &impl Fn(Px, u32, u32) -> [f32; 3],
+    code: &impl Fn(f32) -> [u8; N],
+) {
+    cpu.vectorize(
+        #[inline(always)]
+        || {
+            let dst = y.as_chunks_mut::<WIDTH>().0.iter_mut().zip(uv.as_chunks_mut::<WIDTH>().0);
+            for (block, (pixels, (luma, out))) in src.as_chunks::<WIDTH>().0.iter().zip(dst).enumerate() {
+                let [cb, cr] = row(cpu, pixels, luma, [(block * WIDTH) as u32, row_y], rgb, code);
+                for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let x = 2 * i;
+                    let sample = |c: &[f32; WIDTH]| code(128.0 + 224.0 * (c[x] + c[x + 1]) / 2.0);
+                    *pair = [sample(&cb), sample(&cr)];
+                }
+            }
+        },
+    )
 }
 
 pub(super) trait BlockPixel: Copy {

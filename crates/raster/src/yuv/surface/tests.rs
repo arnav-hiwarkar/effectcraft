@@ -136,6 +136,48 @@ fn pitched_p010_matches_individual_cells_across_native_blocks_and_tails() -> Res
 }
 
 #[test]
+fn unpaired_p010_row_averages_only_the_two_real_pixels() -> Result<(), WriteError> {
+    // Generated tie case. Duplicating this row changes the ten-bit Cb code.
+    let pixels = [[248, 233, 163], [118, 34, 10]].map(|[r, g, b]| [UNIT8[r], UNIT8[g], UNIT8[b], 1.0]);
+    let bg = [0.0; 3];
+    let mut cell = Image::new(2, 1);
+    cell.data.copy_from_slice(&pixels);
+    let mut duplicate = Image::new(2, 2);
+    duplicate.data[..2].copy_from_slice(&pixels);
+    duplicate.data[2..].copy_from_slice(&pixels);
+    let (cell_y, cell_uv) = padded(&cell, bg, Format::P010Le)?;
+    assert_ne!(unpack(&cell_uv)[0], unpack(&padded(&duplicate, bg, Format::P010Le)?.1)[0]);
+
+    // End each full block with the tie, followed by a distinct odd corner.
+    // Compare against the scalar cell even when the last row starts at y=2.
+    const W: usize = 33;
+    for h in [1, 3] {
+        let mut img = Image::filled(W as u32, h, [0.5, 0.5, 0.5, 1.0]);
+        let last = (h as usize - 1) * W;
+        for x in [6, 14, 22, 30] {
+            img.data[last + x..last + x + 2].copy_from_slice(&pixels);
+        }
+        img.data[last + 32] = [0.0, 0.0, 1.0, 1.0];
+        for rgb8 in [false, true] {
+            let (y, uv) = padded_over(&img, bg, Format::P010Le, rgb8)?;
+            let last_uv = (h as usize / 2) * W.div_ceil(2) * 4;
+            for x in [6, 14, 22, 30] {
+                let i = (last + x) * 2;
+                let j = last_uv + x * 2;
+                assert_eq!(&y[i..i + 4], cell_y);
+                assert_eq!(&uv[j..j + 4], cell_uv);
+            }
+            let corner = Image::filled(1, 1, img.data[last + 32]);
+            let (cy, cuv) = padded(&corner, bg, Format::P010Le)?;
+            assert_eq!(&y[y.len() - 2..], cy);
+            assert_eq!(&uv[uv.len() - 4..], cuv);
+        }
+        check_nv12(&img, bg)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn p010_repeated_gradient_keeps_a_sub_byte_edit_on_the_second_row() -> Result<(), WriteError> {
     const W: usize = 1025;
     let mut image = Image::new(W as u32, 3);
