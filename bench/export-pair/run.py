@@ -55,11 +55,18 @@ def decode(path, geometry, codec, alpha):
     return info, hashes
 
 
-def measure(exe, case, root, threads):
-    scene, codec, w, h, n = case
-    suffix = "mov" if codec in ("raw", "prores") else "mp4"
+def job_env(threads, *, tessera=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("EFFECTCRAFT_")}
     env["RAYON_NUM_THREADS"] = str(threads)
+    if tessera:
+        env["EFFECTCRAFT_TESSERA"] = "1"
+    return env
+
+
+def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None):
+    scene, codec, w, h, n = case
+    suffix = "mov" if codec in ("raw", "prores") else "mp4"
+    env = job_env(threads, tessera=tessera)
     with tempfile.TemporaryDirectory(dir=root) as work:
         movie = Path(work) / f"render.{suffix}"
         with tempfile.TemporaryFile(dir=work) as log:
@@ -88,7 +95,12 @@ def measure(exe, case, root, threads):
         info, hashes = decode(movie, (w, h), codec, scene == "alpha")
         if len(hashes) != n:
             raise ValueError(f"decoded {len(hashes)} of {n}")
-        return dict(wall_s=float(wall), render_s=float(render),
+        extra = {}
+        if inspect_raw is not None:
+            if codec != "raw" or info["pix_fmt"] != "rgb24":
+                raise ValueError("transition check requires native RGB24")
+            extra["transitions"] = inspect_raw(movie, case, hashes)
+        return dict(**extra, wall_s=float(wall), render_s=float(render),
                     encode_s=None if encode == "None" else float(encode[5:-1]),
                     process_s=elapsed, cpu_s=usage.ru_utime + usage.ru_stime,
                     max_rss_kib=usage.ru_maxrss, size=int(size), file_sha256=digest(movie),

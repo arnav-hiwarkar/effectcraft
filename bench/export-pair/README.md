@@ -46,3 +46,20 @@ python3 -B bench/export-pair/main10.py "$OUT/moving.f32" "$OUT/base.mp4" "$OUT/s
 ```
 
 The diagnostic requires NumPy. Check the per-frame SHA-256 list against the timed runs. The script validates the stream tags and decodes native 10-bit planes. It composites float pixels over the composition background, converts to limited-range BT.709 in double precision, averages each 2×2 chroma cell and rounds once. It reports full-scale PSNR (peak 1023) per plane against that reference and against the 8-bit intermediate. The aggregate uses pooled square error. This is a single operating point. A smaller error on this witness cannot establish rate-distortion performance over other material.
+
+## Long motion census
+
+Build a fresh caller as above. This optional Linux diagnostic needs NumPy, FFmpeg and ffprobe. It runs the same executable twice per pair. Every child starts with all inherited `EFFECTCRAFT_*` variables removed. One arm leaves the environment clean, the other sets only `EFFECTCRAFT_TESSERA=1`. An unset variable retains features that ship enabled. It is not an all-features-off baseline. A requested switch alone cannot establish that a particular internal optimization fired.
+
+```sh
+OPENBLAS_NUM_THREADS=1 python3 -B bench/export-pair/census.py \
+    "$OUT/census.jsonl" "$OUT/stock" --repeat 3 --threads 4 --cpu --with-h264
+```
+
+The default raw-only set runs 60 and 300 frames at 640×360. Narrow it with `--frames 60` or `--scenes corners scroll`. The optional H.264 pairs also compare native decoded frame hashes. Every raw frame is re-read after timing, checked against its recorded hash and compared with adjacent frames. Only a few frames need to be resident during validation.
+
+* Two 32×32 solids reverse direction on different schedules at opposite corners. Each must uncover and cover 64 pixels per step. Fewer than 1% of 2×2 cells may change and the enclosing box must span over 80% of the image area.
+* A tall procedural texture moves up two rows per frame. The entire overlapping region must match and each entering row must refresh. Three rows tests odd chroma alignment. At 2.5 rows neither two nor three rows may match exactly, and every pair of steps must shift five rows.
+* Generated video must change more than 95% of all RGB pixels on every step. It excludes video file decoding.
+
+Receipts identify the binary, requested switch, repeat, load and transition extrema. The runner alternates order and exits unsuccessfully on a broken witness or any changed decoded frame across settings or repetitions. Treat interrupted or failed sets as incomplete. Use `--cpu` for process user plus system milliseconds divided by output frames. It includes startup and project creation, and excludes validation. Never treat a contended run as evidence of speedup. Use this separate same-binary experiment only with its own runner. The two-binary comparator intentionally rejects identical executables.
