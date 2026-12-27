@@ -216,6 +216,72 @@ fn planned_blur_is_shared_but_wipe_and_clock_noise_still_move() {
     }
 }
 
+fn replace_blur(p: &mut Project, id: ItemId, index: usize, effect: &str) {
+    let spec = effectcraft_effects::find(effect).unwrap();
+    let replacement = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [63.0, 41.0]);
+    p.comp_mut(id).unwrap().layers[index].props.sub_mut("effects").unwrap().children[0] = replacement.into();
+}
+
+#[test]
+fn held_mask_and_tint_stop_before_the_first_animated_grade() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, id) = scene("ec.color.brightnesscontrast");
+        replace_blur(&mut p, id, 0, "ec.color.tint");
+        p.settings.bit_depth = depth;
+        let t = p.comp(id).unwrap().frame_duration();
+        p.comp_mut(id).unwrap().layers[0].props.prop_mut("effects/#2/brightness").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Scalar(-35.0)), Keyframe::new(t + t, Value::Scalar(25.0))];
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        MASKED_SOURCE_BUILDS.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let prepared = MASKED_SOURCE_BUILDS.get();
+        let ctx = r.eval_ctx(id, t + t).unwrap();
+        let (input, first) = r.planned_input(&ctx, &ctx.comp.layers[0]).unwrap();
+        assert_eq!(first, 1);
+        let times = [t + t, Tick::ZERO, t];
+        let frames = times.map(|at| r.comp_frame(id, at));
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), prepared);
+        assert_ne!(frames[0], frames[1]);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        assert_eq!(input.img, reference.layer_input(&ctx, &ctx.comp.layers[0], first).unwrap().img);
+        for (frame, at) in frames.iter().zip(times) {
+            assert_eq!(frame, &reference.comp_frame(id, at));
+        }
+    }
+}
+
+#[test]
+fn graded_card_rejects_late_motion_expressions_and_global_filters_before_drawing() {
+    for case in ["mask", "placement", "shutter", "expression", "global"] {
+        let (mut p, id) = scene("ec.transition.linearwipe");
+        replace_blur(&mut p, id, 0, if case == "global" { "ec.color.autolevels" } else { "ec.color.brightnesscontrast" });
+        let t = p.comp(id).unwrap().frame_duration();
+        let layer = &mut p.comp_mut(id).unwrap().layers[0];
+        match case {
+            "mask" | "placement" => {
+                let (path, moved) = if case == "mask" {
+                    ("masks/#1/path", Value::Path(ShapePath::rect([20.0, 10.0], 15.0, 9.0)))
+                } else {
+                    ("transform/position", Value::Vec3([13.0, 17.0, 0.0]))
+                };
+                let prop = layer.props.prop_mut(path).unwrap();
+                prop.keys = vec![Keyframe::new(t, prop.value.clone()), Keyframe::new(t + t, moved)];
+            }
+            "shutter" => layer.switches.motion_blur = true,
+            "expression" => {
+                layer.props.prop_mut("effects/#1/brightness").unwrap().expr = Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+            }
+            _ => {}
+        }
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        MASKED_SOURCE_BUILDS.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), 0, "{case}");
+    }
+}
+
 fn sparse_blur() -> (Project, ItemId) {
     let (mut p, id) = scene("ec.blur.fastbox");
     let item = p.comp(id).unwrap().layers[0].source.item().unwrap();
@@ -477,6 +543,57 @@ fn a_moving_foreground_reuses_the_adjusted_canvas_in_blend_space() {
             assert_eq!(frame, &reference.comp_frame(id, at));
         }
         assert_eq!(packed, reference.comp_frame_cpu_packed(id, t, Pack::Straight));
+    }
+}
+
+#[test]
+fn complete_grade_run_is_reused_until_an_adjacent_adjustment_enters() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+    use effectcraft_raster::Pack;
+
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, id) = adjusted("ec.channel.invert");
+        p.settings.bit_depth = depth;
+        p.settings.blend_linear = depth != BitDepth::Bpc8;
+        let comp = p.comp(id).unwrap().clone();
+        let t = comp.frame_duration();
+        let solid = Solid { color: [1.0; 3], width: comp.width, height: comp.height, pixel_aspect: 1.0 };
+        let item = p.add_item("Coverage", Label::Red, None, ItemKind::Solid(solid));
+        p.comp_mut(id).unwrap().layers.remove(1);
+        for (name, start) in [("ec.color.tint", Tick::ZERO), ("ec.channel.invert", Tick::ZERO), ("ec.color.tint", t + t)] {
+            let mut grade = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (comp.width, comp.height), None);
+            grade.switches.adjustment = true;
+            grade.in_point = start;
+            grade.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+            let spec = effectcraft_effects::find(name).unwrap();
+            let effect = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [73.0, 49.0]);
+            grade.props.sub_mut("effects").unwrap().children.push(effect.into());
+            p.comp_mut(id).unwrap().layers.insert(1, grade);
+        }
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        ADJUSTMENT_PASSES.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let prepared = ADJUSTMENT_PASSES.get();
+        assert!(prepared > 0);
+        let a = r.comp_frame(id, Tick::ZERO);
+        let b = r.comp_frame_cpu_packed(id, t, Pack::Straight);
+        assert_eq!(ADJUSTMENT_PASSES.get(), prepared);
+        let late = r.eval_ctx(id, t + t).unwrap();
+        assert!(r.planned_backdrop(&late, &r.visible_layers(&late)).is_none());
+        let c = r.comp_frame(id, late.time);
+        assert!(ADJUSTMENT_PASSES.get() > prepared);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        assert_eq!(a, reference.comp_frame(id, Tick::ZERO));
+        assert_eq!(b, reference.comp_frame_cpu_packed(id, t, Pack::Straight));
+        assert_eq!(c, reference.comp_frame(id, late.time));
+
+        // If the run already differs on the second demand, don't draw it.
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        ADJUSTMENT_PASSES.set(0);
+        r.prepare_effects(id, &[t, t + t]);
+        assert_eq!(ADJUSTMENT_PASSES.get(), 0);
     }
 }
 
