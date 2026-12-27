@@ -3087,7 +3087,8 @@ fn decode_layer(p: &[u8]) -> Option<Buf> {
 // ---------------------------------------------------------------- content keys
 
 /// Bump when rendering changes in a way that makes old disk entries wrong.
-pub(crate) const RENDER_VERSION: &str = "effectcraft-render-13";
+/// Version 13 could link old pixels under a new replacement's frame key.
+pub(crate) const RENDER_VERSION: &str = "effectcraft-render-14";
 
 /// Feeds the `Debug` form of `v` into the hash, followed by a separator byte.
 fn hash_debug(h: &mut Hash128, v: &impl std::fmt::Debug) {
@@ -4153,6 +4154,7 @@ mod tests {
         let comp = Comp::new(8, 8, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
         let id = project.add_item("Matte", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
         let old_frame = frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-12"), 0, 1000, 0);
+        let carried = frame_key(comp_content_key_for_renderer(&project, id, "effectcraft-render-13"), 0, 1000, 0);
         let current_frame = frame_key(comp_content_key(&project, id), 0, 1000, 0);
         let mut old = Hash128::default();
         old.write(LAYER_ENTRY_VERSION);
@@ -4164,11 +4166,13 @@ mod tests {
             let cache = DiskCache::open(&dir, 1 << 30).unwrap();
             cache.put_layer_now(old_layer, &buf(1, 8, 8), &ReadFiles::default());
             cache.put_frame_now(old_frame, 8, 8, &[9; 256], &ReadFiles::default());
+            cache.put_frame_now(carried, 8, 8, &[13; 256], &ReadFiles::default());
         }
         {
             let cache = DiskCache::open(&dir, 1 << 30).unwrap();
             assert!(cache.get_layer(old_layer, None).is_some());
             assert!(cache.get_frame(old_frame, None).is_some());
+            assert!(cache.get_frame(carried, None).is_some());
             assert!(cache.get_frame(current_frame, None).is_none(), "pre-matte frame survived a renderer change");
             assert!(cache.get_layer(layer_disk_key(42), None).is_none());
             cache.put_frame_now(current_frame, 8, 8, &[17; 256], &ReadFiles::default());
@@ -4176,6 +4180,7 @@ mod tests {
         let cache = DiskCache::open(&dir, 1 << 30).unwrap();
         assert_eq!(cache.get_frame(current_frame, None).unwrap().0.rgba, vec![17; 256]);
         assert_eq!(cache.get_frame(old_frame, None).unwrap().0.rgba, vec![9; 256]);
+        assert_eq!(cache.get_frame(carried, None).unwrap().0.rgba, vec![13; 256]);
     }
 
     #[test]

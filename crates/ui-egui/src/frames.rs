@@ -679,6 +679,14 @@ fn comp_content_with<'a>(
             if let Some(item) = l.source.item() {
                 stack.push(item);
             }
+            // A replacement can change without replacing either composition Arc.
+            // Test presence before the undo fallback supplies a removed item.
+            if matches!(l.source, effectcraft_engine::project::LayerSource::Comp { .. }) {
+                for media in effectcraft_engine::project::essential::instance_media(l) {
+                    project.item(media).is_some().hash(&mut h);
+                    stack.push(media);
+                }
+            }
             expressions = expressions || (everything && has_expression(&l.props));
         }
     }
