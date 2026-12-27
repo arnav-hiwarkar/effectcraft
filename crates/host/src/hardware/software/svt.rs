@@ -231,14 +231,7 @@ pub(super) fn open<'a>(
     let binary = binary.map_err(declined)?;
     let ring = Ring::new(request.width, request.height, frames).map_err(declined)?;
     let mut peer = Peer::start(binary, &ring, stop, ffmpeg).map_err(declined)?;
-    // SVT 4's level of parallelism is a level, not a thread count.
-    let level = if ffmpeg {
-        request.threads
-    } else if request.threads >= 8 && request.width >= 1920 {
-        2
-    } else {
-        1
-    };
+    let level = if ffmpeg { request.threads } else { request.svt_parallelism_level() };
     let words = [
         u32::from_le_bytes(if ffmpeg { *b"FAV1" } else { *b"SVT1" }),
         number,
@@ -272,6 +265,8 @@ pub(super) fn open<'a>(
         Preset::P8Card => "-card",
         _ => "",
     };
+    // SVT1 echoes the input plan. The probe validates a key sample header,
+    // but cannot attest the encoder's internal preset or worker count.
     let description = if ffmpeg {
         format!(
             "FFmpeg libaom shared input (experimental, one probe frame), ffmpeg-shm-rt8{suffix}@sha256:{}, {level} threads, {} kbps CBR requested{earlier}",
@@ -280,7 +275,7 @@ pub(super) fn open<'a>(
         )
     } else {
         format!(
-            "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{number}{suffix}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
+            "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{number}{suffix}@sha256:{}, preset {number} and parallelism level {level} requested (effective settings unverified), {} kbps CBR requested{earlier}",
             hex(&install.expected_sha256),
             request.target_kbps,
         )

@@ -71,6 +71,13 @@ fn aom_tile_columns_log2(width: u32, threads: u32) -> u32 {
 }
 
 impl Request {
+    /// Use the same conservative hint for SVT1 and the CLI. Modern SVT
+    /// interprets --lp as a parallelism level, older builds as a CPU count.
+    /// Neither interpretation guarantees a hard worker limit.
+    pub fn svt_parallelism_level(self) -> u32 {
+        if self.threads >= 8 && self.width >= 1920 { 2 } else { 1 }
+    }
+
     pub(super) fn argv(self) -> Vec<String> {
         let Self { provider, width, height, fps_num, fps_den, frames, target_kbps, keyint, threads } = self;
         let fps = format!("{fps_num}/{fps_den}");
@@ -162,7 +169,7 @@ impl Request {
                 ("--fps-num", &fps_num.to_string()),
                 ("--fps-denom", &fps_den.to_string()),
                 ("--input-depth", "8"),
-                ("--lp", &threads.to_string()),
+                ("--lp", &self.svt_parallelism_level().to_string()),
                 ("--preset", "10"),
                 ("--pred-struct", "2"),
                 ("--hierarchical-levels", "3"),
@@ -187,6 +194,7 @@ impl Request {
                 ("--fps-num", &fps_num.to_string()),
                 ("--fps-denom", &fps_den.to_string()),
                 ("--input-depth", "8"),
+                ("--lp", &self.svt_parallelism_level().to_string()),
                 ("--preset", "10"),
                 ("--pred-struct", "1"),
                 ("--lookahead", "0"),
@@ -393,6 +401,32 @@ mod tests {
                 let workers: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--threads").map(|pair| pair[1].parse::<u32>().unwrap()).collect();
                 assert_eq!(workers, [threads]);
                 assert!(args.windows(2).any(|pair| pair[0] == "--bitrate" && pair[1] == (movie.target_kbps * 1000).to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn svt_trials_and_movies_share_a_bounded_explicit_parallelism_hint() {
+        let level = |movie: Request| {
+            let args = movie.argv();
+            let values: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--lp").map(|pair| pair[1].parse::<u32>().unwrap()).collect();
+            assert_eq!(values.len(), 1);
+            values[0]
+        };
+        for provider in [Provider::SvtAv1Offline(19), Provider::SvtAv1P10, Provider::SvtAv1P10Screen, Provider::SvtAv1P10Grain8] {
+            let mut movie = request(provider, 1920, 1080, 1);
+            if matches!(provider, Provider::SvtAv1Offline(_)) {
+                movie.target_kbps = 0;
+            }
+            let minimum = level(movie);
+            assert!(minimum > 0 && minimum <= movie.threads);
+            for threads in [2, 4, 7, 8, 16, 64] {
+                let whole = Request { threads, ..movie };
+                let hint = level(whole);
+                assert_eq!(level(Request { frames: 1, ..whole }), hint);
+                assert_eq!(level(Request { width: 1280, ..whole }), minimum);
+                assert!((minimum..=6).contains(&hint));
+                assert_eq!(hint > minimum, threads >= 8);
             }
         }
     }
