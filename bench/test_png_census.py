@@ -47,6 +47,7 @@ class Census(unittest.TestCase):
                        "png_census cycle first=3 end=6")
         self.assertEqual(report["verdict"], "kill_principal")
         self.assertGreater(report["counts"]["avoided_request_px"], report["counts"]["requested_px"])
+        self.assertEqual(report["png_encode"]["upper_ns"], 80)
 
     def test_missing_damage_gaps_and_impossible_wall_withhold_verdict(self):
         for row in [batch(0, 2, [0], 90, shared=True), batch(1, 2, [1], 50),
@@ -91,3 +92,24 @@ class Census(unittest.TestCase):
         result = score("aa", row)
         self.assertEqual(result["counts"]["rgba_miss"], result["counts"]["rgba"])
         self.assertGreater(result["counts"]["repeat_draw_requests"], 0)
+
+    def test_encode_ceiling_counts_mixed_wall_once_and_never_proves_exposure(self):
+        for ns, screen in [(14, "below_15_percent"), (15, "unresolved"), (90, "unresolved")]:
+            result = score("abcd", batch(0, 4, [0, 1, 2, 3], ns))
+            self.assertFalse(result["candidate_batch_ns"])
+            bound = result["png_encode"]
+            self.assertEqual(bound["upper_ns"], ns)
+            self.assertFalse(bound["lower_ns"])
+            self.assertEqual(bound["screen"], screen)
+
+    def test_repeat_redraw_hits_add_no_encode_wall(self):
+        for slot in ("matte", "rgba"):
+            seed = batch(0, 2, [0, 1], 10).replace("slot=none", f"slot={slot}")
+            hit = batch(2, 3, [2], 70).replace("slot=none", f"slot={slot}").replace(f"{slot}=0", f"{slot}=1")
+            result = score("abb", seed, hit)
+            self.assertGreater(result["candidate_batch_ns"], result["png_encode"]["upper_ns"])
+            self.assertEqual(result["png_encode"]["screen"], "below_15_percent")
+
+    def test_mismatched_cache_hit_cannot_erase_an_encode_batch(self):
+        with self.assertRaises(ValueError):
+            score("ab", batch(0, 2, [0, 1], 80).replace("rgba=0", "rgba=2"))

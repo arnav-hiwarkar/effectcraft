@@ -31,8 +31,10 @@ def summarize(rows):
                    scenes=sorted(scenes), with_layer_records=sorted(traced),
                    observed_scenes={key: sorted(value) for key, value in sorted(observed.items())},
                    below_two_observed=sorted(k for k, v in observed.items() if len(v) < 2),
-                   trials=[{k: row[k] for k in ("scene", "candidate_batch_share",
-                                               "unlimited_history_batch_share", "verdict")} for row in samples])
+                   trials=[dict(scene=row["scene"], png_encode=row.get("png_encode"),
+                                candidate_batch_share=row["candidate_batch_share"],
+                                unlimited_history_batch_share=row["unlimited_history_batch_share"],
+                                verdict=row["verdict"]) for row in samples])
 
 
 if __name__ == "__main__":
