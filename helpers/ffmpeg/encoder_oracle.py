@@ -12,7 +12,15 @@ import tempfile
 import time
 
 
+# Direct operator-installed programs via the same cold, single-shot linker
+# as the MP4 experiment. Never pool them with FFmpeg library wrappers.
+PIPES = {
+    "pipe-svt10": ("av1", "svt-av1"),
+    "pipe-libaom": ("av1", "aom-av1-good6"),
+    "pipe-kvazaar": ("hevc", "kvazaar"),
+}
 RECIPES = {
+    **PIPES,
     "x264": ("h264", "libx264 -preset veryfast"),
     "x265": ("hevc", "libx265 -preset ultrafast -x265-params pools=1:frame-threads=1:open-gop=0:info=0"),
     "kvazaar": ("hevc", "libkvazaar -kvazaar-params preset=fast,gop=0,owf=0,threads=2"),
@@ -52,6 +60,10 @@ def command(opts, route, src, dst, rate):
     if route != "candidate":
         return [getattr(opts, route), codec, src, str(opts.width), str(opts.height), str(opts.fps),
                 str(opts.frames), dst, f"k{rate}"]
+    if opts.recipe in PIPES:
+        return [opts.driver, f"{settings}@sha256:{opts.helper_sha256}", opts.helper, src, dst,
+                str(opts.width), str(opts.height), str(opts.fps), "1", str(opts.frames),
+                str(rate), str(2 * opts.fps), "-"]
     return [opts.ffmpeg, "-nostdin", "-hide_banner", "-xerror", *raw(opts, src), "-map", "0:v:0",
             "-fps_mode", "passthrough", "-c:v", *settings.split(), "-threads", "2",
             "-b:v", f"{rate}k", "-g", str(opts.fps * 2), *COLOUR, dst]
@@ -62,6 +74,11 @@ def validate(opts, stdout, log, rate, route):
     if route != "candidate":
         receipt = f"craft-{codec} k{rate} {opts.width}x{opts.height} b8 frames={opts.frames} "
         require(stdout.startswith(receipt.encode()), "wrong Craft route, input or rate")
+        return
+    if opts.recipe in PIPES:
+        receipt = (f"{settings}@sha256:{opts.helper_sha256} k{rate} {opts.width}x{opts.height} "
+                   f"b8 frames={opts.frames} reused=0")
+        require(stdout.strip() == receipt.encode(), "wrong helper pin, rate, input or cached shot")
         return
     require(f"({settings.split()[0]})" in log, "wrong FFmpeg mapping")
     require(not re.search(r"Error parsing|Unknown option|has not been used|Failed to set (?!thread priority)", log, re.I),
@@ -115,7 +132,11 @@ def sweep(opts, work, report):
     report["source"] = digest(src)
     routes = ["candidate"] if opts.smoke else ["stock", "patched", "candidate"]
     tools = {k: getattr(opts, k) for k in ("ffmpeg", "ffprobe", *routes) if k != "candidate"}
+    if opts.recipe in PIPES:
+        tools.update(driver=opts.driver, helper=opts.helper)
     report["pins"] = {k: digest(path) for k, path in tools.items()}
+    if opts.recipe in PIPES:
+        require(report["pins"]["helper"] == opts.helper_sha256, "operator helper pin mismatch")
     if not opts.smoke:
         require(report["pins"]["stock"] != report["pins"]["patched"], "duplicate Craft binary")
     codec = RECIPES[opts.recipe][0]
@@ -157,8 +178,19 @@ def main():
     parser.add_argument("--regime", required=True)
     parser.add_argument("--recipe", required=True, choices=RECIPES)
     parser.add_argument("--rates", nargs="+", type=int, required=True)
+    parser.add_argument("--driver", type=Path, help="trusted helper_link example binary")
+    parser.add_argument("--helper", type=Path, help="absolute approved codec CLI path")
+    parser.add_argument("--helper-sha256", help="independently supplied SHA-256 of the helper")
     parser.add_argument("--smoke", action="store_true", help="candidate only, never a BD result")
     opts = parser.parse_args()
+    if opts.recipe in PIPES:
+        if not (opts.driver and opts.driver.is_absolute() and opts.helper and opts.helper.is_absolute()
+                and re.fullmatch("[0-9a-f]{64}", opts.helper_sha256 or "")):
+            parser.error("direct pipe recipes need absolute --driver, --helper and lowercase --helper-sha256")
+        if opts.frames > 2 * opts.fps:
+            parser.error("one editorial shot must fit the Craft two-second key limit")
+    elif opts.driver or opts.helper or opts.helper_sha256:
+        parser.error("helper options require an explicit pipe recipe")
     if not opts.smoke and (not opts.stock or not opts.patched or len(opts.rates) < 4):
         parser.error("supply stock and patched encbench programs and at least four rates")
     if not (opts.rates == sorted(set(opts.rates)) and 50 <= min(opts.rates) <= max(opts.rates) <= 100000

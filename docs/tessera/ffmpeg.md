@@ -260,3 +260,79 @@ and ≤2% against patched Craft on **every** plane. Kvazaar needs 2×
 and ≤5%. Report stock separately. A review result still needs whole
 exports, perceptual quality, seek and visual controls. No hidden
 retry, automatic fallback or backend selection occurs here.
+
+### Independent helper shots for the linker
+
+**Unmeasured, Linux, opt-in.** The host's `hardware::HelperLinker` takes
+one independently rendered editorial shot per call. A linker instance
+owns a specific operator-approved executable pin, provider, worker
+budget, bitrate, colour, size, depth, clock and keyframe limit. Keep its
+runtime libraries immutable and drop the instance when any installation
+or policy changes. Nothing is shared across instances, on disk, with
+ordinary continuous rate histories or with the quality-mode cache.
+
+Pass the exact number of pictures and their tight bytes to `link`. Use
+`ShotInput::I420` for `aom-av1-good6`, `svt-av1`, `kvazaar` and
+`ffmpeg-aom-rt8`, `Nv12` for `ffmpeg-x265`, or high-aligned little-endian
+`P010Le` for `ffmpeg-x265-10`. Input must be opaque, progressive,
+limited BT.709. The cache compares SHA-256 of every input byte and the
+picture count within that instance. A ripple changes placement without
+changing the bytes of a later shot. Ordinary calls pay for obtaining
+and hashing those bytes. Callers already retaining an immutable shot
+can call `prepare` once, then `link_prepared` at each new placement.
+The typed borrow binds the digest to the actual input for its lifetime.
+Changing the bytes requires a fresh preparation. A different pin,
+provider, geometry, clock, rate, key limit or worker budget is refused.
+
+A prepared hit skips a full picture scan. On misses the scoped writer
+borrows the original planes directly. For a 1920×1080 NV12 picture this
+removes 3,110,400 bytes of application staging copies by construction.
+Pipe writes and any rendering still apply. Wall time is unmeasured.
+
+A miss starts a fresh pipe and rate controller. The helper sees no
+destination or project. All MP4 samples remain private until complete
+drain and clean exit. Require one initial shown AV1 key or HEVC IDR,
+no other key, consecutive local times and exact sample count. Check
+slice or OBU structure, HEVC picture order and exact configuration bytes
+against the first accepted shot. The application owns muxing. Add the
+shot start in output clock units only at placement. Rebuild audio once
+on the continuous timeline. A rejected shot supplies no partial packets.
+The caller can retry from that boundary only with a compatible sample
+description. Otherwise abandon the private movie and rebuild with Craft.
+Stop cancels the operation. The example aborts on failure.
+
+The in-memory cache uses least-recently-used eviction, at most 1024
+shots and an explicit capacity budget for packet vectors and payloads.
+A miss may need another budget's worth of temporary packets plus codec
+working memory, configuration and input storage. The `helper_link`
+host example caps retained packets at 128 MiB and each raw shot at
+512 MiB. Its new video-only MP4 is staged beside the requested path.
+
+```sh
+helper_link "ffmpeg-x265@sha256:$PIN" /opt/ffmpeg master.nv12 result.mp4 1280 720 30000 1001 82 5000 48 19,60
+```
+
+The final argument contains interior output picture indices snapped
+by the caller as in [Export](../../crates/export/src/cuts.rs), or
+`-` for one shot. No fixed grid is synthesized. Test an exact A/B/A
+input, then change just the last chroma byte of the second A. Check
+`reused`, independent decodes and seeks, PTS, duration and colour.
+Any stale hit or changed reconstruction against independent encodes
+kills reuse. Cache speed, decoder interoperability and rate-control
+effects remain unmeasured.
+
+### Measuring the actual CLI pipe
+
+For the [raw encoder comparison](#raw-encoder-comparison), use
+`--recipe pipe-svt10`, `pipe-libaom` or `pipe-kvazaar`. Also supply
+`--driver /absolute/path/to/helper_link`, `--helper /absolute/path/to/ENCODER`
+and `--helper-sha256 HEX`. The programs are respectively `SvtAv1EncApp`,
+`aomenc` and `kvazaar`. This measures an independent low-delay CLI
+session. The FFmpeg library and shared-memory recipes remain separate.
+The source must be one real shot fitting the Craft control key limit.
+No splitting a long input at fixed times. Each repetition starts a fresh
+driver and must report the exact pinned route, rate, geometry, count
+and zero reused frames. Preserve both executable hashes. Include staging
+and file sync in the driver time. Hold on a mismatched pin, fallback,
+unstable output or a missed quality gate. Independent validation of
+effective settings and whole Export is still required.
