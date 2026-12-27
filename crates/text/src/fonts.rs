@@ -140,15 +140,49 @@ impl FontSource for DirectorySource {
         walk(&self.dirs, &mut files);
         files.sort();
         files.dedup();
-        let mut out = Vec::new();
-        for f in files {
-            let Ok(mut file) = std::fs::File::open(&f) else { continue };
-            for n in read_faces(&mut file) {
-                out.push(info_from(n, FaceData::File(f.clone()), "system"));
-            }
-        }
-        out
+        read_files(&files, SCAN_READERS)
     }
+}
+
+/// Files being read at once in a scan. Most of a first scan waits for the disk, so this is a queue
+/// depth, not a core count.
+const SCAN_READERS: usize = 16;
+/// Files a reader takes at a time. A folder with no more than this starts no threads.
+const SCAN_CHUNK: usize = 16;
+
+/// The faces of `files`, in the order of `files`: the first face of a family and style wins, and
+/// face ids follow this order.
+///
+/// Plain threads, not Rayon: text is laid out on Rayon workers, and [`scan_system`] holds [`SCAN`]
+/// here. A worker waiting for its share could steal another frame that also needs the scan and
+/// lock [`SCAN`] twice.
+fn read_files(files: &[PathBuf], readers: usize) -> Vec<FaceInfo> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let read = || {
+        let mut parts = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(chunk) = files.chunks(SCAN_CHUNK).nth(i) else { return parts };
+            let mut faces = Vec::new();
+            for f in chunk {
+                let Ok(mut file) = std::fs::File::open(f) else { continue };
+                faces.extend(read_faces(&mut file).into_iter().map(|n| info_from(n, FaceData::File(f.clone()), "system")));
+            }
+            parts.push((i, faces));
+        }
+    };
+    let extra = readers.min(files.len().div_ceil(SCAN_CHUNK)).saturating_sub(1);
+    let mut parts = std::thread::scope(|s| {
+        // This thread reads too, so a thread that cannot start only makes the scan slower.
+        let started: Vec<_> = (0..extra).map_while(|_| std::thread::Builder::new().name("font-read".into()).spawn_scoped(s, read).ok()).collect();
+        let mut parts = read();
+        for reader in started {
+            parts.extend(reader.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        parts
+    });
+    parts.sort_unstable_by_key(|(i, _)| *i);
+    parts.into_iter().flat_map(|(_, faces)| faces).collect()
 }
 
 fn info_from(n: FaceNames, data: FaceData, origin: &'static str) -> FaceInfo {

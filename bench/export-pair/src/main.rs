@@ -67,9 +67,13 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
     c.enable_motion_blur = matches!(name, "matte-blur" | "motion-blur");
     let background = solid(&mut p, &c, size, [0.2, 0.25, 0.3]);
     match name {
-        "title" => {
+        "title" | "title-missing" => {
             let mut l = build::layer(&mut p, &c, "Title", LayerSource::Text, size, None);
-            let doc = TextDoc { text: "Northern Lights".into(), size: 52.0, ..Default::default() };
+            let mut doc = TextDoc { text: "Northern Lights".into(), size: 52.0, ..Default::default() };
+            if name == "title-missing" {
+                // Draws like "title", after a search of every installed font.
+                doc.font = "EffectCraft Missing Family".into();
+            }
             l.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
             motion(&mut l, 45.0, h as f64 * 0.5);
             c.layers.push(l);

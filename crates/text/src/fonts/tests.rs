@@ -656,3 +656,35 @@ fn a_font_file_replaced_at_the_same_path_is_read_again() {
     assert_eq!(new_meta.len(), 11);
     assert_eq!(old.as_slice(), b"old");
 }
+
+/// Face ids and the winner of a duplicate family and style follow the order of the files, however
+/// many readers share a scan and whatever they find in them.
+#[test]
+fn a_shared_scan_keeps_the_file_order() {
+    let dir = std::env::temp_dir().join(format!("ec-font-order-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kinds: [&[u8]; 4] = [NOTO_SERIF_REGULAR, INTER_BOLD, b"not a font", JETBRAINS_MONO_REGULAR];
+    let mut files: Vec<PathBuf> = (0..3 * SCAN_CHUNK + 5)
+        .map(|i| {
+            let path = dir.join(format!("{i:03}.ttf"));
+            std::fs::write(&path, kinds[i % kinds.len()]).unwrap();
+            path
+        })
+        .collect();
+    files.insert(SCAN_CHUNK, dir.join("missing.ttf"));
+    let found: Vec<(PathBuf, String)> = read_files(&files, SCAN_READERS)
+        .into_iter()
+        .map(|f| match f.data {
+            FaceData::File(path) => (path, f.family),
+            _ => panic!("a scanned face comes from a file"),
+        })
+        .collect();
+    let expected: Vec<(PathBuf, String)> = files
+        .iter()
+        .filter_map(|path| std::fs::read(path).ok().map(|data| (path, data)))
+        .flat_map(|(path, data)| read_faces_bytes(&data).into_iter().map(move |n| (path.clone(), n.family)))
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(expected.len() > 2 * SCAN_CHUNK);
+    assert_eq!(found, expected);
+}
