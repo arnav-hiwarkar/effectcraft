@@ -1,7 +1,8 @@
 """Checks for false speedups caused by incomplete pairs or silent output changes."""
 import unittest
 
-from compare import SMOKE, aggregate, summarize
+from compare import aggregate, summarize
+from run import SMOKE
 
 
 class Pairs(unittest.TestCase):

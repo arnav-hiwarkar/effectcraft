@@ -322,3 +322,14 @@ above 1.10 or any job wall regression above 2%. Drift in file bytes,
 decoded frames or stream description aborts scoring. Inspect individual
 rows for noise and route eligibility. These timings include fallback
 paths. They don't measure warm project reuse, cuts-only, HW or PNG.
+
+## Does a raw speedup survive delivery?
+
+Pass `--delivery` to both run.py and compare.py for a small cold CPU screen.
+It pairs each compressed case with the same scene, dimensions and frame
+range in uncompressed MOV. Keep the exposed blur as a negative control for
+the opaque cover. Compare process ratios across the two formats for a
+scene. Raw still packs and writes frames, so subtracting its time from a
+codec run does not isolate encode time. The suite has no warm reuse,
+hardware, cuts-only or PNG path. Use `--codecs-only` only when the raw
+controls are deliberately out of scope.

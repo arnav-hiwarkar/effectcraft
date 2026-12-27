@@ -27,6 +27,33 @@ SMOKE += [
 FULL = [(scene, "raw", 1920, 1080, 24 if scene.startswith("matte") else 12) for scene in SCENES] + SMOKE[len(SCENES):]
 
 
+# Hold scene, geometry and frame range fixed across each delivery contrast.
+DELIVERY = [
+    (scene, codec, width, height, frames)
+    for scene, width, height, frames, codecs in (
+        ("hidden", 960, 540, 4, ("raw", "h264")),
+        ("exposed", 960, 540, 4, ("raw", "h264")),
+        ("demo", 1920, 1080, 6, ("raw", "h264")),
+        ("moving", 640, 360, 12, ("raw", "h264", "hevc", "av1")),
+        ("alpha", 640, 360, 12, ("raw", "prores")),
+    )
+    for codec in codecs
+]
+
+
+def add_suite_args(parser):
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--full", action="store_true")
+    suite.add_argument("--delivery", action="store_true",
+                       help="pair raw controls with compressed exports of the same frames")
+    parser.add_argument("--codecs-only", action="store_true")
+
+
+def selected_cases(args):
+    cases = DELIVERY if args.delivery else FULL if args.full else SMOKE
+    return [case for case in cases if not args.codecs_only or case[1] != "raw"]
+
+
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -121,17 +148,14 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--cpu", action="store_true", help="include process CPU milliseconds per frame and average core use")
-    parser.add_argument("--full", action="store_true")
-    parser.add_argument("--codecs-only", action="store_true")
+    add_suite_args(parser)
     args = parser.parse_args()
     bins = [(p.resolve(strict=True), digest(p)) for p in args.binaries]
     if args.repeat < 1 or args.threads < 1 or len({p.name for p, _ in bins}) != len(bins):
         parser.error("positive repeat and threads, unique binary names required")
     failed = False
     with args.results.open("x") as receipts:
-        for i, case in enumerate(FULL if args.full else SMOKE):
-            if args.codecs_only and case[1] == "raw":
-                continue
+        for i, case in enumerate(selected_cases(args)):
             for rep in range(args.repeat):
                 for exe, sha in bins[::(-1 if (rep + i) % 2 else 1)]:
                     row = dict(case=case, rep=rep, binary=exe.name, sha256=sha,

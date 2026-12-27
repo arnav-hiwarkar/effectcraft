@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import geometric_mean, median
 import sys
 
-from run import FULL, SMOKE
+from run import add_suite_args, selected_cases
 
 
 def summarize(rows, cases, baseline, candidate, repeat):
@@ -74,14 +74,11 @@ def main():
     parser.add_argument("baseline")
     parser.add_argument("candidate")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--full", action="store_true")
-    parser.add_argument("--codecs-only", action="store_true")
+    add_suite_args(parser)
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("expected at least one measurement")
-    cases = FULL if args.full else SMOKE
-    if args.codecs_only:
-        cases = [case for case in cases if case[1] != "raw"]
+    cases = selected_cases(args)
     rows = [json.loads(line) for line in args.receipts.read_text().splitlines()]
     verdicts = list(summarize(rows, cases, args.baseline, args.candidate, args.repeat))
     print("scene codec width height frames verdict base_ms head_ms paired_speedup base_peak_MiB head_peak_MiB process_ratio rss_ratio")
