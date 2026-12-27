@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch as mock
 
-from cow_linker import BLOCK, WINDOW, patch, probe
+from cow_linker import BLOCK, WINDOW, patch, probe, shifted_bytes
 
 
 class CowTest(unittest.TestCase):
@@ -33,6 +33,15 @@ class CowTest(unittest.TestCase):
                     self.assertEqual(stats["reusable"], 0)
                 elif new == old:
                     self.assertEqual(stats["dirty"], 0)
+
+    def test_shift_diagnostic_excludes_blocks_already_reusable(self):
+        old = bytes(range(251)) * (WINDOW // 251 + BLOCK)
+        new = old[:BLOCK] + b"x" + old[BLOCK:]
+        # First block stays put, the next straddles the insertion.
+        self.assertEqual(shifted_bytes(BytesIO(old), BytesIO(new), 1),
+                         (len(new) // BLOCK - 2) * BLOCK)
+        self.assertEqual(shifted_bytes(BytesIO(new), BytesIO(old), -1),
+                         (len(old) // BLOCK - 1) * BLOCK)
 
     def test_clone_and_partial_failure_have_distinct_receipts(self):
         def snapshot(previous, target):

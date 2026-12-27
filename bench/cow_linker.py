@@ -73,6 +73,34 @@ def patch(snapshot, revision, output):
     return dict(size=size, dirty=dirty, reusable=size - dirty, runs=runs)
 
 
+def shifted_bytes(old, new, delta):
+    """Count dirty full blocks matching the old movie at the EOF displacement.
+
+    Diagnostic only. A single insertion can shift an entire matching suffix
+    by an unaligned amount that a range clone cannot normally represent.
+    """
+    if not delta:
+        return 0
+    recovered = offset = 0
+    while window := new.read(WINDOW):
+        old.seek(offset)
+        same = old.read(len(window))
+        start = offset - delta
+        if start + len(window) > 0:
+            old.seek(max(start, 0))
+            skip = max(-start, 0)
+            shifted = old.read(len(window) - skip)
+            for pos in range(0, len(window) - BLOCK + 1, BLOCK):
+                if pos < skip:
+                    continue
+                block = window[pos:pos + BLOCK]
+                index = pos - skip
+                if block != same[pos:pos + BLOCK] and block == shifted[index:index + BLOCK]:
+                    recovered += BLOCK
+        offset += len(window)
+    return recovered
+
+
 def write_bytes():
     """Linux task accounting, including allocation rounding, not device IO."""
     try:
@@ -116,7 +144,10 @@ def probe(previous, revision, folder):
                     raise ValueError("delivery differs from reference")
                 if not chunk:
                     break
-        return dict(stats, method=method, delivery_ns=elapsed, task_write_bytes=stats_io,
+        delta = stats["size"] - previous.stat().st_size
+        with previous.open("rb") as old, revision.open("rb") as new:
+            stats["shifted"] = shifted_bytes(old, new, delta)
+        return dict(stats, delta=delta, method=method, delivery_ns=elapsed, task_write_bytes=stats_io,
                     written=stats["size"] if method == "copy" else stats["dirty"])
 
 
