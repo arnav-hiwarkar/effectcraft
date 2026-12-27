@@ -1258,7 +1258,9 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         if !adapters.iter().all(VideoAdapter::requires_hardware_probe) {
             return usage_err("--video-encoder hardware requires a live hardware probe for every helper, for example nvenc-probe=ABSOLUTE_PATH");
         }
-        note!("Hardware encoding requested. Quality may differ and software may take over before input.");
+        if !args.flag("--require-hardware") {
+            note!("Hardware encoding requested. Quality may differ and software may take over before input.");
+        }
     }
     let mut encoder = VideoHelperEncoder::from_adapters(adapters).map_err(Failure::Usage)?;
     if !points.is_empty() {
@@ -1478,7 +1480,10 @@ fn render_receipt(
         return Err(Failure::Error(failed.join("; ")));
     }
     let mut receipt = json!({"rendered": results});
-    if let Some(choice) = args.opt("--video-encoder") {
+    if args.flag("--require-hardware") {
+        receipt["requestedVideoEncoder"] = json!("hardware");
+        receipt["requireHardwareApi"] = json!(true);
+    } else if let Some(choice) = args.opt("--video-encoder") {
         receipt["requestedVideoEncoder"] = json!(choice);
     }
     memory::finish(&mut receipt, args)?;
@@ -2356,6 +2361,23 @@ mod tests {
         ] {
             let mut s = Session::default();
             assert!(matches!(video_helpers(&args, &mut s), Err(Failure::Usage(_))));
+        }
+    }
+
+    #[test]
+    fn hardware_preference_and_strict_api_requirement_are_distinct_in_receipts() {
+        let session = Session::default();
+        for options in [
+            &["--require-hardware"][..],
+            &["--video-encoder", "hardware", "--require-hardware"],
+            &["--video-encoder", "hardware"],
+        ] {
+            let args = helper_args("qsv-probe", "hevc", options);
+            let receipt = render_receipt(&session, &args, &Default::default(), false, std::time::Instant::now(), None)
+                .map_err(Failure::message)
+                .unwrap();
+            assert_eq!(receipt["requestedVideoEncoder"], "hardware");
+            assert_eq!(receipt["requireHardwareApi"] == true, options.contains(&"--require-hardware"));
         }
     }
 

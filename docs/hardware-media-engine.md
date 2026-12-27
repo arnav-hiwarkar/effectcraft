@@ -26,6 +26,9 @@ rendering available while selecting the built-in video encoder.
   certify quality parity. A saved HEVC quality setting stays in effect and
   causes the bitrate probe to decline. Use `--bitrate` to request bitrate
   control explicitly. Software fallback remains possible before input.
+  Add `--require-hardware` to fail if a named API cannot accept the job.
+  The JSON receipt then includes `requireHardwareApi` set to true. An API
+  probe alone cannot confirm physical execution or matched quality.
 
 The choice applies to this invocation. Omit the selector to keep existing
 helper commands, including external software encoders and raw VT trials.
