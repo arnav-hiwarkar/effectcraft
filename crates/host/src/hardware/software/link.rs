@@ -8,7 +8,7 @@ use effectcraft_export::{ExportError, HardwarePacket, HardwareRequest};
 use effectcraft_software::{InputPicture, InputView, Install, Provider, Request, encode_pictures};
 use sha2::{Digest, Sha256};
 
-use super::{Samples, Software, digest};
+use super::{Limits, Samples, Software};
 
 /// Tight successive pictures in one immutable, limited BT.709 shot.
 #[derive(Clone, Copy)]
@@ -207,7 +207,7 @@ fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<
     let result = encode_pictures(
         request,
         install,
-        digest,
+        |file| Limits { stop: Some(stop), by: None }.fingerprint(file),
         stop,
         |index, _| prepared.picture(index),
         |packet| {

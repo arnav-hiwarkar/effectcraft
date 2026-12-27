@@ -232,15 +232,19 @@ pub struct Install<'a> {
     pub expected_sha256: [u8; 32],
 }
 
+/// Basenames shared by managed discovery and the two independent protocols.
+pub const SVT_SIDECAR: &str = "effectcraft-svt";
+pub const FFMPEG_SIDECAR: &str = "effectcraft-ffmpeg";
+
 /// Verify the separately installed shared-memory sidecar just like the CLI
 /// encoders. The caller launches the returned descriptor, never the pathname.
 pub fn pinned_svt_sidecar(install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
-    provider::pinned_program("effectcraft-svt", install, sha256)
+    provider::pinned_program(SVT_SIDECAR, install, sha256)
 }
 
 /// Pin the FAV1 peer separately from both stock FFmpeg and the SVT1 peer.
 pub fn pinned_ffmpeg_sidecar(install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
-    provider::pinned_program("effectcraft-ffmpeg", install, sha256)
+    provider::pinned_program(FFMPEG_SIDECAR, install, sha256)
 }
 
 /// Pin the operator's separate FFmpeg installation for the Vulkan compute

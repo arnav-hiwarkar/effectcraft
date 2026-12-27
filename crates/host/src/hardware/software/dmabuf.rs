@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use effectcraft_export::{ExportError, HardwareCodec, HardwarePacket, HardwareRequest};
 
-use super::{POLL, annex_b_sample, digest};
+use super::{Limits, POLL, annex_b_sample};
 
 const MAX_OUTPUT: u64 = 64 << 20;
 
@@ -96,13 +96,7 @@ impl Vaapi<'_> {
     /// the caller before a clean drain and the ordinary splice validator.
     /// Supply no advice or one optional half-open [left, top, right, bottom]
     /// region per display picture, requesting a small quality increase.
-    pub fn encode_held(
-        &self,
-        r: &HardwareRequest,
-        s: HeldSurface<'_>,
-        advice: &[Option<[u32; 4]>],
-        stop: &AtomicBool,
-    ) -> Result<HeldGroup, ExportError> {
+    pub fn encode_held(&self, r: &HardwareRequest, s: HeldSurface<'_>, advice: &[Option<[u32; 4]>], stop: &AtomicBool) -> Result<HeldGroup, ExportError> {
         validate(r, &s)?;
         let roi = regions(r, advice)?;
         if stop.load(Ordering::Relaxed) {
@@ -113,14 +107,30 @@ impl Vaapi<'_> {
         }
         let mut exe = File::open(self.program).map_err(io_error)?;
         let meta = exe.metadata().map_err(io_error)?;
-        if !meta.is_file() || meta.permissions().mode() & 0o6022 != 0 || exe.as_raw_fd() < 3 || digest(&mut exe).map_err(io_error)? != self.sha256 {
+        if !meta.is_file() || meta.permissions().mode() & 0o6022 != 0 || exe.as_raw_fd() < 3 {
+            return Err(ExportError::Unsupported("untrusted DMA-BUF peer".into()));
+        }
+        let pin = Limits { stop: Some(stop), by: None }.fingerprint(&mut exe);
+        if stop.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
+        if pin.map_err(io_error)? != self.sha256 {
             return Err(ExportError::Unsupported("untrusted DMA-BUF peer".into()));
         }
         // Execute the open inode. Do not resolve the original path again.
         let mut out = tempfile::tempfile().map_err(io_error)?;
         let args = [
-            u32::from(self.render_node), r.width, r.height, u32::from(r.bit_depth), s.y_pitch, s.uv_pitch, s.uv_offset,
-            r.rate[0], r.rate[1], r.frames as u32, r.bitrate_kbps,
+            u32::from(self.render_node),
+            r.width,
+            r.height,
+            u32::from(r.bit_depth),
+            s.y_pitch,
+            s.uv_pitch,
+            s.uv_offset,
+            r.rate[0],
+            r.rate[1],
+            r.frames as u32,
+            r.bitrate_kbps,
         ];
         let mut child = Command::new(format!("/proc/self/fd/{}", exe.as_raw_fd()))
             .env_clear()

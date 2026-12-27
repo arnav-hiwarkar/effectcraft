@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use effectcraft_export::{ExportError, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, av1_sample_is_key};
 use effectcraft_software::{Install, Request, pinned_ffmpeg_sidecar, pinned_svt_sidecar};
 
-use super::{POLL, digest, hex};
+use super::{Limits, POLL, hex};
 use ring::Ring;
 
 const STALL: Duration = Duration::from_secs(30);
@@ -222,7 +222,12 @@ pub(super) fn open<'a>(
     let hold = preset.static_delivery().then(|| hold::Plan::reserve(request)).transpose()?;
     let frames = if hold.is_some() { request.keyint } else { request.frames };
     let number = if ffmpeg || hold.is_some() { Preset::P8 as u32 } else { preset as u32 };
-    let binary = if ffmpeg { pinned_ffmpeg_sidecar(&install, digest) } else { pinned_svt_sidecar(&install, digest) }.map_err(declined)?;
+    let limits = Limits { stop, by: Some(by) };
+    limits.discovery()?;
+    let digest = |file: &mut std::fs::File| limits.fingerprint(file);
+    let binary = if ffmpeg { pinned_ffmpeg_sidecar(&install, digest) } else { pinned_svt_sidecar(&install, digest) };
+    limits.discovery()?;
+    let binary = binary.map_err(declined)?;
     let ring = Ring::new(request.width, request.height, frames).map_err(declined)?;
     let mut peer = Peer::start(binary, &ring, stop, ffmpeg).map_err(declined)?;
     // SVT 4's level of parallelism is a level, not a thread count.

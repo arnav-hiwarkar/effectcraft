@@ -6,28 +6,34 @@ use std::os::unix::fs::MetadataExt;
 use crate::{HevcParallelism, Install, Provider, Request, invalid};
 
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
-    let name = match provider {
-        Provider::FfmpegAomRealtime8 | Provider::FfmpegX265Nv12 | Provider::FfmpegX265P010 => "ffmpeg",
-        Provider::SvtAv1Offline(_) | Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => {
-            "SvtAv1EncApp"
+    pinned_program(provider.executable_name(), install, sha256)
+}
+
+impl Provider {
+    /// Fixed basename shared by managed discovery and descriptor verification.
+    pub fn executable_name(self) -> &'static str {
+        match self {
+            Provider::FfmpegAomRealtime8 | Provider::FfmpegX265Nv12 | Provider::FfmpegX265P010 => "ffmpeg",
+            Provider::SvtAv1Offline(_) | Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => {
+                "SvtAv1EncApp"
+            }
+            Provider::AomAv1Realtime8
+            | Provider::AomAv1LumaGrain
+            | Provider::AomAv1Realtime10
+            | Provider::AomAv1Good6
+            | Provider::AomAv1Realtime8Screen
+            | Provider::AomAv1Realtime10Screen
+            | Provider::AomAv1Good6Screen
+            | Provider::AomAv1Superres(_) => "aomenc",
+            Provider::KvazaarHevcFast
+            | Provider::KvazaarHevcScreen
+            | Provider::KvazaarHevcIntra
+            | Provider::KvazaarHevcFixed(_)
+            | Provider::KvazaarHevcB8
+            | Provider::KvazaarHevcWpp
+            | Provider::KvazaarHevcTiles => "kvazaar",
         }
-        Provider::AomAv1Realtime8
-        | Provider::AomAv1LumaGrain
-        | Provider::AomAv1Realtime10
-        | Provider::AomAv1Good6
-        | Provider::AomAv1Realtime8Screen
-        | Provider::AomAv1Realtime10Screen
-        | Provider::AomAv1Good6Screen
-        | Provider::AomAv1Superres(_) => "aomenc",
-        Provider::KvazaarHevcFast
-        | Provider::KvazaarHevcScreen
-        | Provider::KvazaarHevcIntra
-        | Provider::KvazaarHevcFixed(_)
-        | Provider::KvazaarHevcB8
-        | Provider::KvazaarHevcWpp
-        | Provider::KvazaarHevcTiles => "kvazaar",
-    };
-    pinned_program(name, install, sha256)
+    }
 }
 
 pub(super) fn pinned_program(name: &str, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {

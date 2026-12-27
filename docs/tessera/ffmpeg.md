@@ -191,8 +191,17 @@ cross it. This dialect differs from SVT1, which keeps four-byte input commands.
 
 For a reproducible deployment, record the absolute executable path and
 `@sha256:HEX` pin for each recipe alongside its build and licence inventory.
-The FFmpeg recipes also accept `installed` to resolve a sibling under the
-CLI's `helpers` directory. Direct encoder recipes require explicit paths.
+On Linux, any pinned software recipe below also accepts `installed` to resolve
+the protocol's fixed executable under the CLI's `helpers` directory.
+For example, `--video-helper svt-av1@sha256:HEX=installed` selects
+`helpers/SvtAv1EncApp`. Changing the recipe to `svt-shm-p8` requires the
+separate peer and its own pin. A missing or mismatched binary cannot switch
+to a PATH lookup. Absolute paths keep their existing behaviour.
+
+Verification checks cancellation between 64 KiB reads. Shared helper discovery
+also checks the trial deadline directly. Dropping a timed-out pipe trial signals
+the verifier before joining its worker. These checks cannot interrupt a blocked
+filesystem operation. Use a local, immutable installation.
 
 | Selected recipe | Executable | Host handoff |
 | --- | --- | --- |
@@ -200,6 +209,7 @@ CLI's `helpers` directory. Direct encoder recipes require explicit paths.
 | `aom-av1`, `aom-av1-good6`, `kvazaar`, `kvazaar-wpp` | aomenc or kvazaar | I420 pipe |
 | `ffmpeg-aom-rt8` | ffmpeg | I420 pipe |
 | `ffmpeg-x265`, `ffmpeg-x265-10` | ffmpeg | NV12 or P010 pipe |
+| `svt-shm-p8`, `svt-shm-p8-hold` | effectcraft-svt | SVT1 slots |
 | `ffmpeg-shm-rt8`, `ffmpeg-shm-rt8-hold` | effectcraft-ffmpeg | FAV1 slots with their own ownership rules |
 
 On successful pipe drain, `borrowed I420` counts immutable pictures received
