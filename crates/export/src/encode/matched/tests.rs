@@ -86,6 +86,36 @@ fn decode(path: &str, frames: u64) -> Vec<Picture> {
 }
 
 #[test]
+fn only_fresh_aligned_independent_avc_groups_can_run_together() {
+    with_card(true, |job| {
+        let mut cx = Cx::new(&job);
+        cx.even_groups = true;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let setup = super::super::prepare_movie(&cx, cx.comp().unwrap(), 64, 48, FRAMES, false).unwrap();
+        let mut encoders = super::super::MovieEncoders {
+            w: 64,
+            h: 48,
+            rate: RATE,
+            codes: setup.codes,
+            channels: setup.channels,
+            keyint: setup.keyint,
+            even: setup.even,
+            threads: Some(1),
+            gop_pool: usize::MAX,
+        };
+        let interval = u64::from(GROUP);
+        pool.install(|| {
+            assert!(encoders.groups(&cx, interval..FRAMES).unwrap().parallel());
+            assert!(!encoders.groups(&cx, 1..FRAMES).unwrap().parallel());
+            let opening = encoders.opening(&cx, 0..FRAMES, None).unwrap();
+            assert!(!encoders.initial_run(&cx, &setup.tracks, opening, Some(interval)).unwrap().parallel());
+            encoders.even = false;
+            assert!(!encoders.groups(&cx, 0..FRAMES).unwrap().parallel());
+        });
+    });
+}
+
+#[test]
 fn queue_replay_matches_fresh_balanced_in_display_order_through_the_final_edit() {
     with_card(false, |job| {
         let mut done = 0;
