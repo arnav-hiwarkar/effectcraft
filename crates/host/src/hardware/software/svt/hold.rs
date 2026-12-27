@@ -133,6 +133,11 @@ impl Hold<'_> {
             Input::Retained(_) => return Err(invalid("stale planar generation")),
         }
         if i < r.keyint {
+            if i == 2 && !self.job.ffmpeg {
+                // Both uploads are proven identical. The SVT1 child can
+                // queue reads without waiting for writable slot credit.
+                self.job.ring.freeze_pair().map_err(|e| invalid(&e.to_string()))?;
+            }
             if i >= 2 {
                 self.job.repeat_planar(u64::from(i - 2))?;
             }

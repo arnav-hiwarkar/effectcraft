@@ -45,6 +45,7 @@ pub(super) struct Ring {
     sent: u32,
     consumed: u32,
     packets: u32,
+    frozen: bool,
     // Proof about the physical slots, independent of packet delivery.
     chroma: [Option<[u8; 2]>; SLOTS as usize],
 }
@@ -55,11 +56,22 @@ impl Ring {
         let pixels = (width * height) as usize;
         let file = tempfile::tempfile_in("/dev/shm")?;
         file.set_len((pixels * 3) as u64)?;
-        Ok(Self { file, pixels, frames, sent: 0, consumed: 0, packets: 0, chroma: [None; SLOTS as usize] })
+        Ok(Self { file, pixels, frames, sent: 0, consumed: 0, packets: 0, frozen: false, chroma: [None; SLOTS as usize] })
+    }
+
+    // Only a verified static SVT pair can give up write access permanently.
+    // Multiple reads of the same bytes can then be queued before the first
+    // import completes. Each still requires its own ordered release and packet.
+    pub fn freeze_pair(&mut self) -> io::Result<()> {
+        if self.sent != SLOTS || self.frozen {
+            return Err(bad("expected two initial AV1 slot uploads"));
+        }
+        self.frozen = true;
+        Ok(())
     }
 
     pub fn full(&self) -> bool {
-        self.sent - self.consumed >= SLOTS || self.sent - self.packets >= WINDOW
+        (!self.frozen && self.sent - self.consumed >= SLOTS) || self.sent - self.packets >= WINDOW
     }
 
     pub fn write(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> io::Result<u32> {
@@ -70,7 +82,7 @@ impl Ring {
         self.store([(0, y), (0, u), (0, v)])
     }
 
-    fn released_generation(&self, source: u64) -> io::Result<()> {
+    fn check_generation(&self, source: u64) -> io::Result<()> {
         if self.full() || self.sent >= self.frames || self.sent.checked_sub(SLOTS).map(u64::from) != Some(source) {
             return Err(bad("unexpected AV1 slot generation or missing credit"));
         }
@@ -78,13 +90,16 @@ impl Ring {
     }
 
     pub fn patch(&mut self, source: u64, changes: [(usize, &[u8]); 3]) -> io::Result<u32> {
-        self.released_generation(source)?;
+        self.check_generation(source)?;
         self.store(changes)
     }
 
     // Validate every plane before touching any bytes. An I/O failure after
     // a partial write is terminal via Job::send, never a replay opportunity.
     fn store(&mut self, changes: [(usize, &[u8]); 3]) -> io::Result<u32> {
+        if self.frozen {
+            return Err(bad("cannot overwrite a frozen AV1 slot"));
+        }
         let n = self.pixels;
         let sizes = [n, n / 4, n / 4];
         for ((start, bytes), len) in changes.into_iter().zip(sizes) {
@@ -125,10 +140,10 @@ impl Ring {
         Ok(index)
     }
 
-    // The previous occupant has been imported. No later write has been
-    // made to this slot. Advertise a fresh ordinal on the same wire.
+    // The previous occupant is released or permanently immutable. In
+    // either case the helper still imports a fresh ordinal on the same wire.
     pub fn reuse(&mut self, source: u64) -> io::Result<u32> {
-        self.released_generation(source)?;
+        self.check_generation(source)?;
         let index = self.sent;
         self.sent += 1;
         Ok(index)
@@ -175,6 +190,40 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_slots_allow_only_reads_and_keep_the_packet_window_and_release_order() -> io::Result<()> {
+        let mut ring = Ring::new(64, 64, WINDOW + 1)?;
+        let upload = |ring: &mut Ring| ring.write(&[90; 4096], &[128; 1024], &[128; 1024]);
+        upload(&mut ring)?;
+        assert!(ring.freeze_pair().is_err());
+        upload(&mut ring)?;
+        assert!(ring.full());
+        ring.freeze_pair()?;
+        assert!(upload(&mut ring).is_err());
+        assert!(ring.patch(0, [(0, &[10]), (0, &[]), (0, &[])]).is_err());
+        for i in SLOTS..WINDOW {
+            assert!(ring.reuse(u64::from(i - 1)).is_err());
+            assert_eq!(ring.reuse(u64::from(i - SLOTS))?, i);
+        }
+        assert!(ring.full());
+        assert!(ring.release(1).is_err());
+        assert!(ring.packet(0).is_err());
+        ring.release(0)?;
+        assert!(ring.full());
+        ring.packet(0)?;
+        assert!(!ring.full());
+        assert!(upload(&mut ring).is_err());
+        ring.reuse(u64::from(WINDOW - SLOTS))?;
+        for i in 1..=WINDOW {
+            assert!(ring.packet(i).is_err());
+            ring.release(i)?;
+            assert!(!ring.drained(WINDOW + 1));
+            ring.packet(i)?;
+        }
+        assert!(ring.drained(WINDOW + 1));
+        Ok(())
+    }
 
     #[test]
     fn dense_upload_resumes_inside_each_plane_after_short_writes() -> io::Result<()> {
