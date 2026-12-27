@@ -383,7 +383,9 @@ impl Winner {
         let rate = setup.tracks.rate;
         let first = self.groups.first().ok_or_else(|| super::enc("missing H.264 seed"))?;
         let (entry, delay, k) = (first.entry.clone(), first.delay, first.packets.len());
-        super::write_ready_avc(job, comp, st, setup, entry, delay, |index| {
+        let MovieSetup { tracks, window, span_end, cursor, samples, .. } = setup;
+        let mux = super::MuxSetup { tracks, window, span_end, cursor, samples };
+        super::write_ready_avc(job, comp, st, mux, entry, delay, |index| {
             let group = self.order.get(index as usize / k).ok_or_else(|| super::enc("missing H.264 group"))?;
             let packet = &self.groups[group.slot].packets[index as usize % k];
             let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };

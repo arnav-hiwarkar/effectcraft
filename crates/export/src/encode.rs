@@ -1640,14 +1640,17 @@ struct MovieSetup<'a> {
     window: crate::admission::Window<'static>,
 }
 
-fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_external: bool) -> Result<MovieSetup<'a>> {
+struct MuxSetup {
+    tracks: MovieTracks,
+    window: crate::admission::Window<'static>,
+    span_end: Tick,
+    cursor: i64,
+    samples: u64,
+}
+
+fn prepare_mux(job: &Cx, comp: &Comp, w: u32, h: u32, total: u64, window: crate::admission::Window<'static>) -> Result<MuxSetup> {
     let rate = job.settings.rate(comp);
     let fmt = job.output.format;
-    let channels = job.output.channels;
-    let codes = output_codes(&job.project.settings, channels);
-
-    let window = crate::admission::admit(job, comp, total);
-    static SERIAL: Beside = Beside::SERIAL;
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let (span_start, span_end) = job.settings.span(comp);
     let sr = job.output.audio_sample_rate;
@@ -1670,6 +1673,20 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
         movie_ts
     };
     let prepared = with_audio.then(|| prepare_audio(brand, job.output, samples, movie_ts)).transpose()?;
+    let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, audio: prepared };
+    Ok(MuxSetup { tracks, window, span_end, cursor, samples })
+}
+
+fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_external: bool) -> Result<MovieSetup<'a>> {
+    let rate = job.settings.rate(comp);
+    let fmt = job.output.format;
+    let channels = job.output.channels;
+    let codes = output_codes(&job.project.settings, channels);
+
+    let window = crate::admission::admit(job, comp, total);
+    static SERIAL: Beside = Beside::SERIAL;
+    let MuxSetup { tracks, window, span_end, cursor, samples } = prepare_mux(job, comp, w, h, total, window)?;
+    let brand = tracks.brand;
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());
     let external = if try_external { crate::hardware::open(job, w, h, rate, codes)? } else { None };
@@ -1707,7 +1724,6 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
         log::info!(target: "effectcraft_export", "Even groups do not apply to this output: its usual rate control is used");
     }
 
-    let tracks = MovieTracks { brand, w, h, total, rate, movie_ts, audio: prepared };
     Ok(MovieSetup { tracks, channels, codes, span_end, cursor, samples, keyint, external, reuse, even, beside, limits, window })
 }
 
@@ -2033,6 +2049,21 @@ fn preferred_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) ->
 
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
     check_movie_stop(job)?;
+    if companions.is_none()
+        && let Some(link) = job.source_link.as_deref()
+        && let Some((entry, delay)) = link.complete_track(st.total)
+    {
+        let window = crate::admission::admit_remux(job, comp, st.total);
+        let setup = prepare_mux(job, comp, w, h, st.total, window)?;
+        let mut packets = link.packets();
+        let report = write_ready_avc(job, comp, st, setup, entry, delay, |_| {
+            let sample = packets.next().flatten().ok_or_else(|| enc("missing linked AVC sample"))?;
+            Ok((sample, false))
+        })?;
+        let _ = job.linked_samples.set(st.total);
+        let _ = job.passed_through.set("remuxed original samples");
+        return Ok(report);
+    }
     // AVC and HEVC companions mirror the leader's MP4 writes, including
     // on a whole-history replay. AV1 has its own packet fanout policy.
     if let Some((setup, opening, ready)) = preferred_movie(job, comp, w, h, st.total) {
@@ -2109,12 +2140,12 @@ fn write_ready_avc<'p>(
     job: &Cx,
     comp: &Comp,
     st: &mut State<'_>,
-    setup: MovieSetup<'_>,
+    setup: MuxSetup,
     entry: SampleEntry,
     delay: Option<i64>,
     mut packet_at: impl FnMut(u64) -> Result<(WriteSample<'p>, bool)>,
 ) -> Result<Report> {
-    let MovieSetup { tracks, window, span_end, mut cursor, samples, .. } = setup;
+    let MuxSetup { tracks, window, span_end, mut cursor, samples } = setup;
     let MovieTracks { rate, movie_ts, total, w, h, .. } = tracks;
     let with_audio = tracks.audio.is_some();
     check_movie_stop(job)?;
@@ -2163,20 +2194,6 @@ async fn movie_attempt<'a>(
     companions: &mut Option<&mut dyn Av1Muxes>,
     setup: MovieSetup<'a>,
 ) -> Result<Option<Report>> {
-    if companions.is_none()
-        && setup.external.is_none()
-        && let Some(link) = job.source_link.as_deref()
-        && let Some((entry, delay)) = link.complete_track(st.total)
-    {
-        let mut packets = link.packets();
-        let report = write_ready_avc(job, comp, st, setup, entry, delay, |_| {
-            let sample = packets.next().flatten().ok_or_else(|| enc("missing linked AVC sample"))?;
-            Ok((sample, false))
-        })?;
-        let _ = job.linked_samples.set(st.total);
-        let _ = job.passed_through.set("remuxed original samples");
-        return Ok(Some(report));
-    }
     #[cfg(not(target_arch = "wasm32"))]
     if companions.is_none()
         && job.cut_groups.is_none()
