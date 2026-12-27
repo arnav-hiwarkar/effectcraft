@@ -56,6 +56,12 @@ impl Sources {
         if snapshots.iter().any(|s| !s.drops.1.is_empty()) || !EntryFiles::unchanged_together(snapshots.iter().map(|s| &s.files)) {
             return false;
         }
+        Self::still_current(snapshots, cache)
+    }
+
+    // Pending drops at open have already been checked. Sample reloads and
+    // purges together after the last source probe, without repeating I/O.
+    fn still_current(snapshots: &[Self], cache: &DiskCache) -> bool {
         let Ok(queue) = cache.queue.0.lock() else { return false };
         let generation = cache.history_slot.load(Ordering::Acquire) & !1;
         queue.purges == 0 && snapshots.iter().all(|s| s.generation == generation && !queue.drops.stale(s.files.files().iter().map(|f| &f.path), s.drops.0))
@@ -79,6 +85,27 @@ pub struct HistoryReader {
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "cached video changed during replay")
+}
+
+#[test]
+fn a_reload_during_a_buffered_source_probe_revokes_admission_even_with_unchanged_bytes() {
+    use crate::reads::{FileStamp, ReadFile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let path = dir.path().join("source");
+    let path = path.to_str().unwrap();
+    std::fs::write(path, b"frame").unwrap();
+    let read = ReadFile::new(path, FileStamp::native(path).unwrap());
+    let files = EntryFiles::of(&[read].into_iter().collect(), None).unwrap().settled(std::time::SystemTime::now()).unwrap();
+    let generation = cache.replay_generation().unwrap();
+    let sources = [Sources { files, generation, drops: cache.drops_now() }];
+    cache.drop_files(["unrelated"]);
+    assert!(Sources::still_current(&sources, &cache));
+    cache.drop_files([path]);
+    assert!(sources[0].files.unchanged(None));
+    assert_eq!(cache.replay_generation(), Some(generation));
+    assert!(!Sources::still_current(&sources, &cache));
 }
 
 fn packet_len(header: &[u8; RECORD]) -> usize {
@@ -127,10 +154,8 @@ impl DiskCache {
     pub fn get_encoded_with_sources(&self, key: u128, max_file: u64, packets: usize, max_payload: usize) -> Option<(EncodedUnit, Sources)> {
         let generation = self.replay_generation()?;
         let (unit, files, since) = self.read_encoded_with_limits(key, max_file, packets, max_payload)?;
-        if self.replay_generation()? != generation {
-            return None;
-        }
-        Some((unit, Sources { files, generation, drops: (since, Vec::new()) }))
+        let sources = Sources { files, generation, drops: (since, Vec::new()) };
+        Sources::still_current(std::slice::from_ref(&sources), self).then_some((unit, sources))
     }
 
     // Purging invalidates the whole history even when there are no sources.

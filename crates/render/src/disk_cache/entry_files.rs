@@ -100,13 +100,15 @@ impl EntryFiles {
         let mut remaining = CONTENT_LIMIT;
         let settle = |f: EntryFile| {
             let EntryStamp::Native { len, modified } = f.stamp else { return Some(f) };
+            // No fresh path probe can restore evidence missing at read time.
+            let observed = f.observed?;
             let md = std::fs::metadata(&*f.path).ok()?;
             if !md.is_file() || FileStamp::of_metadata(&md) != (FileStamp::Native { len, modified }) {
                 return None;
             }
             let stamp = match change(&md) {
                 Some(identity) => {
-                    if identity.changed > before || f.observed != Some(ReadIdentity::Change(identity)) {
+                    if identity.changed > before || observed != ReadIdentity::Change(identity) {
                         return None;
                     }
                     let NativeChange { changed, device, number } = identity;
@@ -114,8 +116,8 @@ impl EntryFiles {
                 }
                 None => {
                     remaining = remaining.checked_sub(len)?;
-                    let digest = fingerprint(&f.path, len, modified)?;
-                    if f.observed != Some(ReadIdentity::Content(digest)) {
+                    let digest = fingerprint(&f.path, &md)?;
+                    if observed != ReadIdentity::Content(digest) {
                         return None;
                     }
                     EntryStamp::Content { len, modified, digest }
@@ -303,10 +305,15 @@ impl EntryFiles {
 }
 
 pub(crate) fn open_identity(md: &std::fs::Metadata, bytes: Option<&[u8]>) -> Option<ReadIdentity> {
+    // Whole-file readers supply the actual bytes and the opening metadata.
+    // A later return to the old length cannot make a short or long read valid.
+    if !md.is_file() || bytes.is_some_and(|b| b.len() as u64 != md.len()) {
+        return None;
+    }
     if let Some(identity) = last_change(md) {
         return Some(ReadIdentity::Change(identity));
     }
-    let bytes = bytes.filter(|b| md.len() <= CONTENT_LIMIT && b.len() as u64 == md.len())?;
+    let bytes = bytes.filter(|_| md.len() <= CONTENT_LIMIT)?;
     let mut digest = super::Hash128::default();
     digest.write(bytes);
     Some(ReadIdentity::Content(digest.finish()))
@@ -317,41 +324,64 @@ pub(crate) fn read_identity(path: &str, stamp: FileStamp) -> Option<ReadIdentity
 }
 
 pub(super) fn read_identity_with(path: &str, stamp: FileStamp, change: fn(&std::fs::Metadata) -> Option<NativeChange>) -> Option<ReadIdentity> {
-    let FileStamp::Native { len, modified } = stamp else { return None };
+    let FileStamp::Native { .. } = stamp else { return None };
     let md = std::fs::metadata(path).ok()?;
     if !md.is_file() || FileStamp::of_metadata(&md) != stamp {
         return None;
     }
     match change(&md) {
         Some(identity) => Some(ReadIdentity::Change(identity)),
-        None => fingerprint(path, len, modified).map(ReadIdentity::Content),
+        None => fingerprint(path, &md).map(ReadIdentity::Content),
     }
 }
 
-fn fingerprint(path: &str, len: u64, modified: Option<i128>) -> Option<u128> {
-    use std::io::Read;
-    let expected = FileStamp::Native { len, modified };
-    if len > CONTENT_LIMIT || FileStamp::native(path)? != expected {
+fn fingerprint(path: &str, before: &std::fs::Metadata) -> Option<u128> {
+    if !before.is_file() || before.len() > CONTENT_LIMIT {
         return None;
     }
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // A writer can defer the mtime update until close. Decline a
+        // sharing conflict instead of fingerprinting its intermediate bytes.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    fingerprint_open(path, before, options.open(path).ok()?)
+}
+
+fn fingerprint_open(path: &str, before: &std::fs::Metadata, mut file: std::fs::File) -> Option<u128> {
+    use std::io::Read;
+    let stable = |md: std::fs::Metadata| {
+        md.is_file()
+            && FileStamp::of_metadata(&md) == FileStamp::of_metadata(before)
+            && last_change(&md) == last_change(before)
+            && md.created().ok() == before.created().ok()
+    };
+    if !stable(file.metadata().ok()?) {
+        return None;
+    }
     let mut digest = super::Hash128::default();
     let mut chunk = [0; 8192];
-    let mut left = usize::try_from(len).ok()?;
+    let mut left = usize::try_from(before.len()).ok()?;
     while left > 0 {
         let n = left.min(chunk.len());
         file.read_exact(&mut chunk[..n]).ok()?;
         digest.write(&chunk[..n]);
         left -= n;
     }
-    (file.read(&mut [0]).ok()? == 0 && FileStamp::native(path)? == expected).then(|| digest.finish())
+    (file.read(&mut [0]).ok()? == 0 && stable(file.metadata().ok()?) && stable(std::fs::metadata(path).ok()?)).then(|| digest.finish())
 }
 
 /// Whether the file still matches its stored stamp, by its native stamp or by its in-memory identity.
 fn file_unchanged(f: &EntryFile, virtual_id: Option<VirtualFileId<'_>>) -> bool {
     let from_memory = || virtual_id.and_then(|id| id(&f.path));
     match f.stamp {
-        EntryStamp::Content { len, modified, digest } => fingerprint(&f.path, len, modified) == Some(digest),
+        EntryStamp::Content { len, modified, digest } => std::fs::metadata(&*f.path).is_ok_and(|md| {
+            FileStamp::of_metadata(&md) == FileStamp::Native { len, modified } && fingerprint(&f.path, &md) == Some(digest)
+        }),
         EntryStamp::Native { len, modified } => FileStamp::native(&f.path) == Some(FileStamp::Native { len, modified }),
         EntryStamp::Settled { len, modified, changed, device, number } => std::fs::metadata(&*f.path).is_ok_and(|md| {
             md.is_file()
@@ -408,6 +438,60 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn whole_file_reads_must_agree_with_the_opening_length_before_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input");
+        std::fs::write(&path, b"frame").unwrap();
+        let md = std::fs::metadata(&path).unwrap();
+        let settle = |bytes: &[u8]| {
+            let read = ReadFile::from_open_file(path.to_str().unwrap(), &md, Some(bytes));
+            EntryFiles::of(&[read].into_iter().collect(), None).unwrap().settled(std::time::SystemTime::now())
+        };
+        assert!(settle(b"frame").is_some());
+        assert!(settle(b"fram").is_none());
+        assert!(settle(b"frames").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_probe_cannot_certify_a_redirected_path_with_the_old_handle() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("input");
+        let path = link.to_str().unwrap();
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        for (file, bytes) in [(&old, b"old"), (&new, b"new")] {
+            std::fs::write(file, bytes).unwrap();
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        symlink(&old, &link).unwrap();
+        let before = std::fs::metadata(path).unwrap();
+        let original = std::fs::File::open(path).unwrap();
+        assert!(fingerprint(path, &before).is_some());
+        std::fs::remove_file(&link).unwrap();
+        symlink(&new, &link).unwrap();
+        assert_eq!(FileStamp::native(path), Some(FileStamp::of_metadata(&before)));
+        assert!(fingerprint_open(path, &before, original).is_none());
+        assert!(fingerprint(path, &before).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_bounded_probe_declines_an_open_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input");
+        let path = file.to_str().unwrap();
+        std::fs::write(path, b"frame").unwrap();
+        let writer = std::fs::File::options().write(true).open(path).unwrap();
+        assert!(fingerprint(path, &writer.metadata().unwrap()).is_none());
+        drop(writer);
+        assert!(fingerprint(path, &std::fs::metadata(path).unwrap()).is_some());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
