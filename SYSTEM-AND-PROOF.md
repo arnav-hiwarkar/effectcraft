@@ -2,6 +2,13 @@
 
 This branch combines work for evaluation. Fork CI and the export regression workflow report on specific revisions. Match their head SHAs to the build before interpreting any result. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
 
+## Encoder provenance
+
+The default CLI uses stock `craft-video`. The [optional offline build](patches/README-10wh.md#compare-stock-and-patched-encoders)
+records the exact base patch, application revision and executable digest.
+Historical wavefront measurements apply only to their original configurations.
+Keep stock versus stock and stock versus patched comparisons separate.
+
 ## Trying the engine
 
 Set `EFFECTCRAFT_TESSERA=1` for a native export to enable the [exact reuse paths](docs/tessera/switch.md).

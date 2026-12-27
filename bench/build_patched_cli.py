@@ -1,0 +1,117 @@
+"""Build a separately identified CLI with the pinned experimental codec patch."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+PIN = "a754ce614e68eaa6f767c8ede383085666f89264"
+PATCH = ROOT / "patches/craft-libs-all.patch"
+DIGEST = "87dacba88e7f07c35005985f0459eb9e84a2dd470bd5890ad49f4f4f7376150c"
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+
+def prepare(source, scratch):
+    spec = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["dependencies"]["craft-video"]
+    packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
+    locked = [p.get("source") for p in packages if p["name"] == "craft-video"]
+    if spec.get("rev") != PIN or locked != [f"git+{spec['git']}?rev={PIN}#{PIN}"]:
+        raise ValueError("craft-video manifest or lock pin changed")
+    if sha(PATCH) != DIGEST:
+        raise ValueError("unrecognized codec patch")
+    if source is None:
+        home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+        matches = list(home.glob(f"git/checkouts/craft-libs-*/{PIN[:7]}"))
+        if len(matches) != 1:
+            raise ValueError("supply --source pointing at the cached pinned dependency")
+        source = matches[0]
+    if git(source, "rev-parse", "HEAD") != PIN:
+        raise ValueError("dependency checkout is at a different revision")
+    # Only export committed files. Never edit or import a dirty Cargo checkout.
+    with subprocess.Popen(["git", "archive", PIN, "Cargo.toml", "crates", "vendor"],
+                          cwd=source, stdout=subprocess.PIPE) as archive:
+        try:
+            subprocess.run(["tar", "-xf", "-"], cwd=scratch, stdin=archive.stdout, check=True)
+        finally:
+            archive.stdout.close()
+        if archive.wait():
+            raise ValueError("failed to archive the pinned dependency")
+    subprocess.run(["git", "apply", "--no-index", PATCH], cwd=scratch, check=True,
+                   env={**os.environ, "GIT_CEILING_DIRECTORIES": str(scratch.parent)})
+    return scratch / "crates/video/Cargo.toml"
+
+
+def artifacts(lines, expected):
+    codecs, binaries = set(), set()
+    for line in lines:
+        message = json.loads(line)
+        if message.get("reason") != "compiler-artifact":
+            continue
+        target = message["target"]
+        if target["name"] == "craft_video":
+            codecs.add(Path(message["manifest_path"]).resolve())
+        if target["name"] == "effectcraft-cli" and "bin" in target["kind"] and message.get("executable"):
+            binaries.add(Path(message["executable"]).resolve())
+    if codecs != {expected.resolve()} or len(binaries) != 1:
+        raise ValueError(f"expected only the staged craft-video and one CLI, got {codecs} and {binaries}")
+    return binaries.pop()
+
+
+def build(manifest, target):
+    config = "paths = " + json.dumps([str(manifest.parent)], ensure_ascii=False)
+    cmd = ["cargo", "--config", config, "build", "--offline", "--locked", "--release",
+           "-p", "effectcraft-cli", "--bin", "effectcraft-cli", "--target-dir", str(target),
+           "--message-format=json-render-diagnostics"]
+    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, text=True) as cargo:
+        lines = list(cargo.stdout)
+        if cargo.wait():
+            raise subprocess.CalledProcessError(cargo.returncode, cmd)
+    return artifacts(lines, manifest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, help="local Git checkout of pinned craft-libs")
+    parser.add_argument("--target-dir", type=Path, default=ROOT / "target/codec-experiment")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--prepare-only", action="store_true", help="apply patch without building")
+    mode.add_argument("--out", type=Path, help="new directory for CLI and receipt")
+    args = parser.parse_args()
+    if args.out is not None and args.out.exists():
+        parser.error("refusing to replace an existing experiment")
+    rev = git(ROOT, "rev-parse", "HEAD")
+    with tempfile.TemporaryDirectory(prefix="ec-codec-") as tmp:
+        manifest = prepare(args.source, Path(tmp).resolve())
+        receipt = {"head": rev, "codec_rev": PIN, "patch_sha256": DIGEST,
+                   "lock_sha256": sha(ROOT / "Cargo.lock"), "compiled": False}
+        if args.out:
+            if git(ROOT, "status", "--porcelain", "--untracked-files=normal"):
+                raise ValueError("build the candidate in a clean checkout")
+            binary = build(manifest, args.target_dir.resolve())
+            if rev != git(ROOT, "rev-parse", "HEAD") or git(ROOT, "status", "--porcelain"):
+                raise ValueError("checkout changed during build")
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=args.out.parent) as stage:
+                dest = Path(stage) / binary.name
+                shutil.copy2(binary, dest)
+                receipt.update(compiled=True, compiled_manifest=str(manifest), cli_sha256=sha(dest))
+                (Path(stage) / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+                Path(stage).rename(args.out)
+        print(json.dumps(receipt))
+
+
+if __name__ == "__main__":
+    main()

@@ -2,6 +2,31 @@
 
 See [the development snapshot](../SYSTEM-AND-PROOF.md) for current scope. This file records the earlier baseline.
 
+## Compare stock and patched encoders
+
+A normal CLI build uses the stock locked dependency. Run the following in a clean
+checkout with Python 3.11+, Git, tar and a populated Cargo cache. Set OUT to a
+new directory outside the checkout. Build both CLIs from the same revision.
+
+```sh
+cargo build --release --locked -p effectcraft-cli
+python3 bench/build_patched_cli.py --prepare-only
+python3 bench/build_patched_cli.py --out "$OUT"
+```
+
+Preparation checks the manifest, lockfile, local dependency commit and patch digest.
+It archives the pinned tree into temporary storage and applies only the base patch.
+Pass `--source PATH` to disambiguate multiple cached checkouts. Preparation alone
+generates no executable. The build uses an offline Cargo path override and a
+separate target directory. It rejects missing, stock or mixed video manifests
+in Cargo's artifact stream. Keep `receipt.json` with the resulting executable.
+Its staged manifest path is diagnostic and disappears after the build.
+
+Compare the output against the stock CLI on the same runner with identical
+settings and independent cold caches. Record application changes versus a prior
+stock build separately. A change in coded bytes requires decoded quality, size,
+timing and seek checks before any performance result can be accepted.
+
 ## In this branch (effectcraft code)
 - Everything up to 69e226fa9 (05:05Z): byte canvas, grade, tiles/parts/skip,
   flat-area grading, render-log lock fix.
