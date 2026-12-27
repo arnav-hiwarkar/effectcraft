@@ -61,6 +61,7 @@ check_cross() {
     done
     echo "$name passed layout, decode, motion and fresh IDR checks"
 }
+check_cross narrow 258 194 0 0
 check_cross wpp 1026 514 1 1
 check_cross wide 1024 256 2 1
 check_cross grid 1026 514 2 2

@@ -38,7 +38,33 @@ fn offline_svt_refuses_the_last_picture_credit_even_when_write_slots_recycle() -
 
 #[test]
 fn delayed_output_recycles_slots_without_releasing_picture_credits() -> io::Result<()> {
-    let request = request(WINDOW + 1);
+    drain_delayed(request(WINDOW + 1)).map(|_| ())
+}
+
+#[test]
+fn kvazaar_delayed_packets_do_not_expand_the_worker_pool_or_lose_the_tail() -> io::Result<()> {
+    for provider in [Provider::KvazaarHevcWpp, Provider::KvazaarHevcTiles] {
+        let request = Request { provider, width: 1026, height: 514, threads: 3, ..request(WINDOW + 1) };
+        let layout = request.hevc_parallelism().unwrap();
+        let receipt = drain_delayed(request)?;
+        assert_eq!(receipt.peak_outstanding, WINDOW);
+        assert!(receipt.peak_outstanding > layout.workers());
+        assert!(receipt.argv.windows(2).any(|args| args[0] == "--threads" && args[1] == layout.workers().to_string()));
+        assert!(receipt.argv.windows(2).any(|args| args[0] == "--owf" && args[1] == "0"));
+    }
+    Ok(())
+}
+
+fn drain_delayed(request: Request) -> io::Result<DrainReceipt> {
+    let packet = |index, started| {
+        let mut event = packet(index, started);
+        if request.provider.is_hevc()
+            && let Event::Packet(ref mut output, _) = event
+        {
+            output.picture = if index == 0 { Picture::HevcIdr } else { Picture::HevcTrail };
+        }
+        event
+    };
     let budget = (3 * request.width * request.height) as usize;
     let slots = Slots::reusable(request, budget)?;
     let mut receipt = DrainReceipt::new(request, [0; 32], slots.usage);
@@ -95,7 +121,7 @@ fn delayed_output_recycles_slots_without_releasing_picture_credits() -> io::Resu
             Ok(())
         },
     )?;
-    let ring = receipt.ring.unwrap();
+    let ring = receipt.ring.as_ref().unwrap();
     assert_eq!(buffers.len(), ring.slots);
     assert!(ring.capacity_bytes <= budget);
     assert!(ring.reuses > 0);
@@ -103,7 +129,7 @@ fn delayed_output_recycles_slots_without_releasing_picture_credits() -> io::Resu
     assert_eq!(consumed, request.frames);
     assert_eq!(receipt.frames_written, consumed);
     assert!(pending.is_empty());
-    Ok(())
+    Ok(receipt)
 }
 
 #[test]

@@ -134,27 +134,18 @@ impl HevcParallelism {
 }
 
 impl Request {
-    /// Use the same layout for the short trial and the live encode. Kvazaar
-    /// uses 64-pixel CTUs. OWF stays off, so only one picture can feed workers.
+    // Kvazaar uses 64-pixel CTUs. Each new row starts two CTUs behind
+    // its predecessor. A delayed packet or a queued B picture adds no
+    // workers. Only the independent intra recipe can overlap two frames.
+    fn wavefront_workers(self, overlap: bool) -> u32 {
+        let active_rows = self.height.div_ceil(64).min(self.width.div_ceil(128));
+        self.threads.min(active_rows * (1 + u32::from(overlap)))
+    }
+
+    /// The explicit trial and movie layout, if admissible. Ordinary
+    /// recipes make no promise about the layout in the bitstream.
     pub fn hevc_parallelism(self) -> Option<HevcParallelism> {
-        match self.provider {
-            Provider::KvazaarHevcWpp => {
-                // Row starts are staggered by two CTUs. Bound the pool by the
-                // peak number of active rows even before ramp-up and drain.
-                let workers = self.threads.min(self.height.div_ceil(64)).min(self.width.div_ceil(128));
-                Some(HevcParallelism::Wavefront { workers })
-            }
-            Provider::KvazaarHevcTiles => {
-                // Largest budgeted grid with at least 512x256 pixels per
-                // tile on average. Cap boundary overhead at eight tiles.
-                let (columns, rows) = [(4, 2), (2, 2), (2, 1)]
-                    .into_iter()
-                    .find(|&(x, y)| self.threads >= x * y && self.width >= 512 * x && self.height >= 256 * y)
-                    .unwrap_or((1, 1));
-                Some(HevcParallelism::Tiles { columns, rows })
-            }
-            _ => None,
-        }
+        self.validate_with_layout().ok().flatten()
     }
 
     /// Reserve room for a separate IDR when the closed encoder counts
@@ -180,6 +171,10 @@ impl Request {
 
     /// Only progressive, opaque, limited-range BT.709 4:2:0 is representable.
     pub fn validate(self) -> io::Result<()> {
+        self.validate_with_layout().map(|_| ())
+    }
+
+    fn validate_with_layout(self) -> io::Result<Option<HevcParallelism>> {
         if !(64..=4096).contains(&self.width) || !(64..=2160).contains(&self.height) {
             return Err(invalid("expected I420 dimensions in 64..4096 by 64..2160"));
         }
@@ -219,10 +214,19 @@ impl Request {
         if !(1..=64).contains(&self.threads) {
             return Err(invalid("expected 1..64 encoder threads"));
         }
-        if self.hevc_parallelism().is_some_and(|layout| layout.workers() < 2) {
-            return Err(invalid("not enough workers or picture area for the requested HEVC parallelism"));
-        }
-        Ok(())
+        let layout = match self.provider {
+            Provider::KvazaarHevcWpp => {
+                let workers = self.wavefront_workers(false);
+                (workers >= 2).then_some(HevcParallelism::Wavefront { workers })
+            }
+            // Largest budgeted grid averaging at least 512×256 pixels per tile.
+            Provider::KvazaarHevcTiles => [(4, 2), (2, 2), (2, 1)]
+                .into_iter()
+                .find(|&(x, y)| self.threads >= x * y && self.width >= 512 * x && self.height >= 256 * y)
+                .map(|(columns, rows)| HevcParallelism::Tiles { columns, rows }),
+            _ => return Ok(None),
+        };
+        layout.map(Some).ok_or_else(|| invalid("not enough workers or picture area for the requested HEVC parallelism"))
     }
 }
 
