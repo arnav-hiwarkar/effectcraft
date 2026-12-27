@@ -394,14 +394,19 @@ impl crate::pipeline::Picture for Pixels {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::webm_av1::fanout::Mp4Mirror;
+#[cfg(target_arch = "wasm32")]
+type Mp4Mirror = Out<'static>;
+
 /// Only the software AV1 encoder exposes its WebM CodecPrivate. The muxes
 /// observe samples in MP4 write order, never in parallel GOP completion order.
 pub(crate) trait Av1Muxes: Send {
     // Identical MP4s share the entire byte stream, including audio and
     // backpatches. Other containers only observe video packets.
     // Admit both containers in queue order before the first MP4 write.
-    fn start(&mut self, job: &Cx, av1c: Option<&[u8]>) -> Vec<Out<'static>>;
-    fn finish_copies(&mut self, _copies: Vec<Out<'static>>, _bytes: u64) {}
+    fn start(&mut self, job: &Cx, av1c: Option<&[u8]>) -> Vec<Mp4Mirror>;
+    fn finish_copies(&mut self, _copies: Vec<Mp4Mirror>, _bytes: u64) {}
 
     fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &crate::admission::Window<'_>);
 }
@@ -918,7 +923,7 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
 
 // the movie
 
-type Writer<'f, 's> = fragment::Mux<'f, &'f mut Broadcast<Out<'s>, Out<'static>>>;
+type Writer<'f, 's> = fragment::Mux<'f, &'f mut Broadcast<Out<'s>, Mp4Mirror>>;
 
 // Keep render batches and PCM interleaving unchanged. Estimate up to four concurrent
 // encodes within 192 MiB, falling back to serial for an oversized frame.
@@ -2207,7 +2212,7 @@ async fn movie_attempt<'a>(
 
 /// Finalize the primary output before recording reuse and finishing its
 /// copies. A failed primary must never produce a successful copy receipt.
-fn finish_movie_files(job: &Cx, file: Broadcast<Out<'_>, Out<'static>>, companions: &mut Option<&mut dyn Av1Muxes>, linked: u64, saved: u64) -> Result<u64> {
+fn finish_movie_files(job: &Cx, file: Broadcast<Out<'_>, Mp4Mirror>, companions: &mut Option<&mut dyn Av1Muxes>, linked: u64, saved: u64) -> Result<u64> {
     check_movie_stop(job)?;
     let bytes = job.timed(Stage::Write, || file.first.finish())?;
     if linked > 0 {

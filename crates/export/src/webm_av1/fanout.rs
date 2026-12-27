@@ -3,6 +3,7 @@
 
 mod copies;
 mod ladder;
+pub(crate) use copies::Mp4Mirror;
 pub use copies::{export_av1_copies, export_mp4_copies};
 pub use ladder::{export_av1_ladder, export_av1_superres_ladder};
 
@@ -304,9 +305,8 @@ fn charge_trailers(report: &mut Report, start: web_time::Instant) {
 }
 
 struct Batch<'a> {
-    // On late primary failure close MP4 handles before their guards in
-    // copies. WebM handles and guards travel together in Trailer.
-    closed: Option<(Vec<Out<'static>>, u64)>,
+    // Keep the surviving MP4 stages private until leader validation.
+    closed: Option<(Vec<Mp4Mirror>, u64)>,
     copies: copies::Copies<'a>,
     rate: FrameRate,
     total: u64,
@@ -386,7 +386,7 @@ impl Drop for Batch<'_> {
 }
 
 impl Av1Muxes for Batch<'_> {
-    fn start(&mut self, job: &Cx, av1c: Option<&[u8]>) -> Vec<Out<'static>> {
+    fn start(&mut self, job: &Cx, av1c: Option<&[u8]>) -> Vec<Mp4Mirror> {
         let mut video = None;
         self.copies.start_with(job, |output, path| {
             let private = av1c.filter(|data| !data.is_empty() && job.sound()).ok_or_else(|| io("missing usable AV1 stream"))?;
@@ -401,7 +401,7 @@ impl Av1Muxes for Batch<'_> {
         })
     }
 
-    fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
+    fn finish_copies(&mut self, copies: Vec<Mp4Mirror>, bytes: u64) {
         // MP4 closed, but strict source validation and publication can
         // still fail. A short sample stream cannot supply any WebM slot.
         if self.seen != self.total {
@@ -620,6 +620,33 @@ mod tests {
     }
 
     #[test]
+    fn midstream_mp4_failure_removes_the_suffix_while_the_leader_is_live() {
+        use std::io::{Seek, SeekFrom};
+
+        with_job(|cx, _, mp4, _, stop| {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["first.mp4", "broken.mp4", "later.mp4"].map(|name| dir.path().join(name));
+            let targets = paths.each_ref().map(|path| (mp4, path.to_str().unwrap()));
+            let mut batch = copies::Copies::new(&targets, Some(stop));
+            let mut out = Broadcast { first: Vec::new(), copies: batch.start(cx, None) };
+            out.write_all(b"header").unwrap();
+            out.flush().unwrap();
+            // Poison only the middle stream. Its next write ends the prefix.
+            assert!(out.copies[1].seek(SeekFrom::Current(-100)).is_err());
+            out.write_all(b"payload").unwrap();
+            assert_eq!(out.copies.len(), 1);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), out.copies.len());
+            out.write_all(b"tail").unwrap();
+            batch.finish_copies(out.copies, out.first.len() as u64);
+            let ready = batch.completed(&Report::default());
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].report.as_ref().unwrap().path, targets[0].1);
+            drop(ready);
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        });
+    }
+
+    #[test]
     fn trailer_failure_stops_both_kinds_of_followers_before_their_finish() {
         with_job(|cx, window, mp4, webm, stop| {
             let sample = WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true };
@@ -638,7 +665,7 @@ mod tests {
                     batch.active[1].file = trap;
                 } else {
                     mirrors[0].write_all(&[1]).unwrap();
-                    mirrors[1] = trap;
+                    mirrors[1].file = trap;
                 }
                 batch.sample(cx, sample, window);
                 if inner.format == OutputFormat::WebM {
@@ -665,7 +692,7 @@ mod tests {
                 let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 1);
                 let mut mirrors = batch.start(cx, Some(&[1]));
                 batch.active[0].file = crate::out::create(&unreachable_finish, None, "WebM");
-                mirrors[0] = crate::out::create(&unreachable_finish, None, "MP4");
+                mirrors[0].file = crate::out::create(&unreachable_finish, None, "MP4");
                 batch.sample(cx, WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true }, window);
                 assert!(batch.active.is_empty());
                 batch.finish_copies(mirrors, 1);
@@ -737,7 +764,7 @@ mod tests {
                 let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 1);
                 let mut mirrors = batch.start(cx, Some(&[1]));
                 batch.active[0].file = crate::out::create(&unreachable_finish, None, targets[0].1);
-                mirrors[0] = crate::out::create(&unreachable_finish, None, targets[1].1);
+                mirrors[0].file = crate::out::create(&unreachable_finish, None, targets[1].1);
                 for _ in 0..samples {
                     batch.sample(cx, WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true }, window);
                 }

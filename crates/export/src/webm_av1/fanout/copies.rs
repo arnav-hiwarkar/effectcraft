@@ -1,6 +1,7 @@
 //! Independent MP4 files with one render, video encoder, audio mix and mux.
 //! No public path is reopened. A copy cannot outlive a failed leader.
 
+use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::atomic::AtomicBool;
 
 use super::{Av1Muxes, Channels, Cx, Job, Ordering, Out, OutputFormat, OutputModule, Progress, Report, Result, StagedMovie, Window, WriteSample};
@@ -13,17 +14,39 @@ pub(super) fn identical(leader: &OutputModule, other: &OutputModule) -> bool {
     projected == *other
 }
 
+// Broadcast truncates a failed mirror and its suffix mid-stream. Drop each
+// writer (including its worker join) before removing its private file.
+pub(crate) struct Mp4Mirror {
+    pub(super) file: Out<'static>,
+    stage: StagedMovie,
+}
+
+impl Write for Mp4Mirror {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for Mp4Mirror {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
 pub(super) struct Copies<'a> {
     targets: &'a [(&'a OutputModule, &'a str)],
     stop: Option<&'a AtomicBool>,
-    mirrors: Vec<StagedMovie>,
     ready: Vec<StagedMovie>,
 }
 
 impl Copies<'_> {
     // MP4 files must be ready for the initial mux header. Open intervening
     // WebMs here too so a failed slot stops both kinds of speculative work.
-    pub(super) fn start_with(&mut self, job: &Cx, mut webm: impl FnMut(&OutputModule, &str) -> Result<()>) -> Vec<Out<'static>> {
+    pub(super) fn start_with(&mut self, job: &Cx, mut webm: impl FnMut(&OutputModule, &str) -> Result<()>) -> Vec<Mp4Mirror> {
         let mut files = Vec::new();
         for &(output, path) in self.targets {
             if job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -39,8 +62,7 @@ impl Copies<'_> {
             let report = Report { path: path.into(), ..Default::default() };
             match StagedMovie::open(job, report, output) {
                 Ok((file, stage)) => {
-                    files.push(file);
-                    self.mirrors.push(stage);
+                    files.push(Mp4Mirror { file, stage });
                 }
                 Err(e) => {
                     log::info!("queue fanout declined MP4 staging: {e}");
@@ -55,8 +77,7 @@ impl Copies<'_> {
     // or sync ends the prefix across *both* containers. Do not finish a
     // later file just to discard it at publication. Drop the remaining file
     // handles before their stage guards remove the private names.
-    pub(super) fn finish_with(&mut self, copies: Vec<Out<'static>>, bytes: u64, mut webm: impl FnMut() -> Option<Result<StagedMovie>>) {
-        let mut stages = self.mirrors.drain(..);
+    pub(super) fn finish_with(&mut self, copies: Vec<Mp4Mirror>, bytes: u64, mut webm: impl FnMut() -> Option<Result<StagedMovie>>) {
         let mut files = copies.into_iter();
         for &(output, _) in self.targets {
             if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -72,12 +93,11 @@ impl Copies<'_> {
                     None => break,
                 }
             } else {
-                let Some(file) = files.next() else { break };
+                let Some(Mp4Mirror { file, stage }) = files.next() else { break };
                 if !matches!(file.finish(), Ok(n) if n == bytes) {
                     log::info!("queue fanout abandoned an incomplete MP4 copy");
                     break;
                 }
-                let Some(stage) = stages.next() else { break };
                 stage
             };
             self.ready.push(stage);
@@ -86,11 +106,11 @@ impl Copies<'_> {
 }
 
 impl Av1Muxes for Copies<'_> {
-    fn start(&mut self, job: &Cx, _: Option<&[u8]>) -> Vec<Out<'static>> {
+    fn start(&mut self, job: &Cx, _: Option<&[u8]>) -> Vec<Mp4Mirror> {
         self.start_with(job, |_, _| Err(crate::io("WebM requires an AV1 packet muxer")))
     }
 
-    fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
+    fn finish_copies(&mut self, copies: Vec<Mp4Mirror>, bytes: u64) {
         self.finish_with(copies, bytes, || None);
     }
 
@@ -156,7 +176,7 @@ pub async fn export_mp4_copies(
 
 impl<'a> Copies<'a> {
     pub(super) fn new(targets: &'a [(&'a OutputModule, &'a str)], stop: Option<&'a AtomicBool>) -> Self {
-        Self { targets, stop, mirrors: vec![], ready: vec![] }
+        Self { targets, stop, ready: vec![] }
     }
 
     pub(super) fn completed(&mut self, leader: &Report) -> Vec<StagedMovie> {
