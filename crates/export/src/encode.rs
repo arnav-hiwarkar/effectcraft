@@ -332,6 +332,13 @@ impl crate::pipeline::Picture for Pixels {
         }
     }
 
+    fn packed_rgba(&self) -> Option<&[u8]> {
+        match self {
+            Pixels::Rgba(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
         if !matches!(self.as_ref(), Pixels::Yuv420(..)) {
             *history = Self::History::default();
