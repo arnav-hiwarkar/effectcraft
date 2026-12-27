@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
@@ -97,23 +98,43 @@ impl PendingPicture {
 
     // The file is positioned at the reserved slot. A short write may end in
     // any plane, including on writers that only handle the first slice.
-    fn write_planes(self, file: &mut impl Write, slot_bytes: usize) -> io::Result<()> {
+    fn write_planes(self, file: &mut impl Write, slot_bytes: usize, stop: &AtomicBool) -> io::Result<()> {
         let end = self.planes.iter().try_fold(0usize, |n, plane| n.checked_add(plane.len()));
         if end != Some(slot_bytes) {
             return Err(invalid("AV1 planes do not fill the reserved slot"));
         }
         let mut slices = self.planes.each_ref().map(|plane| IoSlice::new(plane));
-        let mut pending = &mut slices[..];
-        while !pending.is_empty() {
-            match file.write_vectored(pending) {
-                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short AV1 exchange write")),
-                Ok(n) => IoSlice::advance_slices(&mut pending, n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+        write_slices(file, &mut slices, stop)
     }
+}
+
+fn write_slices(out: &mut impl Write, mut pending: &mut [IoSlice<'_>], stop: &AtomicBool) -> io::Result<()> {
+    while !pending.is_empty() {
+        active(stop)?;
+        match out.write_vectored(pending) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short AV1 transport write")),
+            Ok(n) => IoSlice::advance_slices(&mut pending, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    // Never advertise a completed slot if shutdown began during the write.
+    active(stop)
+}
+
+// Offer the length and body together without buffering across protocol turns.
+// Even Open with a 128-byte backend name fits. Never stage a packet here.
+fn send_control(out: &mut impl Write, message: Message, stop: &AtomicBool) -> io::Result<()> {
+    if !matches!(message, Message::Open { .. } | Message::Frame { .. } | Message::Flush | Message::Close) {
+        return Err(invalid("expected an AV1 host control"));
+    }
+    const CAPACITY: usize = 192;
+    let mut bytes = [0; CAPACITY];
+    let mut tail = &mut bytes[..];
+    message.write_to(&mut tail)?;
+    let used = CAPACITY - tail.len();
+    write_slices(out, &mut [IoSlice::new(&bytes[..used])], stop)?;
+    out.flush()
 }
 
 // Exactly one request at a time. Acknowledgement after the consumer returns prevents
@@ -182,8 +203,11 @@ pub fn run(
     let stdin = process.0.stdin.take().ok_or_else(|| invalid("missing AV1 helper stdin"))?;
     let stdout = process.0.stdout.take().ok_or_else(|| invalid("missing AV1 helper stdout"))?;
     let (tx, events) = sync_channel(1);
+    // The worker may outlive run's join grace, so it cannot borrow abort.
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
     let worker = thread::Builder::new().name("av1-transport".into()).spawn(move || {
-        let result = transfer(request, slots, file, BufReader::new(stdout), stdin, &tx);
+        let result = transfer(request, slots, file, BufReader::new(stdout), stdin, &tx, &worker_stop);
         let _ = tx.send(Event::Done(result));
     })?;
     let result = pump(
@@ -198,6 +222,7 @@ pub fn run(
             consume(message)
         },
     );
+    stop.store(true, Ordering::Release);
     drop(events);
     if let Err(error) = result {
         // Kill before joining a worker that may be blocked in either pipe. A
@@ -276,11 +301,11 @@ fn transfer(
     mut input: impl BufRead,
     mut output: impl Write,
     events: &SyncSender<Event>,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut session = Session::default();
     receive(&mut input, &mut session)?;
-    session.open_requested(request, slots)?.write_to(&mut output)?;
-    output.flush()?;
+    send_control(&mut output, session.open_requested(request, slots)?, stop)?;
     let opened = receive(&mut input, &mut session)?;
     let config = session.receipt().ok_or_else(|| invalid("missing software AV1 receipt"))?.config;
     deliver(events, opened)?;
@@ -304,13 +329,11 @@ fn transfer(
         };
         let range = session.ring()?.writable_range(slot, pts)?;
         file.seek(SeekFrom::Start(range.start as u64))?;
-        picture.write_planes(&mut file, range.len())?;
-        session.submit(slot, pts)?.write_to(&mut output)?;
-        output.flush()?;
+        picture.write_planes(&mut file, range.len(), stop)?;
+        send_control(&mut output, session.submit(slot, pts)?, stop)?;
     }
 
-    session.flush()?.write_to(&mut output)?;
-    output.flush()?;
+    send_control(&mut output, session.flush()?, stop)?;
     loop {
         match receive(&mut input, &mut session)? {
             Message::Flush => break,
@@ -318,8 +341,7 @@ fn transfer(
             _ => {}
         }
     }
-    session.close()?.write_to(&mut output)?;
-    output.flush()?;
+    send_control(&mut output, session.close()?, stop)?;
     drop(output);
     if !input.fill_buf()?.is_empty() {
         return Err(invalid("unexpected AV1 output after Flush"));
