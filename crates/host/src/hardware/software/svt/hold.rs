@@ -63,11 +63,16 @@ fn invalid(reason: &str) -> ExportError {
 }
 
 impl Hold<'_> {
-    fn active(&self) -> Result<()> {
+    fn active(&mut self) -> Result<()> {
         if self.ended {
             return Err(invalid("session ended"));
         }
         if self.job.peer.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            // Cancellation can arrive between a successful submission and
+            // collecting its packets, even after the seed helper has exited.
+            if !self.job.ffmpeg {
+                self.reject("cancelled SVT static delivery");
+            }
             return Err(ExportError::Cancelled);
         }
         Ok(())
@@ -75,7 +80,7 @@ impl Hold<'_> {
 
     // Ordinary uploads may be a fresh allocation. Compare every byte with
     // slot zero, including chroma, without retaining another raw picture.
-    fn compare(&self, planes: [&[u8]; 3]) -> Result<()> {
+    fn compare(&mut self, planes: [&[u8]; 3]) -> Result<()> {
         let r = self.plan.request;
         let n = (r.width * r.height) as usize;
         if planes.map(<[u8]>::len) != [n, n / 4, n / 4] {
@@ -176,7 +181,9 @@ impl Hold<'_> {
 
     fn accept(&mut self, input: Input<'_>) -> Result<()> {
         if let Err(e) = self.next(input) {
-            self.reject("invalid static submission");
+            if !self.ended {
+                self.reject("invalid static submission");
+            }
             return Err(e);
         }
         Ok(())

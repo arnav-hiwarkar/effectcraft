@@ -13,9 +13,13 @@ const U: [u8; 1024] = [120; 1024];
 const V: [u8; 1024] = [145; 1024];
 
 fn session(receipt: bool, remaining: usize) -> io::Result<(Hold<'static>, UnixStream)> {
+    stoppable(receipt, remaining, None)
+}
+
+fn stoppable(receipt: bool, remaining: usize, stop: Option<&AtomicBool>) -> io::Result<(Hold<'_>, UnixStream)> {
     let request =
         Request { provider: Provider::SvtAv1P10, width: 64, height: 64, frames: 9, keyint: 3, fps_num: 30000, fps_den: 1001, target_kbps: 1000, threads: 1 };
-    let (job, mut wire) = super::super::tests::session(request.keyint)?;
+    let (job, mut wire) = super::super::tests::session_with_stop(request.keyint, stop)?;
     let mut cfg = EncoderConfig::new(64, 64, request.fps_num, request.fps_den);
     cfg.keyint = request.keyint;
     cfg.rate = av1::RateControl::ConstantQ(80);
@@ -271,6 +275,31 @@ fn only_the_last_use_of_each_svt_payload_takes_the_seed_allocation() -> io::Resu
             assert_eq!(packet.key, original[position].key);
             assert_eq!(packet.data.as_ptr() == storage[position], i + original.len() >= replay.len());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn clearing_cancellation_cannot_resume_a_frozen_seed_or_publish_its_tail() -> io::Result<()> {
+    for at_finish in [false, true] {
+        let stop = AtomicBool::new(false);
+        let (mut hold, _wire) = stoppable(true, 8192, Some(&stop))?;
+        prime(&mut hold);
+        if at_finish {
+            for i in 2..9 {
+                assert!(hold.repeat_planar(i - 2).unwrap());
+                if i < 8 {
+                    hold.take_packets().unwrap();
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let result = if at_finish { hold.finish() } else { hold.take_packets() };
+        assert!(matches!(result, Err(ExportError::Cancelled)));
+        stop.store(false, Ordering::Relaxed);
+        assert!(!hold.no_input_dispatched());
+        assert!(hold.take_packets().is_err());
+        assert!(hold.finish().is_err());
     }
     Ok(())
 }
