@@ -105,6 +105,24 @@ a static title that underspends and a noisy tail that exceeds the ceiling.
 A fractional cadence is compared before rounding. Each side counts delivered
 samples through the delayed tail. A helper total alone cannot pass.
 
+Before launching a calibrated helper, the host intersects the software
+byte range with the offline average tolerance, rounding inward to whole
+bytes. It rejects an impossible payload under the one-second peak. For
+example, 60 frames at 30000/1001 fps, a 3,003,000-byte software reference
+and an offline average of 12,000 kbps require at least 3,003,000 bytes.
+A 12,000 kbps peak allows only 3,000,000 bytes in two windows of 30
+picture starts. A 12,012 kbps peak permits that minimum exactly. Passing
+preflight says nothing about how a real encoder will distribute those bytes.
+
+For guarded averages and scalar trials, the host checks every delivered
+sample on the decode timeline, including packets delayed until flush.
+It enforces the requested [hard peak](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_dataratelimits)
+over sliding one-second windows and stops if even the most favorable
+remaining payload could no longer pass. A size miss is a calibration
+failure. After dispatch it ends the export. The diagnostic includes
+observed sample count and bytes, the reference and applicable rate controls.
+Average-mode trials retain ordinary exchange sizing.
+
 The helper checks hardware, profile, closed GOP, zero reorder, key interval,
 cadence, Rec. 709 properties, average, one-second limit, `RealTime=false`,
 [`PrioritizeEncodingSpeedOverQuality=false`](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_prioritizeencodingspeedoverquality)
