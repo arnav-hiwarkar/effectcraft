@@ -362,3 +362,23 @@ Compare only against the same segmented rebuild.
 Encoder restarts, short clips and process overhead
 can inflate savings relative to a continuous export. This does not measure
 the app's disk-cache eligibility, a persistent key, or in-movie replay.
+
+### Cold HEVC and AV1 CPU profile
+
+Use a symbolized Linux export-pair binary with one software encoder and
+one short GOP. Record an untimed diagnostic separately from paired speed
+runs. Use a fresh experiment directory name for each capture.
+
+```sh
+RAYON_NUM_THREADS=4 gprofng collect app -p 1 -o cold.er "$BIN" moving hevc 640 360 18 cold.mp4 >report.txt
+LC_ALL=C gprofng display text -functions cold.er >functions.txt
+python3 bench/export-pair/codec_profile.py report.txt functions.txt
+```
+
+Repeat with av1. Use only where each stage clock measures serial batches
+within that stage. Parallel GOP sums cannot bound overlap. The driver
+includes conversion in render time. The separate conversion number is
+exclusive sampled CPU in raster YUV symbols, including vectorized wrappers.
+Inlined work can be charged to its caller. Allocator, scheduler and
+unclassified samples stay separate. These are CPU estimates, never an
+additive wall split or evidence of a speedup.
