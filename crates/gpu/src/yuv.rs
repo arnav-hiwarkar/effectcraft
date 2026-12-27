@@ -40,6 +40,8 @@ pub(crate) struct YuvPipe {
     movie8: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
     #[cfg(not(target_arch = "wasm32"))]
     surface: [[std::sync::OnceLock<Result<wgpu::ComputePipeline, String>>; 3]; 2],
+    #[cfg(not(target_arch = "wasm32"))]
+    admission: surface::Admission,
     pool: Arc<Mutex<Pool>>,
     traffic: Mutex<PackedTraffic>,
 }
@@ -90,6 +92,8 @@ impl YuvPipe {
                 pipe,
                 #[cfg(not(target_arch = "wasm32"))]
                 surface: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                admission: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 composite: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
