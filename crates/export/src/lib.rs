@@ -1008,10 +1008,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     }
     if let Some(clock) = cx.png_census {
         sequence_census::emit(format_args!(
-            "done clock_ns={} first_number={f0} total={} ns={} width={w} height={h} gpu_attached={} disk_configured={} disk_active={}",
+            "done clock_ns={} first_number={f0} total={} ns={} width={w} height={h} bits={} channels={channels:?} gpu_attached={} disk_configured={} disk_active={}",
             clock.elapsed().as_nanos(),
             st.total,
             st.t0.elapsed().as_nanos(),
+            cx.output.output_bits(),
             cx.accel.is_some(),
             cx.options.kept.is_some(),
             stream.is_some()
@@ -1080,7 +1081,9 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
         _ => {
             let channels = pixel_channels(output).ok_or_else(|| ExportError::Unsupported(format!("{} is not a still format", fmt.label())))?;
             if cx.output.output_bits() == 16 {
+                let conversion = sequence_census::span(cx.png_census, "convert");
                 let (data, ct) = deep::Source { img: &img, channels, mode: cx.output.alpha_mode, bg: comp.background }.still(w, h);
+                drop(conversion);
                 return write_samples(cx, file, &data, ct, output);
             }
             // PNG needs only coverage even without frame overlap. The ordinary
