@@ -3,6 +3,11 @@
 //!
 //! `hardware_export HELPER PROJECT COMP OUTPUT h264|hevc [KBPS [--vt-quality-permille=Q]]`; with `-` for HELPER the built-in
 //! encoder runs, to compare. It prints which encoder ran and, when it was not the helper, why.
+//! See docs/tessera/hardware.md for the separate --pair throughput experiment.
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "hardware_export/pair.rs"]
+mod pair;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, ExitCode};
@@ -30,8 +35,15 @@ fn main() -> ExitCode {
 #[cfg(not(target_arch = "wasm32"))]
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, rest @ ..] = &args[..]
+        && mode == "--pair"
+    {
+        return pair::run(rest);
+    }
+    let probe = args.first().is_some_and(|arg| arg == "--probe");
+    let args = if probe { &args[1..] } else { &args[..] };
     let usage = "usage: hardware_export HELPER|- PROJECT COMP OUTPUT h264|hevc [KBPS [--vt-quality-permille=1..1000]]";
-    let [helper, project, comp, output, format, rest @ ..] = &args[..] else { return Err(usage.into()) };
+    let [helper, project, comp, output, format, rest @ ..] = args else { return Err(usage.into()) };
     if !matches!(format.as_str(), "h264" | "hevc") {
         return Err(usage.into());
     }
@@ -44,7 +56,13 @@ fn run() -> Result<(), String> {
         _ => return Err(usage.into()),
     };
     let mut s = effectcraft_host::headless_session();
-    if helper != "-" {
+    if probe {
+        if quality.is_some() || rest.len() != 1 {
+            return Err("the pair trial requires explicit bitrate control".into());
+        }
+        let encoder = VideoHelperEncoder::from_adapters(vec![pair::adapter(helper)?])?;
+        s.exporter = Some(Arc::new(HardwareExporter::new(encoder)));
+    } else if helper != "-" {
         let program = std::path::absolute(helper).map_err(|e| e.to_string())?;
         let mut encoder = VideoHelperEncoder::new(move || {
             let mut c = Command::new(&program);
@@ -64,9 +82,17 @@ fn run() -> Result<(), String> {
     }
     s.execute("renderQueue.add", item).map_err(|e| e.to_string())?;
     let id = s.project.render_queue.last().map(|i| i.id);
+    let before = effectcraft_media::gop_stats();
+    let start = std::time::Instant::now();
     s.execute("renderQueue.render", json!({"wait": true})).map_err(|e| e.to_string())?;
     let item = s.project.render_queue.iter().find(|i| Some(i.id) == id).ok_or("the item is gone")?;
     match &item.status {
+        RenderStatus::Done if probe => {
+            let elapsed = start.elapsed().as_secs_f64();
+            let after = effectcraft_media::gop_stats();
+            let timing = item.last_timing.as_ref().ok_or("missing export receipt")?;
+            pair::report(timing, elapsed, after.decoded.saturating_sub(before.decoded), after.seeks.saturating_sub(before.seeks))
+        }
         RenderStatus::Done => {
             let timing = item.last_timing.as_ref().map(|t| format!("{}\n{}", t.encoder, t.summary())).unwrap_or_default();
             println!("{output}: {:.2} s\n{timing}", item.render_time.unwrap_or(0.0));
