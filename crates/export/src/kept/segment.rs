@@ -127,6 +127,18 @@ impl Order {
     }
 }
 
+/// The two records share a sync flag at capture. Check the actual profile-0
+/// payloads too, so a seek never starts either decoder on a reference to
+/// the previous group. Match the writer's shown inter refreshing LAST and
+/// its single-byte display-LAST hold only after the opening key pair.
+fn vp9_pair_sample(packet: &EncodedPacket) -> bool {
+    match packet.data.as_slice() {
+        [0x82, 0x49, 0x83, 0x42, _, ..] => packet.key,
+        [0x87, 0x01, _, ..] | [0x88] => !packet.key,
+        _ => false,
+    }
+}
+
 impl Stream<'_, '_> {
     /// Validate the entire rate history before the first mux batch. A bad
     /// tail must restart the encoder at zero, even if its first GOP is valid.
@@ -225,6 +237,10 @@ impl Stream<'_, '_> {
         }
         let (unit, sources) = cache.read_group(read.key, read.bytes, read.packets, MAX_PIECE, self.cx.job.options.stop).ok_or(GroupMissStage::Read)?;
         self.preflight_group(unit.packets.iter().map(|p| (p.key, p.offset, p.after))).ok_or(GroupMissStage::PacketTiming)?;
+        // VP9 with alpha is the only paired format and never streams a spill.
+        if self.per_frame == 2 && !unit.packets.iter().all(vp9_pair_sample) {
+            return Err(GroupMissStage::PacketTiming);
+        }
         if cache.drop_generation() != generation || cache.is_dropping() || !self.kept.replay_valid_revision() {
             return Err(GroupMissStage::CacheChanged);
         }
@@ -972,6 +988,84 @@ mod tests {
                 cache.flush();
                 assert!(!replay(RateReuse::Whole));
                 assert!(!replay(RateReuse::Spill));
+            }
+        });
+    }
+
+    #[test]
+    fn independent_vp9_seeks_require_both_payloads_to_start_with_keys() {
+        use craft_video::vp9::{EncoderConfig, Vp9Encoder, decode::Decoder};
+        use effectcraft_project::render_queue::Channels;
+
+        with_frames(4, |original, _| {
+            let cache = original.kept.cache;
+            let cfg = EncoderConfig { width: 16, height: 16, quality: 100, keyframe_interval: 3, target_kbps: None, ..Default::default() };
+            let output = OutputModule { channels: Channels::Rgba, webm_bitrate: false, keyframe_interval: 3, ..OutputModule::for_format(OutputFormat::WebM) };
+            let options = |staged_timeline| JobOptions { strict_footage: true, kept: Some(cache), staged_timeline, ..Default::default() };
+            let job = Job { output: &output, path: "paired.webm", options: options(false), ..*original.cx.job };
+            let cx = Cx::new(&job);
+            let plan = StreamPlan::vp9(&cfg, true, 4);
+            let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "vp9 pair".into()).unwrap();
+            let mut color = Vp9Encoder::new(cfg.clone());
+            let mut alpha = Vp9Encoder::new(cfg);
+            let neutral = [128; 64];
+            stream.begin(0);
+            for i in 0..4 {
+                stream.kept.note(i, ReadFiles::default());
+                let key = i == 0 || i == 3;
+                let rgb = color.encode_frame(&[40 + i as u8 * 20; 256], &neutral, &neutral, key);
+                let matte = alpha.encode_frame(&[if i == 3 { 191 } else { 42 }; 256], &neutral, &neutral, key);
+                // An actual display-LAST hold is valid inside the first group.
+                let coverage: &[u8] = if i == 2 { &[0x88] } else { &matte.data };
+                stream.add(&rgb.data, Some(coverage), rgb.key, 0, i + 1);
+            }
+            stream.finish();
+            cache.flush();
+            let [Piece::Kept { key: head, .. }, Piece::Kept { key: tail, .. }] = stream.pieces()[..] else { panic!() };
+            let first = cache.get_encoded(head).unwrap();
+            let last = cache.get_encoded(tail).unwrap();
+            let replay = |staged_timeline| {
+                let job = Job { options: options(staged_timeline), ..job };
+                let cx = Cx::new(&job);
+                let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "vp9 pair".into()).unwrap();
+                let mut runs = Runs::new(Some(&stream), 4, 1);
+                let prefix = runs.next(0).replay();
+                if !prefix {
+                    assert!(runs.ended(3));
+                }
+                let tail = runs.next(3);
+                assert_eq!((tail.start, tail.end), (3, 4));
+                if let Some(unit) = &tail.unit {
+                    // Seek straight to the singleton. Neither decoder has a reference.
+                    for (packet, luma) in unit.packets.iter().zip([100, 191]) {
+                        let mut decoder = Decoder::with_threads(1);
+                        let frames = decoder.decode(&packet.data, 3).unwrap();
+                        let [frame] = frames.as_slice() else { panic!() };
+                        assert_eq!(frame.y.as_u8().unwrap()[0], luma);
+                    }
+                }
+                (prefix, tail.replay(), stream.kept.reused.load(Ordering::Relaxed))
+            };
+            let put = |key, unit| {
+                assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+                cache.flush();
+            };
+            for staged in [false, true] {
+                assert_eq!(replay(staged), (true, true, 4));
+                // Reseal with unchanged flags and timestamps, but put an inter
+                // colour or held alpha in the tail's purported sync pair.
+                for (index, source) in [(0, 2), (1, 5)] {
+                    let mut invalid = last.clone();
+                    invalid.packets[index].data.clone_from(&first.packets[source].data);
+                    put(tail, invalid);
+                    assert_eq!(replay(staged), (true, false, 3));
+                }
+                put(tail, last.clone());
+                let mut invalid = first.clone();
+                invalid.packets[5].data.clone_from(&last.packets[1].data);
+                put(head, invalid);
+                assert_eq!(replay(staged), (false, true, 1));
+                put(head, first.clone());
             }
         });
     }
