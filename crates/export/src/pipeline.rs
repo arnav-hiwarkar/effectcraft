@@ -5,6 +5,8 @@
 mod aperture;
 mod cards;
 mod crop_window;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hevc_rows;
 mod limited;
 mod master;
 pub(crate) mod period;
@@ -650,6 +652,10 @@ pub(crate) struct Cx<'a> {
     cpu_sink: bool,
     main10_geometry: bool,
     main10_packs: std::sync::atomic::AtomicU64,
+    // An explicit switch precludes automatic admission. Otherwise only a
+    // selected software encoder may admit rows, including after a refusal.
+    hevc_rows: std::sync::OnceLock<bool>,
+    packed_row_frames: std::sync::atomic::AtomicUsize,
     gpu_fused_resize: bool,
     gpu_planar_resize: bool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
@@ -658,8 +664,10 @@ pub(crate) struct Cx<'a> {
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<out::Written>,
     hardware: std::sync::OnceLock<Result<crate::hardware::Receipt, String>>,
-    /// Only a refusal at open precedes all speculative drawing and submission.
-    pub(crate) hardware_open_refused: std::sync::OnceLock<()>,
+    /// Presence proves open refused before any speculative drawing. The
+    /// value separately grants strict software packet reuse. A private
+    /// duration track needs only the refusal and supplies its own proof.
+    pub(crate) hardware_open_refused: std::sync::OnceLock<bool>,
     // Intra-movie replay has no relationship to the disk cache hit counter.
     repeat_plan: std::sync::OnceLock<u64>,
     repeat_loaded: std::sync::atomic::AtomicU64,
@@ -905,6 +913,12 @@ impl<'a> Cx<'a> {
             cpu_sink: !cfg!(target_arch = "wasm32") && sink.unwrap_or(vp9_rows),
             main10_geometry,
             main10_packs: Default::default(),
+            hevc_rows: if sink.is_some() || std::env::var_os("EFFECTCRAFT_TESSERA").is_some_and(|v| v != "1") {
+                std::sync::OnceLock::from(false)
+            } else {
+                Default::default()
+            },
+            packed_row_frames: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::default(),
@@ -986,15 +1000,17 @@ impl<'a> Cx<'a> {
         self.repeat_loaded.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A configured provider can decline before any picture is drawn.
-    /// Only that path can install Kept for an external HEVC request.
-    /// The refusal alone is insufficient: a local first-submit failure
-    /// is also recorded as a refusal, after speculative rendering.
+    pub(crate) fn fallback_replay_allowed(&self) -> bool {
+        self.hardware_open_refused.get().copied().unwrap_or(false)
+    }
+
+    /// A refusal receipt alone is insufficient. A local first-submit
+    /// failure also produces one, after speculative rendering.
     pub(crate) fn allows_builtin_replay(&self, comp: &Comp) -> bool {
         self.job.options.hardware.is_none()
-            || (self.output.format == OutputFormat::Hevc
+            || (self.fallback_replay_allowed()
+                && matches!(self.output.format, OutputFormat::Hevc | OutputFormat::Av1)
                 && self.output.codec.rate_control == crate::render_queue::RateControlMode::Quality
-                && self.kept.get().is_some()
                 && matches!(self.hardware.get(), Some(Err(_)))
                 && period::fallback_sources(comp))
     }
@@ -1079,6 +1095,10 @@ impl<'a> Cx<'a> {
                     label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples, duration proof by {proof}"));
                 } else if self.output.format == OutputFormat::Hevc && self.hevc_vfr.is_some() && frames > 0 {
                     label.push_str(", variable durations requested but unused");
+                }
+                let rows = self.packed_row_frames.load(std::sync::atomic::Ordering::Relaxed);
+                if rows > 0 {
+                    label.push_str(&format!(", {rows} direct CPU row packs"));
                 }
                 let packs = self.main10_packs.load(std::sync::atomic::Ordering::Relaxed);
                 if packs > 0 {
@@ -1605,7 +1625,7 @@ impl<'a> Cx<'a> {
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                 self.drawn_noting(k, renderer, |r| {
-                    self.packed_with(r, t, to, |rows| if self.cpu_sink { T::from_rows(input, rows, size) } else { None })
+                    self.packed_with(r, t, to, |rows| if self.cpu_rows() { self.pack_rows::<T>(input, rows, size) } else { None })
                 })
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
@@ -1738,8 +1758,8 @@ impl<'a> Cx<'a> {
                                 return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
                             }
                             self.packed_with(r, t, self.pack(comp, channels), |rows| {
-                                if self.cpu_sink && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
-                                    T::from_rows(input, rows, (w, h))
+                                if self.cpu_rows() && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
+                                    self.pack_rows::<T>(input, rows, (w, h))
                                 } else {
                                     None
                                 }
@@ -2740,10 +2760,10 @@ impl<'a> Cx<'a> {
     /// so the caller retains its usual conversion scheduling.
     fn reference_420(&self, renderer: &Renderer<'_>, comp: &Comp, t: Tick, to: Yuv420) -> Result<Frame420, Vec<u8>> {
         self.packed_with(renderer, t, Pack::Over(comp.background), |rows| {
-            if !self.cpu_sink {
+            if !self.cpu_rows() {
                 return None;
             }
-            match Pixels::from_rows(Input::Yuv420(to), rows, (comp.width, comp.height))? {
+            match self.pack_rows::<Pixels>(Input::Yuv420(to), rows, (comp.width, comp.height))? {
                 Pixels::Yuv420(_, planes) => Some(planes),
                 _ => None,
             }
@@ -2900,10 +2920,40 @@ impl<'a> Cx<'a> {
         Some(out)
     }
 
+    /// Default only the exact byte-to-plane case. Keep geometry, deep
+    /// conversion and external surfaces on their existing opt-in paths.
+    pub(crate) fn admit_hevc_rows(&self, comp: &Comp, size: (u32, u32)) {
+        if self.output.format == OutputFormat::Hevc
+            && !cfg!(target_arch = "wasm32")
+            && self.output.channels == Channels::Rgb
+            && self.project.settings.bit_depth == BitDepth::Bpc8
+            && self.settings.field_render == FieldRender::Off
+            && !self.output.crop.enabled
+            && !self.output.resize.enabled
+            && self.options.strict_footage
+            && self.frame_times.is_none()
+            && size.0.is_multiple_of(2)
+            && size.1.is_multiple_of(2)
+            && size == self.settings.output_size(comp)
+        {
+            let _ = self.hevc_rows.set(true);
+        }
+    }
+
+    fn cpu_rows(&self) -> bool {
+        self.cpu_sink || self.hevc_rows.get() == Some(&true)
+    }
+
+    fn pack_rows<T: Picture>(&self, input: T::Packing, rows: &effectcraft_render::ByteRows<'_>, size: (u32, u32)) -> Option<T> {
+        let picture = T::from_rows(input, rows, size)?;
+        self.packed_row_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(picture)
+    }
+
     /// Admit only a settled CPU job. Leave Auto measurements, deferred passes,
     /// per-frame render timings and non-RGB channel policies on the original path.
     fn use_cpu_sink(&self, channels: Channels, input: Input) -> bool {
-        (self.cpu_sink || (self.main10_geometry && matches!(input, Input::Main10 { .. })))
+        (self.cpu_rows() || (self.main10_geometry && matches!(input, Input::Main10 { .. })))
             && channels == Channels::Rgb
             && self.frame_times.is_none()
             && !self.deferred()
@@ -2949,10 +2999,10 @@ impl<'a> Cx<'a> {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
             return self.drawn_noting(k, &renderer, |r| {
                 if let Some(hit) = self.preview(r, t) {
-                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| Pixels::from_rows(input, rows, size));
+                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| self.pack_rows::<Pixels>(input, rows, size));
                     return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
                 }
-                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| Pixels::from_rows(input, rows, size))
+                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| self.pack_rows::<Pixels>(input, rows, size))
             }).map_err(Sample::Full);
         }
         Err(effectcraft_render::passes::block_on(self.render_sample(comp, k, on)))
@@ -3711,24 +3761,28 @@ pub(crate) fn interleave(first: Image, second: &Image, upper_first: bool) -> Ima
 
 /// Remove `t`/`l`/`b`/`r` pixels from the edges (negative values add transparent pixels).
 fn crop(img: Image, t: i32, l: i32, b: i32, r: i32) -> Image {
+    let (w, h) = crop_extent(&img, (t, l, b, r));
+    img.into_crop(i64::from(l), i64::from(t), w, h)
+}
+
+pub(crate) fn crop_extent(img: &Image, (t, l, b, r): (i32, i32, i32, i32)) -> (u32, u32) {
     let w = (img.width as i32).saturating_sub(l).saturating_sub(r).max(1) as u32;
     let h = (img.height as i32).saturating_sub(t).saturating_sub(b).max(1) as u32;
-    img.into_crop(i64::from(l), i64::from(t), w, h)
+    (w, h)
+}
+
+pub(crate) fn needs_box((cw, ch): (u32, u32), (w, h): (u32, u32)) -> bool {
+    cw > w.saturating_mul(2) && ch > h.saturating_mul(2)
 }
 
 /// The crop's extent controls the prefilter and the interpolation phase.
 /// Keep a materialized small crop for zooms so its larger source can die
 /// before the destination is allocated. Identity resizes never filter.
-pub(crate) fn cropped_bicubic(
-    img: &Image,
-    edges: (i32, i32, i32, i32),
-    (w, h): (u32, u32),
-) -> Option<effectcraft_raster::BicubicCrop<'_>> {
-    let (t, l, b, r) = edges;
-    let extent = |side: u32, a: i32, z: i32| u32::try_from((i64::from(side) - i64::from(a) - i64::from(z)).max(1)).ok();
-    let (cw, ch) = (extent(img.width, l, r)?, extent(img.height, t, b)?);
+fn cropped_bicubic(img: &Image, edges: (i32, i32, i32, i32), (w, h): (u32, u32)) -> Option<effectcraft_raster::BicubicCrop<'_>> {
+    let (t, l, _, _) = edges;
+    let (cw, ch) = crop_extent(img, edges);
     let area = |x: u32, y: u32| u64::from(x) * u64::from(y);
-    if (cw, ch) == (w, h) || (cw > w.saturating_mul(2) && ch > h.saturating_mul(2)) || area(cw, ch) < area(img.width, img.height).min(area(w, h)) {
+    if (cw, ch) == (w, h) || needs_box((cw, ch), (w, h)) || area(cw, ch) < area(img.width, img.height).min(area(w, h)) {
         return None;
     }
     img.bicubic_crop_sampler((l, t), (cw, ch), (w, h))
@@ -3745,7 +3799,7 @@ pub(crate) fn resize_output(img: &Image, w: u32, h: u32, quality: ResizeQuality)
 /// Bicubic resize (Resize Quality: High).
 fn bicubic(src: &Image, w: u32, h: u32) -> Image {
     // Shrinking a lot: bilinear with its box pre-filter first, then bicubic for the last step.
-    if src.width > w * 2 && src.height > h * 2 {
+    if needs_box((src.width, src.height), (w, h)) {
         let mid = effectcraft_raster::warp::resample(src, w * 2, h * 2);
         return bicubic(&mid, w, h);
     }
@@ -5705,6 +5759,39 @@ mod tests {
                 options: crate::JobOptions { strict_footage: true, ..Default::default() },
             };
             let mut cx = Cx::new(&job);
+            // Exercise both real movie schedules without the experimental
+            // sink switch. Codec padding must not admit a mismatched grid.
+            cx.cpu_sink = false;
+            cx.hevc_rows = Default::default();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use effectcraft_render::passes::block_on;
+
+                let comp = cx.comp().unwrap();
+                cx.admit_hevc_rows(comp, (w + 2, h));
+                assert!(!cx.cpu_rows());
+                cx.admit_hevc_rows(comp, (w, h));
+                assert_eq!(cx.cpu_rows(), depth == BitDepth::Bpc8);
+                if depth == BitDepth::Bpc8 {
+                    for (bits, codes) in [(8, Codes420::Eight), (10, Codes420::Ten)] {
+                        let mode = Yuv420::from(codes);
+                        let input = Input::Yuv420(mode);
+                        let size = (Channels::Rgb, w, h);
+                        let indices = vec![0, 3, 6];
+                        assert!(cx.use_cpu_sink(Channels::Rgb, input));
+                        let serial = block_on(cx.movie_frames(comp, indices.clone(), &Held::new(), size, input));
+                        let grouped = block_on(cx.gop_frames(comp, indices.clone(), size, input, false));
+                        assert_eq!((serial.len(), grouped.len()), (indices.len(), indices.len()));
+                        for (i, k) in indices.into_iter().enumerate() {
+                            let image = cx.renderer().comp_frame_cpu(id, rate.tick_of(k as i64));
+                            let expected = mode.over(&image, comp.background);
+                            for picture in [serial[i].as_ref(), &grouped[i]] {
+                                assert_eq!(picture.planes(bits, w, h).unwrap().as_ref(), &expected);
+                            }
+                        }
+                    }
+                }
+            }
             cx.cpu_sink = true;
             let comp = cx.comp().unwrap();
             let mut full = cx.renderer();
