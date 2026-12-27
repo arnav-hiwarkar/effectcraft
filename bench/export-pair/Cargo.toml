@@ -14,6 +14,7 @@ effectcraft-effects.workspace = true
 effectcraft-color.workspace = true
 effectcraft-keyframe.workspace = true
 effectcraft-time.workspace = true
+log.workspace = true
 
 [lints]
 workspace = true

@@ -998,12 +998,14 @@ impl<'a> Renderer<'a> {
             return Region::Full;
         }
         if opacity <= 0.0 && !layer.switches.adjustment {
+            log::trace!(target: "effectcraft_cover", "cpu_skip job={:?} comp={} tick={} reason=opacity", self.job, ctx.comp_id.0, ctx.time.0);
             return Region::Empty;
         }
         if layer.switches.adjustment {
             return self.draw_adjustment(ctx, layer, canvas, opacity);
         }
         if self.out_of_sight(ctx, layer, (canvas.width, canvas.height)) {
+            log::trace!(target: "effectcraft_cover", "cpu_skip job={:?} comp={} tick={} reason=outside", self.job, ctx.comp_id.0, ctx.time.0);
             return Region::Empty;
         }
         if self.paired_effect_motion(ctx, layer) {

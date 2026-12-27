@@ -122,6 +122,16 @@ fn even(r: PxRect, w: u32, h: u32) -> PxRect {
 }
 
 const MAX_BOUNDS: usize = 32;
+// A 40-layer scene already has 80 old/new landings. Keep the quadratic
+// split search capped independently from this linear diagnostic list.
+const MAX_CENSUS: usize = 128;
+
+/// One outer damage walk. A missing list means unknown, never zero damage.
+pub struct DamageRegions {
+    pub damage: Damage,
+    pub pair: Option<[PxRect; 2]>,
+    pub footprints: Option<Vec<PxRect>>,
+}
 
 #[derive(Default)]
 struct Footprints {
@@ -199,11 +209,22 @@ impl<'a> Renderer<'a> {
     /// The usual damage result and, where two independent clips suffice, a
     /// cheaper cover of the same changed pixels. Only collect outer coordinates.
     pub fn split_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> (Damage, Option<[PxRect; 2]>) {
+        let plan = self.damage_regions(comp, before, t, rects);
+        (plan.damage, plan.pair)
+    }
+
+    /// Report the actual padded footprints from the same walk that decides
+    /// what to draw. A failed walk cannot certify even an observed prefix.
+    pub fn damage_regions(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> DamageRegions {
         let mut bounds = Footprints::default();
-        let damage = self.find_damage(comp, before, t, rects, Some(&mut bounds)).unwrap_or(Damage::Whole);
-        let Damage::Rect(full) = damage else { return (damage, None) };
-        let pair = separate(full, &bounds.rects).filter(|_| bounds.wide || self.can_split(comp, full));
-        (if bounds.wide { Damage::Whole } else { damage }, pair)
+        let Some(damage) = self.find_damage(comp, before, t, rects, Some(&mut bounds)) else {
+            return DamageRegions { damage: Damage::Whole, pair: None, footprints: None };
+        };
+        let pair = match damage {
+            Damage::Rect(full) => separate(full, &bounds.rects).filter(|_| bounds.wide || self.can_split(comp, full)),
+            _ => None,
+        };
+        DamageRegions { damage: if bounds.wide { Damage::Whole } else { damage }, pair, footprints: (bounds.rects.len() <= MAX_CENSUS).then_some(bounds.rects) }
     }
 
     // Each half revisits the stack. Require the fixed crop proof too,
@@ -242,7 +263,7 @@ impl<'a> Renderer<'a> {
                 all = Some(all.map_or(r, |a| crate::layers::join_rect(a, r)));
                 // Keep one overflow entry so a prefix can never become a proof.
                 if let Some(b) = bounds.as_deref_mut()
-                    && b.rects.len() <= MAX_BOUNDS
+                    && b.rects.len() <= MAX_CENSUS
                 {
                     b.rects.push(even(r, w, h));
                 }

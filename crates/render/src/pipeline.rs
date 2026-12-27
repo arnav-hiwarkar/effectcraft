@@ -1302,10 +1302,14 @@ impl<'a> Renderer<'a> {
             return self.draw_visible(ctx, canvas, &visible[end..], false, false);
         }
         let size = (canvas.width, canvas.height);
+        let candidates = visible.len();
         if blank {
             blank = self.retain_solid_writers(ctx, &mut visible, size, Backend::Cpu);
         }
         let hidden = self.covered_below(ctx, &visible, size);
+        log::trace!(target: "effectcraft_cover",
+            "cpu_cover job={:?} comp={} tick={} candidates={candidates} overwritten={} solid={hidden}",
+            self.job, ctx.comp_id.0, ctx.time.0, candidates - visible.len());
         let (below, visible) = visible.split_at(hidden);
         self.read_hidden(ctx, below);
         if blank_start && self.draw_over_footage(ctx, canvas, visible) {
@@ -1330,6 +1334,7 @@ impl<'a> Renderer<'a> {
         if !own.is_opaque(self.clip) {
             return false;
         }
+        log::trace!(target: "effectcraft_cover", "cpu_footage job={:?} comp={} tick={} hidden={hidden}", self.job, ctx.comp_id.0, ctx.time.0);
         self.read_hidden(ctx, below);
         *canvas = own;
         self.draw_visible(ctx, canvas, above, false, false);
