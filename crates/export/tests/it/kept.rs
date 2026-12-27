@@ -328,6 +328,10 @@ fn independent_avc_groups_mux_identically_across_worker_counts() {
     };
     for (name, mut om) in modules().into_iter().filter(|(_, om)| om.format == OutputFormat::H264) {
         om.keyframe_interval = 5;
+        // Exercise multiple slices even though the source is only 48 rows tall.
+        om.resize.enabled = true;
+        om.resize.width = 192;
+        om.resize.height = 144;
         om.audio = AudioOutput::On;
         assert!(export(1, &om) == export(3, &om), "{name}: parallel groups changed the MP4");
     }
