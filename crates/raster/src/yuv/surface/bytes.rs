@@ -150,8 +150,16 @@ fn blocks<const B: usize, const N: usize>(
     let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
     for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.as_chunks_mut::<B>().0) {
         let y = |l| code(16.0 + 219.0 * l);
+        // Match the native scanline shortcut on full portable blocks. Keep
+        // both contributions in raster order even when the rows are equal.
+        let same = B == BLOCK && a[0] == b[0] && a == b;
         let a = luma_chroma(&a.map(flatten), ya, y);
-        let b = luma_chroma(&b.map(flatten), yb, y);
+        let b = if same {
+            *yb = *ya;
+            a
+        } else {
+            luma_chroma(&b.map(flatten), yb, y)
+        };
         for (i, pair) in pairs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let j = 2 * i;
             *pair = [0, 1].map(|c| code(128.0 + 224.0 * (a[c][j] + a[c][j + 1] + b[c][j] + b[c][j + 1]) / 4.0));
@@ -185,6 +193,24 @@ mod tests {
         assert_eq!(&y[width..], b);
         assert_eq!(uv, u.into_iter().zip(v).flat_map(|(u, v)| [u, v]).collect::<Vec<_>>());
         Ok(())
+    }
+
+    #[test]
+    fn portable_scanlines_keep_an_alpha_edit_in_the_last_column_of_one_block() {
+        const W: usize = 3 * BLOCK;
+        let top: [_; W] = std::array::from_fn(|x| [x as u8, (2 * x) as u8, (3 * x) as u8, 160]);
+        let mut bottom = top;
+        let edit = 2 * BLOCK - 1;
+        bottom[edit][3] = 252;
+        let flatten = |p| crate::over_bytes(crate::expand_u8(p), [0.41, 0.72, 0.19]).map(|v| v as u8);
+        let code = super::super::p010;
+        // Exercise the portable kernel even when this host has native SIMD.
+        let [mut a, mut b, mut uv] = [[[0; 2]; W]; 3];
+        blocks::<BLOCK, 2>(&top, &bottom, &mut a, &mut b, &mut uv, &flatten, &code);
+        let [mut y0, mut y1, mut chroma] = [[[0; 2]; W]; 3];
+        blocks::<2, 2>(&top, &bottom, &mut y0, &mut y1, &mut chroma, &flatten, &code);
+        assert_ne!(a[edit], b[edit]);
+        assert_eq!([a, b, uv], [y0, y1, chroma]);
     }
 
     #[test]
