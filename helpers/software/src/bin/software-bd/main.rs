@@ -45,6 +45,10 @@ fn screen_control(helper: &str) -> Option<&'static str> {
     }
 }
 
+fn av1_recipe(name: &str) -> bool {
+    matches!(name, "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" | "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6") || screen_control(name).is_some()
+}
+
 impl<'a> Run<'a> {
     fn parse(args: &'a [String]) -> Result<Self, &'static str> {
         let (mode, baseline, helper, head, manifest) = match args {
@@ -52,8 +56,7 @@ impl<'a> Run<'a> {
             [helper, head, manifest] if helper == "kvazaar-intra" => (Mode::Intra, "craft-hevc-intra", helper, head, manifest),
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
-                    "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" | "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
-                    name if screen_control(name).is_some() => "craft-av1",
+                    name if av1_recipe(name) => "craft-av1",
                     "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
                     _ => return Err("expected a supported libaom or Kvazaar recipe"),
                 };
@@ -70,9 +73,7 @@ impl<'a> Run<'a> {
                 (Mode::Quality, baseline.as_str(), helper, head, manifest)
             }
             _ => {
-                return Err(
-                    "usage: software-bd (RECIPE|--screen-control RECIPE|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
-                );
+                return Err("usage: software-bd (RECIPE|--screen-control RECIPE|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv");
             }
         };
         if (baseline == "craft-hevc-holds") != (helper == "kvazaar-holds") || baseline == "kvazaar-holds" || helper == "craft-hevc-holds" {
@@ -126,9 +127,11 @@ fn positive(s: &str) -> Result<u64, &'static str> {
 
 impl Corpus {
     fn new(run: &Run<'_>) -> Self {
-        let paired = (run.mode == Mode::Promotion && run.baseline == "craft-av1")
-            || matches!(run.mode, Mode::Intra | Mode::ScreenControl)
-            || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
+        // Quality-only runs name both routes explicitly. An AV1 recipe can
+        // appear on either side, including a direct pipe versus shared test.
+        let av1 = [run.baseline, run.helper].into_iter().any(|name| name == "craft-av1" || av1_recipe(name));
+        let paired =
+            av1 || matches!(run.mode, Mode::Intra | Mode::ScreenControl) || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
         Self { paired, ..Self::default() }
     }
 
