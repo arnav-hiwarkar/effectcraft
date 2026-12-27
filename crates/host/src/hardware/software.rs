@@ -1,11 +1,11 @@
 //! AV1 and HEVC through a software encoder the operator installed: SVT-AV1, libaom or Kvazaar.
 //!
-//! The CLI paths use the encoder's own program ([`effectcraft_software`]). Nothing is
-//! bundled, found or downloaded. A short trial on the same settings runs before the export's first
+//! The CLI paths use fixed encoder commands ([`effectcraft_software`]). Nothing is
+//! bundled or downloaded. A short trial on the same settings runs before the export's first
 //! frame: it shows that this build takes them, gives the codec configuration, and checks where the
 //! key frames land, so a program that does not fit leaves the built-in encoder to do the work.
 
-//! The explicitly pinned SVT shared-memory helper instead provides its
+//! The explicitly pinned shared-memory helpers instead provide a
 //! sequence header at open, before receiving real pictures.
 
 mod aom_loop;
@@ -71,7 +71,7 @@ impl Software {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
-        let ffmpeg = name == "ffmpeg-aom-rt8";
+        let ffmpeg = matches!(name.as_str(), "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8");
         if ffmpeg && digest.is_none() {
             return Some(Err("the FFmpeg helper requires @sha256:HEX".into()));
         }
@@ -104,6 +104,7 @@ impl Software {
                 }
                 Provider::AomAv1Superres(denom)
             }
+            "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" => Provider::FfmpegAomRealtime8,
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
@@ -111,7 +112,6 @@ impl Software {
             // Prove grain signalling on a synthetic trial at level 8. The
             // scene recipe must reselect its live level from actual input.
             "svt-av1-grain8" | "svt-av1-scene-grain" => Provider::SvtAv1P10Grain8,
-            "ffmpeg-aom-rt8" => Provider::FfmpegAomRealtime8,
             "aom-av1" => Provider::AomAv1Realtime8,
             "aom-av1-luma-grain" => Provider::AomAv1LumaGrain,
             "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-rt10-auto" => Provider::AomAv1Realtime10,
@@ -138,7 +138,7 @@ impl Software {
                 return Some(Err("cannot locate the installed CLI".into()));
             };
             path.pop();
-            path.join("helpers").join("ffmpeg")
+            path.join("helpers").join(if shared.is_some() { "effectcraft-ffmpeg" } else { "ffmpeg" })
         } else {
             PathBuf::from(program)
         };
@@ -153,6 +153,9 @@ impl Software {
     }
 
     pub fn name(&self) -> &'static str {
+        if matches!(self.shared, Some(svt::Preset::Ffmpeg)) {
+            return "FFmpeg libaom shared input";
+        }
         if matches!(self.shared, Some(svt::Preset::P8Card)) {
             return "SVT-AV1 static card replay";
         }
@@ -302,7 +305,7 @@ impl Software {
                     return Err(declined("SVT hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
                 }
             }
-            let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
+            let expected_sha256 = self.pin.ok_or_else(|| declined("missing shared helper pin".into()))?;
             let install = Install { executable: &self.program, expected_sha256 };
             return svt::open(preset, install, request, r, by, stop, earlier);
         }
@@ -964,6 +967,11 @@ mod tests {
         let av1 = request(HardwareCodec::Av1);
         let movie = enc.request(&av1).unwrap();
         assert_eq!(trial_request(movie).provider, Provider::FfmpegAomRealtime8);
+        assert!(Software::parse("ffmpeg-shm-rt8", "installed").unwrap().is_err());
+        let shared = Software::parse(&api.replace("aom", "shm"), "installed").unwrap().unwrap();
+        assert_eq!(shared.program, enc.program.with_file_name("effectcraft-ffmpeg"));
+        assert!(matches!(shared.shared, Some(svt::Preset::Ffmpeg)));
+        assert_eq!(shared.request(&av1).unwrap().provider, movie.provider);
         for unsupported in [
             request(HardwareCodec::Hevc),
             HardwareRequest { bit_depth: 10, ..av1 },
