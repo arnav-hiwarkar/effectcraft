@@ -447,3 +447,16 @@ This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
 without the installed adapter's binary verification or packet admission.
 The native control has no external trial. Its output and codec settings
 need not match the proxy. Neither path measures sustained movie throughput.
+
+### Installed-font search
+
+`python3 font_search.py before-driver after-driver > fonts.jsonl` pairs two
+builds on the `title-missing` scene. A family outside the bundled Inter,
+JetBrains Mono and Noto Serif makes an export read every installed font
+before its first frame. No other scene here does, so earlier receipts say
+nothing about this cost. The scene draws the same picture as `title`, which
+runs as the control, and any difference in the delivered file fails the run.
+The result depends on how many fonts `/usr/share/fonts` holds: report that
+count. `cold` drops only font contents from the page cache, so a first export
+after a boot also waits for directory entries. The desktop app searches in
+the background from launch, so this describes command-line and queue exports.
