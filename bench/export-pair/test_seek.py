@@ -7,6 +7,23 @@ import seek
 
 
 class SeekTest(unittest.TestCase):
+    def test_fixed_preroll_cancels_for_single_and_dual_reads(self):
+        for positions in (1, 2):
+            short = dict(requested_positions=30 * positions, pictures=180 + 30 * positions, packets=190 + 30 * positions)
+            long = dict(requested_positions=120 * positions, pictures=180 + 120 * positions, packets=190 + 120 * positions)
+            estimate = seek.marginal(short, long)
+            self.assertEqual(estimate["pictures_per_added_position"], 1)
+            self.assertEqual(estimate["packets_per_added_position"], 1)
+            self.assertIsNone(seek.marginal(short, dict(long, packets=1))["packets_per_added_position"])
+            with self.assertRaises(ValueError):
+                seek.marginal(long, short)
+
+    def test_duplicate_source_positions_are_one_request(self):
+        raw = "output,pictures,packets,seeks,hits,misses,evictions,wall_seconds\n30,30,32,1,0,1,0,0.2\n"
+        row = seek.counters(raw, ["180+180:30"])
+        self.assertEqual(row["pictures_per_position"], row["pictures_per_output"])
+        self.assertEqual(row["packets_per_position"], row["packets_per_output"])
+
     def test_count_distant_positions_without_crediting_preroll_as_demand(self):
         raw = "output,pictures,packets,seeks,hits,misses,evictions,wall_seconds\n120,360,400,2,0,2,0,1.1\n"
         split = seek.counters(raw, seek.CASES["simultaneous"])

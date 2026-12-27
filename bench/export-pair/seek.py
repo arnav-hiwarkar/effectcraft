@@ -12,15 +12,16 @@ import tempfile
 from run import decode, digest, job_env
 
 # Demand counts distinct active source positions, including both halves of the split.
-CASES = {"linear": ["0:120"], "trimmed": ["180:120"], "edits": ["0:37", "180:29", "50:54"],
-         "simultaneous": ["0+180:120"]}
+CASES = {"linear": ["0:120"], "trimmed-short": ["180:30"], "trimmed": ["180:120"],
+         "edits": ["0:37", "180:29", "50:54"],
+         "simultaneous-short": ["0+180:30"], "simultaneous": ["0+180:120"]}
 
 
 def counters(output, spans):
     row, = csv.DictReader(output.splitlines())
     counts = {k: int(row[k]) for k in ("output", "pictures", "packets", "seeks", "hits", "misses", "evictions")}
     frames = sum(int(s.split(":")[1]) for s in spans)
-    demand = sum(int(s.split(":")[1]) * len(s.split(":")[0].split("+")) for s in spans)
+    demand = sum(int(s.split(":")[1]) * len(set(map(int, s.split(":")[0].split("+")))) for s in spans)
     if counts["output"] != frames or min(counts.values()) < 0 or not counts["pictures"]:
         raise ValueError("incomplete export or invalid decoder counters")
     wall = float(row["wall_seconds"])
@@ -28,7 +29,18 @@ def counters(output, spans):
         raise ValueError("invalid export wall time")
     return dict(**counts, requested_positions=demand, pictures_per_output=counts["pictures"] / frames,
                 pictures_per_position=counts["pictures"] / demand, packets_per_output=counts["packets"] / frames,
-                wall_seconds=wall)
+                packets_per_position=counts["packets"] / demand, wall_seconds=wall)
+
+
+def marginal(short, long):
+    """Estimate incremental decoder work after paying the same initial seek."""
+    extra = long["requested_positions"] - short["requested_positions"]
+    if extra <= 0:
+        raise ValueError("expected additional requested pictures")
+    # Separate exports may select different plans or have different lookahead.
+    # A negative difference is inconclusive, never a zero-cost suffix.
+    return {key + "_per_added_position": (long[key] - short[key]) / extra if long[key] >= short[key] else None
+            for key in ("pictures", "packets")}
 
 
 def probe(path):
@@ -83,7 +95,8 @@ def main():
 
         emit(binary_sha256=ids, source_sha256=source_id, source=stream, sync_frames=sync,
              threads=args.threads, repeats=args.repeat)
-        summary = {}
+        summary, controls, suffixes = {}, {}, {}
+        linear = None
         for index, (scene, spans) in enumerate(CASES.items()):
             reference, rows = None, []
             for rep in range(args.repeat):
@@ -99,20 +112,36 @@ def main():
                         row = counters(raw, spans)
                         movie = dest / "export.mp4"
                         verified = verify(movie, stream, row["output"])
+                        if scene == "linear":
+                            linear = verified["frames_sha256"]
+                        if scene == "simultaneous" and verified["frames_sha256"] == linear:
+                            raise ValueError("second source position has no visible effect")
                         if reference is None:
                             reference = verified
                             emit(scene=scene, spans=spans, reference=reference)
                         elif verified != reference:
                             raise ValueError(f"{scene} {arm} trial {rep}: changed video metadata or decoded samples")
+                        if scene.endswith("-short"):
+                            controls[scene.removesuffix("-short"), arm, rep] = row
+                        elif (scene, arm, rep) in controls:
+                            row.update(marginal(controls[scene, arm, rep], row))
                         emit(scene=scene, arm=arm, rep=rep, movie_sha256=digest(movie), **row)
                         pair[arm] = row
                 rows.append(pair)
             summary[scene] = {arm: {k: median(pair[arm][k] for pair in rows)
-                                    for k in ("pictures_per_output", "pictures_per_position", "packets_per_output", "seeks")}
+                                    for k in ("pictures_per_output", "pictures_per_position", "packets_per_output",
+                                              "packets_per_position", "seeks")}
                               for arm in binaries}
+            if scene + "-short" in CASES:
+                suffixes[scene] = {}
+                for arm in binaries:
+                    suffixes[scene][arm] = {}
+                    for key in ("pictures_per_added_position", "packets_per_added_position"):
+                        values = [pair[arm][key] for pair in rows]
+                        suffixes[scene][arm][key] = None if None in values else median(values)
         if digest(source) != source_id or any(digest(exe) != ids[arm] for arm, exe in binaries.items()):
             raise ValueError("input changed during comparison")
-        emit(complete=True, medians=summary)
+        emit(complete=True, medians=summary, marginal_medians=suffixes)
 
 
 if __name__ == "__main__":

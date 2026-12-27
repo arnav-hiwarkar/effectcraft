@@ -66,3 +66,18 @@ output there is consistent with one decode per requested position. Compare
 the trimmed and linear cases before diagnosing a repeated seek. In the
 single-position case below 1.5 pictures per output, deprioritize redundant
 decode work for that source. These ratios do not measure whole-export speed.
+
+For each trimmed and simultaneous case, the runner also exports the first
+30 pictures separately. It subtracts those decoder counts from the 120-picture
+job for the same build and repeat. The suffix requests 90 more positions for
+the trim and 180 for the split. A one-time preroll of 180 pictures can raise
+the full trim ratio to 2.5 while the added pictures still cost one decode each.
+The final `marginal_medians` summarize these estimates. Any negative difference
+makes that metric unknown across the repeats. A different export plan or
+decoder lookahead can change the difference between two cold jobs.
+
+Use moving material with visibly different content at both offsets. Identical
+linear and simultaneous decodes invalidate that witness. Compare single-sync
+and all-intra inputs separately. Consistent incremental ratios below 1.5
+deprioritize repeated decoding for that regime. An expensive first seek may
+still affect short trims.
