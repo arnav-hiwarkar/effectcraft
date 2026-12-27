@@ -208,3 +208,35 @@ a one-sample pulse, a returning ramp and a trim. That is a predicted
 an aligned cut and the final singleton. Measure elapsed time and peak
 memory with and without splice, keeping renderer, disk state, audio,
 rate and GOP length matched. These test expectations are unmeasured.
+
+## Preflight before the first mux batch
+
+Hypothesis. A complete, correctly sealed cache entry can still supply a
+bad seam. Checking the entire fixed sync grid and input counts before
+selecting a rated history should turn a late mux error or an incorrect
+seek point into a fresh encode from frame zero. Timeline-owned exports
+should apply the same independent group preflight as ordinary exports
+while keeping direct overflow disabled.
+
+Disproof. Seed a five-picture rated movie with a three-picture interval.
+Leave the first group valid. Reseal the entry with just the second sync
+flag missing, or with only the final alpha sample carrying an incorrect
+input count. Reject the change if any prefix replays, any suffix is
+borrowed, or the intact history cannot replay in full. For independent
+groups, corrupt the first group's interior count. The first group must
+go fresh and the short tail must still replay, including on a timeline.
+A whole-track permutation alone cannot prove fixed sync spacing.
+
+For AVC, move the sync marker from the last picture to a reordered
+reference in display order 0, 3, 1, 2, 4. All display slots still occur
+once, but seeking at coded picture one would skip display slots one and
+two. Require each sync sample to display at its own coded index under
+the common edit. With nonnegative offsets and at most one frame of delay,
+later samples can move back at most one slot. Since the sync sample owns
+that slot, no later sample can cross the cut. Reject the proof if either
+buffered or streamed replay accepts this marker.
+
+These are unrun regressions using synthetic packet metadata. The corpus
+and seek comparisons above still apply. No payload parsing, new source
+identity scheme or rate policy is proposed. The explicit legacy comparison
+mode remains outside the continuous-history guarantee.
