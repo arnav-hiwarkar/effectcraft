@@ -15,8 +15,8 @@ pub(super) struct Window {
 impl Window {
     pub(super) fn changed(grid: &Grid, old: &[Card], now: &[Card]) -> Option<Self> {
         let total = (grid.x.len() - 1) * (grid.y.len() - 1);
-        // Charge the extra six-code gather for every representative. These
-        // thresholds are cost heuristics and never relax the split budget.
+        // Budget for a six-code gather per representative on a shared
+        // miss. These cost heuristics never relax the split budget.
         if total < 64 {
             return None;
         }
@@ -49,8 +49,8 @@ impl Window {
         Some(Self { grid, cols, rows })
     }
 
-    /// Rebuild only the compact representatives. Nothing borrows the
-    /// predecessor by the time the normal ownership checks run.
+    /// Rebuild the compact representatives after direct patching declines.
+    /// The fresh expansion can then release its reference to the old frame.
     pub(super) fn restore(&self, grid: &Grid, part: Pixels, old: &Pixels) -> Option<Pixels> {
         match (part, old) {
             (Pixels::Yuv420(to, Frame420::Bits8(p)), Pixels::Yuv420(_, Frame420::Bits8(prior))) => {

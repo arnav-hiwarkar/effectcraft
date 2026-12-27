@@ -227,11 +227,21 @@ impl Grid {
             return None;
         }
         let converted = img.data.len() / 4;
-        let small = match window {
-            Some(w) => w.restore(&grid, small, prior.as_deref()?)?,
-            None => small,
+        drop(img);
+        let (picture, held) = if let Some(w) = window {
+            // Joint cuts prove that every cell outside the window already
+            // matches. Gather those codes only for a fresh expansion.
+            match w.grid.patch(&small, prior?, *grid.x.last()?) {
+                Ok(result) => result,
+                Err(old) => {
+                    let restored = w.restore(&grid, small, &old)?;
+                    drop(old);
+                    grid.deliver(restored, None)?
+                }
+            }
+        } else {
+            grid.deliver(small, prior)?
         };
-        let (picture, held) = grid.deliver(small, prior)?;
         Some((converted, picture, held))
     }
 
@@ -1017,6 +1027,18 @@ mod tests {
             let (erased, last, same) = Grid::convert(&cx, comp, size, Some((&b, next)), &c, mode, input).unwrap();
             assert!(!same && erased < initial);
             compare(&c, &last);
+
+            // Identical opaque paint covers both odd footprints. Even with
+            // dither and a live owner, comparing just the window must hold.
+            let covered = |mut stack: Vec<Card>| {
+                stack.insert(0, Card { rect: PxRect { x0: 109, x1: 129, y0: 15, y1: 23 }, paint: Paint::Flat([0.23, 0.37, 0.57, 1.0]) });
+                stack
+            };
+            let (a, b) = (covered(a), covered(b));
+            let (initial, old, _) = Grid::convert(&cx, comp, size, None, &a, mode, input).unwrap();
+            let (cells, next, held) = Grid::convert(&cx, comp, size, Some((&a, Arc::clone(&old))), &b, mode, input).unwrap();
+            assert!(held && cells < initial && Arc::ptr_eq(&old, &next));
+            compare(&b, &next);
         }
     }
 

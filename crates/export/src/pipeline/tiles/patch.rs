@@ -19,7 +19,7 @@ impl Grid {
         // The count is just an admission hint. try_unwrap arbitrates races
         // with a weak observer and retires the encoder's old identity.
         if let Some(old) = previous.take_if(|p| Arc::strong_count(p) == 1)
-            && let Some(result) = self.patch(&small, old)
+            && let Ok(result) = self.patch(&small, old, *self.x.last()?)
         {
             return Some(result);
         }
@@ -28,42 +28,46 @@ impl Grid {
         Some((next, held))
     }
 
-    fn patch(&self, small: &Pixels, previous: Arc<Pixels>) -> Option<(Arc<Pixels>, bool)> {
+    /// The cuts may describe just the changed window, so its right edge
+    /// cannot supply the destination stride. On a miss the caller may need
+    /// the unchanged planes to reconstruct the rest of the compact grid.
+    pub(super) fn patch(&self, small: &Pixels, previous: Arc<Pixels>, cw: usize) -> Result<(Arc<Pixels>, bool), Arc<Pixels>> {
+        let private = Arc::strong_count(&previous) == 1;
         let dirty = match (small, previous.as_ref()) {
-            (Pixels::Yuv420(_, Frame420::Bits8(src)), Pixels::Yuv420(_, Frame420::Bits8(old))) => self.dirty(src, old)?,
-            (Pixels::Yuv420(_, Frame420::Bits10(src)), Pixels::Yuv420(_, Frame420::Bits10(old))) => self.dirty(src, old)?,
-            (Pixels::Hevc10(src), Pixels::Hevc10(old)) => self.dirty(src, old)?,
-            _ => return None,
+            (Pixels::Yuv420(_, Frame420::Bits8(src)), Pixels::Yuv420(_, Frame420::Bits8(old))) => self.dirty(src, old, cw, private),
+            (Pixels::Yuv420(_, Frame420::Bits10(src)), Pixels::Yuv420(_, Frame420::Bits10(old))) => self.dirty(src, old, cw, private),
+            (Pixels::Hevc10(src), Pixels::Hevc10(old)) => self.dirty(src, old, cw, private),
+            _ => None,
         };
+        let Some(dirty) = dirty else { return Err(previous) };
         if dirty.tiles.is_empty() {
-            return Some((previous, true));
+            return Ok((previous, true));
         }
 
         // Do not use make_mut: it could clone three full planes. Weak keys
         // can refer to the outer picture or to the inner HEVC planes.
-        let next = match (small, Arc::try_unwrap(previous).ok()?) {
+        let next = match (small, Arc::try_unwrap(previous)?) {
             (Pixels::Yuv420(to, Frame420::Bits8(src)), Pixels::Yuv420(_, Frame420::Bits8(mut dst))) => {
-                self.write(src, &mut dst, &dirty);
+                self.write(src, &mut dst, &dirty, cw);
                 Pixels::Yuv420(*to, Frame420::Bits8(dst))
             }
             (Pixels::Yuv420(to, Frame420::Bits10(src)), Pixels::Yuv420(_, Frame420::Bits10(mut dst))) => {
-                self.write(src, &mut dst, &dirty);
+                self.write(src, &mut dst, &dirty, cw);
                 Pixels::Yuv420(*to, Frame420::Bits10(dst))
             }
             (Pixels::Hevc10(src), Pixels::Hevc10(dst)) => {
-                let mut planes = Arc::try_unwrap(dst).ok()?;
-                self.write(src, &mut planes, &dirty);
+                let mut planes = Arc::try_unwrap(dst).map_err(|p| Arc::new(Pixels::Hevc10(p)))?;
+                self.write(src, &mut planes, &dirty, cw);
                 Pixels::Hevc10(Arc::new(planes))
             }
-            _ => return None,
+            (_, old) => return Err(Arc::new(old)),
         };
-        Some((Arc::new(next), false))
+        Ok((Arc::new(next), false))
     }
 
     /// Cap work before changing any sample. A dense miss keeps the regular
     /// band expander, including its repeated-row and full-width fast paths.
-    fn dirty<T: Eq>(&self, src: &Planes<T>, old: &Planes<T>) -> Option<Dirty> {
-        let cw = *self.x.last()?;
+    fn dirty<T: Eq>(&self, src: &Planes<T>, old: &Planes<T>, cw: usize, private: bool) -> Option<Dirty> {
         let mut dirty = Dirty { tiles: Vec::new(), cells: 0 };
         for (j, y) in self.y.windows(2).enumerate() {
             for (i, x) in self.x.windows(2).enumerate() {
@@ -71,7 +75,7 @@ impl Grid {
                     continue;
                 }
                 dirty.cells += (x[1] - x[0]) * (y[1] - y[0]);
-                if dirty.cells > old.u.len() / 4 || dirty.tiles.len() == 64 {
+                if !private || dirty.cells > old.u.len() / 4 || dirty.tiles.len() == 64 {
                     return None;
                 }
                 dirty.tiles.push((i, j));
@@ -80,8 +84,7 @@ impl Grid {
         Some(dirty)
     }
 
-    fn write<T: Copy>(&self, src: &Planes<T>, dst: &mut Planes<T>, dirty: &Dirty) {
-        let cw = self.x[self.x.len() - 1];
+    fn write<T: Copy>(&self, src: &Planes<T>, dst: &mut Planes<T>, dirty: &Dirty, cw: usize) {
         let sw = self.x.len() - 1;
         let y = dst.y.as_chunks_mut::<2>().0;
         let rows = src.y.as_chunks::<2>().0;
@@ -106,6 +109,37 @@ impl Grid {
 mod tests {
     use super::*;
     use effectcraft_raster::yuv::Codes420;
+
+    #[test]
+    fn local_main10_comparison_uses_the_canvas_stride_and_returns_shared_planes_on_a_miss() {
+        let window = Grid { x: vec![2, 4, 5], y: vec![1, 3, 4] };
+        let cw = 9;
+        let before = Planes { y: vec![400u16; 4 * cw * 6], u: vec![511; cw * 6], v: vec![513; cw * 6] };
+        let mut part = Planes { y: vec![400; 16], u: vec![511; 4], v: vec![513; 4] };
+        let encoder = Arc::new(before.clone());
+        let old = Arc::new(Pixels::Hevc10(Arc::clone(&encoder)));
+        let same = Pixels::Hevc10(Arc::new(part.clone()));
+        let Ok((held, identical)) = window.patch(&same, Arc::clone(&old), cw) else { panic!() };
+        assert!(identical && Arc::ptr_eq(&held, &old));
+        drop(held);
+
+        // Last luma phase at (9, 7) and a chroma-only change spanning
+        // two rows at x = 4. Neither compact stride equals the canvas stride.
+        part.y[15] += 1;
+        part.v[1] -= 1;
+        let change = Pixels::Hevc10(Arc::new(part));
+        let Err(untouched) = window.patch(&change, old, cw) else { panic!() };
+        assert!(matches!(untouched.as_ref(), Pixels::Hevc10(p) if Arc::ptr_eq(p, &encoder)));
+        assert_eq!(encoder.as_ref(), &before);
+        drop(encoder);
+        let Ok((next, held)) = window.patch(&change, untouched, cw) else { panic!() };
+        let mut expected = before;
+        expected.y[7 * 2 * cw + 9] += 1;
+        expected.v[cw + 4] -= 1;
+        expected.v[2 * cw + 4] -= 1;
+        assert!(!held);
+        assert!(matches!(next.as_ref(), Pixels::Hevc10(p) if p.as_ref() == &expected));
+    }
 
     #[test]
     fn released_main10_tail_keeps_storage_but_retires_both_weak_identities_on_a_change() {
