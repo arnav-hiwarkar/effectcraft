@@ -46,24 +46,31 @@ impl Renderer<'_> {
     /// How many of the `visible` layers (bottom first) are hidden by a solid above them on a canvas of
     /// `size`. Whoever leaves them out calls [`Self::read_hidden`] for them.
     pub fn covered_below(&self, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> usize {
-        self.topmost_cover(ctx, visible, |l| self.hides_canvas(ctx, l, size))
+        let single = self.topmost_cover(ctx, visible, |_, l| self.hides_canvas(ctx, l, size));
+        if single != 0 {
+            return single;
+        }
+        let Some(first) = self.panel_cover(ctx, visible, size) else { return 0 };
+        // Apply the same expression and strict-read barriers as for one
+        // full-frame solid. Both panels stay in the live drawing order.
+        self.topmost_cover(ctx, visible, |i, _| i == first)
     }
 
     /// [`Self::covered_below`] for footage without transparency. That its picture is there is not known
     /// yet: only once it is may the layers below be left out. `exact`: only where it lies so that each
     /// pixel of the canvas is surely opaque, for a caller that cannot look at them afterwards.
     pub fn covered_by_footage(&self, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32), exact: bool) -> usize {
-        self.topmost_cover(ctx, visible, |l| self.footage_may_hide(ctx, l, size, exact))
+        self.topmost_cover(ctx, visible, |_, l| self.footage_may_hide(ctx, l, size, exact))
     }
 
     /// The topmost layer that `hides` those below it, and may: a strict export still draws the ones
     /// that could fail it in another way than by footage of their own, which is read without them.
-    fn topmost_cover(&self, ctx: &EvalCtx, visible: &[&Layer], hides: impl Fn(&Layer) -> bool) -> usize {
+    fn topmost_cover(&self, ctx: &EvalCtx, visible: &[&Layer], hides: impl Fn(usize, &Layer) -> bool) -> usize {
         // (a profile lists every layer)
         if self.profile.is_some() || self.collapse3d.is_some() || !ctx.media_overrides.is_empty() {
             return 0;
         }
-        let topmost = |end: usize| visible.iter().take(end).rposition(|l| hides(l)).unwrap_or(0);
+        let topmost = |end: usize| visible.iter().take(end).enumerate().rposition(|(i, l)| hides(i, l)).unwrap_or(0);
         let top = topmost(visible.len());
         if top == 0 {
             return 0;
@@ -131,6 +138,75 @@ impl Renderer<'_> {
             && self.could_span(ctx, layer, size)
             && self.drawn_plainly(ctx, layer)
             && self.adjusts_all(ctx, layer, size)
+    }
+
+    /// A mixed stack can hide all of a blur (including its halo), matte
+    /// or precomp behind several panels. Model everything below them as
+    /// one canvas-sized writer. No effect or blend may intervene.
+    fn panel_cover(&self, ctx: &EvalCtx, visible: &[&Layer], (width, height): (u32, u32)) -> Option<usize> {
+        use crate::color::PxRect;
+
+        if self.opts.backend != crate::Backend::Cpu
+            || self.job.is_none()
+            || !self.top
+            || self.depth != 0
+            || self.profile.is_some()
+            || self.collapse3d.is_some()
+            || !ctx.media_overrides.is_empty()
+            || self.part.is_some()
+            || self.opacity_mul != 1.0
+            || self.pipe.levels.is_none()
+            || !(3..=64).contains(&visible.len())
+        {
+            return None;
+        }
+        // Look only a bounded distance down from the front. Do not turn
+        // a crowded composition into an extra full stack walk per sample.
+        let base = visible.len().saturating_sub(9);
+        let first = base + visible[base..].iter().rposition(|l| matches!(l.source, LayerSource::Comp { .. }) || l.track_matte.is_some() || has_effects(l))? + 1;
+        let panels = visible.get(first..)?;
+        if panels.len() < 2 {
+            return None;
+        }
+        let mut rects = [PxRect { x0: 0, y0: 0, x1: width, y1: height }; 9];
+        let mut count = 1;
+        let mut area = 0_u64;
+        for layer in panels.iter().take(8) {
+            let LayerSource::Solid { item } = layer.source else { break };
+            if self.proxy_for(item).is_some()
+                || layer.track_matte.is_some()
+                || layer.switches.collapse
+                || layer.switches.motion_blur
+                || layer.props.any_animated()
+                || !self.drawn_plainly(ctx, layer)
+                || self.layer_opacity(ctx, layer) != 1.0
+            {
+                break;
+            }
+            let grid = self.solid_grid(layer)?;
+            if !self.independent_2d(ctx, layer)
+                || !layer.masks()?.children.is_empty()
+                || layer.layer_styles().is_some()
+                || !layer.effects()?.children.is_empty()
+            {
+                break;
+            }
+            let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
+            let m = self.window_matrix(ctx, layer, window);
+            if !m.is_affine() || !super::whole_pixel_shift(&m) {
+                break;
+            }
+            let (x, y) = (m.0[0][2], m.0[1][2]);
+            let edge = |start: f64, extent: u32, limit: u32| (start + f64::from(extent)).clamp(0.0, f64::from(limit)) as u32;
+            let rect = PxRect { x0: edge(x, 0, width), y0: edge(y, 0, height), x1: edge(x, grid.width, width), y1: edge(y, grid.height, height) };
+            area = area.saturating_add(u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0));
+            rects[count] = rect;
+            count += 1;
+        }
+        if count < 3 || area < u64::from(width) * u64::from(height) {
+            return None;
+        }
+        (crate::pipeline::opaque_writers(&rects[..count])? & 1 == 0).then_some(first)
     }
 
     /// Would the picture of footage `layer`, once read, hide the canvas?
