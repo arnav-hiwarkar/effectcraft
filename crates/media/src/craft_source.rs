@@ -2343,11 +2343,11 @@ impl PacketVideoState {
         stats::evicted((old_len - self.warm.frames.len()) as u64);
     }
 
-    // When two time remaps alternate backwards, the next pictures are in
-    // the outgoing preroll. Only keep exact unambiguous stamps from that GOP.
-    fn park_reverse(&mut self, track: &isobmff::Track, last: usize, limit: usize) {
+    // A return to the same offset predicts a hold on the other layer.
+    // Backward remaps instead reuse preroll. Both require unambiguous stamps.
+    fn park_history(&mut self, track: &isobmff::Track, last: usize, limit: usize, held: bool) {
         let start = self.gop_start_idx;
-        if last <= start || track.entries.len() != 1 || !track.samples[start].is_sync {
+        if last < start || (!held && last == start) || track.entries.len() != 1 || !track.samples[start].is_sync {
             return;
         }
         let tail = &track.samples[start..];
@@ -2362,9 +2362,8 @@ impl PacketVideoState {
         {
             return;
         }
-        let first = last.saturating_sub(WARM_FRAMES).max(start);
-        let prior = &track.samples[first..last];
-        self.park_decoded(limit, |stamp| prior.binary_search_by_key(&stamp, |sample| sample.pts).is_ok());
+        let wanted = if held { &track.samples[last..=last] } else { &track.samples[last.saturating_sub(WARM_FRAMES).max(start)..last] };
+        self.park_decoded(limit, |stamp| wanted.binary_search_by_key(&stamp, |sample| sample.pts).is_ok());
     }
 }
 
@@ -2531,8 +2530,8 @@ impl CraftMediaSource {
     }
 
     /// When two nearby runs alternate across GOPs, keep a block from the
-    /// outgoing cursor. Forward reads can decode ahead. Reverse reads reuse
-    /// only preroll already present at the reset.
+    /// outgoing cursor. Forward reads can decode ahead. Holds and reverse
+    /// reads reuse only pictures already present at the reset.
     fn warm_before_reset(&self, state: &mut PacketVideoState, video_idx: usize, sync: usize, target: usize, budget: usize) {
         let previous = state.warm.previous;
         state.warm.clear();
@@ -2553,7 +2552,7 @@ impl CraftMediaSource {
         }
         state.warm.previous = Some((state.gop_start_idx, last));
         let Some((gop, index)) = previous else { return };
-        if gop != sync || target == index || target.abs_diff(index) > WARM_FRAMES + MAX_WORKERS {
+        if gop != sync || target.abs_diff(index) > WARM_FRAMES + MAX_WORKERS {
             return;
         }
         let Some(frame) = cached_picture(&state.decoded, track.samples[last].pts, false) else { return };
@@ -2566,8 +2565,8 @@ impl CraftMediaSource {
         if !(1..=MAX_WORKERS + 1).contains(&state.next_decode_idx.saturating_sub(last)) {
             return;
         }
-        if target < index {
-            state.park_reverse(track, last, limit);
+        if target <= index {
+            state.park_history(track, last, limit, target == index);
             return;
         }
         // Parallel requests can arrive out of order within a batch.
@@ -6297,6 +6296,47 @@ mod tests {
         }
         for count in &source.reads {
             assert!(count.load(Ordering::Relaxed) < 16, "returning to the other GOP repeatedly read its keyframe");
+        }
+    }
+
+    #[test]
+    fn alternating_held_h264_offsets_reuse_only_ordered_pictures_with_room() {
+        use std::sync::atomic::Ordering;
+
+        for (bframes, a, b) in [(0, 6, 46), (0, 0, 40), (2, 6, 46)] {
+            let movie = generated_h264_movie(80, 40, bframes);
+            let source = Arc::new(CountingKeyReads {
+                bytes: movie.bytes.clone(),
+                reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+                keyframes: movie.keyframes,
+            });
+            let media = open_isobmff_with_workers("holds.mp4", source.clone(), 1).unwrap().unwrap();
+            let control = open_isobmff_with_workers("control.mp4", Arc::new(movie.bytes), 1).unwrap().unwrap();
+            let reads = || source.reads.iter().map(|n| n.load(Ordering::Relaxed)).sum::<usize>();
+            let read = |index, budget| {
+                let time = Tick::from_units(index, 25);
+                let frame = with_read_ahead(budget, || media.video_frame(FrameRequest::full(time))).unwrap();
+                let expected = control.video_frame(FrameRequest::full(time)).unwrap();
+                assert_eq!(frame.pts, time);
+                let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&frame.data, &expected.data) else {
+                    panic!("expected 8-bit planes");
+                };
+                assert!(planes == original, "held picture mismatch at {time:?}");
+            };
+            for i in [a, b, a] {
+                read(i, 12 << 20);
+            }
+            let before = reads();
+            for i in [b, a, b, a] {
+                read(i, 12 << 20);
+            }
+            if bframes == 0 {
+                assert_eq!(reads(), before, "two holds replayed their keyframes");
+                read(b, 0);
+                assert!(reads() > before, "a withdrawn budget retained the parked picture");
+            } else {
+                assert!(reads() > before, "held-index prediction admitted a reordered GOP");
+            }
         }
     }
 
