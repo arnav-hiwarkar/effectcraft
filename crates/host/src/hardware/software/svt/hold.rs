@@ -103,7 +103,7 @@ impl Hold<'_> {
     }
 
     fn capture(&mut self, packets: Vec<HardwarePacket>) -> Result<()> {
-        for packet in packets {
+        for packet in &packets {
             let index = self.seed.len();
             let time = index as i64 * self.job.den;
             if index > self.submitted as usize || packet.key != (index == 0) || packet.pts != time || packet.dts != time {
@@ -111,7 +111,51 @@ impl Hold<'_> {
             }
             self.plan.remaining = self.plan.remaining.checked_sub(packet.data.len()).ok_or_else(|| invalid("group exceeds payload budget"))?;
             self.seed.push(packet.clone());
-            self.ready.push(packet);
+        }
+        // Keep the original batch allocation. Only a same-submit drain
+        // following an earlier nonempty batch needs to append packets.
+        if self.ready.is_empty() {
+            self.ready = packets;
+        } else {
+            self.ready.extend(packets);
+        }
+        Ok(())
+    }
+
+    fn replay(&mut self, i: u32) -> Result<()> {
+        let r = self.plan.request;
+        let position = i % r.keyint;
+        let count = if self.job.ffmpeg { 1 } else { position % ring::WINDOW + 1 };
+        // Each earlier submission in this batch has already passed the
+        // picture proof. Delay allocation until a window, group or movie
+        // boundary. A batch never contains a key after its first sample.
+        let last = i + 1 == r.frames;
+        if !self.job.ffmpeg && !last && count < ring::WINDOW && position + 1 < r.keyint {
+            return Ok(());
+        }
+        let first = i + 1 - count;
+        if last && count == r.keyint {
+            // The complete final group fits one batch. No packet or vector
+            // in the seed has a later use, so transfer it as a unit.
+            self.ready = std::mem::take(&mut self.seed);
+            for (offset, packet) in self.ready.iter_mut().enumerate() {
+                packet.pts = (i64::from(first) + offset as i64) * self.job.den;
+                packet.dts = packet.pts;
+            }
+            return Ok(());
+        }
+        self.ready.reserve_exact(count as usize);
+        for ordinal in first..=i {
+            let seed = self.seed.get_mut((ordinal % r.keyint) as usize).ok_or_else(|| invalid("missing seed packet"))?;
+            // A short final prefix can still need the key after the last
+            // full group, while other payloads are already on their last use.
+            let data = if !self.job.ffmpeg && r.frames - ordinal <= r.keyint {
+                std::mem::take(&mut seed.data)
+            } else {
+                seed.data.clone()
+            };
+            let pts = i64::from(ordinal) * self.job.den;
+            self.ready.push(HardwarePacket { data, pts, dts: pts, key: seed.key });
         }
         Ok(())
     }
@@ -163,17 +207,7 @@ impl Hold<'_> {
                 }
             }
         } else {
-            let seed = self.seed.get_mut((i % r.keyint) as usize).ok_or_else(|| invalid("missing seed packet"))?;
-            // Only a later occurrence of this exact ordinal needs the bytes.
-            // A short final prefix can still need the key after the last full
-            // group, while the other payloads are already on their last use.
-            let data = if !self.job.ffmpeg && r.frames - i <= r.keyint {
-                std::mem::take(&mut seed.data)
-            } else {
-                seed.data.clone()
-            };
-            let pts = i64::from(i) * self.job.den;
-            self.ready.push(HardwarePacket { data, pts, dts: pts, key: seed.key });
+            self.replay(i)?;
         }
         self.submitted += 1;
         Ok(())

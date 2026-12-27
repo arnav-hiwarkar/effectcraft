@@ -303,3 +303,73 @@ fn clearing_cancellation_cannot_resume_a_frozen_seed_or_publish_its_tail() -> io
     }
     Ok(())
 }
+
+#[test]
+fn seed_capture_and_the_last_whole_replay_transfer_their_batch_allocations() -> io::Result<()> {
+    let (mut hold, _wire) = session(true, 8192)?;
+    let batch = vec![HardwarePacket { data: vec![41; 17], key: true, pts: 0, dts: 0 }];
+    let original = batch.as_ptr();
+    hold.capture(batch).unwrap();
+    let out = hold.take_packets().unwrap();
+    assert_eq!(out.as_ptr(), original);
+    assert_eq!(out, hold.seed);
+    assert_ne!(out[0].data.as_ptr(), hold.seed[0].data.as_ptr());
+
+    let (mut hold, _wire) = session(true, 8192)?;
+    hold.plan.request.frames = 6;
+    prime(&mut hold);
+    assert!(hold.repeat_planar(0).unwrap());
+    let initial = hold.take_packets().unwrap();
+    let seed = hold.seed.as_ptr();
+    for i in 3..6 {
+        assert!(hold.repeat_planar(i - 2).unwrap());
+        if i != 5 {
+            assert!(hold.take_packets().unwrap().is_empty());
+        }
+    }
+    let final_group = hold.finish().unwrap();
+    assert_eq!(final_group.as_ptr(), seed);
+    assert_eq!(initial.len(), final_group.len());
+    for (a, b) in initial.iter().zip(final_group) {
+        assert_eq!(a.data, b.data);
+        assert_eq!(b.pts, a.pts + 3 * hold.job.den);
+        assert_eq!(b.dts, b.pts);
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_batches_stop_at_window_sync_and_short_tail_without_rounding_the_time_grid() -> io::Result<()> {
+    let period = ring::WINDOW + 2;
+    for tail in [0, 1, ring::WINDOW, period - 1] {
+        let (mut hold, _wire) = session(true, 8192)?;
+        hold.plan.request.keyint = period;
+        hold.plan.request.frames = 3 * period + tail;
+        // Exercise the replay stage after a successful seed, with distinctive
+        // payloads to detect accidental moves out of the next prefix.
+        hold.job.ended = true;
+        hold.submitted = period;
+        hold.seed = (0..period).map(|i| {
+            let pts = i64::from(i) * hold.job.den;
+            HardwarePacket { data: vec![i as u8], key: i == 0, pts, dts: pts }
+        }).collect();
+        let mut next = period;
+        for i in period..hold.plan.request.frames {
+            assert!(hold.repeat_planar(u64::from(i - 2)).unwrap());
+            let batch = if i + 1 == hold.plan.request.frames { hold.finish().unwrap() } else { hold.take_packets().unwrap() };
+            assert!(batch.len() <= ring::WINDOW as usize);
+            for (offset, packet) in batch.into_iter().enumerate() {
+                assert!(next <= i);
+                assert_eq!(packet.data, [u8::try_from(next % period).unwrap()]);
+                assert_eq!(packet.key, next.is_multiple_of(period));
+                assert!(!packet.key || offset == 0);
+                assert_eq!((packet.pts, packet.dts), (i64::from(next) * 1001, i64::from(next) * 1001));
+                next += 1;
+            }
+            assert!(i + 1 - next < ring::WINDOW);
+        }
+        assert_eq!(next, hold.plan.request.frames);
+        assert_eq!(hold.replayed_groups(), Some(2));
+    }
+    Ok(())
+}
