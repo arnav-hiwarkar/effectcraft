@@ -12,7 +12,9 @@ Planning needs at least eight frames per second, 8–65,536 timeline frames and 
 
 ### Returning pictures
 
-A blinking title may alternate between two poses for unequal lengths of time. For at least 20 runs, the planner compares the start of each run with earlier representative frames. It evaluates the representatives again in every comparison batch. Reuse requires at most eight distinct poses and at least ten runs per distinct pose on average.
+A blinking title may alternate between two poses for unequal lengths of time. For at least 20 runs, the planner compares each run start with up to eight representative frames. It evaluates the representatives again in every comparison batch.
+
+When an intro or insert exhausts the eight slots, [Misra–Gries counters](https://people.csail.mit.edu/moitra/docs/6854lec4.pdf#page=3) select frequent candidates. After any eviction the planner discards all provisional assignments and compares every run again with the surviving representatives. A run without a match gets a fresh encode. The packet cache requires at most one planned fresh encode per ten runs on average, counting both first occurrences and unmatched runs. A short intro can therefore coexist with a long recurring title. The extra comparison pass costs time on diverse material.
 
 The writer retains verified independent IDRs within the smaller of 8 MiB and the job's cache budget. Each packet requires a memory reservation and is released after its last planned use. A refused reservation causes a fresh draw and encode on the next return. Each transition still has its own position and duration, including a single-frame interruption. To check this, the returning-pose regression compares all compressed samples and timestamps with retention admitted and refused.
 
