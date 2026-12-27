@@ -79,7 +79,13 @@ leave `EFFECTCRAFT_HW_RATE` unset and use the host's `-cqp` selector. The host
 checks actual probe and movie slice headers. For NVENC the fixed-QP
 command explicitly disables spatial and temporal AQ alongside lookahead.
 An NVENC `roi` trial is refused. The pipe has no per-picture map or
-independent regional QP evidence. No ROI is requested.
+independent regional QP evidence. A client requiring per-picture controls
+must declare them at open. The bridge returns a job-scoped `unsupported`
+for any `roi`, `qp_map` or `picture_qp` field in `encode.open`, including
+empty or null values. This happens before encoder startup and also applies
+when the scalar HEVC QP or bitrate would otherwise be valid. No capability
+is advertised for these controls. Unexpected frame fields remain protocol
+errors after opening.
 
 For experimental HEVC target quality, keep the trusted `EFFECTCRAFT_HW_FFMPEG`
 setting above. Leave `EFFECTCRAFT_HW_RATE`, `EFFECTCRAFT_HW_BFRAMES` and
