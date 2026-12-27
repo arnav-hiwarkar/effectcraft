@@ -78,6 +78,8 @@ headerless TSV on stdin. Commit and SHA-256 fields use full lowercase hex.
 
 ```text
 software-bd aom-av1 HEAD RT8_MANIFEST_SHA256 < rt8.tsv
+software-bd ffmpeg-aom-rt8 HEAD PIPE_MANIFEST_SHA256 < pipe.tsv
+software-bd ffmpeg-shm-rt8 HEAD SHM_MANIFEST_SHA256 < shm.tsv
 software-bd aom-av1-rt10 HEAD RT10_MANIFEST_SHA256 < rt10.tsv
 software-bd aom-av1-rt10-loop HEAD LOOP_MANIFEST_SHA256 < loop.tsv
 software-bd aom-av1-good6 HEAD GOOD6_MANIFEST_SHA256 < good6.tsv
@@ -89,6 +91,10 @@ Each positive row has 16 tab-separated fields in this order.
 ```text
 head  manifest_sha256  scene  case_sha256  encoder  verified  kbps  video_bytes  psnr_y  psnr_u  psnr_v  us1  us2  us3  us4  us5
 ```
+
+Run each [FFmpeg transport](ffmpeg.md) separately. Pin the executable for that
+transport and the libraries it loads for the full sweep. Never mix pipe and
+shared-memory rows, including refusal controls.
 
 Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and `kvazaar`.
 The helper ID must match the selected recipe, including refusals. Run the

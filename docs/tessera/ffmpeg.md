@@ -1,0 +1,154 @@
+# Pinned FFmpeg software export on Linux
+
+Two opt-in routes use the same Export API as [installed software encoders](opus-software.md).
+Both request libaom AV1 realtime 8 at a bitrate. No executable, library or licence
+is supplied by EffectCraft. No project, script in the project or media file picks
+the command. The operator supplies a trusted native binary and its expected SHA-256.
+
+## Getting and selecting the helper
+
+Obtain an approved Linux build from a reviewed supplier or build from a
+[verified FFmpeg release](https://ffmpeg.org/download.html). Record provenance,
+build options, library versions and digests with the experiment. Verify the digest
+against a trusted manifest before installation. Use a read-only installation with
+trusted loader and library paths. The executable hash does not pin shared libraries.
+Never substitute a binary on the strength of its filename.
+
+1. For the pipe route obtain a build with rawvideo, pipe, IVF, the libaom-av1
+   encoder and its aom-params option. Inspect the exact binary with
+   `-version`, `-buildconf` and `-h encoder=libaom-av1`.
+2. For shared memory, the separately built peer needs a matching approved
+   libavcodec with libaom enabled and libavutil. An example external build is
+   shown below. It is outside the application build and needs its own review.
+3. Install the selected executable at an absolute path with the indicated basename,
+   or under `helpers/` beside the resolved CLI executable. No automatic download,
+   directory enumeration, PATH lookup or current-directory fallback occurs.
+   Replace HEX with the corresponding 64 hex digits. Choose the route explicitly
+   when submitting an AV1 bitrate job.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -o effectcraft-ffmpeg helpers/ffmpeg/effectcraft-ffmpeg.c \
+  $(pkg-config --cflags --libs libavcodec libavutil)
+```
+
+```text
+--video-helper ffmpeg-aom-rt8@sha256:HEX=/opt/effectcraft/helpers/ffmpeg
+--video-helper ffmpeg-shm-rt8@sha256:HEX=/opt/effectcraft/helpers/effectcraft-ffmpeg
+--video-helper ffmpeg-shm-rt8@sha256:HEX=installed
+```
+
+The host verifies a regular executable ELF without set-id or group/world write,
+checks file identity around hashing, and launches the open descriptor with an
+empty environment (the pipe sets LC_ALL=C). Use distinct pins. The normal CLI
+does not speak the shared protocol. Installation is opt-in even when the files exist.
+
+## Contract and refusal
+
+Accept opaque progressive, limited-range BT.709, 8-bit YUV420P, even dimensions
+from 64×64 through 4096×2160, 1–120 fps, and 50–100000 decimal kbps. The request
+must fit the existing software frame, denominator and key interval limits. The
+host submits one displayed picture per tick and owns audio, timestamps, mux,
+output staging and publication. The helper gets no project or destination path.
+Rate, tile count, speed and threading are requests. A successful trial cannot
+prove effective controls or a quality win.
+
+* **Pipe** uses [rawvideo](https://ffmpeg.org/ffmpeg-formats.html#rawvideo)
+  with explicit size, format and frame rate, passthrough timing, zero lag,
+  one second of requested rate buffer and
+  [libaom options](https://ffmpeg.org/ffmpeg-codecs.html#libaom_002dav1)
+  for colour. A short disposable trial checks key spacing and configuration.
+  The live process receives tight Y, U, V through stdin. Separate pipe workers
+  bound outstanding pictures to 32, close stdin at the declared count and drain
+  stdout. Require AV01 IVF v0, matching grid, sequential timestamps, one
+  displayed picture per packet, stable sequence, exact count, EOF and clean exit.
+* **Shared** uses FAV1 below. The host keeps the existing two-slot AV1 ring
+  and packet validator. The child imports changed spans into two aligned,
+  writable frame allocations. The codec may retain references, in which case
+  making a frame writable can copy the previous contents. This is a transport
+  optimization. Each ordinal still gets a new encode and rate-control decision.
+
+A missing or mismatched executable, failed trial, incompatible configuration
+or failed shared handshake declines before picture one. Follow the ordered
+adapter chain, then the built-in Craft encoder when allowed. An invalid operator
+specification fails parsing. Cancellation stops the job. Once live encoding has
+started a failure aborts the staged output. Never splice another encoder into
+the stream. Inspect the actual encoder receipt, including prior declines,
+before counting a run. Use an explicit pipe recipe after the shared recipe
+only if both installations are approved.
+
+## FAV1 wire
+
+All integers are little-endian u32. Child fd 0 is a read-only mapping source
+for a private file in /dev/shm, exactly two tight I420 pictures. Child fd 1
+is a duplex Unix socket. No raw addresses, file names or arbitrary arguments
+cross it. This dialect differs from SVT1, which keeps four-byte input commands.
+
+1. Host sends 40 bytes containing ASCII FAV1, speed 8, width, height, frame
+   rate numerator and denominator, count, kbps, maximum key interval and
+   requested thread count (1–16). The child validates shape and mapping size.
+2. Encode and drain a disposable neutral key picture with identical controls.
+   Open the live session and allocate both frames. Echo the exact 40 bytes and
+   a length-prefixed probe packet (1–65536 bytes). The host validates the key
+   and sequence against the request before submitting any project picture.
+3. Each command is an ordinal followed by three (offset, length) pairs relative
+   to Y, U and V respectively. Ordinal i uses slot i modulo two. The first two
+   require full planes. Later spans replace bytes relative to i−2 in that slot.
+   A zero length keeps a plane. The host requires a released generation and
+   an immutable identity or exact comparison for a repeat or patch. Otherwise
+   send full planes. The peer splits spans at row boundaries for padded frames.
+4. Child sends (0, i) after importing all changes, then (1, i), packet length
+   and at most 16 MiB of compressed data. The host tracks slot releases
+   separately from packet credit with at most eight outstanding pictures.
+   The peer requires synchronous one-packet output with PTS and DTS equal
+   to i. Delay, reorder, extra output or missing packets fail this dialect.
+5. At count, [drain libavcodec](https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html)
+   with a null frame. Require EOF without extra packets, then (2, count),
+   socket EOF and successful process exit. A malformed reply, stale generation,
+   stall or partial write invalidates the session. The host kills and reaps
+   the child on abandoned work.
+
+## Licence and delivery review
+
+This matrix records review boundaries. Separate processes alone do not grant
+redistribution or patent rights. Obtain a decision for the exact build and
+distribution territories before shipping. Keep unreviewed builds operator-only.
+
+| Component | Review boundary |
+| --- | --- |
+| [FFmpeg](https://ffmpeg.org/legal.html) | Default LGPL 2.1 or later. Optional GPL components change the FFmpeg build's terms. Inspect version flags, linked libraries, source offer, notices and relinking obligations for the peer. Exclude nonfree configurations from redistribution. |
+| [x264 and x265](https://ffmpeg.org/general.html) | Standard GPL integrations require GPL-enabled FFmpeg. Review any separately obtained terms and AVC or HEVC patent rights independently. Neither is selected here. |
+| [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1/-/blob/master/LICENSE.md) | BSD 3-Clause Clear. Review the separate patent terms and transitive notices. Existing SVT1 recipes use their own binary. |
+| [libaom](https://aomedia.googlesource.com/aom/+/refs/heads/main/LICENSE) | Preserve notices and check the [patent grant](https://aomedia.googlesource.com/aom/+/refs/heads/main/PATENTS) and third-party components of the pinned revision. Both new recipes require this encoder. |
+| [Kvazaar](https://github.com/ultravideo/kvazaar) | BSD 3-Clause implementation. Review HEVC patent coverage separately. Existing direct recipes remain independent. |
+
+## Falsification and shipping
+
+Hypothesis: inexpensive libaom can dominate the comparison on dense AV1 jobs.
+FAV1 can also avoid nearly all host writes and peer imports after the first
+two pictures of an alternating hold. Kill the latter hypothesis if slot reuse
+does not reduce measured whole-export time against the pipe at matched quality.
+A 10× whole-export result from encoding alone requires other serial work below
+10% of baseline time. Reduced transport bytes cannot establish that.
+
+Run the transport oracle with trusted absolute tool paths and Python 3.11+.
+It uses original generated YUV, a fractional grid, alternating poses, cross-row
+edits, chroma changes and exact repeats. The optional peer check compares full
+and sparse uploads by hashing the entire independent dav1d reconstruction.
+It exercises the binaries directly, outside the Rust host.
+
+```sh
+python3 helpers/ffmpeg/check_transport.py /usr/bin/ffmpeg /usr/bin/ffprobe \
+  --sidecar /opt/effectcraft/helpers/effectcraft-ffmpeg
+```
+
+Run the [paired promotion and perceptual gates](software-bd.md) independently
+for each recipe against craft-av1. Require the selected receipt and independent
+decode, exact timing, sync, key seeks, range, colour, dimensions, metadata and
+clean cancellation. Include demo, title, cards, moving, footage, heavy, cards4k,
+moving4k, footage4k and short plus alpha, 10-bit and odd refusal controls.
+Add repeated and sparse overlays to the transport comparison. Record cold
+whole-export time including the trial, peak process-tree memory, payload and
+published bytes, chroma, temporal dips and worst frames. Hold on missing proof,
+unsupported input admitted, any fallback counted as success, or a local fitted
+regression. The existing numerical promotion threshold is 3× geometric mean
+speed per plane with no losing scene. A 10× claim needs its own measured regime.

@@ -1,5 +1,7 @@
 # Installed software encoders in the export
 
+See [pinned FFmpeg export](ffmpeg.md) for the separate libaom CLI and shared-memory routes.
+
 Source only. Nothing here was compiled, run or measured. Base `2aae4487b`.
 
 ## What it does
