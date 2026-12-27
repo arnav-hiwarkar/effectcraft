@@ -27,7 +27,7 @@ impl Session {
 
     pub(crate) fn picture(&self, bytes: &[u8], op: AlphaOp) -> Option<Image> {
         let start = Instant::now();
-        if bytes.len() > 64 << 20 {
+        if bytes.len() > 64 << 20 || matches!(*self.worker.lock().ok()?, Some(Worker::Disabled)) {
             return None;
         }
         let mut header = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).ok()?;
@@ -91,9 +91,11 @@ impl Worker {
 
     fn request(&mut self, bytes: &[u8], w: u32, h: u32) -> io::Result<Option<RgbImage>> {
         let Self::Active(_, socket) = self else { return Ok(None) };
-        for value in [bytes.len() as u32, w, h] {
-            socket.write_all(&value.to_le_bytes())?;
+        let mut header = [0; 12];
+        for (chunk, value) in header.chunks_exact_mut(4).zip([bytes.len() as u32, w, h]) {
+            chunk.copy_from_slice(&value.to_le_bytes());
         }
+        socket.write_all(&header)?;
         socket.write_all(bytes)?;
         let mut status = [0];
         socket.read_exact(&mut status)?;

@@ -1,3 +1,4 @@
+import ctypes as c
 import io
 import unittest
 from unittest.mock import Mock, patch
@@ -27,6 +28,32 @@ class WorkerTests(unittest.TestCase):
                                   (1, 2, 1, ValueError)]:
             with self.subTest(w=w, h=h, size=size), self.assertRaises(error):
                 self.run_worker(nvjpeg.HEADER.pack(size, w, h) + b"x", [b"rgb"])
+
+
+class DecoderTests(unittest.TestCase):
+    def test_geometry_disagreement_falls_back_before_device_allocation(self):
+        cuda, jpeg = Mock(), Mock()
+        for call in (jpeg.nvjpegCreateEx, jpeg.nvjpegJpegStateCreate,
+                     jpeg.nvjpegJpegStreamCreate, jpeg.nvjpegDecodeBatchedInitialize,
+                     jpeg.nvjpegJpegStreamParseHeader):
+            call.return_value = 0
+
+        def supported(handle, stream, result):
+            c.cast(result, c.POINTER(c.c_int))[0] = 0
+            return 0
+
+        def geometry(stream, width, height):
+            c.cast(width, c.POINTER(c.c_uint))[0] = 1920
+            c.cast(height, c.POINTER(c.c_uint))[0] = 1080
+            return 0
+
+        jpeg.nvjpegDecodeBatchedSupported.side_effect = supported
+        jpeg.nvjpegJpegStreamGetFrameDimensions.side_effect = geometry
+        with patch("ctypes.CDLL", side_effect=[cuda, jpeg]):
+            decoder = nvjpeg.Decoder()
+        self.assertIsNone(decoder.decode(b"compressed", 1080, 1920))
+        cuda.cudaMalloc.assert_not_called()
+        jpeg.nvjpegDecodeBatched.assert_not_called()
 
 
 class EvidenceTests(unittest.TestCase):
