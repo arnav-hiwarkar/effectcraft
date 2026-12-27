@@ -20,6 +20,7 @@ STACK = [
     (PATCH.parent / "h264-early.patch", "94ecedbed6fcde309b6f36c6a5cf36958cf36992d5c7ccb31c25a3a341584cf2"),
     (PATCH.parent / "av1-partition.patch", "129617c932dfe0ca7cfe1be827fbfa0ef5db6d8bd92d617b245d5c1136cd777a"),
     (PATCH.parent / "hevc-render-hints.patch", "9122e5735d65c87a9da93d12da73877fbcd120065d832e05eaf21b3f1e2c2a46"),
+    (PATCH.parent / "hevc-decisions.patch", "1c12550cc61a8654f62997bad3944dd4052e686eec10e37bda7ff71f47b84cc1"),
 ]
 
 
@@ -108,7 +109,7 @@ def main():
     parser.add_argument("--source", type=Path, help="local Git checkout of pinned craft-libs")
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--project", type=Path, default=ROOT, help="clean application checkout")
-    parser.add_argument("--stack", action="store_true", help="apply all four experimental patches in order")
+    parser.add_argument("--stack", action="store_true", help="apply every experimental patch in order")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare-only", action="store_true", help="apply patch without building")
     mode.add_argument("--out", type=Path, help="new directory for CLI and receipt")

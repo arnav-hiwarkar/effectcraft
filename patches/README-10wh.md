@@ -39,8 +39,8 @@ regression workflow. Use two clean, distinct revisions with the same locked
 encoder pin. The 0.27.1 reference is `2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`.
 A baseline needing source repairs is ineligible. Both runners receive one
 identical set of patches from the candidate, in order from the base patch
-through H.264 early exits, AV1 partition search and HEVC render hints. The
-experiment measures the compiled changes. It cannot prove that a project
+through H.264 early exits, AV1 partition search, HEVC render hints and HEVC
+mode decisions. The experiment measures the compiled changes. It cannot prove that a project
 exercised an optional hint or fast path.
 
 The stock base/head comparison runs first. On the same measurement runner

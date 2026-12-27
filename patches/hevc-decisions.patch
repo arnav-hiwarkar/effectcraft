@@ -1,0 +1,317 @@
+diff --git a/crates/video/src/hevc/encode/frame.rs b/crates/video/src/hevc/encode/frame.rs
+index f7a3f9f01..1743bf363 100644
+--- a/crates/video/src/hevc/encode/frame.rs
++++ b/crates/video/src/hevc/encode/frame.rs
+@@ -154,7 +154,13 @@ pub struct FrameCoder<'a> {
+     pub rec: [Vec<u16>; 3],
+     refp: Option<&'a [Vec<u16>; 3]>,
+     me: Option<&'a MeRef>,
+-    blk: Vec<Blk>,
++    /// Block state of the picture before.
++    before: Option<&'a [Blk]>,
++    /// The depth from which a CTU's blocks are looked for: [`Self::least_depth`].
++    least_depth: u8,
++    /// Where the last motion search at each depth was, and what it found.
++    found: [Option<Found>; 4],
++    pub blk: Vec<Blk>,
+     tbs: Vec<Tb>,
+     coefs: Vec<i32>,
+     pred: Vec<i16>,
+@@ -164,11 +170,22 @@ pub struct FrameCoder<'a> {
+     quiet: [[[u64; 2]; 4]; 2],
+ }
+ 
++/// The vector a motion search found for the n x n block at (x, y).
++#[derive(Clone, Copy)]
++struct Found {
++    x: usize,
++    y: usize,
++    n: usize,
++    mv: [i16; 2],
++}
++
+ /// The best coding of a quadtree node so far.
+ struct Best {
+     cost: f64,
+     est: Estimator,
+     mode: CuMode,
++    /// Whether it has no levels at all.
++    bare: bool,
+     /// Its samples and block state; `None` while the picture itself still holds them.
+     snap: Option<Snap>,
+ }
+@@ -187,7 +204,13 @@ fn morton(x: u32, y: u32) -> u32 {
+ const COARSE_MODES: [u32; 11] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 34];
+ 
+ impl<'a> FrameCoder<'a> {
+-    pub fn new(config: FrameConfig, src: &'a [Vec<u16>; 3], refp: Option<&'a [Vec<u16>; 3]>, me: Option<&'a MeRef>) -> Self {
++    pub fn new(
++        config: FrameConfig,
++        src: &'a [Vec<u16>; 3],
++        refp: Option<&'a [Vec<u16>; 3]>,
++        me: Option<&'a MeRef>,
++        before: Option<&'a [Blk]>,
++    ) -> Self {
+         let FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp } = config;
+         let off = 6 * (bd as i32 - 8);
+         let qpi = slice_qp.clamp(-off, 57);
+@@ -216,6 +239,9 @@ impl<'a> FrameCoder<'a> {
+             rec: Default::default(),
+             refp,
+             me,
++            before,
++            least_depth: 0,
++            found: [None; 4],
+             blk: Vec::new(),
+             tbs: Vec::with_capacity(16),
+             coefs: Vec::with_capacity(64 * 64 * 2),
+@@ -241,6 +267,7 @@ impl<'a> FrameCoder<'a> {
+             coefs: Vec::with_capacity(64 * 64 * 2),
+             pred: vec![0; 64 * 64],
+             scratch: [vec![0; 32 * 32], vec![0; 32 * 32]],
++            least_depth: 0,
+             ..*self
+         }
+     }
+@@ -364,9 +391,24 @@ impl<'a> FrameCoder<'a> {
+         (self.hctb, self.wctb)
+     }
+ 
++    /// The least depth next to the CTU at (x, y), to its left and above, and in its place in the
++    /// picture before: larger blocks rarely win. (Smaller ones do, where something new appears.)
++    fn least_depth(&self, x: usize, y: usize) -> u8 {
++        let Some(before) = self.before.filter(|_| self.kind == SliceKind::P && x > 0 && y > 0) else { return 0 };
++        let n = 1usize << (LOG2_CTB - 2);
++        let (bx, by, top) = (x / 4, y / 4, self.top / 4);
++        let (cols, rows) = (n.min(self.w4 - bx), n.min(self.h / 4 - by));
++        let left = (by..by + rows).map(|r| &self.blk[r * self.w4 + bx - 1]);
++        let above = &self.blk[(by - 1) * self.w4 + bx..][..cols];
++        let then = (top + by..top + by + rows).flat_map(|r| &before[r * self.w4 + bx..][..cols]);
++        left.chain(above).chain(then).map(|b| b.depth).min().unwrap_or(0)
++    }
++
+     /// Codes the CTU at column `c` of the last row here into `enc`, without what ends it.
+     pub fn code_ctu(&mut self, c: usize, enc: &mut CabacEncoder) {
+         let node = TreeNode { x: c << LOG2_CTB, y: (self.hctb - 1) << LOG2_CTB, log2: LOG2_CTB, depth: 0 };
++        self.least_depth = self.least_depth(node.x, node.y);
++        self.found = [None; 4];
+         let mut est = Estimator::new(enc.ctx);
+         let mut decs = Vec::with_capacity(64);
+         self.decide(node, f64::INFINITY, &mut est, &mut decs);
+@@ -464,7 +506,8 @@ impl<'a> FrameCoder<'a> {
+         let inside = x + n <= self.w && y + n <= self.h;
+         let can_split = log2 > LOG2_MIN_CB;
+         let base = est.bits;
+-        let leaf_ok = inside && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
++        let too_large = can_split && (depth as u8) < self.least_depth;
++        let leaf_ok = inside && !too_large && (self.kind == SliceKind::P || log2 <= LOG2_MAX_TB);
+         let mut best: Option<Best> = None;
+         if leaf_ok {
+             let mut e0 = est.clone();
+@@ -481,34 +524,42 @@ impl<'a> FrameCoder<'a> {
+                 // (always to the end: what is tried next depends on whether a skip is the best)
+                 self.try_mode(node, CuMode::Skip { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
+                 // (with no levels at all, a merge is that skip again)
++                inter_satd = msatd;
++                // (and no other vector does better by enough to pay for its bits)
+                 if !self.leaves_no_levels(x, y, log2) {
+-                    self.try_mode(node, CuMode::Merge { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
+-                }
+-                let amvp = self.amvp(x, y, n);
+-                // Zero is tried first, then the rounded AMVP vectors. A moving
+-                // first predictor is unique against zero only when neither
+-                // predictor is zero. Keep ordinary search on an ambiguous tie.
+-                let mv = merge[0];
+-                let first = super::first_minimum(mv, &amvp);
+-                let (mv, mvp, asatd) = if let Some(h) = proof.filter(|_| first) {
+-                    h.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                    // SAD and SATD are both zero. The original integer and
+-                    // fractional searches stop at this same lower bound.
+-                    // No MVP is signalled when the vector equals merge[midx].
+-                    (mv, 0, (self.lambda_sad * (2.0 * mvd_bits(0))) as u64)
+-                } else {
+-                    self.motion_search(x, y, n, &amvp, &merge)
+-                };
+-                if mv != merge[midx] {
+-                    self.try_mode(node, CuMode::Amvp { mv, mvp }, &e0, base, f64::INFINITY, &mut best);
++                    let amvp = self.amvp(x, y, n);
++                    // Zero is tried first, then the rounded AMVP vectors. A moving
++                    // first predictor is unique against zero only when neither
++                    // predictor is zero. Keep ordinary search on an ambiguous tie.
++                    let mv = merge[0];
++                    let first = super::first_minimum(mv, &amvp);
++                    let (mv, mvp, asatd) = if let Some(h) = proof.filter(|_| first) {
++                        h.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        // SAD and SATD are both zero. The original integer and
++                        // fractional searches stop at this same lower bound.
++                        // No MVP is signalled when the vector equals merge[midx].
++                        (mv, 0, (self.lambda_sad * (2.0 * mvd_bits(0))) as u64)
++                    } else {
++                        self.motion_search(x, y, n, &amvp, &merge)
++                    };
++                    self.found[depth as usize] = Some(Found { x, y, n, mv });
++                    // Only the better prediction is worth a full trial, or both when they are close.
++                    let close = |satd: u64| satd.saturating_add(satd / 10);
++                    if mv == merge[midx] || msatd <= close(asatd) {
++                        self.try_mode(node, CuMode::Merge { idx: midx as u8 }, &e0, base, f64::INFINITY, &mut best);
++                    }
++                    if mv != merge[midx] && asatd < close(msatd) {
++                        self.try_mode(node, CuMode::Amvp { mv, mvp }, &e0, base, f64::INFINITY, &mut best);
++                    }
++                    inter_satd = msatd.min(asatd);
+                 }
+-                inter_satd = msatd.min(asatd);
+             }
+             if log2 <= LOG2_MAX_TB && !matches!(best, Some(Best { mode: CuMode::Skip { .. }, .. })) {
+                 let (mode, satd) = self.search_intra_mode(x, y, log2);
+                 if satd < inter_satd {
+                     self.try_mode(node, CuMode::Intra { nxn: false, modes: [mode as u8; 4] }, &e0, base, limit, &mut best);
+-                    if log2 == LOG2_MIN_CB {
++                    // (four predictions gain nothing where one leaves nothing to code)
++                    if log2 == LOG2_MIN_CB && best.as_ref().is_none_or(|b| !b.bare) {
+                         self.keep(x, y, n, &mut best);
+                         let modes = self.search_nxn_modes(x, y);
+                         self.try_mode(node, CuMode::Intra { nxn: true, modes }, &e0, base, limit, &mut best);
+@@ -516,7 +567,8 @@ impl<'a> FrameCoder<'a> {
+                 }
+             }
+         }
+-        let early = matches!(best, Some(Best { mode: CuMode::Skip { .. }, .. }));
++        // Nothing is left to code: smaller blocks would only cost more syntax.
++        let early = best.as_ref().is_some_and(|b| b.bare);
+         if can_split && (!leaf_ok || !early) {
+             self.keep(x, y, n, &mut best);
+             let mut e = est.clone();
+@@ -606,7 +658,8 @@ impl<'a> FrameCoder<'a> {
+         let Some((mode, dist)) = self.encode_cu(&mut est, node, mode, |dist| cost(dist, e0) >= limit) else { return };
+         let cost = cost(dist, &est);
+         if cost < limit {
+-            *best = Some(Best { cost, est, mode, snap: None });
++            let bare = self.tbs.iter().all(|t| !t.nz);
++            *best = Some(Best { cost, est, mode, bare, snap: None });
+         }
+     }
+ 
+@@ -1210,6 +1263,19 @@ impl<'a> FrameCoder<'a> {
+         }
+         // square pattern search with decreasing steps
+         let mut step = 16;
++        // What the blocks around this one were searched for is near.
++        let around = |f: &&Found| f.n > n && (f.x..f.x + f.n).contains(&x) && (f.y..f.y + f.n).contains(&y);
++        if let Some(f) = self.found.iter().flatten().rfind(around) {
++            step = 2;
++            let v = clamp_i(f.mv.map(|v| (v as i32 + 2) >> 2));
++            if let Some(c) = sad_cost(v, best_cost) {
++                (best, best_cost) = (v, c);
++            }
++            // Unless nothing there fits: this block may move on its own.
++            if best_cost > 2.0 * ls * (n * n) as f64 {
++                step = 16;
++            }
++        }
+         while step >= 1 && best_cost > least {
+             let mut moved = true;
+             let mut iters = 0;
+diff --git a/crates/video/src/hevc/encode/mod.rs b/crates/video/src/hevc/encode/mod.rs
+index 4f292d1ac..5c8485af9 100644
+--- a/crates/video/src/hevc/encode/mod.rs
++++ b/crates/video/src/hevc/encode/mod.rs
+@@ -257,6 +257,8 @@ pub struct Encoder {
+     /// `pts` of the previous picture.
+     last_pts: Option<i64>,
+     reference: Option<[Vec<u16>; 3]>,
++    /// Block state of the previous picture.
++    blk: Vec<frame::Blk>,
+     /// `reference` without its padding, made when asked for.
+     recon: std::sync::OnceLock<[Vec<u16>; 3]>,
+     hints: Option<RenderHints>,
+@@ -318,7 +320,19 @@ impl Encoder {
+         };
+         let sets = [params::vps(&seq), params::sps(&seq), params::pps()];
+         let rc = kbps.map(|k| RateCtl::new(k, &cfg));
+-        Ok(Encoder { cfg, seq, sets, frames: 0, poc: 0, last_pts: None, reference: None, hints: None, recon: Default::default(), rc })
++        Ok(Encoder {
++            cfg,
++            seq,
++            sets,
++            frames: 0,
++            poc: 0,
++            last_pts: None,
++            reference: None,
++            blk: Vec::new(),
++            hints: None,
++            recon: Default::default(),
++            rc,
++        })
+     }
+ 
+     pub fn config(&self) -> &EncoderConfig {
+@@ -447,7 +461,8 @@ impl Encoder {
+         let kind = if idr { SliceKind::I } else { SliceKind::P };
+         let me = if idr { None } else { self.reference.as_ref().map(|r| me::MeRef::new(&r[0], w, h, bd)) };
+         let refp = if idr { None } else { self.reference.as_ref() };
+-        let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref());
++        let before = (!idr).then_some(&self.blk[..]);
++        let mut fc = FrameCoder::new(frame::FrameConfig { bit_depth: bd, width: w, height: h, kind, slice_qp: qp }, &src, refp, me.as_ref(), before);
+         if !idr {
+             fc.hints = self.hints.as_ref();
+         }
+@@ -490,6 +505,7 @@ impl Encoder {
+             rc.update(idr, qp, data.len() as f64 * 8.0);
+         }
+         let rec = std::mem::take(&mut fc.rec);
++        self.blk = std::mem::take(&mut fc.blk);
+         self.recon = Default::default();
+         self.reference = Some(rec);
+         self.frames += 1;
+diff --git a/crates/video/tests/it/hevc/main.rs b/crates/video/tests/it/hevc/main.rs
+index 53469e518..e6992d003 100644
+--- a/crates/video/tests/it/hevc/main.rs
++++ b/crates/video/tests/it/hevc/main.rs
+@@ -113,6 +113,46 @@ fn ctu_rows_do_not_depend_on_the_threads() {
+     assert!(on(1) == on(4));
+ }
+ 
++/// Luma with detail that is nowhere the same, at the place `shows` gives for a sample; flat grey
++/// where it gives none.
++fn patches(w: usize, h: usize, shows: impl Fn(usize, usize) -> Option<(usize, usize)>) -> Vec<u16> {
++    let detail = |x: usize, y: usize| ((y / 3 * 641 + x / 3) as u32).wrapping_mul(0x9e37_79b9).rotate_left(13).wrapping_mul(0x85eb_ca6b) >> 25;
++    let luma = (0..w * h).map(|i| shows(i % w, i / w).map_or(90, |(x, y)| 40 + (detail(x, y) & 127) as u16));
++    luma.chain(vec![128; w * h / 2]).collect()
++}
++
++/// The bytes of the last of `frames` as coded after the others, and as coded alone.
++fn last_after_and_alone(w: usize, h: usize, frames: &[Vec<u16>]) -> (usize, usize) {
++    let bytes = |frames: &[Vec<u16>]| encode(w, h, frames).0.len();
++    let (before, last) = frames.split_at(frames.len() - 1);
++    (bytes(frames) - bytes(before), bytes(last))
++}
++
++/// Something detailed that appears where all was flat is not coded worse for its flat surroundings.
++#[test]
++fn what_appears_costs_no_more_than_alone() {
++    let (w, h) = (320, 256);
++    let flat = patches(w, h, |_, _| None);
++    let shown = patches(w, h, |x, y| ((140..180).contains(&x) && (140..180).contains(&y)).then_some((x, y)));
++    let (after, alone) = last_after_and_alone(w, h, &[flat.clone(), flat, shown]);
++    assert!(after <= alone + alone / 20, "{after} bytes, {alone} alone");
++}
++
++/// Small parts of a still picture that each move another way are found where they were.
++#[test]
++fn parts_that_move_apart_are_found() {
++    let (w, h) = (320, 256);
++    let still = patches(w, h, |x, y| Some((x, y)));
++    // (one 16x16 block in each 64x64, from a place 16 samples away in one of four directions)
++    let moved = patches(w, h, |x, y| {
++        let part = (16..32).contains(&(x % 64)) && (16..32).contains(&(y % 64));
++        let (dx, dy) = [(0, 16), (32, 16), (16, 0), (16, 32)][(x / 64 + y / 64) % 4];
++        Some(if part { (x + dx - 16, y + dy - 16) } else { (x, y) })
++    });
++    let (after, alone) = last_after_and_alone(w, h, &[still, moved]);
++    assert!(after * 20 < alone, "{after} bytes, {alone} alone");
++}
++
+ /// The VUI carries the configured colour description, and BT.709 when none is set.
+ #[test]
+ fn colour_description_reaches_the_vui() {
