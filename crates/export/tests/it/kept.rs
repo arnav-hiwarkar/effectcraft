@@ -20,6 +20,7 @@ use crate::support::{H, W, write_tone};
 mod fragmented;
 mod identity;
 mod revision_inputs;
+mod ripple;
 
 const FRAMES: u64 = 26;
 const KEYINT: u32 = 6;
