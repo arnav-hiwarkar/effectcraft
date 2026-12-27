@@ -40,7 +40,7 @@ class EncoderOracle(unittest.TestCase):
                 validate(opts, b"", wrong, 500, "candidate")
 
     def test_direct_helper_receipt_must_be_cold_and_match_the_pin(self):
-        opts = Namespace(recipe="pipe-svt10", cuts=[], helper_sha256="ab" * 32, width=320, height=180, frames=30)
+        opts = Namespace(recipe="pipe-svt10", fps=30, cuts=[], helper_sha256="ab" * 32, width=320, height=180, frames=30)
         receipt = f"svt-av1@sha256:{opts.helper_sha256} k500 320x180 b8 frames=30 reused=0"
         log = "prediction=low-delay rate_mode=cbr cuts=-"
         validate(opts, receipt.encode(), log, 500, "candidate")
@@ -51,3 +51,19 @@ class EncoderOracle(unittest.TestCase):
                       receipt.replace("k500", "k501"), receipt.replace("svt-av1", "aom-av1-good6")):
             with self.subTest(receipt=wrong), self.assertRaises(ValueError):
                 validate(opts, wrong.encode(), log, 500, "candidate")
+
+    def test_svt_tune_needs_matching_build_and_effective_mode(self):
+        opts = Namespace(recipe="library-svt8-vmaf")
+        log = ("(libsvtav1)\nSVT [version]: SVT-AV1 Encoder Lib v4.2.0\n"
+               "preset / tune / pred struct : 8 / VMAF / random access\n")
+        self.assertIn("4.2.0", validate(opts, b"", log, 500, "candidate"))
+        for wrong in (log.replace("VMAF", "5"), log.replace("VMAF", "VQ"),
+                      log.replace("4.2", "4.1"), log.replace("AV1", "AV1-HDR"), log + log):
+            with self.subTest(log=wrong), self.assertRaises(ValueError):
+                validate(opts, b"", wrong, 500, "candidate")
+        for fork in ("hdr", "psyex"):
+            opts.recipe = f"library-svt8-{fork}"
+            vq = log.replace("VMAF", "VQ")
+            with self.assertRaises(ValueError):
+                validate(opts, b"", vq, 500, "candidate")
+            validate(opts, b"", vq.replace("AV1", "AV1-" + fork.upper()), 500, "candidate")
