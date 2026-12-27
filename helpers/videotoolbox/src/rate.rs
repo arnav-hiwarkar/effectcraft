@@ -103,6 +103,7 @@ pub struct VtConfig {
     pub max_bytes: Option<i32>,
     /// Launch-only. Requires offline quality preference and measured software bytes.
     pub max_frame_qp: Option<u8>,
+    pub quality_first: bool,
 }
 
 fn positive(v: &Value, field: &str) -> Result<u32, String> {
@@ -143,7 +144,11 @@ impl VtConfig {
             }
             _ => return Err("choose a positive average or VT quality with zero bitrate".into()),
         };
-        Ok(Self { codec, width, height, timescale, frame_duration, keyframe_interval, target, max_bytes: None, max_frame_qp: None })
+        Ok(Self { codec, width, height, timescale, frame_duration, keyframe_interval, target, max_bytes: None, max_frame_qp: None, quality_first: false })
+    }
+
+    pub fn prefer_quality(self) -> bool {
+        self.max_frame_qp.is_some() || self.quality_first
     }
 
     pub fn fps(self) -> f64 {
@@ -165,6 +170,8 @@ impl VtConfig {
         }
         if let Some(qp) = self.max_frame_qp {
             plan["max_frame_qp"] = json!(qp);
+        }
+        if self.prefer_quality() {
             plan["real_time"] = json!(false);
             plan["prioritize_speed"] = json!(false);
         }
@@ -218,6 +225,7 @@ impl Launch {
                     | "frames"
                     | "match_video_bytes"
                     | "max_frame_qp"
+                    | "quality_first"
             ) {
                 return Err(format!("unknown VT rate field {key}"));
             }
@@ -248,6 +256,12 @@ impl Launch {
             }
             _ => return Err("provide both frames and match_video_bytes".into()),
         };
+        if let Some(first) = plan.get("quality_first") {
+            if first.as_bool() != Some(true) || !matches!(config.target, Target::QualityPermille(_)) || guard.is_none() || config.max_bytes.is_none() {
+                return Err("quality_first requires true, scalar quality, measured bytes and a peak".into());
+            }
+            config.quality_first = true;
+        }
         Ok(Self::Exact(config, guard))
     }
 
@@ -283,6 +297,7 @@ impl Launch {
                     target,
                     max_bytes: legacy_limit(target),
                     max_frame_qp: None,
+                    quality_first: false,
                 })
             }
         }
@@ -315,6 +330,7 @@ impl Launch {
             Self::Exact(expected, guard) => {
                 c.max_bytes = expected.max_bytes;
                 c.max_frame_qp = expected.max_frame_qp;
+                c.quality_first = expected.quality_first;
                 if c != expected {
                     return Err("open request differs from the exact VT launch plan".into());
                 }
@@ -529,6 +545,19 @@ mod tests {
         assert_eq!(c.receipt()["data_rate_limits"], json!([20001 * 1000 / 8, 1]));
         assert!(c.receipt().get("average_bps").is_none());
         assert!(capped.open(&plan).is_err());
+        plan["quality_first"] = json!(true);
+        assert!(exact(&plan).is_err());
+        plan["frames"] = json!(60);
+        plan["match_video_bytes"] = json!(3_003_000);
+        let preferred = exact(&plan).unwrap();
+        let (live, _) = preferred.open(&open).unwrap();
+        assert_eq!(preferred.probe(live.codec), Some(live));
+        assert_eq!(live.target, uncapped.target);
+        assert!(live.receipt().get("average_bps").is_none());
+        for key in ["real_time", "prioritize_speed"] {
+            assert_eq!(live.receipt()[key], false);
+            assert!(uncapped.receipt().get(key).is_none());
+        }
         open["vt_quality_permille"] = json!(826);
         assert!(legacy.open(&open).is_err());
         assert!(capped.open(&open).is_err());

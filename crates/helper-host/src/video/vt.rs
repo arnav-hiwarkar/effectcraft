@@ -53,6 +53,10 @@ pub struct Point {
     /// payload, never the nominal fallback bitrate or whole container length.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     max_frame_qp: Option<u8>,
+    /// Require the same offline preferences as the QP trial, without
+    /// introducing an average or changing the scalar's size window.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    quality_first: Option<bool>,
 }
 
 impl Point {
@@ -95,6 +99,11 @@ impl Point {
                 || (!self.offline() && self.vt_quality_permille.is_none()))
         {
             return Err("HEVC quality translation requires a VT point, peak and matched video budget");
+        }
+        if let Some(first) = self.quality_first
+            && (!first || self.vt_quality_permille.is_none() || self.frames.is_none() || self.max_kbps.is_none())
+        {
+            return Err("quality_first requires true, VT quality, a peak and matched video bytes");
         }
         if let Some(qp) = self.max_frame_qp {
             if qp > 51 || self.max_kbps.is_none() || self.vt_quality_permille.is_some() || !(1..=i32::MAX as u32 / 1000).contains(&self.bitrate_kbps) {
@@ -163,6 +172,7 @@ impl Point {
     }
 
     fn receipt(&self) -> Receipt {
+        let prefer_quality = self.offline() || self.quality_first == Some(true);
         Receipt {
             codec: self.codec,
             profile: self.profile.clone(),
@@ -177,8 +187,8 @@ impl Point {
             frames: self.frames,
             match_video_bytes: self.match_video_bytes,
             max_frame_qp: self.max_frame_qp,
-            real_time: self.offline().then_some(false),
-            prioritize_speed: self.offline().then_some(false),
+            real_time: prefer_quality.then_some(false),
+            prioritize_speed: prefer_quality.then_some(false),
         }
     }
 }
@@ -526,6 +536,37 @@ mod tests {
         reply["vt_rate_v1"].as_object_mut().unwrap().remove("average_bps");
         reply.as_object_mut().unwrap().remove("vt_quality_permille");
         assert!(accept(&reply).is_err());
+    }
+
+    #[test]
+    fn scalar_quality_preference_needs_offline_readback_at_open_and_flush() {
+        let mut plan = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[30000,1001], "keyint":60, "vt_quality_permille":825, "frames":1, "match_video_bytes":1000
+        });
+        let mut reply = json!({"vt_rate_v1":plan, "vt_quality_permille":825, "hardware":true,
+            "vt_quality_f64_bits":0.825_f64.to_bits(), "vt_average_bps":0, "vt_frames":1, "vt_video_bytes":1000});
+        reply["vt_rate_v1"]["data_rate_limits"] = json!([2_500_000, 1]);
+        plan["max_kbps"] = json!(20000);
+        plan["fallback_kbps"] = json!(15000);
+        plan["bitrate_kbps"] = json!(0);
+        plan["quality_first"] = json!(true);
+        let p = point(plan);
+        p.argument().unwrap();
+        let mut trial = Trial::new(&p);
+        assert!(trial.observe(&opened(Some(825)), &reply.to_string()).is_err());
+        reply["vt_rate_v1"]["real_time"] = json!(false);
+        reply["vt_rate_v1"]["prioritize_speed"] = json!(false);
+        trial.observe(&opened(Some(825)), &reply.to_string()).unwrap();
+        let packets = vec![Packet { offset: 0, len: 1000, pts: 0, dts: 0, key: true }];
+        trial.observe(&Verdict::Packets { job: 1, frame: None, slot: None, packets }, "").unwrap();
+        let flushed = Verdict::Flushed { job: 1 };
+        for field in ["real_time", "prioritize_speed"] {
+            let mut changed = reply.clone();
+            changed["vt_rate_v1"][field] = json!(true);
+            assert!(trial.observe(&flushed, &changed.to_string()).is_err());
+        }
+        trial.observe(&flushed, &reply.to_string()).unwrap();
     }
 
     #[test]
