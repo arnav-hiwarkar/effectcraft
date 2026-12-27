@@ -270,11 +270,36 @@ The three 4K labels denote 3840×2160 UHD. Both routes need the
 same immutable pre-encode reference path, dimensions and frame count
 within each scene. Use regular files containing tightly packed, opaque,
 even-sized, 8-bit I420 with limited-range BT.709 colour. Decode into
-presentation order with no frame-rate conversion. Check the presentation
-timestamps, time base and duration against the source grid before removing
-the container. Equal-length I420 files carry no timing evidence. Paths are
-relative to the working directory or absolute. The tool checks exact file lengths.
-The experimenter still attests to alignment, hashes, declared video
+presentation order with no frame-rate conversion. Use paths relative to
+the working directory or absolute paths.
+
+Both `--quality` and `--screen-control` now require a native frame record
+alongside **each** raw file. Append `.ffprobe` to its name, for example
+`decoded.i420.ffprobe`. Capture the record from the corresponding source
+or movie before stripping timestamps or converting pixels. For each
+source set `movie` and `raw` to its native and I420 paths and run
+
+```sh
+ffprobe -v error -select_streams v -of compact=p=1:nk=0 \
+  -show_entries 'stream=width,height,pix_fmt,time_base,duration_ts:frame=width,height,pix_fmt,pts,duration,pkt_duration' \
+  "$movie" > "$raw.ffprobe"
+```
+
+For original raw renders, have the producer emit the same compact records
+from its actual frame clock and format. Probing a headerless file with
+dimensions and fps copied from the comparison row cannot verify them.
+Keep both records and their hashes in the experiment manifest.
+
+The scorer checks one native `yuv420p` stream per file, every frame's
+dimensions and precision, exact frame counts and raw byte lengths. Each
+frame needs integer PTS and positive duration in stream ticks. Use
+`pkt_duration` for older probes. Frames must be contiguous and any reported
+stream duration must match their sum. The two presentations must start
+together and agree at every boundary, including the last frame's end.
+Different time bases are compared exactly. Missing or conflicting
+evidence holds the comparison before scoring, even for equal byte counts.
+
+The experimenter still attests to file and record provenance, hashes, declared video
 bytes, route, colour and decode correctness. Include the exact tool
 builds, filter settings and reference digests in the manifest. Run only
 on trusted local experiment inputs. Budget temporary space for two PNG
@@ -320,6 +345,8 @@ original three-frame signal and a 30-frame sequence with a one-frame
 change between two holds against direct PSNR arithmetic, libvmaf JSON
 and separate SSIMULACRA2 calls for every frame. The second sequence
 must use only three spatial pairs and retain all 30 temporal scores.
+Each run also checks that a missing record or conflicting native timing,
+geometry or precision blocks scoring with unchanged raw bytes.
 Each incomplete single-point experiment must hold.
 
 ## Pinned all-intra HEVC proxies

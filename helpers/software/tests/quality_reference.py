@@ -34,6 +34,13 @@ def check(directory, poses):
     expected = [10 * math.log10(255**2 / statistics.mean(e)) for e in errors]
     for name, data in [("ref", original), ("dist", decoded)]:
         (directory / name).write_bytes(data)
+        # Here the generated signal itself is native I420 at 30 fps. In a real
+        # experiment probe the original streams before any format conversion.
+        receipt = run("ffprobe", "-v", "error", "-f", "rawvideo", "-pixel_format", "yuv420p",
+                      "-video_size", "128x128", "-framerate", "30", "-select_streams", "v",
+                      "-show_entries", "stream=width,height,pix_fmt,time_base,duration_ts:frame=width,height,pix_fmt,pts,duration,pkt_duration",
+                      "-of", "compact=p=1:nk=0", name)
+        (directory / f"{name}.ffprobe").write_text(receipt)
         run("ffmpeg", "-v", "error", *RAW, name, "-vf", RGB, f"{name}%d.png")
 
     # A separate libvmaf process with JSON pooled metrics, independent of the CSV reader.
@@ -44,18 +51,48 @@ def check(directory, poses):
 
     head, manifest = "a" * 40, "b" * 64
     row = [head, manifest, "moving", "c" * 64, "trial", "verified", "250", "1234", "128", "128", str(len(poses)), "ref", "dist"]
-    result = subprocess.run([BINARY, "--quality", "base", "trial", head, manifest],
-                            cwd=directory, input="\t".join(row) + "\n", text=True, stdout=subprocess.PIPE)
+
+    def measure():
+        return subprocess.run([BINARY, "--quality", "base", "trial", head, manifest],
+                              cwd=directory, input="\t".join(row) + "\n", text=True, capture_output=True)
+
+    result = measure()
     # This is a single measurement. An incomplete corpus must never pass.
     assert result.returncode == 1, result
     # The oracle above always processes every picture, including both holds.
     pairs = 1 + sum(a != b for a, b in zip(poses, poses[1:]))
-    assert f"spatial PNG pairs scored {pairs}/{len(poses)}" in result.stdout, result.stdout
+    assert f"spatial PNG pairs scored {pairs}/{len(poses)}" in result.stdout, result
     actual = json.loads(result.stdout.split("SSIMULACRA2 ")[1].splitlines()[0])
     print("Independent Y U V VMAF SSIMULACRA2", expected)
     print("software-bd", actual)
     for value, oracle in zip(actual, expected, strict=True):
         assert abs(value - oracle) < 2e-6, (value, oracle)
+
+    # Identical files and TSV, but conflicting native evidence. Check the
+    # specific failure and absence of scores, not just an incomplete corpus.
+    for name, old, new, reason in [
+        ("ref", "width=128", "width=64", "native geometry"),
+        ("dist", "yuv420p", "yuv420p10le", "native 8-bit"),
+        ("ref", "time_base=1/30", "time_base=1/31", "presentation times differ"),
+    ]:
+        path = directory / f"{name}.ffprobe"
+        original_receipt = path.read_text()
+        assert old in original_receipt, original_receipt
+        path.write_text(original_receipt.replace(old, new, 1))
+        rejected = measure()
+        assert rejected.returncode == 1 and reason in rejected.stderr, rejected
+        assert "SSIMULACRA2" not in rejected.stdout, rejected
+        path.write_text(original_receipt)
+    (directory / "ref.ffprobe").unlink()
+    missing = measure()
+    assert missing.returncode == 1 and "cannot open native receipt" in missing.stderr, missing
+    timed = row.copy()
+    timed[4] = "aom-av1"
+    timed.extend(["100"] * 5)
+    screen = subprocess.run([BINARY, "--screen-control", "aom-av1-rt8-screen", head, manifest],
+                            cwd=directory, input="\t".join(timed) + "\n", text=True, capture_output=True)
+    assert screen.returncode == 1 and "cannot open native receipt" in screen.stderr, screen
+    print("Rejected mismatched geometry, precision, timing and missing native receipt")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,43 @@
+name: Native quality reference checks
+on:
+  push:
+    branches: [10wh/astra20b-quality-bd-harness-r2348]
+permissions:
+  contents: read
+jobs:
+  scores:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: helpers/software
+      - working-directory: helpers/software
+        run: |
+          set -o pipefail
+          rustfmt --edition 2024 --check src/bin/software-bd/measure.rs
+          cargo test --bin software-bd | tee "$RUNNER_TEMP/quality-tests.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/quality-tests.log"
+          grep -F 'native_receipts_compare_the_last_duration_and_every_presentation_boundary ... ok' "$RUNNER_TEMP/quality-tests.log"
+          grep -F 'native_receipts_reject_equal_byte_shape_and_precision_aliases_and_partial_timelines ... ok' "$RUNNER_TEMP/quality-tests.log"
+          cargo build --bin software-bd
+      - name: Check native receipts against generated moving and held frames
+        run: |
+          mkdir "$RUNNER_TEMP/jxl"
+          docker run --rm -v "$RUNNER_TEMP/jxl:/jxl" debian:trixie-slim bash -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends libjxl-devtools > /tmp/install.log
+            dpkg-query -W libjxl-devtools
+            cp -L /usr/bin/ssimulacra2 $(ldd /usr/bin/ssimulacra2 | grep -oE "/[^ ]+") /jxl/
+          '
+          docker run --rm -v "$RUNNER_TEMP/jxl:/jxl:ro" -v "$PWD/helpers/software:/work:ro" -w /work archlinux:base bash -ec '
+            pacman -Syu --noconfirm --needed ffmpeg libjxl python > /tmp/install.log || { tail -40 /tmp/install.log; exit 1; }
+            pacman -Q ffmpeg vmaf libjxl
+            echo "#!/bin/sh" > /usr/local/bin/ssimulacra2
+            echo "exec /jxl/ld-linux-x86-64.so.2 --library-path /jxl /jxl/ssimulacra2 \"\$@\"" >> /usr/local/bin/ssimulacra2
+            chmod +x /usr/local/bin/ssimulacra2
+            ffmpeg -hide_banner -filters | grep libvmaf
+            python tests/quality_reference.py
+          '
