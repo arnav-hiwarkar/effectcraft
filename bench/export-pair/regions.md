@@ -105,3 +105,25 @@ totals include cold starts. Changed pixels can hide covered layers or leave
 gaps inside a larger layer footprint. This model cannot prove clip safety,
 predict renderer admissions or establish a timing improvement. Measure
 wall time separately with logging off.
+
+## Nested CPU work before the frame workers start
+
+Stage the updated caller on both revisions. Use a multi-frame render
+window so the shared-source planner runs. The marker moves in all three
+panel scenes. The opaque panel leaves at output frame 3 in the reveal.
+
+```sh
+export RAYON_NUM_THREADS=2
+for scene in pre-covered pre-translucent pre-reveal pre-blur pre-echo; do
+    python3 -B bench/export-pair/regions.py "$OUT/base" "$OUT/head" "$scene" 640 360 8 --work "$OUT" || exit 1
+done
+```
+
+The checker requires zero nested warm calls behind the opaque panel,
+actual preparation through a translucent panel and both phases on reveal.
+It checks all decoded frames. `nested_covered` counts excluded sample
+demands and `nested_warm_calls` counts preparation calls. Multiple demands
+can share one call. Neither counter measures saved renders. For blur and
+Echo, `nested_reductions` requires a smaller buffer after trimming.
+`nested_trim_pixels` sums removed pixels across calls, including historical
+Echo inputs. It does not include any saving before the trim itself.
