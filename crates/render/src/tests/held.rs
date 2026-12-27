@@ -697,6 +697,55 @@ fn precomp_planning_skips_unrelated_expressions_but_tracks_late_visibility() {
     assert_eq!(frame, Renderer::new(&p, &NoFootage, r.opts).comp_frame(comp, times[3]));
 }
 
+#[test]
+fn nested_warmup_drops_a_plan_that_can_no_longer_keep_its_picture() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use effectcraft_project::{Expression, ItemKind};
+
+    let (mut p, inner, mut outer) = setup();
+    let mut artwork = solid(&mut p, &outer, [0.3, 0.6, 0.1], 40, 40);
+    artwork.props.prop_mut("transform/opacity").unwrap().expr = Some(Expression { text: "value".into(), enabled: true });
+    p.comp_mut(inner).unwrap().layers.push(artwork);
+    let layer = build::layer(&mut p, &outer, "Card", LayerSource::Comp { item: inner }, (200, 100), None);
+    outer.layers.push(layer);
+    let times = [Tick::ZERO, outer.frame_duration()];
+    let comp = p.add_item("Outer", effectcraft_color::Label::Red, None, ItemKind::Comp(outer.into()));
+    let (calls, cache) = (CountValues::default(), crate::LayerCache::default());
+    let partial = AtomicBool::new(false);
+    let gate = Arc::new(AtomicBool::new(false));
+    cache.set_gate(Some(gate.clone()));
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    (r.cache, r.job) = (Some(&cache), Some(1));
+    r.expr = Some(&calls);
+    r.partial = Some(&partial);
+    let plan = r.shared_nested(comp, &times);
+    assert!(matches!(plan.as_slice(), [_]));
+    assert!(calls.take() > 0, "the child evaluation counter must be live");
+    let before = cache.stats();
+    partial.store(true, Ordering::Relaxed);
+    r.draw_nested(comp, plan[0]);
+    assert_eq!(calls.take(), 0, "lost keys must not trigger an uncached child draw");
+    assert_eq!(cache.stats(), before);
+
+    r.partial = None;
+    gate.store(true, Ordering::Relaxed);
+    r.draw_nested(comp, plan[0]);
+    assert_eq!(calls.take(), 0, "a blocked insert cannot warm the next draw");
+    assert_eq!(cache.stats(), before);
+
+    gate.store(false, Ordering::Relaxed);
+    for draw in r.shared_nested(comp, &times) {
+        r.draw_nested(comp, draw);
+    }
+    assert!(r.shared_nested(comp, &times).is_empty());
+    assert!(cache.stats().entries > before.entries);
+    let mut cold = Renderer::new(&p, &NoFootage, r.opts);
+    cold.expr = Some(&calls);
+    assert_eq!(r.comp_frame(comp, times[1]), cold.comp_frame(comp, times[1]));
+}
+
 /// A changing matte on a stationary screen-sized fill only changes pixels
 /// under the two shutter footprints, including when the matte disappears.
 #[test]
