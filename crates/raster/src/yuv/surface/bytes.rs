@@ -78,8 +78,18 @@ fn pair<const N: usize, const PREMULTIPLIED: bool>(
         if !solid && (x == 0 || pixel != a[x - RUN] || bottom[0] != b[x - RUN] || top[..] != a[x - RUN..x] || bottom[..] != b[x - RUN..x]) {
             continue;
         }
-        if start < x {
-            convert([&a[start..x], &b[start..x]], [&mut yt[start..x], &mut yb[start..x]], &mut uv[start..x], &flatten, &code);
+        // A sparse mark can make the preceding band miss even when its
+        // last three blocks match this solid. Refine only at a proven
+        // solid boundary. BLOCK preserves the native widths and UV phase.
+        let mut left = x;
+        if solid && start < x {
+            let colour = [pixel; BLOCK];
+            while left > start && a[left - BLOCK..left] == colour && b[left - BLOCK..left] == colour {
+                left -= BLOCK;
+            }
+        }
+        if start < left {
+            convert([&a[start..left], &b[start..left]], [&mut yt[start..left], &mut yb[start..left]], &mut uv[start..left], &flatten, &code);
         }
         start = x + RUN;
         if !solid {
@@ -102,9 +112,9 @@ fn pair<const N: usize, const PREMULTIPLIED: bool>(
                 cell
             }
         };
-        yt[x..start].fill(luma);
-        yb[x..start].fill(luma);
-        uv[x..start].as_chunks_mut::<2>().0.fill(chroma);
+        yt[left..start].fill(luma);
+        yb[left..start].fill(luma);
+        uv[left..start].as_chunks_mut::<2>().0.fill(chroma);
     }
     if start < width {
         convert([&a[start..], &b[start..]], [&mut yt[start..], &mut yb[start..]], &mut uv[start..], &flatten, &code);
@@ -192,6 +202,24 @@ mod tests {
         assert_eq!(&y[..width], a);
         assert_eq!(&y[width..], b);
         assert_eq!(uv, u.into_iter().zip(v).flat_map(|(u, v)| [u, v]).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_suffix_before_a_solid_stops_at_the_last_mark_in_either_row() -> Result<(), WriteError> {
+        let bg = [0.73, 0.24, 0.52];
+        for colour in [[0; 4], [26, 11, 3, 72], [166, 168, 0, 255]] {
+            for x in [0, 15, 16, 31, 32, 47, 48, 63] {
+                let mut top = [colour; 258];
+                let mut bottom = top;
+                top[x][0] ^= 16;
+                // A second interrupted band, this time with only a bottom
+                // alpha edit. Its prefix must not overwrite the first mark.
+                bottom[128 + x][3] ^= 64;
+                compare([&top, &bottom], bg, |v| [crate::whole(v + 0.5) as u8])?;
+                compare([&top, &bottom], bg, super::super::p010)?;
+            }
+        }
         Ok(())
     }
 
