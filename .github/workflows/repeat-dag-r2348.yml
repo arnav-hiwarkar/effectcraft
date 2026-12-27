@@ -1,0 +1,45 @@
+name: Nested repeat dependency regression
+on:
+  push:
+    branches: [10wh/astra20b-repeat-dag-fuzz-r2348]
+permissions:
+  contents: read
+jobs:
+  nested-matte:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      REGRESSION: tests::proxy_cache::nested_matte_tracks_replacement_media_edits
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Reproduce stale pixels on the original dependency walk
+        run: |
+          set -euo pipefail
+          file=crates/render/src/cache/dependencies.rs
+          git show "af3f1ba4124a333b40912e9d48c7d778e88a51c4:$file" > "$RUNNER_TEMP/base.rs"
+          trap 'git restore -- "$file"' EXIT
+          cp "$RUNNER_TEMP/base.rs" "$file"
+          if cargo test --locked -p effectcraft-render --lib -- --exact "$REGRESSION" > "$RUNNER_TEMP/base.log" 2>&1; then
+            tail -40 "$RUNNER_TEMP/base.log"
+            exit 1
+          fi
+          tail -40 "$RUNNER_TEMP/base.log"
+          grep -F 'stale nested replacement after proxy' "$RUNNER_TEMP/base.log"
+      - name: Compare cached and cold frames on the pushed revision
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD -- crates/render/src
+          dag=tests::frame_key::dag::repeat_dag_hits_match_cold_pixels
+          cargo test --locked -p effectcraft-render --lib -- --exact "$REGRESSION" tests::proxy_cache::shared_layer_cache_separates_proxy_use "$dag" | tee "$RUNNER_TEMP/fixed.log"
+          grep -F "test $REGRESSION ... ok" "$RUNNER_TEMP/fixed.log"
+          grep -F "test $dag ... ok" "$RUNNER_TEMP/fixed.log"
+          grep -F 'test result: ok. 3 passed' "$RUNNER_TEMP/fixed.log"
