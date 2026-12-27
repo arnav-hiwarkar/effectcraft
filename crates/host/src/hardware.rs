@@ -811,7 +811,9 @@ impl VideoHelperEncoder {
         }
         let mut video =
             (adapter.provider == Some(VideoProvider::VideoToolbox) || self.vt_quality_permille.is_some()).then(vt::VideoPermit::acquire).transpose()?;
-        let mut helper = if adapter.provider.is_some() {
+        let mut helper = if let Some(permit) = &video {
+            VideoHelper::start_reserved(command, self.options, by, stop, adapter.provider.is_some(), permit.clone())
+        } else if adapter.provider.is_some() {
             VideoHelper::start_adapter(command, self.options, by, stop)
         } else {
             VideoHelper::start_for_export(command, self.options, by.saturating_duration_since(Instant::now()), stop)
@@ -852,13 +854,17 @@ impl VideoHelperEncoder {
             // An unpinned helper identifies its engines only in hello.
             if api == Some(VideoProvider::VideoToolbox) && video.is_none() {
                 match vt::VideoPermit::acquire() {
-                    Ok(permit) => video = Some(permit),
+                    Ok(permit) => {
+                        helper.set_reservation(Some(permit.clone())).map_err(|e| adapter.refusal(e))?;
+                        video = Some(permit);
+                    }
                     Err(busy) => {
                         why = busy;
                         continue;
                     }
                 }
-            } else if api != Some(VideoProvider::VideoToolbox) {
+            } else if api != Some(VideoProvider::VideoToolbox) && video.is_some() {
+                helper.set_reservation(None).map_err(|e| adapter.refusal(e))?;
                 video = None;
             }
             let params = EncodeParams {
@@ -1088,8 +1094,8 @@ struct Job<'a> {
     probe: Option<EncoderProbe>,
     hold: Option<hold::Hold>,
     amf_qsv: bool,
-    // Drop after the helper, including on failed open and cancellation.
-    video: Option<vt::VideoPermit>,
+    // The helper also retains this permit until its child exits.
+    video: Option<std::sync::Arc<vt::VideoPermit>>,
 }
 
 fn packets(from: Vec<EncodedPacket>) -> Vec<HardwarePacket> {
