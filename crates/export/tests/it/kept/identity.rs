@@ -447,3 +447,96 @@ fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
     }
     eprintln!("cut joins complete");
 }
+
+// A two-frame lead puts all eight three-picture groups off the global grid.
+// The extra card is initially hidden by solo, then extended and made visible.
+fn occupancy_case(format: OutputFormat) -> Case {
+    let rate = FrameRate::FPS_30;
+    let mut project = Project::default();
+    let mut scene = Comp::new(64, 48, rate, rate.tick_of(26));
+    ripple::card(&mut project, &mut scene, 0, 0, 2);
+    ripple::card(&mut project, &mut scene, 1, 2, 26);
+    ripple::card(&mut project, &mut scene, 2, 6, 7);
+    scene.layers[0].switches.solo = true;
+    scene.layers[1].switches.solo = true;
+    let comp = project.add_item("Solo cuts", Label::Sandstone, None, ItemKind::Comp(scene.into()));
+    let mut output = OutputModule::for_format(format);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = 3;
+    output.audio = AudioOutput::Off;
+    Case { project, comp, output, settings: RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() }, expression: None }
+}
+
+fn check_occupancy(format: OutputFormat, exhaustive: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let case = occupancy_case(format);
+    let cache = DiskCache::open(root.join("seed"), 64 << 20).unwrap();
+    let cold = case.run(root, Some(&cache));
+    assert_eq!(cold.hits, 0);
+    let mut groups: Vec<_> = cache
+        .keys(Kind::Encoded)
+        .into_iter()
+        .filter_map(|key| {
+            let unit = cache.get_encoded(key)?;
+            (unit.packets.len() == 3).then_some((key, unit))
+        })
+        .collect();
+    assert_eq!(groups.len(), 8, "a hidden layer split the shot");
+    // No dependence on the directory enumeration order. All subsets of
+    // these eight keys cover every temporal arrangement of hits and misses.
+    groups.sort_unstable_by_key(|&(key, _)| key);
+    for mask in 0..=255u32 {
+        if !exhaustive && !matches!(mask, 0x55 | 0xaa | 0xff) {
+            continue;
+        }
+        let slot = tempfile::tempdir_in(root).unwrap();
+        let subset = DiskCache::open(slot.path().join("subset"), 64 << 20).unwrap();
+        for (i, (key, unit)) in groups.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                assert!(subset.put_encoded(*key, unit.clone(), &ReadFiles::default(), subset.drop_generation(), std::time::SystemTime::now()));
+            }
+        }
+        subset.flush();
+        let joined = case.run(root, Some(&subset));
+        assert_eq!(joined.hits, u64::from(mask.count_ones()) * 3, "{format:?} mask {mask:#04x}");
+        assert!(joined.bytes == cold.bytes, "{format:?} cache occupancy changed delivery at {mask:#04x}");
+    }
+
+    let mut edited = case.clone();
+    edited.project.comp_mut(edited.comp).unwrap().layers[2].out_point = FrameRate::FPS_30.tick_of(8);
+    let hidden = edited.run(root, Some(&cache));
+    assert!(hidden.hits >= cold.frames - 3, "hidden edit invalidated another group");
+    assert!(hidden.bytes == cold.bytes, "hidden edit changed the movie");
+    edited.project.comp_mut(edited.comp).unwrap().layers[2].switches.solo = true;
+    let visible = edited.run(root, Some(&cache));
+    let empty = DiskCache::open(root.join("visible"), 64 << 20).unwrap();
+    let reference = edited.run(root, Some(&empty));
+    assert!(visible.bytes != cold.bytes && visible.bytes == reference.bytes, "revealed layer failed to invalidate");
+}
+
+#[test]
+fn shot_delivery_is_independent_of_cache_occupancy() {
+    // Set EFFECTCRAFT_OCCUPANCY_SWEEP=1 for the full 256 masks per
+    // codec and pool size. Isolate the movie and Rayon switches by process.
+    let exhaustive = std::env::var("EFFECTCRAFT_OCCUPANCY_SWEEP").as_deref() == Ok("1");
+    if std::env::var_os("EFFECTCRAFT_OCCUPANCY_CHILD").is_some() {
+        for format in [OutputFormat::Hevc, OutputFormat::Av1] {
+            check_occupancy(format, exhaustive);
+        }
+        eprintln!("occupancy complete");
+        return;
+    }
+    for workers in ["1", "8"] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::identity::shot_delivery_is_independent_of_cache_occupancy", "--nocapture"])
+            .env("EFFECTCRAFT_OCCUPANCY_CHILD", "1")
+            .env("EFFECTCRAFT_CUT_CACHE", "1")
+            .env("EFFECTCRAFT_TESSERA_REPEATS", "0")
+            .env("RAYON_NUM_THREADS", workers)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && log.contains("occupancy complete"), "{workers} workers: {log}");
+    }
+}

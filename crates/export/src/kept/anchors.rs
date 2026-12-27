@@ -26,8 +26,13 @@ impl Anchors {
             return None;
         }
         let mut edges = vec![0, total];
+        let solo = comp.any_solo();
         for layer in &comp.layers {
-            if !layer.switches.video || layer.switches.guide {
+            // Suppress only restart hints from AV layers excluded by solo.
+            // A matte, parent or effect may still read them. The picture
+            // closure and its source checks remain independent of these cuts.
+            let muted = solo && layer.source.is_av() && !layer.switches.solo;
+            if !layer.switches.video || layer.switches.guide || muted {
                 continue;
             }
             for tick in [layer.in_point, layer.out_point] {
