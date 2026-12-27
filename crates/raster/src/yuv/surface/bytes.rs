@@ -54,51 +54,57 @@ fn pair<const N: usize, const PREMULTIPLIED: bool>(
         return Err(WriteError::InvalidChromaPlane);
     }
 
-    // A submitted span may still have solid islands between marks. Probe
-    // coarsely so a dense row keeps one continuous matrix dispatch.
+    // Whole bands keep chroma phase and native block boundaries. On dense
+    // misses leave the entire pending span for a single matrix dispatch.
     const RUN: usize = 4 * BLOCK;
     let mut start = 0;
-    if PREMULTIPLIED {
-        // Keep the clear cell even when a solid mark interrupts the background.
-        let mut cells = [None; 2];
-        for (i, (top, bottom)) in a.as_chunks::<RUN>().0.iter().zip(b.as_chunks::<RUN>().0).enumerate() {
-            let pixel = top[0];
-            if pixel != top[1] || pixel != bottom[0] {
-                continue;
-            }
-            let clear = pixel == [0; 4];
-            // Equality at a one-pixel shift proves every top pixel matches
-            // the first, without constructing a repeated colour buffer.
-            // Compare all four bytes, including RGB under zero alpha.
-            let uniform = if clear {
+    // Keep the clear cell even when a solid mark interrupts the background.
+    let mut cells = [None; 2];
+    for (i, (top, bottom)) in a.as_chunks::<RUN>().0.iter().zip(b.as_chunks::<RUN>().0).enumerate() {
+        let x = i * RUN;
+        let pixel = top[0];
+        let clear = pixel == [0; 4];
+        let solid = PREMULTIPLIED
+            && pixel == top[1]
+            && pixel == bottom[0]
+            && if clear {
                 top == &[[0; 4]; RUN] && bottom == &[[0; 4]; RUN]
             } else {
+                // One-pixel shift equality proves a constant top row.
                 top[1..] == top[..RUN - 1] && top == bottom
             };
-            if !uniform {
-                continue;
-            }
-            let x = i * RUN;
-            if start < x {
-                convert([&a[start..x], &b[start..x]], [&mut yt[start..x], &mut yb[start..x]], &mut uv[start..x], &flatten, &code);
-            }
-            // Use the same 2×2 conversion as a short tail. This includes
-            // RGB8 rounding, non-finite backgrounds and P010 alignment.
-            let slot = &mut cells[usize::from(!clear)];
-            let (luma, chroma) = match *slot {
-                Some((key, cell)) if key == pixel => cell,
-                _ => {
-                    blocks::<2, N>(&top[..2], &bottom[..2], &mut yt[x..x + 2], &mut yb[x..x + 2], &mut uv[x..x + 2], &flatten, &code);
-                    let cell = (yt[x], [uv[x], uv[x + 1]]);
-                    *slot = Some((pixel, cell));
-                    cell
-                }
-            };
-            start = x + RUN;
-            yt[x..start].fill(luma);
-            yb[x..start].fill(luma);
-            uv[x..start].as_chunks_mut::<2>().0.fill(chroma);
+        // A band can contain several different native vectors. A match
+        // requires both entire rows, including RGB under zero alpha.
+        if !solid && (x == 0 || pixel != a[x - RUN] || bottom[0] != b[x - RUN] || top[..] != a[x - RUN..x] || bottom[..] != b[x - RUN..x]) {
+            continue;
         }
+        if start < x {
+            convert([&a[start..x], &b[start..x]], [&mut yt[start..x], &mut yb[start..x]], &mut uv[start..x], &flatten, &code);
+        }
+        start = x + RUN;
+        if !solid {
+            // The preceding band is now complete, even on the first hit
+            // after a long unconverted span. Reuse its final codes verbatim.
+            for dst in [&mut *yt, &mut *yb, &mut *uv] {
+                dst.copy_within(x - RUN..x, x);
+            }
+            continue;
+        }
+        // Use the same 2×2 conversion as a short tail. This includes
+        // RGB8 rounding, non-finite backgrounds and P010 alignment.
+        let slot = &mut cells[usize::from(!clear)];
+        let (luma, chroma) = match *slot {
+            Some((key, cell)) if key == pixel => cell,
+            _ => {
+                blocks::<2, N>(&top[..2], &bottom[..2], &mut yt[x..x + 2], &mut yb[x..x + 2], &mut uv[x..x + 2], &flatten, &code);
+                let cell = (yt[x], [uv[x], uv[x + 1]]);
+                *slot = Some((pixel, cell));
+                cell
+            }
+        };
+        yt[x..start].fill(luma);
+        yb[x..start].fill(luma);
+        uv[x..start].as_chunks_mut::<2>().0.fill(chroma);
     }
     if start < width {
         convert([&a[start..], &b[start..]], [&mut yt[start..], &mut yb[start..]], &mut uv[start..], &flatten, &code);
@@ -144,8 +150,16 @@ fn blocks<const B: usize, const N: usize>(
     let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
     for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.as_chunks_mut::<B>().0) {
         let y = |l| code(16.0 + 219.0 * l);
+        // Match the native scanline shortcut on full portable blocks. Keep
+        // both contributions in raster order even when the rows are equal.
+        let same = B == BLOCK && a[0] == b[0] && a == b;
         let a = luma_chroma(&a.map(flatten), ya, y);
-        let b = luma_chroma(&b.map(flatten), yb, y);
+        let b = if same {
+            *yb = *ya;
+            a
+        } else {
+            luma_chroma(&b.map(flatten), yb, y)
+        };
         for (i, pair) in pairs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let j = 2 * i;
             *pair = [0, 1].map(|c| code(128.0 + 224.0 * (a[c][j] + a[c][j + 1] + b[c][j] + b[c][j + 1]) / 4.0));
@@ -166,8 +180,57 @@ mod tests {
             crate::Pack::Over(bg).convert(row);
         }
         let [mut y0, mut y1, mut chroma]: [_; 3] = std::array::from_fn(|_| vec![[0; N]; width]);
-        rgba8_pair([&packed[0], &packed[1]], [&mut y0, &mut y1], &mut chroma, code)?;
+        rgba8_pair([&packed[0], &packed[1]], [&mut y0, &mut y1], &mut chroma, &code)?;
+        assert_eq!([&a, &b, &uv], [&y0, &y1, &chroma]);
+
+        // Both surface paths reuse repeats. Check against the independent
+        // planar converter as well so a shared false hit cannot pass.
+        let mut y = vec![[0; N]; 2 * width];
+        let mut u = vec![[0; N]; width / 2];
+        let mut v = u.clone();
+        crate::yuv::yuv420_row_pair(packed.concat().as_flattened(), &mut y, &mut u, &mut v, code);
+        assert_eq!(&y[..width], a);
+        assert_eq!(&y[width..], b);
+        assert_eq!(uv, u.into_iter().zip(v).flat_map(|(u, v)| [u, v]).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn portable_scanlines_keep_an_alpha_edit_in_the_last_column_of_one_block() {
+        const W: usize = 3 * BLOCK;
+        let top: [_; W] = std::array::from_fn(|x| [x as u8, (2 * x) as u8, (3 * x) as u8, 160]);
+        let mut bottom = top;
+        let edit = 2 * BLOCK - 1;
+        bottom[edit][3] = 252;
+        let flatten = |p| crate::over_bytes(crate::expand_u8(p), [0.41, 0.72, 0.19]).map(|v| v as u8);
+        let code = super::super::p010;
+        // Exercise the portable kernel even when this host has native SIMD.
+        let [mut a, mut b, mut uv] = [[[0; 2]; W]; 3];
+        blocks::<BLOCK, 2>(&top, &bottom, &mut a, &mut b, &mut uv, &flatten, &code);
+        let [mut y0, mut y1, mut chroma] = [[[0; 2]; W]; 3];
+        blocks::<2, 2>(&top, &bottom, &mut y0, &mut y1, &mut chroma, &flatten, &code);
+        assert_ne!(a[edit], b[edit]);
         assert_eq!([a, b, uv], [y0, y1, chroma]);
+    }
+
+    #[test]
+    fn repeated_bands_after_a_mixed_prefix_keep_late_one_row_edits_and_tail() -> Result<(), WriteError> {
+        let mut top = [[0; 4]; 7 * 64 + 14];
+        let mut bottom = top;
+        for (i, (a, b)) in top.iter_mut().zip(&mut bottom).enumerate() {
+            let x = (i % 64) as u8;
+            *a = [x, 2 * x, 0, 160];
+            *b = [0, 63 - x, 2 * x, 192];
+        }
+        // A leading miss, then a chain of hits, a changed band, the
+        // original band again, and a repeat immediately before the tail.
+        top[3] = [166, 168, 0, 255];
+        bottom[5 * 64 - 1][3] = 255;
+        top[7 * 64 + 13] = [0, 0, 255, 255];
+        for bg in [[0.76, 0.12, 0.55], [1.0, f32::INFINITY, 0.25]] {
+            compare([&top, &bottom], bg, |v| [crate::whole(v + 0.5) as u8])?;
+            compare([&top, &bottom], bg, super::super::p010)?;
+        }
         Ok(())
     }
 
