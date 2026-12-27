@@ -337,6 +337,22 @@ impl Grid {
     }
 }
 
+/// Reject changed geometry and flat paints before walking a potentially
+/// long stationary strip. Strip endpoints only reject candidates. A hit
+/// requires every sample in its original order at the same coordinates.
+fn same_pose(a: &[Card], b: &[Card]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            left.rect == right.rect
+                && match (&left.paint, &right.paint) {
+                    (Paint::Flat(p), Paint::Flat(q)) => p == q,
+                    (Paint::Row(p), Paint::Row(q)) | (Paint::Column(p), Paint::Column(q)) => p.first() == q.first() && p.last() == q.last(),
+                    _ => false,
+                }
+        })
+        && a == b
+}
+
 impl Cx<'_> {
     /// No tail crosses independent GOP passes. The indices can be far apart
     /// or reordered. Each requested sample has its own certified geometry.
@@ -394,30 +410,32 @@ impl Cx<'_> {
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
-        // Index only pictures already held by this pass. Never pin a
-        // released tail or remember its pose after donating its storage.
-        let mut earlier: Option<(&[Card], usize)> = None;
+        // Both slices use output indices. Exclude the incoming tail, whose
+        // storage can be donated to the first output. Every indexed picture
+        // is pinned by out and remains immutable for the rest of the pass.
+        let requested = &poses[usize::from(old.is_some())..];
+        let mut seen = Vec::<usize>::with_capacity(ks.len());
         let mut held = 0;
         let mut converted = 0;
-        for now in poses.iter().skip(usize::from(old.is_some())) {
+        for now in requested {
             if !self.can_hold() {
                 return None;
             }
-            if old != Some(now.as_slice()) {
-                if let Some((pose, i)) = earlier
-                    && pose == now.as_slice()
-                {
-                    picture = Some(Arc::clone(&out[i]));
-                    held += 1;
-                } else {
-                    let (cells, next, same) = Grid::convert(self, comp, (w, h), old.zip(picture.take()), now, mode, input)?;
-                    converted += cells;
-                    held += usize::from(same);
-                    picture = Some(next);
+            if old == Some(now.as_slice()) {
+                if out.is_empty() {
+                    // The first requested pose itself held the tail.
+                    seen.push(0);
                 }
-                earlier = old.zip(out.len().checked_sub(1));
-            } else {
                 held += 1;
+            } else if let Some(&i) = seen.iter().rev().find(|&&i| same_pose(&requested[i], now)) {
+                picture = Some(Arc::clone(&out[i]));
+                held += 1;
+            } else {
+                let (cells, next, same) = Grid::convert(self, comp, (w, h), old.zip(picture.take()), now, mode, input)?;
+                converted += cells;
+                held += usize::from(same);
+                picture = Some(next);
+                seen.push(out.len());
             }
             out.push(Arc::clone(picture.as_ref()?));
             old = Some(now);
@@ -543,6 +561,36 @@ mod tests {
                     _ => panic!(),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn returning_after_overlapping_and_clipped_pulses_reuses_the_first_visible_stack() {
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let (project, id) = scene(BitDepth::Bpc32);
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Main10 { share_with_gop: true };
+        // The small mover exits on opposite sides at 0 and 5. Between
+        // them it clips against both edges and a one-pixel pulse toggles.
+        let order = [0, 2, 3, 4, 5, 2, 4, 3, 0];
+        let (_, frames) = cx.tile_movie(comp, &order, None, size, input).unwrap();
+        let gop = cx.tile_gop(comp, &order, size, input).unwrap();
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (i, k) in order.into_iter().enumerate() {
+            let img = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+            let Pixels::Hevc10(want) = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height) else { panic!() };
+            let (Pixels::Hevc10(movie), Pixels::Hevc10(group)) = (frames[i].as_ref(), &gop[i]) else { panic!() };
+            assert_eq!(movie, &want);
+            assert_eq!(group, &want);
+        }
+        for (first, again) in [(0, 4), (1, 5), (3, 6), (2, 7), (0, 8)] {
+            assert!(Arc::ptr_eq(&frames[first], &frames[again]));
+            assert!(matches!((&gop[first], &gop[again]), (Pixels::Hevc10(a), Pixels::Hevc10(b)) if Arc::ptr_eq(a, b)));
         }
     }
 
@@ -1174,6 +1222,7 @@ mod tests {
                 let (_, pictures) = cx.tile_movie(comp, &order, None, (Channels::Rgb, comp.width, comp.height), input).unwrap();
                 assert!(!Arc::ptr_eq(&pictures[0], &pictures[1]));
                 assert!(Arc::ptr_eq(&pictures[2], &pictures[3]));
+                assert!(Arc::ptr_eq(&pictures[0], &pictures[4]), "the original noisy pose returned after both cuts");
                 for (k, actual) in order.into_iter().zip(pictures) {
                     let img = full.comp_frame(id, rate.tick_of(k as i64));
                     let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
