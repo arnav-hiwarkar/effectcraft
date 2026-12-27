@@ -2429,6 +2429,16 @@ async fn write_movie_stream<'a>(
         if runs.ended(i) {
             holds.flush(|video| write_video(&mut audio, &mut mux, video, &mut capture))?;
             let tail = job.timed(Stage::Encode, || gops.first().flush())?;
+            if using_external && i == total {
+                // The checked tail owns its bytes. Close the provider and return both
+                // grants before the last sync sample can flush a fragment to a receiver.
+                drop((gops, limits));
+                write_video(&mut audio, &mut mux, Video::Encoded(&tail, u64::MAX), &mut capture)?;
+                if let Some(stream) = &stream {
+                    stream.finish();
+                }
+                break;
+            }
             write_video(&mut audio, &mut mux, Video::Encoded(&tail, if i == total { u64::MAX } else { i + 1 }), &mut capture)?;
             if let Some(stream) = &stream {
                 stream.finish();

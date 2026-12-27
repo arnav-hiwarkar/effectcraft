@@ -1219,6 +1219,78 @@ fn main10_preserves_sub_byte_changes_through_the_exchange_and_open_refusal() {
 }
 
 #[test]
+fn drained_hevc_releases_admission_before_the_last_fragment() {
+    use effectcraft_export::{FragmentStream, FragmentedMp4, Job, JobOptions, resources};
+    use std::io;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Receiver {
+        checkpoints: Mutex<Vec<u64>>,
+        finished: AtomicBool,
+    }
+
+    impl FragmentStream for Receiver {
+        fn bytes(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn checkpoint(&self, samples: u64) -> io::Result<()> {
+            if samples == 0 {
+                assert!(resources::try_acquire(0, 0, 1).is_none(), "expected a live helper");
+            }
+            // The delayed final IDR flushes the preceding fragment from write_sample,
+            // before mux.finish. A nested job must already be able to start here.
+            if samples == FRAMES - 1 {
+                let cores = std::thread::available_parallelism().map_or(1, usize::from);
+                let _next = resources::try_acquire(cores, 0, 1).expect("drained video still owns the next job's budget");
+            }
+            self.checkpoints.lock().unwrap().push(samples);
+            Ok(())
+        }
+
+        fn finish(&self) -> io::Result<()> {
+            assert_eq!(*self.checkpoints.lock().unwrap(), (0..=FRAMES).collect::<Vec<_>>());
+            assert!(!self.finished.swap(true, Ordering::Relaxed));
+            Ok(())
+        }
+    }
+
+    let env = [("EFFECTCRAFT_PROCESS_RESOURCES", "1"), ("EFFECTCRAFT_PROCESS_SESSIONS", "1")];
+    isolated("drained_hevc_releases_admission_before_the_last_fragment", None, &env, || {
+        let (project, comp) = project();
+        let (_dir, path) = earlier();
+        let mut output = module(OutputFormat::Hevc);
+        output.audio = effectcraft_project::render_queue::AudioOutput::Off;
+        output.keyframe_interval = 1;
+        let provider = VideoHelperEncoder::from_adapters(vec![adapter(VideoProvider::VideoToolbox, "VideoToolbox", "vt_queue")]).unwrap();
+        let receiver = Receiver::default();
+        let job = Job {
+            project: &project,
+            footage: &effectcraft_engine::render::NoFootage,
+            expr: None,
+            accel: None,
+            comp,
+            settings: &RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() },
+            output: &output,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions { hardware: Some(&provider), fragmented_mp4: Some(FragmentedMp4 { stream: Some(&receiver) }), ..Default::default() },
+        };
+        let report = effectcraft_export::export(&job, &mut |_| true).unwrap();
+        assert!(receiver.finished.load(Ordering::Relaxed));
+        let receipt = report.timing.encoder;
+        assert!(receipt.contains("VT helper reported") && receipt.contains("tail 1"), "{receipt}");
+        let bytes = std::fs::read(&path).unwrap();
+        let movie = craft_media::isobmff::open(&bytes).unwrap();
+        let samples = &movie.tracks[0].samples;
+        assert_eq!(samples.len() as u64, FRAMES);
+        assert!(samples.windows(2).all(|pair| pair[0].dts < pair[1].dts));
+    });
+}
+
+#[test]
 fn vt_backpressure_follows_the_validated_tail_into_the_export_receipt() {
     alone("vt_backpressure_follows_the_validated_tail_into_the_export_receipt", None, || {
         for scenario in ["vt_queue", "vt_queue_bad"] {
