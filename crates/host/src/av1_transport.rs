@@ -285,13 +285,23 @@ fn deliver(events: &SyncSender<Event>, message: Message) -> io::Result<()> {
     rx.recv().map_err(disconnected)
 }
 
-fn receive(input: &mut impl BufRead, session: &mut Session) -> io::Result<Message> {
+fn receive(input: &mut BufReader<Replies<'_, impl Read>>, session: &mut Session) -> io::Result<Message> {
+    // A reply can straddle refills. Its first byte, not its final byte, tells
+    // us which submissions could have produced it. Later pulls may have
+    // reused a slot or granted another packet credit in the meantime.
+    let source = input.get_ref();
+    let through = if input.buffer().is_empty() { source.submitted } else { source.buffered_at };
     let message = Message::read_from(input)?;
+    if let Message::Frame { pts, .. } | Message::Packet { pts, .. } = &message
+        && Some(*pts) > through
+    {
+        return Err(invalid("AV1 reply arrived before its picture was submitted"));
+    }
     session.receive(&message)?;
     Ok(message)
 }
 
-fn receive_progress(input: &mut impl BufRead, session: &mut Session, events: &SyncSender<Event>) -> io::Result<()> {
+fn receive_progress(input: &mut BufReader<Replies<'_, impl Read>>, session: &mut Session, events: &SyncSender<Event>) -> io::Result<()> {
     if let packet @ Message::Packet { .. } = receive(input, session)? {
         deliver(events, packet)?;
     }
@@ -303,6 +313,8 @@ fn receive_progress(input: &mut impl BufRead, session: &mut Session, events: &Sy
 struct Replies<'a, R> {
     source: R,
     stop: &'a AtomicBool,
+    submitted: Option<i64>,
+    buffered_at: Option<i64>,
 }
 
 impl<R: Read> Read for Replies<'_, R> {
@@ -314,6 +326,10 @@ impl<R: Read> Read for Replies<'_, R> {
             }
             match self.source.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(n) => {
+                    self.buffered_at = self.submitted;
+                    return Ok(n);
+                }
                 result => return result,
             }
         }
@@ -329,7 +345,7 @@ fn transfer(
     events: &SyncSender<Event>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
-    let mut input = BufReader::new(Replies { source: input, stop });
+    let mut input = BufReader::new(Replies { source: input, stop, submitted: None, buffered_at: None });
     let mut session = Session::default();
     receive(&mut input, &mut session)?;
     send_control(&mut output, session.open_requested(request, slots)?, stop)?;
@@ -355,6 +371,7 @@ fn transfer(
         file.seek(SeekFrom::Start(range.start as u64))?;
         picture.write_planes(&mut file, range.len(), stop)?;
         send_control(&mut output, session.submit(slot, pts)?, stop)?;
+        input.get_mut().submitted = Some(pts);
 
         // A submission can put us at most one packet beyond the declared
         // delay. Slot echoes do not restore that credit. Leave short tails

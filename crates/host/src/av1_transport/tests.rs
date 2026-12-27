@@ -139,6 +139,23 @@ fn a_cancelled_control_prefix_is_never_replayed_or_completed() {
     assert_eq!(pipe.bytes, &reference[..2]);
 }
 
+// A sequential script does not offer a future reply during an earlier read.
+// Tests of coalesced replies below supply explicit bursts instead.
+struct Fragments<'a> {
+    bytes: &'a [u8],
+    interrupt_eof: bool,
+}
+
+impl Read for Fragments<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.bytes.is_empty() && std::mem::take(&mut self.interrupt_eof) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let n = buf.len().min(1);
+        self.bytes.read(&mut buf[..n])
+    }
+}
+
 fn replay(
     replies: impl IntoIterator<Item = Message>,
     frames: impl Iterator<Item = Picture>,
@@ -150,7 +167,7 @@ fn replay(
     for reply in replies {
         reply.write_to(&mut input)?;
     }
-    replay_input(input.as_slice(), frames, consume, file, sent, &AtomicBool::new(false))
+    replay_input(Fragments { bytes: &input, interrupt_eof: false }, frames, consume, file, sent, &AtomicBool::new(false))
 }
 
 fn replay_input(
@@ -174,23 +191,51 @@ fn replay_input(
     })
 }
 
-#[test]
-fn fragmented_packets_arrive_before_the_next_pull_and_survive_drain() {
-    struct Fragments<'a> {
-        bytes: &'a [u8],
-        interrupt_eof: bool,
+fn burst(messages: impl IntoIterator<Item = Message>) -> io::Cursor<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        message.write_to(&mut bytes).unwrap();
     }
+    io::Cursor::new(bytes)
+}
 
-    impl Read for Fragments<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.bytes.is_empty() && std::mem::take(&mut self.interrupt_eof) {
-                return Err(io::ErrorKind::Interrupted.into());
+#[test]
+fn a_buffered_reply_cannot_claim_a_later_submission_or_reused_slot() {
+    // With delay one, the first read after two submissions releases slot 1.
+    // The third picture reuses it before the worker parses the entire burst.
+    let third = || Message::Frame { slot: 1, pts: 2002 };
+    for pair in [[packet(2002), third()], [third(), packet(2002)]] {
+        let mut tail = burst(pair).into_inner();
+        Message::Frame { slot: 0, pts: 0 }.write_to(&mut tail).unwrap();
+        Message::Flush.write_to(&mut tail).unwrap();
+        // The first byte is enough to establish that the reply arrived too
+        // early, even when the remaining bytes arrive during Flush.
+        for early in [0, 1] {
+            let mut batch = burst([Message::Frame { slot: 1, pts: 1001 }, packet(0), packet(1001)]);
+            batch.get_mut().extend_from_slice(&tail[..early]);
+            let input = burst([hello()]).chain(burst([stream().1])).chain(batch).chain(&tail[early..]);
+            let mut packets = Vec::new();
+            let consume = |message| {
+                if let Message::Packet { pts, .. } = message {
+                    packets.push(pts);
+                }
+                Ok(())
+            };
+            let file = tempfile::tempfile().unwrap();
+            let result = replay_input(input, (0..3).map(picture), consume, &file, &mut Vec::new(), &AtomicBool::new(false));
+            if early == 0 {
+                result.unwrap();
+                assert_eq!(packets, [0, 1001, 2002]);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(packets, [0, 1001]);
             }
-            let n = buf.len().min(1);
-            self.bytes.read(&mut buf[..n])
         }
     }
+}
 
+#[test]
+fn fragmented_packets_arrive_before_the_next_pull_and_survive_drain() {
     let mut wire = Vec::new();
     hello().write_to(&mut wire).unwrap();
     stream().1.write_to(&mut wire).unwrap();
@@ -245,7 +290,7 @@ fn a_fragmented_drain_stops_on_shutdown_or_propagates_the_pipe_failure() {
     wire.pop(); // Lose the last packet byte after the slot has been returned.
     for shutdown in [false, true] {
         let stop = AtomicBool::new(false);
-        let input = wire.as_slice().chain(Tail { shutdown: shutdown.then_some(&stop) });
+        let input = Fragments { bytes: &wire, interrupt_eof: false }.chain(Tail { shutdown: shutdown.then_some(&stop) });
         let mut sent = Vec::new();
         let consume = |message| {
             assert!(matches!(message, Message::Opened(_)), "published a partial packet");
