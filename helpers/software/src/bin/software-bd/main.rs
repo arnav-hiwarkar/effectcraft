@@ -58,8 +58,8 @@ impl<'a> Run<'a> {
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
                     name if av1_recipe(name) => "craft-av1",
-                    "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
-                    _ => return Err("expected a supported libaom or Kvazaar recipe"),
+                    "ffmpeg-x265" | "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
+                    _ => return Err("expected a supported software encoder recipe"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
             }
@@ -77,6 +77,9 @@ impl<'a> Run<'a> {
                 return Err("usage: software-bd (RECIPE|--screen-control RECIPE|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv");
             }
         };
+        if [baseline, helper.as_str()].contains(&"ffmpeg-x265-10") {
+            return Err("Main10 requires a native-depth quality reference");
+        }
         if (baseline == "craft-hevc-holds") != (helper == "kvazaar-holds") || baseline == "kvazaar-holds" || helper == "craft-hevc-holds" {
             return Err("expected craft-hevc-holds and kvazaar-holds for the fixed-QP comparison");
         }
@@ -131,8 +134,10 @@ impl Corpus {
         // Quality-only runs name both routes explicitly. An AV1 recipe can
         // appear on either side, including a direct pipe versus shared test.
         let av1 = [run.baseline, run.helper].into_iter().any(|name| name == "craft-av1" || av1_recipe(name));
-        let paired =
-            av1 || matches!(run.mode, Mode::Intra | Mode::ScreenControl) || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
+        let paired = av1
+            || matches!(run.mode, Mode::Intra | Mode::ScreenControl)
+            || run.baseline == "ffmpeg-x265"
+            || matches!(run.helper, "ffmpeg-x265" | "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
         Self { paired, ..Self::default() }
     }
 

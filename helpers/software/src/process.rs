@@ -205,7 +205,7 @@ fn pump<F: InputPicture>(
         match receive()? {
             Event::Written(frame) => {
                 receipt.frames_written += 1;
-                receipt.input_bytes += u64::from(request.width) * u64::from(request.height) * 3 / 2;
+                receipt.input_bytes += request.plane_bytes().into_iter().sum::<usize>() as u64;
                 // Only the completed pipe write returns ownership. The
                 // picture window still advances exclusively on packets.
                 if sent < request.frames {
