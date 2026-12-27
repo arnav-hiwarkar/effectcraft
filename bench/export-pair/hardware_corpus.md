@@ -64,3 +64,31 @@ unchanged work outside the encoder and allows the retained stages to overlap.
 It excludes missing, fused or inconsistent timers. The median of these
 conditional estimates is diagnostic only. Neither it nor the CPU counters
 can qualify a calibration row.
+
+### Check installed Auto selection
+
+After independent installation on the capture machine, replay one admitted
+point with the exact measured executable. This check expects the single
+candidate table to be installed byte for byte, beside the measured helper.
+The program never installs, replaces or removes files there. Keep a copy of
+the completed scoring directory, original project and external inputs.
+
+```sh
+python3 hardware_auto.py trial "$COHORT_SHA256" /installed/hardware_export \
+  demo.ec demo 8000 auto-receipt.jsonl
+```
+
+The three fresh processes run forced software, ordinary headless Auto and
+Auto with a deliberately conflicting driver generation. The two Auto
+processes use the application's installed helper discovery. The negative
+control requires a calibration refusal at open. A busy helper, missing
+installation or unknown reason cannot establish that refusal. Child-only
+environment changes leave the caller's preference intact.
+
+Require a final `route_verified` record. Auto must reproduce the live key,
+probe and movie from the scored hardware trial. The other two runs must
+match the software movie. Cache reuse, a renderer change or byte differences
+make the check inconclusive, including harmless mux variation. The helper
+and installed table are hashed after the render call. Keep the installation
+fixed during the check. These three jobs verify routing on this point only.
+They provide no speed estimate and never qualify another rate or device.

@@ -1,0 +1,100 @@
+"""Post-install replay of one calibrated operating point. Never writes installation files."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from hardware_corpus import scenes
+from hardware_rd import read_capture
+from hardware_table import pinned
+from run import digest
+
+
+def confirm(arm, row, expected, key, movie_hash):
+    if row["frames"] != expected["frames"] or row["renderer_identity"] != expected["renderer_identity"]:
+        raise ValueError(f"{arm}: different frame count or renderer")
+    if arm == "auto":
+        if (row["choice"] != expected["choice"] or row["probe"] != expected["probe"]
+                or row["calibration_key"] != key or row["probe"]["pair_key"] != int(key, 16)):
+            raise ValueError("Auto did not open the calibrated device and settings")
+    else:
+        choices = {"BuiltInDefault"} if arm == "software" else {"OpenDeclined"}
+        if arm == "stale" and "no matching hardware quality calibration" not in row.get("encoder", ""):
+            raise ValueError("software fallback did not establish a calibration rejection")
+        if row["choice"] not in choices or row["probe"] is not None or row["calibration_key"] is not None:
+            raise ValueError(f"{arm}: expected a software result")
+    if movie_hash != expected["movie_sha256"]:
+        raise ValueError(f"{arm}: bytes differ from scored evidence, require independent review")
+
+
+def audit(args):
+    root = args.root.resolve()
+    index = root / "cohort.json"
+    pinned(index, args.sha256)
+    cohort = json.loads(index.read_text())
+    identity = cohort["identity"]
+    if args.scene not in scenes(cohort["size"]):
+        raise ValueError("scene not in calibration corpus")
+    scene = root / args.scene
+    capture = scene / "capture"
+    pinned(capture / "capture.jsonl", cohort["captures"][args.scene])
+    job, records, _ = read_capture(capture, scene / "source.i420")
+    if job.calibration != identity or job.sha256["hardware"] != identity["binaries"]["hardware"]:
+        raise ValueError("different calibration session")
+    controls = {r["arm"]: r["run"] for r in records[1:-1] if r["target"] == args.kbps}
+    if set(controls) != {"base", "head"}:
+        raise ValueError("unmeasured rate")
+    key = controls["head"]["calibration_key"]
+    candidate = root / "candidate.json"
+    candidate_hash = digest(candidate)
+    table, = json.loads(candidate.read_text())
+    if (table["api"] != identity["api"] or table["generation"] != identity["generation"]
+            or not key or sum(row["key"] == key for row in table["quality"]) != 1):
+        raise ValueError("operating point absent from this device's candidate")
+    exe, project = args.executable.resolve(), args.project.resolve()
+    env = os.environ.copy()
+    for name in ("EFFECTCRAFT_HW_PAIR_V1", "EFFECTCRAFT_HW_PAIR_GENERATION", "EFFECTCRAFT_AUTO_HARDWARE"):
+        env.pop(name, None)
+    # Use the installed default, including discovery and live qualification.
+    # No probe selector, helper path or table location goes into this command.
+    with args.receipt.open("x") as receipt, tempfile.TemporaryDirectory(dir=args.receipt.resolve().parent) as td:
+        def emit(**data):
+            print(json.dumps(data, allow_nan=False), file=receipt, flush=True)
+
+        emit(cohort_sha256=args.sha256, candidate_sha256=candidate_hash, scene=args.scene,
+             kbps=args.kbps, key=key, project_sha256=job.sha256["project"], executable_sha256=job.sha256["hardware"])
+        for arm in ("software", "auto", "stale"):
+            pinned(exe, job.sha256["hardware"])
+            pinned(project, job.sha256["project"])
+            movie = Path(td) / f"{arm}.mp4"
+            mode = "--control" if arm == "software" else "--auto"
+            child = env.copy()
+            if arm == "stale":
+                child["EFFECTCRAFT_HW_PAIR_GENERATION"] = identity["generation"] + "-mismatch"
+            row = json.loads(subprocess.check_output(
+                [exe, mode, "-", project, job.comp, movie, job.codec, str(args.kbps)],
+                env=child, timeout=3600))
+            actual = digest(movie)
+            emit(arm=arm, run=row, movie_sha256=actual)
+            if arm != "software" and (row.get("installed_helper_sha256") != identity["binaries"]["helper"]
+                                      or row.get("installed_table_sha256") != candidate_hash):
+                raise ValueError("installed helper or calibration differs from the measured candidate")
+            confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual)
+        pinned(exe, job.sha256["hardware"])
+        pinned(project, job.sha256["project"])
+        pinned(candidate, candidate_hash)
+        pinned(index, args.sha256)
+        emit(complete=True, route_verified=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("root", "sha256", "executable", "project", "scene", "kbps", "receipt"):
+        parser.add_argument(name, type=int if name == "kbps" else str if name in ("sha256", "scene") else Path)
+    audit(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

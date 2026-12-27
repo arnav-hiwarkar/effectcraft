@@ -42,14 +42,15 @@ fn run() -> Result<(), String> {
     }
     let probe = args.first().is_some_and(|arg| arg == "--probe");
     let control = args.first().is_some_and(|arg| arg == "--control");
-    let args = if probe || control { &args[1..] } else { &args[..] };
+    let automatic = args.first().is_some_and(|arg| arg == "--auto");
+    let args = if probe || control || automatic { &args[1..] } else { &args[..] };
     let usage = "usage: hardware_export HELPER|- PROJECT COMP OUTPUT h264|hevc [KBPS [--vt-quality-permille=1..1000]]";
     let [helper, project, comp, output, format, rest @ ..] = args else { return Err(usage.into()) };
     if !matches!(format.as_str(), "h264" | "hevc") {
         return Err(usage.into());
     }
-    if control && (helper != "-" || rest.len() != 1) {
-        return Err("expected --control - PROJECT COMP OUTPUT h264|hevc KBPS".into());
+    if (control || automatic) && (helper != "-" || rest.len() != 1) {
+        return Err("expected --control or --auto followed by - PROJECT COMP OUTPUT h264|hevc KBPS".into());
     }
     let quality = match rest {
         [] | [_] => None,
@@ -60,7 +61,7 @@ fn run() -> Result<(), String> {
         _ => return Err(usage.into()),
     };
     let mut s = effectcraft_host::headless_session();
-    if helper == "-" && !probe {
+    if helper == "-" && !probe && !automatic {
         s.exporter = Some(Arc::new(effectcraft_host::FileExporter::default()));
     } else if probe {
         if quality.is_some() || rest.len() != 1 {
@@ -68,7 +69,7 @@ fn run() -> Result<(), String> {
         }
         let encoder = VideoHelperEncoder::from_adapters(vec![pair::adapter(helper)?])?;
         s.exporter = Some(Arc::new(HardwareExporter::new(encoder)));
-    } else {
+    } else if !automatic {
         let program = std::path::absolute(helper).map_err(|e| e.to_string())?;
         let mut encoder = VideoHelperEncoder::new(move || {
             let mut c = Command::new(&program);
@@ -93,11 +94,18 @@ fn run() -> Result<(), String> {
     s.execute("renderQueue.render", json!({"wait": true})).map_err(|e| e.to_string())?;
     let item = s.project.render_queue.iter().find(|i| Some(i.id) == id).ok_or("the item is gone")?;
     match &item.status {
-        RenderStatus::Done if probe || control => {
+        RenderStatus::Done if probe || control || automatic => {
             let elapsed = start.elapsed().as_secs_f64();
             let after = effectcraft_media::gop_stats();
             let timing = item.last_timing.as_ref().ok_or("missing export receipt")?;
-            pair::report(timing, elapsed, before, after, control)
+            let route = if automatic {
+                pair::Route::Auto
+            } else if control {
+                pair::Route::Software
+            } else {
+                pair::Route::Probe
+            };
+            pair::report(timing, elapsed, before, after, route)
         }
         RenderStatus::Done => {
             let timing = item.last_timing.as_ref().map(|t| format!("{}\n{}", t.encoder, t.summary())).unwrap_or_default();
