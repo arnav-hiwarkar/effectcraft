@@ -87,8 +87,20 @@ impl InstalledCalibration {
             .or_else(|| self.quality.iter().any(|q| q.workload.is_none()).then_some(0.0))
     }
 
+    fn point(&self, key: u64) -> Option<&Quality> {
+        if !self.qualified() {
+            return None;
+        }
+        // qualified() checks uniqueness across numeric key aliases.
+        self.quality.iter().find(|q| u64::from_str_radix(&q.key, 16) == Ok(key))
+    }
+
     pub fn accepts(&self, key: u64) -> bool {
-        self.qualified() && self.quality.iter().filter(|q| u64::from_str_radix(&q.key, 16) == Ok(key)).count() == 1
+        self.point(key).is_some()
+    }
+
+    pub(super) fn accepts_movie(&self, key: u64, movie: CalibrationWorkload) -> bool {
+        self.point(key).is_some_and(|q| q.workload.is_none_or(|workload| workload == movie))
     }
 }
 
@@ -231,6 +243,26 @@ mod tests {
         table.quality[0].points = 4;
         table.quality[0].independent_decode_and_metadata_passed = false;
         assert!(!table.accepts(10));
+    }
+
+    #[test]
+    fn preflight_and_live_key_must_agree_on_the_same_row() {
+        let movie = CalibrationWorkload { codec: super::super::Codec::Hevc, bit_depth: 8, width: 1920, height: 1080, frames: 120, kbps: 8000 };
+        let other = CalibrationWorkload { frames: 121, ..movie };
+        let [mut a, mut b] = profile().quality;
+        a.key = "000000000000000a".into();
+        b.key = "000000000000000b".into();
+        a.workload = Some(movie);
+        b.workload = Some(other);
+        let mut table = InstalledCalibration { api: "qsv".into(), generation: "test".into(), render_node: None, quality: vec![a, b] };
+        assert!(table.probe_priority(movie).is_some());
+        assert!(table.accepts_movie(10, movie));
+        assert!(!table.accepts_movie(11, movie));
+        assert!(table.accepts_movie(11, other));
+        assert!(table.probe_priority(CalibrationWorkload { bit_depth: 10, ..movie }).is_none());
+        table.quality[1].workload = None;
+        assert!(table.accepts_movie(11, other));
+        assert!(!table.accepts_movie(10, other));
     }
 
     #[test]

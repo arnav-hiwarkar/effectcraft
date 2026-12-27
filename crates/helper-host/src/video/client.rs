@@ -747,10 +747,18 @@ impl<'a> VideoHelper<'a> {
         let paired_vt = videotoolbox && vt.is_some();
         let generation = self.calibration.as_ref().map(|c| c.generation.as_str());
         let key = self.pair_frames.and_then(|frames| probe.as_ref()?.pair_key(frames, generation));
-        if let Some(c) = &self.calibration
-            && (!device.api.eq_ignore_ascii_case(&c.api) || !key.is_some_and(|k| c.accepts(k)))
-        {
-            return Err(VideoError::Uncalibrated);
+        if let Some(c) = &self.calibration {
+            let movie = CalibrationWorkload {
+                codec: p.codec,
+                bit_depth: picture.bit_depth,
+                width: p.width,
+                height: p.height,
+                frames: self.pair_frames.ok_or(VideoError::Uncalibrated)?,
+                kbps: p.bitrate_kbps,
+            };
+            if !device.api.eq_ignore_ascii_case(&c.api) || !key.is_some_and(|k| c.accepts_movie(k, movie)) {
+                return Err(VideoError::Uncalibrated);
+            }
         }
         let gated = process_bridge || (paired_vt && std::env::var_os("EFFECTCRAFT_HW_PAIR_V1").is_some());
         let engine = gated.then(|| fleet::BridgePermit::acquire(key, probe.as_ref().and_then(|p| p.physical))).transpose()?;
