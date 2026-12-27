@@ -53,13 +53,15 @@ def decision(results, *, codec=True, screened=False):
             holds[scene] = issues
     worst = min(ratios, key=ratios.get)
     mean = statistics.geometric_mean(ratios.values())
-    # A timing or size hold cannot turn a failed codec threshold into
-    # an inconclusive run. Never publish aggregate credit for held output.
+    # Preserve diagnostic aggregates for fully verified slow or high-RSS
+    # runs. A separate output review still withholds aggregate credit.
     killed = codec and mean < 1.5
-    if holds:
+    if holds and not (screened and all(
+            issue.startswith(("ns regression over ", "kib regression over "))
+            for issues in holds.values() for issue in issues)):
         return dict(status="KILL" if killed else "HOLD", held=holds)
-    status = "KILL" if killed else "HOLD" if ratios[worst] < 1 / 1.05 else "PASS"
-    return dict(status=status, geomean=mean, ratios=ratios, worst=worst,
+    status = "KILL" if killed else "HOLD" if holds or ratios[worst] < 1 / 1.05 else "PASS"
+    return dict(status=status, held=holds, geomean=mean, ratios=ratios, worst=worst,
                 rss=dict(geomean=statistics.geometric_mean(rss.values()), ratios=rss, worst=min(rss, key=rss.get)),
                 worst_regression_pct=max(0, 100 * (1 / ratios[worst] - 1)))
 

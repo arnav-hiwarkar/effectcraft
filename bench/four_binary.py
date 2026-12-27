@@ -139,21 +139,21 @@ def summary(verdict, results):
     for name, (left, right) in CONTRASTS.items():
         report = verdict["contrasts"][name]
         lines += [f"### {left} / {right} · {report['status']}", "",
-                  "| Scene | Regime | Left s | Right s | Wall × | Left KiB | Right KiB | RSS × | Decode |",
-                  "|---|---|---:|---:|---:|---:|---:|---:|---|"]
+                  "| Scene | Regime | Left s | Right s | Wall × | Left KiB | Right KiB | RSS × | Video bytes R/L | Decode |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|---|"]
         for scene in SCENES:
             item = results[scene][name]
             scores, rows = item["scores"], item["rows"]
             time, rss = scores["ns"], scores["kib"]
             lines.append(f"| {scene} | {scores['regime']} | {time['base']/1e9:.3f} | {time['head']/1e9:.3f} | "
                          f"{block_ratio(rows, 'ns'):.4f} | {rss['base']:.0f} | {rss['head']:.0f} | "
-                         f"{block_ratio(rows, 'kib'):.4f} | {scores['output']} |")
+                         f"{block_ratio(rows, 'kib'):.4f} | {item['quality']['payload_ratio']:.4f} | {scores['output']} |")
         if "geomean" in report:
             for metric, data in (("Wall", report), ("RSS", report["rss"])):
                 worst = data["worst"]
                 lines.append(f"\n{metric} geomean {data['geomean']:.4f}×, worst {worst} {data['ratios'][worst]:.4f}×.")
-        else:
-            lines.append("\nAggregate withheld for " + ", ".join(report["held"]) + ".")
+        if report["held"]:
+            lines.append("\nHeld scenes include " + ", ".join(report["held"]) + ".")
         lines.append("")
     return "\n".join(lines)
 

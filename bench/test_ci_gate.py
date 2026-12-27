@@ -41,13 +41,15 @@ class GateTest(unittest.TestCase):
                 image = path.name + LINK_PREFIX.decode() + source
                 (path / "effectcraft-cli").write_text(image)
                 patches = [dict(name=p.name, sha256=d) for p, d in STACK]
+                targets = {"crates/video/Cargo.toml": [dict(target="craft_video", features=["hevc-encode"])]}
                 receipt = dict(compiled=True, head=rev, codec_rev=PIN, patch_sha256=DIGEST,
                                attempt="1.2", cli_sha256=digest(image), patches=patches,
-                               video_source_sha256=source)
+                               video_source_sha256=source, staged_targets=targets)
                 (path / "receipt.json").write_text(json.dumps(receipt))
             self.assertEqual(inputs(dist, revisions, "1.2")["base-stack"]["revision"], "older")
             for invalid in (dict(patches=patches[::-1]), dict(patches=patches[:1]), dict(attempt="1.1"),
-                            dict(video_source_sha256=digest("other codec")), dict(video_source_sha256=None)):
+                            dict(video_source_sha256=digest("other codec")), dict(video_source_sha256=None),
+                            dict(staged_targets={})):
                 (path / "receipt.json").write_text(json.dumps(receipt | invalid))
                 with self.subTest(change=invalid), self.assertRaises(ValueError):
                     inputs(dist, revisions, "1.2")

@@ -35,6 +35,9 @@ def inputs(dist, revisions, attempt):
         verify_codec(receipt, rev, stock_sha, digest)
         require(receipt.get("patches") == patches, "missing, reordered or substituted patch")
         require(receipt.get("attempt") == attempt, "mixed codec build attempts")
+        targets = receipt.get("staged_targets", {}).get("crates/video/Cargo.toml", [])
+        require(any(t["target"] == "craft_video" and "hevc-encode" in t["features"] for t in targets),
+                "staged codec did not compile the HEVC encoder")
         source = receipt.get("video_source_sha256")
         require(source, "missing linked encoder source digest")
         verify_link(staged / "effectcraft-cli", source)
