@@ -511,6 +511,9 @@ impl Hevc<'_> {
             && hints.is_some_and(|h| h.still_input && h.follows((self.w, self.h), index, previous, self.enc.config().keyint))
             && matches!(pixels, Pixels::Hevc10(_) | Pixels::Yuv420(_, Frame420::Bits10(_)) | Pixels::Held420(_))
             && picture.planes().fits(self.w, self.h);
+        // A failed lookup can abandon the group below. That repair is
+        // never an uncached comparison opportunity on this submission.
+        let uncached_deep = deep_candidate && self.gop.is_none();
         let verified = self.gop.as_ref().filter(|_| deep_candidate).and_then(|gop| gop.same_full_input(picture.planes()));
         let picture = if let Some(full) = &verified { HevcPlanes::Shared(full) } else { picture };
         let p = picture.planes();
@@ -542,6 +545,8 @@ impl Hevc<'_> {
         let still_source = if self.still.is_some() { source.clone() } else { None };
         let packet = if let Some(still) = self.still.as_mut().filter(|_| verified.is_some()) {
             still.encode(&mut self.enc, p, regions, still_source, true)?
+        } else if let Some(still) = self.still.as_mut().filter(|_| uncached_deep) {
+            still.deep_candidate(&mut self.enc, p, regions, still_source)?
         } else {
             still::submit(self.still.as_mut(), &mut self.enc, p, regions, still_source, adjacent)?
         };
