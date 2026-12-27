@@ -6,6 +6,10 @@
 
 The optional Cargo feature `mimalloc-export` adds the Linux executable `effectcraft-export-mi`. Only that Linux CLI executable installs mimalloc. The normal Linux CLI stays on the system allocator even with all features enabled. The experimental executable requires a positive system peak in KiB and accepts only a strict, unsegmented, one-shot `render --out` job. Missing, malformed or overflowing baselines are usage errors.
 
+Both the system measurement and the guarded export reject deadline proxies
+and `--allow-missing-effects` before loading the project. Run proxy jobs
+separately with the ordinary CLI and omit `--peak-rss`.
+
 The separate `mimalloc-native` feature selects the allocator for the desktop
 application or the ordinary CLI outside Linux. Linux desktop builds can also
 opt in. This switch affects the entire process, including long-lived workers.
@@ -42,6 +46,22 @@ The baseline is supplied by the operator. The binary cannot verify that it came 
 - This is cooperative. A single allocation can overshoot, and an OS kill can preempt reporting. Publication checks use the existing cleanup and replacement journal. A violation first detected after the journal closes fails the run and may leave a completed output. Keep experimental outputs separate. There is no automatic retry or mid-process allocator switch.
 
 ## How to disprove the hypothesis
+
+### Single-export admission (unmeasured)
+
+The queue count alone can admit a deadline job that publishes proxies before
+delivery. Its process peak can include earlier passes and inflate the 120%
+ceiling for a later comparison with a single delivery. Allowing missing effects
+can also change the workload while still producing a successful receipt.
+
+Try a deadline with a proxy and, separately, a render with
+`--allow-missing-effects`. For each, use the system CLI with `--peak-rss`
+and the guarded executable with a valid baseline and no `--peak-rss`.
+Loading the project, publishing a file or returning a usable peak would
+disprove strict admission. An ordinary unmeasured deadline render should
+still publish its proxy, and a strict single delivery should remain eligible.
+
+### Paired measurements
 
 First use a 1 KiB baseline against an existing file. Expect a refusal, a peak above the limit, and the original file intact. At the arithmetic boundary, a 1003 KiB baseline admits 1203 and rejects 1204. A later lower reading must preserve the rejection. Simulate missing telemetry and verify that no later successful read clears the error.
 
