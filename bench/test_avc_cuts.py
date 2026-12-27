@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from avc_cuts import (ALIGNED, TRIMMED, FPS, admit, census, deliver, digest, eligibility,
+from avc_cuts import (ALIGNED, TRIMMED, FPS, GROUPS, admit, census, deliver, digest, eligibility,
                       screen_corpus)
 
 
@@ -53,7 +53,17 @@ class AvcCutsTest(unittest.TestCase):
         with patch("avc_cuts.screen", side_effect=measure) as timed:
             report = screen_corpus(None, None, None, None, None)
         rows = report["jobs"].values()
-        exact = [r for r in rows if all(a % FPS == b % FPS == 0 for a, b in r["spans"])]
+        exact = []
+        for row in rows:
+            # Enumerate whole groups per shot, counting repeated footage each time.
+            groups = sum(a <= start and start + FPS <= b for a, b in row["spans"]
+                         for start in range(0, GROUPS * FPS, FPS))
+            self.assertEqual(row["intact"], groups * FPS)
+            if groups * FPS == row["total"]:
+                exact.append(row)
+                self.assertIn("pairs", row)
+            else:
+                self.assertNotIn("pairs", row)
         self.assertGreater(len(exact), 0)
         self.assertEqual(timed.call_count, len(exact))
         self.assertEqual(report["admitted_frames"], sum(r["total"] for r in exact))
