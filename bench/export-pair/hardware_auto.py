@@ -14,7 +14,7 @@ from hardware_table import pinned
 from run import digest
 
 
-def confirm(arm, row, expected, key, movie_hash):
+def confirm(arm, row, expected, key, movie_hash, api):
     if row["frames"] != expected["frames"] or row["renderer_identity"] != expected["renderer_identity"]:
         raise ValueError(f"{arm}: different frame count or renderer")
     if arm == "auto":
@@ -23,8 +23,13 @@ def confirm(arm, row, expected, key, movie_hash):
             raise ValueError("Auto did not open the calibrated device and settings")
     else:
         choices = {"BuiltInDefault"} if arm == "software" else {"OpenDeclined"}
-        if arm == "stale" and "no matching hardware quality calibration" not in row.get("encoder", ""):
-            raise ValueError("software fallback did not establish a calibration rejection")
+        if arm == "stale":
+            # The pinned candidate contains exactly one provider. Ignore trailing
+            # export counters, but never credit another adapter's refusal.
+            marker = ", built-in software encoder (hardware encoding was not used: "
+            reason, closed, _ = row.get("encoder", "").partition(marker)[2].partition(")")
+            if not closed or reason.casefold() != f"{api} no matching hardware quality calibration".casefold():
+                raise ValueError(f"software fallback did not establish a {api} calibration rejection")
         if row["choice"] not in choices or row["probe"] is not None or row["calibration_key"] is not None:
             raise ValueError(f"{arm}: expected a software result")
     if movie_hash != expected["movie_sha256"]:
@@ -118,7 +123,7 @@ def audit(args):
             if arm != "software" and (row.get("installed_helper_sha256") != identity["binaries"]["helper"]
                                       or row.get("installed_table_sha256") != candidate_hash):
                 raise ValueError("installed helper or calibration differs from the measured candidate")
-            confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual)
+            confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual, identity["api"])
             replay[arm].append(row)
         pinned(exe, job.sha256["hardware"])
         pinned(project, job.sha256["project"])

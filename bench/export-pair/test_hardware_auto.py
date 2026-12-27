@@ -17,23 +17,27 @@ class AutoReplay(unittest.TestCase):
                         probe=None, calibration_key=None)
         self.hw = dict(self.cpu, choice="LiveProbeAccepted", calibration_key=self.key,
                        probe=dict(pair_key=16, checked_packets=3))
-        self.stale = dict(self.cpu, choice="OpenDeclined", encoder="no matching hardware quality calibration")
+        self.stale = dict(self.cpu, choice="OpenDeclined", encoder=(
+            "HEVC, built-in software encoder (hardware encoding was not used: "
+            "NVENC no matching hardware quality calibration)"))
 
     def test_decline_must_have_the_expected_cause_and_software_output(self):
         expected = dict(self.cpu, movie_sha256="sw")
-        confirm("stale", self.stale, expected, self.key, "sw")
-        for bad in (self.cpu, self.hw, dict(self.stale, encoder="provider busy")):
+        confirm("stale", self.stale, expected, self.key, "sw", "nvenc")
+        for bad in (self.cpu, self.hw, dict(self.stale, encoder="provider busy"),
+                    dict(self.stale, encoder=self.stale["encoder"].replace("NVENC", "QSV")),
+                    dict(self.stale, encoder=self.stale["encoder"].replace("NVENC", "NVENC busy, QSV"))):
             with self.assertRaises(ValueError):
-                confirm("stale", bad, expected, self.key, "sw")
+                confirm("stale", bad, expected, self.key, "sw", "nvenc")
         with self.assertRaises(ValueError):
-            confirm("stale", self.stale, expected, self.key, "different")
+            confirm("stale", self.stale, expected, self.key, "different", "nvenc")
 
     def test_provider_drift_cannot_reuse_a_good_movie(self):
         expected = dict(self.hw, movie_sha256="hw")
         for bad in (self.cpu, dict(self.hw, calibration_key="other"),
                     dict(self.hw, probe=dict(pair_key=16, checked_packets=1))):
             with self.assertRaises(ValueError):
-                confirm("auto", bad, expected, self.key, "hw")
+                confirm("auto", bad, expected, self.key, "hw", "nvenc")
 
     def test_fast_capture_cannot_mask_installed_slowdown_or_tail_losses(self):
         software = [dict(self.cpu, render_call_s=4)] * 10
