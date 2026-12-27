@@ -33,7 +33,10 @@ struct Alternate {
 }
 
 impl Alternate {
-    fn retain(entry: Entry, limit: usize, accounted: bool) -> Option<Self> {
+    // Take ownership only after admission. On refusal the primary can
+    // still supply its allocation to the incoming picture.
+    fn retain(primary: &mut Option<Entry>, limit: usize, accounted: bool) -> Option<Self> {
+        let entry = primary.as_ref()?;
         let raw = match &entry.input {
             Upload::Owned(frame) => [frame.y.capacity(), frame.u.capacity(), frame.v.capacity()],
             // SharedI420 admission requires exact plane capacities.
@@ -44,7 +47,7 @@ impl Alternate {
             return None;
         }
         let grant = if accounted { Some(resources::try_acquire(0, bytes, 0)?) } else { None };
-        Some(Self { entry, _grant: grant })
+        Some(Self { entry: primary.take()?, _grant: grant })
     }
 }
 
@@ -52,6 +55,41 @@ impl Alternate {
 enum Slot {
     Primary,
     Alternate,
+}
+
+enum Lookup {
+    Hit(Slot),
+    Miss { equal_primary_planes: usize },
+}
+
+/// Keep the comparison bound to the exact input that produced it. The
+/// primary is the only slot we can repurpose. Never move storage
+/// out of a retained alternate or write into a shared picture.
+struct Miss<'a> {
+    input: Input<'a>,
+    recycled: Option<(I420, usize)>,
+}
+
+impl<'a> Miss<'a> {
+    fn new(input: Input<'a>, primary: Option<Entry>, equal: usize) -> Self {
+        let recycled = match (input, primary) {
+            (Input::Planes(_), Some(Entry { input: Upload::Owned(frame), .. })) => Some((frame, equal)),
+            _ => None,
+        };
+        Self { input, recycled }
+    }
+
+    fn upload(self, slot: I420) -> Upload {
+        let (Input::Planes(planes), Some((mut frame, equal))) = (self.input, self.recycled) else { return self.input.upload(slot) };
+        // Comparison stopped at the first difference. Everything from
+        // that plane onwards must be overwritten, including both chromas
+        // when the first difference was in luma.
+        let destinations = [&mut frame.y, &mut frame.u, &mut frame.v];
+        for (src, dst) in planes.into_iter().zip(destinations).skip(equal) {
+            src.clone_into(dst);
+        }
+        Upload::Owned(frame)
+    }
 }
 
 pub(super) struct Holds {
@@ -111,9 +149,12 @@ impl<'a> Input<'a> {
         }
     }
 
-    fn matches(self, previous: &Upload) -> Result<bool, Failure> {
+    fn held_planes(self, pixels: usize) -> Result<[&'a [u8]; 3], Failure> {
         let planes = self.planes()?;
-        Ok(previous.view().map_err(Failure::Io)?.planes == planes)
+        if planes.map(<[u8]>::len) != [pixels, pixels / 4, pixels / 4] {
+            return Err(invalid("incorrect held I420 plane lengths"));
+        }
+        Ok(planes)
     }
 }
 
@@ -124,6 +165,7 @@ fn invalid(why: &'static str) -> Failure {
 impl Session {
     pub(super) fn start(request: Request, program: PathBuf, pin: [u8; 32]) -> io::Result<Self> {
         if request.provider.fixed_qp().is_some() {
+            request.validate()?;
             return Ok(Self::Held(Box::new(Holds {
                 request,
                 program,
@@ -147,12 +189,24 @@ impl Session {
 
     pub(super) fn submit(&mut self, input: Input<'_>, limits: Limits<'_>, samples: &mut Samples) -> Result<(), Failure> {
         limits.check()?;
-        if let Self::Held(held) = self {
-            let Some(tail) = held.submit_or_tail(input, limits, |cache| cache.encode_one(input, limits, samples))? else { return Ok(()) };
-            *self = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
-        }
+        let miss = match self {
+            Self::Pipe { stream, first, .. } => {
+                // Only a fixed-QP tail starts partway through the movie.
+                // Reject oversized planes before growing a writer slot.
+                if *first != 0 {
+                    input.held_planes(stream.pixels)?;
+                }
+                return stream.queue(limits, |slot| input.upload(slot));
+            }
+            Self::Held(held) => {
+                let Some((tail, miss)) = held.submit_or_tail(input, limits, |cache| cache.encode_one(input, limits, samples))? else { return Ok(()) };
+                let pipe = Self::pipe(tail, held.program.clone(), held.pin, held.next, held.reused).map_err(Failure::Io)?;
+                *self = pipe;
+                miss
+            }
+        };
         let Self::Pipe { stream, .. } = self else { return Err(invalid("missing HEVC tail session")) };
-        stream.queue(limits, |slot| input.upload(slot))
+        stream.queue(limits, |slot| miss.upload(slot))
     }
 
     pub(super) fn drain(&mut self, finish: Option<Limits<'_>>) -> Result<Batch, Failure> {
@@ -241,7 +295,8 @@ impl Holds {
         }
     }
 
-    fn lookup(&self, input: Input<'_>) -> Result<Option<Slot>, Failure> {
+    fn lookup(&self, input: Input<'_>) -> Result<Lookup, Failure> {
+        let planes = input.held_planes((self.request.width * self.request.height) as usize)?;
         let order = match self.selected {
             Slot::Primary => [Slot::Primary, Slot::Alternate],
             Slot::Alternate => [Slot::Alternate, Slot::Primary],
@@ -250,36 +305,39 @@ impl Holds {
         // identities before scanning even one full canvas.
         for slot in order {
             if self.entry(slot).is_some_and(|entry| input.same_storage(&entry.input)) {
-                return Ok(Some(slot));
+                return Ok(Lookup::Hit(slot));
             }
         }
+        let mut equal_primary_planes = 0;
         for slot in order {
-            if let Some(entry) = self.entry(slot)
-                && input.matches(&entry.input)?
-            {
-                return Ok(Some(slot));
+            let Some(entry) = self.entry(slot) else { continue };
+            let old = entry.input.view().map_err(Failure::Io)?.planes;
+            let equal = old.into_iter().zip(planes).take_while(|(a, b)| a == b).count();
+            if equal == planes.len() {
+                return Ok(Lookup::Hit(slot));
+            }
+            if matches!(slot, Slot::Primary) {
+                equal_primary_planes = equal;
             }
         }
-        Ok(None)
+        Ok(Lookup::Miss { equal_primary_planes })
     }
 
     /// A returned request starts on the still-unconsumed input. A single
     /// remaining picture needs the mandatory tail encode, but no asynchronous
     /// coordinator, owned upload or speculative restart credit.
-    fn submit_or_tail(
+    fn submit_or_tail<'a>(
         &mut self,
-        input: Input<'_>,
+        input: Input<'a>,
         limits: Limits<'_>,
         mut encode: impl FnMut(&Self) -> Result<Vec<u8>, Failure>,
-    ) -> Result<Option<Request>, Failure> {
-        if self.submit(input, &mut encode)? {
-            return Ok(None);
-        }
+    ) -> Result<Option<(Request, Miss<'a>)>, Failure> {
+        let Some(miss) = self.submit(input, &mut encode)? else { return Ok(None) };
         // An unsuccessful lookup can have scanned two complete pictures.
         limits.check()?;
         let remaining = self.request.frames - self.next;
         if remaining > 1 {
-            return Ok(Some(Request { frames: remaining, ..self.request }));
+            return Ok(Some((Request { frames: remaining, ..self.request }, miss)));
         }
         let sample = encode(self)?;
         self.pending = Some(sample);
@@ -287,66 +345,70 @@ impl Holds {
         Ok(None)
     }
 
-    /// False leaves this picture unconsumed for the mandatory tail.
-    fn submit(&mut self, input: Input<'_>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
+    /// A miss leaves this picture unconsumed for the mandatory tail.
+    fn submit<'a>(&mut self, input: Input<'a>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<Option<Miss<'a>>, Failure> {
         self.submit_with(input, encode, |entry| Alternate::retain(entry, EXTRA_BYTES, resources::enabled() || effectcraft_export::credits::enabled()))
     }
 
-    fn submit_with(
+    fn submit_with<'a>(
         &mut self,
-        input: Input<'_>,
+        input: Input<'a>,
         encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>,
-        retain: impl FnOnce(Entry) -> Option<Alternate>,
-    ) -> Result<bool, Failure> {
+        retain: impl FnOnce(&mut Option<Entry>) -> Option<Alternate>,
+    ) -> Result<Option<Miss<'a>>, Failure> {
         if self.pending.is_some() || self.next >= self.request.frames {
             return Err(invalid("out-of-sequence held HEVC submission"));
         }
         let last = self.next + 1 == self.request.frames;
-        let data = if let Some(slot) = self.lookup(input)? {
-            self.selected = slot;
-            self.reused += 1;
-            if self.reused.is_multiple_of(16) {
-                self.starts_left = (self.starts_left + 1).min(2);
-            }
-            let entry = match slot {
-                Slot::Primary => self.primary.as_mut(),
-                Slot::Alternate => self.alternate.as_mut().map(|a| &mut a.entry),
-            }
-            .ok_or_else(|| invalid("missing held HEVC picture"))?;
-            if last {
-                let sample = std::mem::take(&mut entry.sample);
-                self.primary = None;
-                self.alternate = None;
-                sample
-            } else {
-                entry.sample.clone()
-            }
-        } else {
-            // Evict the less recent picture. Keep an already selected
-            // alternate in its charged slot, even when a new IDR is larger.
-            if last || self.starts_left == 0 {
-                self.primary = None;
-                self.alternate = None;
+        let data = match self.lookup(input)? {
+            Lookup::Hit(slot) => self.replay(slot, last)?,
+            Lookup::Miss { equal_primary_planes } => {
                 if self.starts_left == 0 {
-                    return Ok(false);
+                    self.alternate = None;
+                    let primary = self.primary.take().filter(|_| !last);
+                    return Ok(Some(Miss::new(input, primary, equal_primary_planes)));
                 }
-            } else if matches!(self.selected, Slot::Primary) {
-                self.alternate = None;
-                self.alternate = self.primary.take().and_then(retain);
-            } else {
-                self.primary = None;
+                // The selected alternate keeps its existing byte charge.
+                if last {
+                    self.primary = None;
+                    self.alternate = None;
+                } else if matches!(self.selected, Slot::Primary) && self.primary.is_some() {
+                    self.alternate = None;
+                    self.alternate = retain(&mut self.primary);
+                }
+                let miss = Miss::new(input, self.primary.take(), equal_primary_planes);
+                self.selected = Slot::Primary;
+                self.starts_left -= 1;
+                let sample = encode(self)?;
+                if !last {
+                    self.primary = Some(Entry { input: miss.upload(I420::default()), sample: sample.clone() });
+                }
+                sample
             }
-            self.selected = Slot::Primary;
-            self.starts_left -= 1;
-            let sample = encode(self)?;
-            if !last {
-                self.primary = Some(Entry { input: input.upload(I420::default()), sample: sample.clone() });
-            }
-            sample
         };
         self.pending = Some(data);
         self.next += 1;
-        Ok(true)
+        Ok(None)
+    }
+
+    fn replay(&mut self, slot: Slot, last: bool) -> Result<Vec<u8>, Failure> {
+        let entry = match slot {
+            Slot::Primary => self.primary.as_mut(),
+            Slot::Alternate => self.alternate.as_mut().map(|a| &mut a.entry),
+        }
+        .ok_or_else(|| invalid("missing held HEVC picture"))?;
+        self.selected = slot;
+        self.reused += 1;
+        if self.reused.is_multiple_of(16) {
+            self.starts_left = (self.starts_left + 1).min(2);
+        }
+        if !last {
+            return Ok(entry.sample.clone());
+        }
+        let sample = std::mem::take(&mut entry.sample);
+        self.primary = None;
+        self.alternate = None;
+        Ok(sample)
     }
 
     fn take(&mut self) -> Result<Vec<HardwarePacket>, Failure> {
@@ -425,7 +487,7 @@ mod tests {
             } else {
                 assert_eq!(starts, 0);
                 assert_eq!(held.next, 2);
-                assert_eq!(tail, Some(Request { frames: frames - held.next, ..held.request }));
+                assert_eq!(tail.map(|(request, _)| request), Some(Request { frames: frames - held.next, ..held.request }));
                 assert!(held.take().unwrap().is_empty());
             }
         }
@@ -458,13 +520,13 @@ mod tests {
         changed[1023] += 1;
         let a = Input::Planes([&y, &c, &c]);
         let b = Input::Planes([&y, &c, &changed]);
-        let retain = |entry| Alternate::retain(entry, EXTRA_BYTES, false);
+        let retain = |entry: &mut Option<Entry>| Alternate::retain(entry, EXTRA_BYTES, false);
         for (input, value) in [(a, 1), (b, 2)] {
-            assert!(held.submit_with(input, |_| Ok(vec![value]), retain).unwrap());
+            assert!(held.submit_with(input, |_| Ok(vec![value]), retain).unwrap().is_none());
             held.take().unwrap()[0].data[0] = 0;
         }
         let cached = held.alternate.as_ref().unwrap().entry.sample.as_ptr();
-        assert!(held.submit_with(a, |_| panic!("unexpected final encode"), retain).unwrap());
+        assert!(held.submit_with(a, |_| panic!("unexpected final encode"), retain).unwrap().is_none());
         assert!(held.primary.is_none() && held.alternate.is_none());
         assert!(held.submit(b, |_| panic!("past the end")).is_err());
         let packet = held.take().unwrap().pop().unwrap();
@@ -482,7 +544,7 @@ mod tests {
         for can_start in [false, true] {
             let mut held = held_session();
             held.request.frames = 2;
-            assert!(held.submit(first, |_| Ok(vec![1])).unwrap());
+            assert!(held.submit(first, |_| Ok(vec![1])).unwrap().is_none());
             held.take().unwrap();
             held.starts_left = u8::from(can_start);
             let accepted = held.submit_with(
@@ -493,7 +555,7 @@ mod tests {
                 },
                 |_| panic!("no more lookups"),
             );
-            assert_eq!(accepted.unwrap(), can_start);
+            assert_eq!(accepted.unwrap().is_none(), can_start);
             assert!(held.primary.is_none() && held.alternate.is_none());
             assert_eq!(held.next, 1 + u32::from(can_start));
             assert_eq!(held.take().unwrap().len(), usize::from(can_start));
@@ -537,7 +599,7 @@ mod tests {
                 43 => y[4095] -= 1,
                 _ => {}
             }
-            assert!(matches!(held.submit(Input::Planes([&y, &u, &v]), &mut encode), Ok(true)));
+            assert!(matches!(held.submit(Input::Planes([&y, &u, &v]), &mut encode), Ok(None)));
             let packet = held.take().unwrap().pop().unwrap();
             assert_eq!(packet.data, [expected]);
             let at = (index * u64::from(request.fps_den)) as i64;
@@ -568,7 +630,7 @@ mod tests {
                 },
                 |entry| Alternate::retain(entry, EXTRA_BYTES, false),
             );
-            assert!(accepted.unwrap());
+            assert!(accepted.unwrap().is_none());
             let mut packet = held.take().unwrap().pop().unwrap();
             let time = index as i64 * i64::from(held.request.fps_den);
             assert_eq!((packet.pts, packet.dts), (time, time));
@@ -582,6 +644,78 @@ mod tests {
     }
 
     #[test]
+    fn denied_history_reuses_the_primary_without_masking_later_chroma_changes() {
+        let y = [96; 4096];
+        let c = [128; 1024];
+        let mut changed_y = y;
+        let mut changed_u = c;
+        let mut changed_v = c;
+        changed_y[4095] += 1;
+        changed_u[1023] += 2;
+        changed_v[1023] += 3;
+        let before = Input::Planes([&y, &c, &c]);
+        for after in [
+            Input::Planes([&y, &c, &changed_v]),
+            Input::Planes([&y, &changed_u, &changed_v]),
+            Input::Planes([&changed_y, &changed_u, &changed_v]),
+        ] {
+            let mut held = held_session();
+            assert!(held.submit(before, |_| Ok(vec![1])).unwrap().is_none());
+            held.take().unwrap();
+            let original = held.primary.as_ref().unwrap().input.view().unwrap().planes.map(<[u8]>::as_ptr);
+            assert!(held.submit_with(after, |_| Ok(vec![2]), |_| None).unwrap().is_none());
+            let updated = held.primary.as_ref().unwrap().input.view().unwrap().planes;
+            assert_eq!(updated.map(<[u8]>::as_ptr), original);
+            assert_eq!(updated, after.planes().unwrap());
+            held.take().unwrap();
+            assert!(held.submit(after, |_| panic!("missed the replacement")).unwrap().is_none());
+            assert_eq!(held.take().unwrap()[0].data, [2]);
+        }
+    }
+
+    #[test]
+    fn first_continuous_upload_uses_only_the_recycled_owners_comparison() {
+        let mut held = held_session();
+        let y = [96; 4096];
+        let c = [128; 1024];
+        let mut v = c;
+        v[1023] += 1;
+        let alternate = Input::Planes([&y, &c, &c]);
+        let primary = Input::Planes([&[32; 4096], &[64; 1024], &c]);
+        for input in [alternate, primary] {
+            assert!(held.submit_with(input, |_| Ok(vec![1]), |entry| Alternate::retain(entry, EXTRA_BYTES, false)).unwrap().is_none());
+            held.take().unwrap();
+        }
+        let storage = held.primary.as_ref().unwrap().input.view().unwrap().planes.map(<[u8]>::as_ptr);
+        // The last comparison (alternate) agrees on Y and U. Neither
+        // plane matches the primary that will actually feed the writer.
+        let next = Input::Planes([&y, &c, &v]);
+        let (_, miss) = held.submit_or_tail(next, Limits { stop: None, by: None }, |_| panic!("extra start")).unwrap().unwrap();
+        assert!(held.primary.is_none() && held.alternate.is_none());
+        let upload = miss.upload(I420::default());
+        let written = upload.view().unwrap();
+        assert_eq!(written.planes.map(<[u8]>::as_ptr), storage);
+        assert_eq!(written.planes, next.planes().unwrap());
+    }
+
+    #[test]
+    fn malformed_planes_neither_spend_a_start_nor_evict_the_last_good_picture() {
+        let mut held = held_session();
+        let y = [96; 4096];
+        let c = [128; 1024];
+        let input = Input::Planes([&y, &c, &c]);
+        assert!(held.submit(input, |_| Ok(vec![1])).unwrap().is_none());
+        held.take().unwrap();
+        let before = (held.next, held.starts_left, held.reused);
+        for bad in [Input::Planes([&y[..4095], &c, &c]), Input::Planes([&y, &c, &c[..1023]]), Input::Planes([&y, &y, &c])] {
+            assert!(held.submit_or_tail(bad, Limits { stop: None, by: None }, |_| panic!("invalid input")).is_err());
+        }
+        assert_eq!((held.next, held.starts_left, held.reused), before);
+        assert!(held.submit(input, |_| panic!("lost the cached picture")).unwrap().is_none());
+        assert_eq!(held.take().unwrap()[0].data, [1]);
+    }
+
+    #[test]
     fn refused_extra_storage_never_loses_the_first_unmatched_picture() {
         let mut held = held_session();
         let c = [128; 1024];
@@ -589,13 +723,13 @@ mod tests {
             let y = [level; 4096];
             let input = Input::Planes([&y, &c, &c]);
             // The raw picture fits but there is no room for its MP4 sample.
-            assert!(held.submit_with(input, |_| Ok(vec![level]), |entry| Alternate::retain(entry, 6144, false)).unwrap());
+            assert!(held.submit_with(input, |_| Ok(vec![level]), |entry| Alternate::retain(entry, 6144, false)).unwrap().is_none());
             assert!(held.alternate.is_none());
             assert_eq!(held.take().unwrap()[0].data, [level]);
         }
         let input = Input::Planes([&[32; 4096], &c, &c]);
         let before = held.next;
-        assert!(!held.submit(input, |_| panic!("exceeded restart budget")).unwrap());
+        assert!(held.submit(input, |_| panic!("exceeded restart budget")).unwrap().is_some());
         assert_eq!(held.next, before);
         assert!(held.take().unwrap().is_empty());
     }
@@ -605,12 +739,12 @@ mod tests {
         let mut held = held_session();
         let c = [128; 1024];
         for level in [32, 32, 80, 80] {
-            assert!(held.submit(Input::Planes([&[level; 4096], &c, &c]), |_| Ok(vec![level])).unwrap());
+            assert!(held.submit(Input::Planes([&[level; 4096], &c, &c]), |_| Ok(vec![level])).unwrap().is_none());
             assert_eq!(held.take().unwrap()[0].data, [level]);
         }
         let before = held.next;
         let input: [&[u8]; 3] = [&[160; 4096], &c, &c];
-        assert!(!held.submit(Input::Planes(input), |_| panic!("extra child")).unwrap());
+        assert!(held.submit(Input::Planes(input), |_| panic!("extra child")).unwrap().is_some());
         assert_eq!(held.next, before);
         assert!(held.primary.is_none() && held.alternate.is_none());
     }
