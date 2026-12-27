@@ -441,3 +441,66 @@ fn adjustment_support_composes_per_axis_and_declines_large_prefixes() {
     assert!(size(&running).is_none());
     assert!(size(&spatial).is_none());
 }
+
+/// Run with EFFECTCRAFT_GPU_SUBGROUP_GRADES=1 on a subgroup device. Compare
+/// the same device with the optional pipeline removed, including a grade
+/// which makes black transparent pixels visible after the fused prefix.
+#[test]
+fn subgroup_grades_preserve_every_channel_and_reduce_dispatches() {
+    let Some(g) = gpu() else { return };
+    if !std::env::var("EFFECTCRAFT_GPU_SUBGROUP_GRADES").is_ok_and(|v| v == "1") {
+        return;
+    }
+    assert!(g.ctx.subgroup_grades_enabled(), "subgroup comparison requires a supporting GPU");
+    assert!(g.ctx.has_kernel("grade_subgroup"));
+    let portable = g.ctx.without_kernel("grade_subgroup");
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (length, tint_every, invert_alpha) in [(12, 0, false), (6, 1, false), (9, 3, true), (5, 0, true)] {
+            let mut s = Scene::new(depth);
+            let mut layer = s.footage(77, 43);
+            for i in 0..length {
+                if tint_every != 0 && i % tint_every == 0 {
+                    s.effect(&mut layer, "ec.color.tint", &[("black", c(0.25, 0.4, 0.1)), ("amount", n(43.0))]);
+                } else {
+                    s.effect(&mut layer, "ec.channel.invert", &[("channel", Value::Enum(i % 4)), ("blend", n(13.0 + f64::from(i)))]);
+                }
+            }
+            if invert_alpha {
+                s.effect(&mut layer, "ec.channel.invert", &[("channel", Value::Enum(effectcraft_effects::INVERT_ALPHA))]);
+            }
+            s.push(layer);
+            let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(g));
+            let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+            let layer = ctx.comp.layers.iter().next().unwrap();
+            let mut input = (*r.layer_input(&ctx, layer, 0).unwrap()).clone();
+            for corpus in ["pattern", "opaque", "sparse"] {
+                if corpus == "opaque" {
+                    for pixel in &mut input.img.data {
+                        pixel[3] = 1.0;
+                    }
+                } else if corpus == "sparse" {
+                    input.img.data.fill([0.0; 4]);
+                    input.img.data[0] = [0.125, -0.0, 0.5, 0.0];
+                    *input.img.data.last_mut().unwrap() = [0.4, 0.2, 0.1, 0.5];
+                }
+                let render = |device: &crate::context::GpuContext| {
+                    let src = device.upload_image(&input.img).unwrap();
+                    let mut e = crate::context::Enc::new(device);
+                    let mut fx = crate::effects::GpuFx::new(&mut e, src, input.offset, input.scale, r.pipe().levels);
+                    r.run_layer_effects_on(&ctx, layer, &mut fx);
+                    let (out, ..) = fx.finish().unwrap();
+                    (e.pending_dispatches(), e.download(&out).unwrap())
+                };
+                let (baseline, want) = render(&portable);
+                let (candidate, got) = render(&g.ctx);
+                if length > 5 && !invert_alpha {
+                    assert!(candidate < baseline);
+                }
+                assert_eq!(got.data.len(), want.data.len());
+                for (i, (a, b)) in got.data.iter().zip(&want.data).enumerate() {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{depth:?} length={length} corpus={corpus} pixel={i}");
+                }
+            }
+        }
+    }
+}
