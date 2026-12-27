@@ -1,5 +1,6 @@
 //! Offline measurements of independently decoded limited-range BT.709 I420 pairs.
 mod holds;
+mod timeline;
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
@@ -162,6 +163,7 @@ pub(super) fn hardware(source: &Source, distorted: &str, ffmpeg: &Path) -> Resul
 }
 
 fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
+    timeline::verify(source, Path::new(distorted))?;
     let (reference, decoded, planes, holds) = pooled(source, distorted)?;
     let result = with_scratch(|dir| perceptual(source, &reference, &decoded, dir, &holds))?;
     Ok([planes.as_slice(), &result].concat())
