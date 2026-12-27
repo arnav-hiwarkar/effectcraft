@@ -1,0 +1,34 @@
+# Paired CPU exports
+
+The same small Rust caller runs `effectcraft_export::export` on two archived source trees. The benchmark uses the queue job API with strict footage, no GPU or audio, fresh caches, and a real movie file. This excludes application startup and the CLI parser from the export clock. The runner records process time separately. The CPU timer and peak RSS include project construction. Times for render and encode can overlap.
+
+The procedural scenes are original. The demo uses each tree's own attributed intro. The synthetic footage callback generates moving texture in memory and excludes demux and decode. The 40-layer scenes share placement and artwork. Five layers become levels adjustments for the adjustment test. The nested scenes put five small moving solids in separate mostly empty precomps. The hidden and exposed cases differ by one opaque cover over 20 animated blurred solids. Raw MOV cases include actual packing and disk writes.
+
+## Reproduction on Linux
+
+Use two fresh archives of the desired revisions, with the same toolchain and release profile. Apply any required build repairs independently and record their patches. The harness lives outside the workspace so its source can be identical on both sides. Stage it in the existing apps glob in each archive. Cargo will add its package to the archive's lockfile. Inspect the diff for any other changes. Use a separate target directory for each source tree to avoid stale artifacts from archive timestamps.
+
+```sh
+# From the checkout containing this driver. Set BASE and HEAD to the absolute
+# paths of the two extracted source trees. OUT must be a new directory.
+mkdir "$OUT"
+for side in base stock; do
+    tree="$BASE"
+    if [ "$side" = stock ]; then tree="$HEAD"; fi
+    mkdir "$tree/apps/export-pair"
+    cp -R bench/export-pair/Cargo.toml bench/export-pair/src "$tree/apps/export-pair/"
+    cp "$tree/Cargo.lock" "$OUT/$side.lock.before"
+    (cd "$tree" && cargo build --offline --release -j1 -p export-pair \
+        --target-dir "$OUT/target-$side" --message-format=json-render-diagnostics) \
+        > "$OUT/$side.artifacts.jsonl" || exit 1
+    cp "$tree/Cargo.lock" "$OUT/$side.lock.after"
+    cp "$OUT/target-$side/release/export-pair" "$OUT/$side"
+done
+python3 -B bench/export-pair/test_compare.py
+python3 -B bench/export-pair/run.py "$OUT/results.jsonl" "$OUT/base" "$OUT/stock"
+python3 -B bench/export-pair/compare.py "$OUT/results.jsonl" base stock
+```
+
+Use Python 3.11 or newer and FFmpeg with ffprobe. The default run alternates order across three repetitions, four Rayon threads, 21 cases. Add `--full` to both commands for 12 frames at 1920×1080 in the first twelve cases. Use `--codecs-only` on both for the compressed subset. Keep any patched codec binary separate and verify its actual craft-video compiler-artifact manifest path before including it. Keep the machine free of builds during timing.
+
+The comparison reports median paired job wall ratios and maximum RSS per side. It requires all repeats, stable binary identity, matching geometry and native pixel format, matching decoded hashes for every frame, and motion except in the covered control. Changed compressed outputs require separate quality analysis. The comparison withholds speedups for those cases. One repetition is a screening result only. File equality is stricter than decoded pixel equality. Neither establishes correct presentation timestamps or colour metadata.
