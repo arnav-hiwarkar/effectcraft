@@ -36,23 +36,31 @@ struct Visibility {
 }
 
 const MAX_PLAN_LAYERS: usize = 256;
-type Span = (usize, std::ops::Range<Tick>);
+type Trim = std::ops::Range<Tick>;
+type Span = (usize, Trim);
 type Positions = [u64; MAX_PLAN_LAYERS.div_ceil(64)];
 
 enum ActiveLayers {
-    Scan(Vec<Span>),
+    Empty,
+    /// Every candidate is active inside the intersection, none outside the
+    /// enclosing range. Only the shoulders need individual trim tests.
+    Scan { candidates: Vec<Span>, common: Trim, extent: Trim },
     /// Positions immediately after all starts and ends at each distinct tick.
     Changes(Vec<(Tick, Positions)>),
 }
 
 impl ActiveLayers {
     fn new(candidates: Vec<Span>) -> Self {
-        // Keep the short scan for small lists and stacks that can all be
-        // visible together. Neither needs an event sort or a second table.
-        if candidates.len() < 16
-            || candidates.iter().map(|(_, span)| span.start).max() < candidates.iter().map(|(_, span)| span.end).min()
-        {
-            return Self::Scan(candidates);
+        let Some((_, first)) = candidates.first() else { return Self::Empty };
+        let (mut common, mut extent) = (first.clone(), first.clone());
+        for (_, span) in candidates.iter().skip(1) {
+            common.start = common.start.max(span.start);
+            common.end = common.end.min(span.end);
+            extent.start = extent.start.min(span.start);
+            extent.end = extent.end.max(span.end);
+        }
+        if candidates.len() < 16 || !common.is_empty() {
+            return Self::Scan { candidates, common, extent };
         }
         // At most two events per stack position, independent of the duration
         // or sample rate. A position toggles exactly twice for a nonempty span.
@@ -75,7 +83,25 @@ impl ActiveLayers {
 
     fn at<'a>(&self, ctx: &EvalCtx<'a>) -> Option<Vec<&'a Layer>> {
         let changes = match self {
-            Self::Scan(candidates) => return candidates.iter().filter(|(_, span)| span.contains(&ctx.time)).map(|(i, _)| ctx.comp.layers.get(*i)).collect(),
+            Self::Empty => return Some(Vec::new()),
+            Self::Scan { candidates, common, extent } => {
+                if common.contains(&ctx.time) {
+                    // Each position occurs once. Equal lengths mean the switch
+                    // and trim filters kept the entire guarded snapshot.
+                    if candidates.len() == ctx.comp.layers.len() {
+                        return Some(ctx.comp.layers.iter().rev().collect());
+                    }
+                    let mut visible = Vec::with_capacity(candidates.len());
+                    for &(i, _) in candidates {
+                        visible.push(ctx.comp.layers.get(i)?);
+                    }
+                    return Some(visible);
+                }
+                if !extent.contains(&ctx.time) {
+                    return Some(Vec::new());
+                }
+                return candidates.iter().filter(|(_, span)| span.contains(&ctx.time)).map(|(i, _)| ctx.comp.layers.get(*i)).collect();
+            }
             Self::Changes(changes) => changes,
         };
         // Last boundary at or before the sample gives [in, out), including
