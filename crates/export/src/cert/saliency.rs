@@ -1,6 +1,8 @@
 //! Frame-local proposals for protecting generated artwork. This is advisory,
 //! never evidence of pixel equality or permission to change the bitstream.
 
+use std::sync::{Arc, Mutex, Weak};
+
 use effectcraft_project::{Comp, ItemKind, Layer, LayerSource, Value, render_queue::FrameSample};
 use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::{EvalCtx, color::PxRect, content_bounds};
@@ -10,13 +12,39 @@ use crate::Job;
 use crate::jnd::{BLOCK, FrameKey};
 use crate::plan::ExportPlan;
 
-/// Fixed local bounds only. Placement, visibility and pixel evidence are
-/// re-evaluated independently for each submission, including out-of-order GOPs.
+// The plan fixes geometry, layer order and priority. Only visible bounds
+// and the actual packed picture can change the result of rasterization.
+type Coverage = [Option<PxRect>; super::MAX_LAYERS];
+
+enum Input {
+    Held(Weak<Frame420>),
+    Deep(Weak<Planes<u16>>),
+}
+
+impl Input {
+    fn same_picture(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Held(a), Self::Held(b)) => a.ptr_eq(b),
+            (Self::Deep(a), Self::Deep(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+struct Cached {
+    input: Input,
+    coverage: Coverage,
+    deltas: Arc<Vec<i8>>,
+}
+
+/// Fixed local bounds. Evaluate placement and visibility for every display
+/// sample, including out-of-order GOPs. Only shared inputs can reuse a grid.
 pub struct Plan<'a> {
     job: &'a Job<'a>,
     comp: &'a Comp,
     output: ExportPlan<'a>,
     bounds: Vec<[f64; 4]>,
+    cache: Box<Mutex<Option<Cached>>>,
 }
 
 /// Signed QP steps in raster order on the JND grid. Text takes precedence
@@ -24,13 +52,13 @@ pub struct Plan<'a> {
 #[derive(Debug)]
 pub struct Map {
     key: FrameKey,
-    deltas: Vec<i8>,
+    deltas: Arc<Vec<i8>>,
 }
 
 impl Map {
     /// Decline stale display indices and matching-length grids of another size.
     pub fn deltas(&self, key: FrameKey) -> Option<&[i8]> {
-        (key == self.key).then_some(&self.deltas)
+        (key == self.key).then_some(self.deltas.as_slice())
     }
 }
 
@@ -83,43 +111,38 @@ impl<'a> Plan<'a> {
             }
             bounds.push(rect);
         }
-        Some(Self { job, comp, output, bounds })
+        Some(Self { job, comp, output, bounds, cache: Box::default() })
     }
 
     /// Supply the actual packed picture for this display sample. The caller
-    /// owns picture identity. No map or image is retained across calls.
+    /// owns picture identity. This borrowed path always recomputes the map.
     pub fn propose(&self, key: FrameKey, picture: &Frame420) -> Option<Map> {
+        self.picture(key, picture, None)
+    }
+
+    pub(crate) fn held(&self, key: FrameKey, picture: &Arc<Frame420>) -> Option<Map> {
+        self.picture(key, picture, Some(Input::Held(Arc::downgrade(picture))))
+    }
+
+    pub(crate) fn shared_deep(&self, key: FrameKey, planes: &Arc<Planes<u16>>) -> Option<Map> {
+        self.raster(key, planes, 10, Some(Input::Deep(Arc::downgrade(planes))))
+    }
+
+    fn picture(&self, key: FrameKey, picture: &Frame420, input: Option<Input>) -> Option<Map> {
         match picture {
-            Frame420::Bits8(p) => self.raster(key, p, 8),
-            Frame420::Bits10(p) => self.deep(key, p),
+            Frame420::Bits8(p) => self.raster(key, p, 8, input),
+            Frame420::Bits10(p) => self.raster(key, p, 10, input),
         }
     }
 
-    pub(crate) fn deep(&self, key: FrameKey, planes: &Planes<u16>) -> Option<Map> {
-        if self.output.storage_bits() != 10 || !self.fits(key, planes) || planes.y.iter().chain(&planes.u).chain(&planes.v).any(|&v| v > 1023) {
-            return None;
-        }
-        self.raster(key, planes, 10)
-    }
-
-    fn fits<T>(&self, key: FrameKey, planes: &Planes<T>) -> bool {
-        (key.width, key.height) == self.output.coded_size() && planes.fits(key.width, key.height)
-    }
-
-    fn raster<T: Copy + Into<u16>>(&self, key: FrameKey, planes: &Planes<T>, bits: u32) -> Option<Map> {
-        if self.output.storage_bits() != bits || !self.fits(key, planes) {
-            return None;
-        }
+    fn coverage(&self, key: FrameKey) -> Option<Coverage> {
         let FrameSample::Progressive(time) = self.output.sample(key.index)? else { return None };
         if time < Tick::ZERO || time >= self.comp.duration {
             return None;
         }
         let ctx = EvalCtx::new(self.job.project, self.job.comp, self.comp, time);
-        let (cols, rows) = key.grid().ok()?;
-        let mut deltas = Vec::new();
-        deltas.try_reserve_exact((cols * rows) as usize).ok()?;
-        deltas.resize((cols * rows) as usize, 0);
-        for (layer, &bounds) in self.comp.layers.iter().zip(&self.bounds) {
+        let mut coverage = [None; super::MAX_LAYERS];
+        for ((layer, &bounds), slot) in self.comp.layers.iter().zip(&self.bounds).zip(&mut coverage) {
             if super::cancelled(self.job.options.stop) {
                 return None;
             }
@@ -132,7 +155,36 @@ impl<'a> Plan<'a> {
                 return None;
             }
             if opacity > 0.0 {
-                let rect = placed(&ctx, layer, bounds)?;
+                *slot = Some(placed(&ctx, layer, bounds)?);
+            }
+        }
+        Some(coverage)
+    }
+
+    fn raster<T: Copy + Into<u16>>(&self, key: FrameKey, planes: &Planes<T>, bits: u32, input: Option<Input>) -> Option<Map> {
+        if self.output.storage_bits() != bits || (key.width, key.height) != self.output.coded_size() || !planes.fits(key.width, key.height) {
+            return None;
+        }
+        let coverage = self.coverage(key)?;
+        // A Weak pins only allocation identity. Arc::make_mut dissociates it
+        // before modifying the picture. Never block a worker behind a scan.
+        if let Some(id) = &input
+            && let Ok(slot) = self.cache.try_lock()
+            && let Some(last) = slot.as_ref()
+            && last.input.same_picture(id)
+            && last.coverage == coverage
+        {
+            return Some(Map { key, deltas: Arc::clone(&last.deltas) });
+        }
+        if bits == 10 && planes.y.iter().chain(&planes.u).chain(&planes.v).any(|&v| Into::<u16>::into(v) > 1023) {
+            return None;
+        }
+        let (cols, rows) = key.grid().ok()?;
+        let mut deltas = Vec::new();
+        deltas.try_reserve_exact((cols * rows) as usize).ok()?;
+        deltas.resize((cols * rows) as usize, 0);
+        for (layer, rect) in self.comp.layers.iter().zip(coverage) {
+            if let Some(rect) = rect {
                 let delta = if matches!(layer.source, LayerSource::Text) { -2 } else { -1 };
                 mark(&mut deltas, key, rect, delta);
             }
@@ -148,6 +200,12 @@ impl<'a> Plan<'a> {
                     *delta = 0;
                 }
             }
+        }
+        let deltas = Arc::new(deltas);
+        if let Some(input) = input
+            && let Ok(mut slot) = self.cache.try_lock()
+        {
+            *slot = Some(Cached { input, coverage, deltas: Arc::clone(&deltas) });
         }
         Some(Map { key, deltas })
     }
@@ -247,7 +305,9 @@ mod tests {
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let settings = RenderSettings::default();
         let output = OutputModule::for_format(OutputFormat::Hevc);
-        let source = job(&project, id, &settings, &output);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut source = job(&project, id, &settings, &output);
+        source.options.stop = Some(&stop);
         let plan = Plan::new(&source).unwrap();
         let key = |index| FrameKey { index, width: 320, height: 96 };
         let render = |index| {
@@ -268,6 +328,25 @@ mod tests {
             assert!(plan.propose(key(i), pic).unwrap().deltas(key(i)).unwrap().iter().all(|&v| v == 0));
         }
         assert!(plan.propose(key(10), &left).is_none());
+
+        // A single allocation can be offered out of order. The title stays
+        // on the right after sample four, then leaves that coverage on rewind.
+        let shared = Arc::new(right);
+        let first = plan.held(key(8), &shared).unwrap();
+        let again = plan.held(key(4), &shared).unwrap();
+        assert!(Arc::ptr_eq(&first.deltas, &again.deltas));
+        assert!(again.deltas(key(8)).is_none());
+        assert!(plan.held(key(10), &shared).is_none());
+        for index in [2, 1, 6, 4, 1] {
+            let k = key(index);
+            let fresh = plan.propose(k, &shared).unwrap();
+            assert_eq!(plan.held(k, &shared).unwrap().deltas(k), fresh.deltas(k));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(plan.held(key(1), &shared).is_none());
+        let picture = Arc::downgrade(&shared);
+        drop(shared);
+        assert!(picture.upgrade().is_none());
     }
 
     #[test]
@@ -305,17 +384,29 @@ mod tests {
         let plan = Plan::new(&source).unwrap();
         let key = FrameKey { index: 0, width: 66, height: 34 };
         let mut p = Planes { y: vec![64u16; 66 * 34], u: vec![512; 33 * 17], v: vec![512; 33 * 17] };
-        assert!(plan.deep(key, &p).unwrap().deltas(key).unwrap().iter().all(|&v| v == 0));
+        assert!(plan.propose(key, &Frame420::Bits10(p.clone())).unwrap().deltas(key).unwrap().iter().all(|&v| v == 0));
         p.v[8 * 33 + 16] += 128;
         let map = plan.propose(key, &Frame420::Bits10(p.clone())).unwrap();
         let d = map.deltas(key).unwrap();
         assert!(d[1] < 0 && d[2] < 0 && d[6] < 0 && d[7] < 0);
         assert!(d.iter().enumerate().all(|(i, &v)| v == 0 || matches!(i, 1 | 2 | 6 | 7)));
+        // Mutating an otherwise uniquely owned Arc must dissociate the cache
+        // before the next lookup, including a bad code far outside the ROI.
+        let mut shared = Arc::new(p.clone());
+        let next = FrameKey { index: 1, ..key };
+        let a = plan.shared_deep(key, &shared).unwrap();
+        let b = plan.shared_deep(next, &shared).unwrap();
+        assert!(Arc::ptr_eq(&a.deltas, &b.deltas));
+        assert_eq!(b.deltas(next), Some(d));
+        Arc::make_mut(&mut shared).v.fill(512);
+        assert!(plan.shared_deep(next, &shared).unwrap().deltas(next).unwrap().iter().all(|&v| v == 0));
+        Arc::make_mut(&mut shared).u[0] = 1024;
+        assert!(plan.shared_deep(next, &shared).is_none());
         p.u[0] = 1024;
-        assert!(plan.deep(key, &p).is_none());
+        assert!(plan.propose(key, &Frame420::Bits10(p.clone())).is_none());
         p.u[0] = 512;
         p.v.pop();
-        assert!(plan.deep(key, &p).is_none());
+        assert!(plan.propose(key, &Frame420::Bits10(p.clone())).is_none());
         output.channels = Channels::Alpha;
         assert!(Plan::new(&job(&project, id, &settings, &output)).is_none());
         output.channels = Channels::Rgb;

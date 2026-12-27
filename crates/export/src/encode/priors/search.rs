@@ -112,8 +112,8 @@ pub(super) fn protect(plan: &crate::cert::saliency::Plan<'_>, pixels: &super::Pi
     let key = crate::jnd::FrameKey { index, width, height };
     let map = match pixels {
         Pixels::Yuv420(_, p) => plan.propose(key, p),
-        Pixels::Held420(p) => plan.propose(key, p),
-        Pixels::Hevc10(p) => plan.deep(key, p),
+        Pixels::Held420(p) => plan.held(key, p),
+        Pixels::Hevc10(p) => plan.shared_deep(key, p),
         _ => None,
     };
     if let Some(deltas) = map.as_ref().and_then(|m| m.deltas(key)) {
@@ -234,6 +234,82 @@ mod tests {
             }
         }
         assert!(reference.flush().unwrap().is_empty() && trial.flush().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rotated_title_fallback_tracks_cuts_even_on_one_held_picture() {
+        use std::sync::Arc;
+
+        use super::super::{Pixels, Producer};
+        use crate::cert::saliency::Plan;
+        use crate::jnd::FrameKey;
+        use effectcraft_color::Label;
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_project::{Comp, ItemKind, Keyframe, LayerSource, Project, Value, build};
+        use effectcraft_raster::yuv::{Frame420, Planes, Yuv420};
+        use effectcraft_time::FrameRate;
+
+        let rate = FrameRate::FPS_25;
+        let size = (256, 256);
+        let mut project = Project::default();
+        let mut comp = Comp::new(size.0, size.1, rate, rate.tick_of(8));
+        let mut title = build::layer(&mut project, &comp, "Title", LayerSource::Text, size, None);
+        let Value::Text(doc) = &mut title.props.prop_mut("text/sourceText").unwrap().value else { panic!() };
+        doc.text = "HHHH".into();
+        doc.size = 28.0;
+        title.start_time = rate.tick_of(2);
+        title.in_point = title.start_time;
+        title.out_point = rate.tick_of(6);
+        title.props.prop_mut("transform/rotation").unwrap().keys =
+            [(0, 0.0), (1, 90.0), (2, 90.0), (3, 0.0)].into_iter().map(|(i, angle)| Keyframe::new(rate.tick_of(i), Value::Scalar(angle))).collect();
+        comp.layers.push(title);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = crate::Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "title.mp4",
+            expr: None,
+            footage: &effectcraft_render::NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: Default::default(),
+        };
+        let producer = Producer { size, pair_content: None, translation: None, still: None, search_job: Some(&job), saliency: Some(Plan::new(&job).unwrap()) };
+        let fresh = Plan::new(&job).unwrap();
+        // Contrast everywhere exposes stale boxes even after the glyphs vanish.
+        let held = Arc::new(Frame420::Bits8(Planes { y: [16, 235].repeat(256 * 128), u: vec![128; 128 * 128], v: vec![128; 128 * 128] }));
+        for index in [2, 3, 4, 6, 5, 1, 3, 2] {
+            let key = FrameKey { index, width: size.0, height: size.1 };
+            let pixels = Pixels::Held420(Arc::clone(&held));
+            let hints = producer.for_frame(&pixels, index).unwrap();
+            let mut expected = Vec::new();
+            let map = fresh.propose(key, &held).unwrap();
+            runs(&mut expected, key, map.deltas(key).unwrap());
+            assert_eq!(hints.regions(size, index, Some(index - 1), 8), expected.as_slice());
+            assert!(hints.regions(size, index, None, 8).is_empty());
+            assert!(hints.regions(size, index, Some(index - 1), index as u32).is_empty());
+            if !(2..6).contains(&index) {
+                assert!(expected.is_empty());
+                continue;
+            }
+            let [([l, t, r, b], _, _)] = expected.as_slice() else { panic!("expected one contiguous title box") };
+            assert_eq!(b - t > r - l, matches!(index, 3 | 4));
+        }
+        // Cross-check actual rendered glyphs against the all-contrast boxes.
+        for index in [2, 3] {
+            let image = effectcraft_render::render_frame(&project, id, rate.tick_of(index as i64), 1.0);
+            let frame = Yuv420::default().convert(&image.to_rgba8_over([0.25; 3]), 256, 256);
+            let hints = producer.for_frame(&Pixels::Held420(Arc::new(frame)), index).unwrap();
+            let envelope = producer.for_frame(&Pixels::Held420(Arc::clone(&held)), index).unwrap();
+            let [([l, t, r, b], _, _)] = envelope.search.as_slice() else { panic!("missing envelope") };
+            assert!(!hints.search.is_empty());
+            for ([x0, y0, x1, y1], _, _) in &hints.search {
+                assert!(l <= x0 && t <= y0 && x1 <= r && y1 <= b);
+            }
+        }
     }
 
     #[test]
