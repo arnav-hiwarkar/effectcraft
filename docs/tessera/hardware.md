@@ -186,12 +186,19 @@ hardware_export --fleet project.ec Comp hevc 15000 new-fleet \
   qsv-probe=/absolute/path/to/bridge nvenc-probe=/absolute/path/to/bridge
 ```
 
+To compare software with the installed Auto route, replace the entire
+probe list with `auto`. A software fallback on the Auto lane aborts the
+trial. Use the [installed replay](../../bench/export-pair/hardware_corpus.md)
+to verify the selected calibration and scored bytes. Auto child processes
+include their helper and table hashing in batch wall. Only the parent’s
+project and movie hashing happens outside the batch clocks.
+
 Allow space for 120 to 200 movies per scene. Each of five rounds runs
 eight identical full exports serially on **each** provider and another
 eight across the fleet. Each lane gets one job, then takes another when
 free. A slow last job counts against the fleet. The serial order rotates
 and the fleet alternates between first and last. The clocks include
-launch, project load and process exit. SHA-256 runs outside the clocks.
+launch, project load and process exit.
 Fresh processes can still share warm OS caches.
 
 Keep stdout as JSON lines. Match each movie to its receipt by `run`.

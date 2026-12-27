@@ -80,13 +80,17 @@ fn score(controls: &[Batch], fleet: &Batch, providers: &[Value]) -> Result<f64, 
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let [project, comp, format, bitrate, directory, specs @ ..] = args else {
-        return Err("usage: hardware_export --fleet PROJECT COMP h264|hevc KBPS NEW_DIRECTORY API-probe=PATH [API-probe=PATH ...]".into());
+        return Err("usage: hardware_export --fleet PROJECT COMP h264|hevc KBPS NEW_DIRECTORY auto | API-probe=PATH [API-probe=PATH ...]".into());
     };
     if !(1..=3).contains(&specs.len()) || !matches!(format.as_str(), "h264" | "hevc") || !matches!(bitrate.parse::<u32>(), Ok(1..)) {
         return Err("expected 1–3 hardware providers, h264 or hevc and positive kbps".into());
     }
     for (i, spec) in specs.iter().enumerate() {
-        adapter(spec)?;
+        // A single installed candidate gets a software control of its own.
+        // Do not combine it with an explicit probe of potentially the same device.
+        if specs.len() != 1 || spec != "auto" {
+            adapter(spec)?;
+        }
         if specs[..i].contains(spec) {
             return Err("duplicate fleet provider".into());
         }

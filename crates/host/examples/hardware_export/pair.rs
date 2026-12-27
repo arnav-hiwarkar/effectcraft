@@ -95,8 +95,13 @@ struct Trial<'a> {
 impl Trial<'_> {
     fn export(&self, api: &str, name: &str) -> Result<Value, String> {
         let path = self.directory.join(format!("{name}.mp4"));
+        let (mode, helper) = match api {
+            "-" => ("--control", "-"),
+            "auto" => ("--auto", "-"),
+            _ => ("--probe", api),
+        };
         let output = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-            .args([if api == "-" { "--control" } else { "--probe" }, api, self.project, self.comp])
+            .args([mode, helper, self.project, self.comp])
             .arg(&path)
             .args([self.format, self.bitrate])
             .output()
@@ -105,6 +110,11 @@ impl Trial<'_> {
             return Err(format!("{name} failed: {}", String::from_utf8_lossy(&output.stderr)));
         }
         let mut row: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("{name} invalid receipt: {e}"))?;
+        // An ordinary Auto decline is valid for a route audit, but would
+        // turn the fleet comparison into two software lanes.
+        if api == "auto" && row["calibration_key"].is_null() {
+            return Err(format!("{name} lost installed hardware: {}", row["encoder"]));
+        }
         let bytes = path.metadata().map_err(|e| e.to_string())?.len();
         if bytes == 0 {
             return Err(format!("{name} produced an empty file"));
