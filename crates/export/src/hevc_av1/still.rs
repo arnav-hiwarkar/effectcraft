@@ -283,6 +283,55 @@ mod tests {
         assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
     }
 
+    fn compare_main10(trial: &mut Hevc<'_>, plain: &mut Hevc<'_>, pixels: &Arc<Pixels>, index: u64, candidate: bool) {
+        let hints = crate::encode::priors::Priors {
+            index,
+            size: (16, 16),
+            source: None,
+            repeated_rows: None,
+            still_input: candidate,
+            search: Vec::new(),
+        };
+        let actual = trial.encode_shared(pixels, index, Some(&hints)).unwrap();
+        let expected = plain.encode(pixels, index).unwrap();
+        let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
+        assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
+        assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fresh_main10_owners_during_group_fill_require_all_three_word_planes() {
+        let mut trial = movie(CodecProfile::Main10, 16, 32);
+        let mut plain = movie(CodecProfile::Main10, 16, 16);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        for i in 0..14 {
+            let mut p = Planes { y: vec![512; 256], u: vec![512; 64], v: vec![512; 64] };
+            // Deliberately miss the recurrent probe's first, middle and last
+            // samples. All changes disappear under an eight-bit comparison.
+            match i {
+                4 => p.y[254] ^= 1,
+                6 => p.u[62] ^= 1,
+                8 => p.v[62] ^= 1,
+                _ => {}
+            }
+            let pixels = match i % 3 {
+                0 => Pixels::Hevc10(Arc::new(p)),
+                1 => Pixels::Held420(Arc::new(Frame420::Bits10(p))),
+                _ => Pixels::Yuv420(super::super::planes_of(10), Frame420::Bits10(p)),
+            };
+            let before = trial.still.as_ref().unwrap().coded;
+            let index = if i < 13 { i } else { i + 16 };
+            compare_main10(&mut trial, &mut plain, &Arc::new(pixels), index, i != 12);
+            let after = trial.still.as_ref().unwrap().coded;
+            match i {
+                3 => assert_eq!(before, after, "stable reference was encoded again"),
+                4..=9 | 12 | 13 => assert!(after > before, "low-bit edit, cut or lane gap admitted"),
+                _ => {}
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn group_hits_skip_widening_but_new_owners_and_partial_tails_take_the_full_path() {

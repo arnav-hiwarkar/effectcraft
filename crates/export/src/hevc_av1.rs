@@ -249,6 +249,17 @@ impl GopCache {
         }
     }
 
+    /// Only while filling this group is the last slot the lane predecessor.
+    /// A complete group belongs to a different interval. A patch base alone
+    /// does not describe its slot. The probe can only reject a candidate.
+    fn same_full_input(&self, p: &Planes<u16>) -> Option<Arc<Planes<u16>>> {
+        let last = self.frames.last()?;
+        if self.frames.len() >= self.interval as usize || last.changes.is_some() {
+            return None;
+        }
+        (std::ptr::eq(last.input.as_ref(), p) || (last.probe == recurrent::Probe::read(p) && last.matches(p))).then(|| Arc::clone(&last.input))
+    }
+
     fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize, source: Option<still::Source>) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
@@ -492,6 +503,16 @@ impl Hevc<'_> {
                 }
             }
         };
+        // Main10 arrives as native words. A fresh allocation can qualify
+        // for the same fixed-reference probe as a repeated owner. Move
+        // retention's exact comparison before encode, never through RGBA.
+        let deep_candidate = self.bits == 10
+            && self.still.is_some()
+            && hints.is_some_and(|h| h.still_input && h.follows((self.w, self.h), index, previous, self.enc.config().keyint))
+            && matches!(pixels, Pixels::Hevc10(_) | Pixels::Yuv420(_, Frame420::Bits10(_)) | Pixels::Held420(_))
+            && picture.planes().fits(self.w, self.h);
+        let verified = self.gop.as_ref().filter(|_| deep_candidate).and_then(|gop| gop.same_full_input(picture.planes()));
+        let picture = if let Some(full) = &verified { HevcPlanes::Shared(full) } else { picture };
         let p = picture.planes();
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
@@ -519,7 +540,11 @@ impl Hevc<'_> {
         }
         let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));
         let still_source = if self.still.is_some() { source.clone() } else { None };
-        let packet = still::submit(self.still.as_mut(), &mut self.enc, p, regions, still_source, adjacent)?;
+        let packet = if let Some(still) = self.still.as_mut().filter(|_| verified.is_some()) {
+            still.encode(&mut self.enc, p, regions, still_source, true)?
+        } else {
+            still::submit(self.still.as_mut(), &mut self.enc, p, regions, still_source, adjacent)?
+        };
         self.previous = Some(index);
         if let Some(gop) = &mut self.gop
             && !gop.remember(picture, &packet, GopCache::MAX_BYTES, source)
