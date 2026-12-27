@@ -76,8 +76,8 @@ impl Rate {
             ("nvenc", Self::Vbr) => ["-rc", "vbr"],
             ("amf", Self::Vbr) => ["-rc", "vbr_peak"],
             ("nvenc" | "amf", Self::Cbr) => ["-rc", "cbr"],
-            ("vaapi", Self::Vbr) => ["-rc_mode", "VBR"],
-            ("vaapi", Self::Cbr) => ["-rc_mode", "CBR"],
+            ("vaapi" | "d3d12va", Self::Vbr) => ["-rc_mode", "VBR"],
+            ("vaapi" | "d3d12va", Self::Cbr) => ["-rc_mode", "CBR"],
             // QSV selects CBR for equal target and peak, VBR otherwise.
             _ => return,
         };
@@ -94,7 +94,7 @@ fn apply_cqp(c: &mut Command, api: &str, qp: u8) -> Result<()> {
         "nvenc" => c.args(["-rc", "constqp", "-qp:v", &q, "-spatial-aq", "0", "-temporal-aq", "0"]),
         "amf" => c.args(["-rc", "cqp", "-qp_i", &q, "-qp_p", &q]),
         "qsv" => c.args(["-q:v", &q]),
-        "vaapi" => c.args(["-rc_mode", "CQP", "-qp:v", &q]),
+        "vaapi" | "d3d12va" => c.args(["-rc_mode", "CQP", "-qp:v", &q]),
         _ => return Err(invalid("no fixed-QP translation for this API")),
     };
     Ok(())
@@ -139,8 +139,10 @@ impl Install {
             Ok("vaapi") => return Err(invalid("VAAPI requires the Linux provider")),
             #[cfg(windows)]
             Ok("mf") => "mf",
+            #[cfg(windows)]
+            Ok("d3d12va") => "d3d12va",
             Ok("qsv") => "qsv",
-            _ => return Err(invalid("select nvenc, amf, qsv, vaapi (Linux) or mf (Windows) explicitly")),
+            _ => return Err(invalid("select nvenc, amf, qsv, vaapi (Linux) or mf/d3d12va (Windows) explicitly")),
         };
         #[cfg(unix)]
         let (node, intel) = if matches!(api, "qsv" | "vaapi") {
@@ -191,8 +193,8 @@ impl Install {
             Err(env::VarError::NotPresent) | Ok("1") if mf_b1 && matches!(rate, Rate::Vbr) => true,
             Err(env::VarError::NotPresent) if b1 && matches!(rate, Rate::Vbr) => true,
             Err(env::VarError::NotPresent) | Ok("0") if !mf_b1 && !b1 => false,
-            Ok("1") if api != "mf" && matches!(rate, Rate::Vbr) => true,
-            _ => return Err(invalid("expected 0 or 1 hardware B-frames, MF reordering requires the explicit VBR trial")),
+            Ok("1") if !matches!(api, "mf" | "d3d12va") && matches!(rate, Rate::Vbr) => true,
+            _ => return Err(invalid("expected 0 or 1 hardware B-frames, D3D12VA requires zero and MF reordering requires the explicit VBR trial")),
         };
         let trial = Trial::parse(env::var_os("EFFECTCRAFT_NVENC_TRIAL").as_deref(), api, rate, reorder)?;
         let explicit_rate = env::var_os("EFFECTCRAFT_HW_RATE").is_some();
@@ -300,6 +302,12 @@ impl Install {
             let device = if self.api == "qsv" { format!("qsv=hw:hw,child_device={node},child_device_type=vaapi") } else { format!("vaapi=hw:{node}") };
             c.args(["-init_hw_device", &device, "-filter_hw_device", "hw"]);
         }
+        if self.api == "d3d12va" {
+            if self.reorder || !matches!(self.modes, Modes::Default | Modes::Bitrate) {
+                return Err(invalid("D3D12VA requires an untuned IP session"));
+            }
+            c.args(["-init_hw_device", "d3d12va=hw:0", "-filter_hw_device", "hw"]);
+        }
         let codec = p.codec_name();
         let profile = match p.profile {
             // Use the codec profile numbers even on builds without named MF presets.
@@ -322,7 +330,11 @@ impl Install {
         c.args(["-noauto_conversion_filters", "-probesize", "32", "-analyzeduration", "1", "-f", "rawvideo", "-pixel_format", pixels]);
         c.args(["-video_size", &format!("{}x{}", p.width, p.height), "-framerate", &format!("{}/{}", p.rate[0], p.rate[1])]);
         c.args(["-i", "pipe:0", "-map", "0:v:0", "-fps_mode", "passthrough"]);
-        if self.mf_compact || self.vaapi_loop() {
+        if self.api == "d3d12va" {
+            // Require hardware surfaces. Never let filter negotiation add
+            // a CPU conversion or fall back to a different encoder.
+            c.args(["-vf", "hwupload,format=d3d12"]);
+        } else if self.mf_compact || self.vaapi_loop() {
             let start = self.probe_inputs(p) - 1;
             let copies = self.probe_copies(p);
             let upload = if self.mf_compact {
@@ -371,6 +383,7 @@ impl Install {
         c.args(["-force_key_frames", &force]);
         c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         match self.api {
+            "d3d12va" => c.args(["-async_depth", "1", "-idr_interval", "0"]),
             "mf" => c.args(["-hw_encoding", "1"]),
             "nvenc" if trial != Trial::Off => trial.apply(&mut c, p.codec, self.trial),
             "nvenc" if self.reorder => c.args(["-gpu", "0", "-forced-idr", "1", "-delay", "3", "-rc-lookahead", "0"]),
@@ -835,6 +848,59 @@ mod tests {
 mod matrix_tests {
     use super::*;
     use crate::provider::{FORMATS, Surface};
+
+    #[test]
+    fn d3d12_keeps_depth_and_refuses_conflicting_rate_or_reorder_requests() {
+        let mut install = Install {
+            modes: Modes::Default,
+            mf_compact: false,
+            tail: None,
+            api: "d3d12va",
+            rate: Rate::Vbr,
+            trial: Trial::Off,
+            intel_trial: None,
+            reorder: false,
+            file: File::open(std::env::current_exe().unwrap()).unwrap(),
+            node: None,
+        };
+        for (codec, profile, depth) in FORMATS {
+            let mut plan: Open = serde_json::from_value(json!({
+                "job":1,"device":"d3d12va","codec":codec,"profile":profile,"bit_depth":depth,
+                "width":3840,"height":2160,"rate":[30000,1001],"bitrate_kbps":18000,"keyint":60,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[]
+            }))
+            .unwrap();
+            for rate in [Rate::Vbr, Rate::Cbr] {
+                install.rate = rate;
+                install.modes = Modes::Bitrate;
+                let cmd = install.command(&plan, Trial::Off).unwrap();
+                let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+                let option = |name: &str| args.windows(2).find(|v| v[0] == name).unwrap()[1];
+                assert_eq!(option("-pixel_format"), if depth == 10 { "p010le" } else { "nv12" });
+                assert_eq!(option("-c:v"), format!("{}_d3d12va", plan.codec_name()));
+                assert_eq!(option("-vf"), "hwupload,format=d3d12");
+                assert_eq!(option("-b:v") == option("-maxrate:v"), option("-rc_mode") == "CBR");
+                assert_eq!(option("-rc_mode"), if matches!(rate, Rate::Cbr) { "CBR" } else { "VBR" });
+            }
+            plan.hevc_cqp = Some(23);
+            plan.bitrate_kbps = 0;
+            assert!(install.command(&plan, Trial::Off).is_err());
+            install.modes = Modes::Default;
+            install.rate = Rate::Vbr;
+            let result = install.command(&plan, Trial::Off);
+            if codec == Codec::H264 {
+                assert!(result.is_err());
+            } else {
+                let cmd = result.unwrap();
+                let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+                assert!(args.windows(2).any(|v| v == ["-qp:v", "23"]));
+                assert!(!args.contains(&"-maxrate:v"));
+                install.reorder = true;
+                assert!(install.command(&plan, Trial::Off).is_err());
+                install.reorder = false;
+            }
+        }
+    }
 
     #[test]
     fn nvenc_clones_the_last_uploaded_movie_frame_after_the_unmodified_intro() {

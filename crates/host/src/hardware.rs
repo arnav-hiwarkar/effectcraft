@@ -68,6 +68,7 @@ pub enum VideoProvider {
     Qsv,
     Vaapi,
     MediaFoundation,
+    D3d12Va,
 }
 
 impl VideoProvider {
@@ -79,6 +80,7 @@ impl VideoProvider {
             Self::Qsv => "QSV",
             Self::Vaapi => "VAAPI",
             Self::MediaFoundation => "MF",
+            Self::D3d12Va => "D3D12VA",
         }
     }
 
@@ -93,7 +95,9 @@ impl VideoProvider {
     }
 
     fn advertised(api: &str) -> Option<Self> {
-        [Self::VideoToolbox, Self::Nvenc, Self::Amf, Self::Qsv, Self::Vaapi, Self::MediaFoundation].into_iter().find(|p| p.name().eq_ignore_ascii_case(api))
+        [Self::VideoToolbox, Self::Nvenc, Self::Amf, Self::Qsv, Self::Vaapi, Self::MediaFoundation, Self::D3d12Va]
+            .into_iter()
+            .find(|p| p.name().eq_ignore_ascii_case(api))
     }
 }
 
@@ -291,10 +295,10 @@ impl std::str::FromStr for VideoAdapter {
                 VideoProvider::VideoToolbox
             } else {
                 VideoProvider::advertised(name)
-                    .ok_or("expected vt, nvenc, amf, qsv, vaapi, vaapi-hold, mf, mf-b1, mf-compact or mf-hold for a live video probe")?
+                    .ok_or("expected vt, nvenc, amf, qsv, vaapi, vaapi-hold, d3d12va, mf, mf-b1, mf-compact or mf-hold for a live video probe")?
             };
-            if provider == VideoProvider::MediaFoundation && !cfg!(windows) {
-                return Err("MF probes require Windows".into());
+            if matches!(provider, VideoProvider::MediaFoundation | VideoProvider::D3d12Va) && !cfg!(windows) {
+                return Err("MF and D3D12VA probes require Windows".into());
             }
             return Ok(Self { probe: true, mf_compact, mf_b1, movie_hold: mf_hold || vaapi_hold, ..Self::at(provider, path.into())? });
         }
@@ -363,11 +367,14 @@ impl std::str::FromStr for VideoAdapter {
                 "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-offline, svt-av1-scene, svt-av1-grain8, svt-av1-scene-grain, ffmpeg-aom-rt8, ffmpeg-shm-rt8, ffmpeg-shm-rt8-hold, ffmpeg-x265, ffmpeg-x265-10, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
+        if provider == VideoProvider::D3d12Va && (!cfg!(windows) || policy == RatePolicy::Plain) {
+            return Err("use d3d12va-probe, d3d12va-intent or d3d12va-cqp on Windows".into());
+        }
         if provider == VideoProvider::MediaFoundation {
             return Err("use mf-probe for a verified D3D11 round trip".into());
         }
         if policy == RatePolicy::FixedQp && provider == VideoProvider::VideoToolbox {
-            return Err("fixed QP requires nvenc, amf, qsv or vaapi".into());
+            return Err("fixed QP requires nvenc, amf, qsv, d3d12va or vaapi".into());
         }
         let mut adapter = Self::at(provider, path.into())?;
         adapter.policy = policy;
@@ -831,6 +838,11 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let api = VideoProvider::advertised(&device.api);
+            if api == Some(VideoProvider::D3d12Va)
+                && (!cfg!(windows) || adapter.provider != api || !(adapter.probe || matches!(adapter.policy, RatePolicy::Intent | RatePolicy::FixedQp)))
+            {
+                continue;
+            }
             if api == Some(VideoProvider::MediaFoundation) && !adapter.probe {
                 continue;
             }
@@ -1337,6 +1349,18 @@ impl Exporter for HardwareExporter {
             let movie = nvenc::Movie::new(&self.hardware, job, auto_screen);
             self.files.export_with(job, None, Some(&movie), progress).await
         })
+    }
+}
+
+#[test]
+fn d3d12_requires_windows_and_a_checked_rate_path() {
+    let path = std::env::current_exe().unwrap();
+    let adapter = |name: &str| format!("{name}={}", path.display()).parse::<VideoAdapter>();
+    for name in ["d3d12va", "d3d12va-lp4", "d3d12va-b1-default-vbr", "d3d12va-cq"] {
+        assert!(adapter(name).is_err());
+    }
+    for name in ["d3d12va-probe", "d3d12va-intent", "d3d12va-cqp"] {
+        assert_eq!(adapter(name).is_ok(), cfg!(windows));
     }
 }
 
