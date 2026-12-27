@@ -33,3 +33,11 @@ class CacheTest(unittest.TestCase):
         codec.side_effect = [(changed, 1, 1, 1)]
         with self.assertRaisesRegex(ValueError, "alpha"):
             cache.measure(frame, "3bpp", 1)
+
+    @patch("jpegxs_cache.roundtrip")
+    def test_decode_floor_can_rule_out_tenfold_even_when_one_reuse_wins(self, codec):
+        _, frame = next(cache.scenes(64, 64))
+        codec.return_value = (frame, 1, 2, 3)
+        row = cache.measure(frame, "lossless", 1)
+        self.assertTrue(row["free_fill_10x_ruled_out"])
+        self.assertFalse(row["time_kill"])

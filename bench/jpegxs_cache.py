@@ -77,10 +77,19 @@ def roundtrip(frame, mode, folder):
 
 
 def measure(frame, mode, repeats):
-    budget = len(lz4.block.compress(frame.tobytes()))
+    raw = frame.tobytes()
+    proxy = []
     writes, reads, totals, sizes = [], [], [], []
     peak = 0
     for _ in range(repeats):
+        start = perf_counter_ns()
+        payload = lz4.block.compress(raw)
+        restored = lz4.block.decompress(payload)
+        proxy.append((perf_counter_ns() - start) / 1e6)
+        if restored != raw:
+            raise ValueError("LZ4 proxy did not roundtrip")
+        budget = len(payload)
+        del payload, restored
         # Fresh paths prevent a failed helper from reusing an earlier output.
         with tempfile.TemporaryDirectory() as directory:
             decoded, size, write, read = roundtrip(frame, mode, Path(directory))
@@ -92,29 +101,46 @@ def measure(frame, mode, repeats):
         totals.append(write + read)
         sizes.append(size)
     return dict(measured=dict(write_ms=writes, read_ms=reads, median_pair_ms=median(totals),
+                              lz4_proxy_pair_ms=proxy,
                               max_error=peak, payload_bytes=sizes, lz4_proxy_bytes=budget),
                 exact_veto=peak != 0, size_kill=max(sizes) > budget,
+                proxy_kill=median(totals) >= median(proxy),
+                free_fill_10x_ruled_out=median(reads) > 16.67 / 10,
                 time_kill=median(totals) >= 16.67,
                 modelled=[crossover(list(zip(writes, reads)), render, hits)
                           for render in (1, 16.67, 100) for hits in (0, 1, 2, 10)])
 
 
+def inputs(args):
+    if args.rgba:
+        width, height, path = args.rgba
+        w, h = int(width), int(height)
+        if min(w, h) <= 0 or Path(path).stat().st_size != w * h * 4:
+            raise ValueError("expected one tightly packed RGBA8 frame")
+        yield "external", np.fromfile(path, dtype=np.uint8).reshape(h, w, 4)
+        return
+    yield from scenes(640, 360)
+    yield from scenes(1920, 1080)
+    if args.uhd:
+        yield from scenes(3840, 2160)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--uhd", action="store_true")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--uhd", action="store_true")
+    source.add_argument("--rgba", nargs=3, metavar=("WIDTH", "HEIGHT", "FILE"),
+                        help="one premultiplied RGBA8 frame instead of procedural scenes")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("need at least one repeat")
-    sizes = [(640, 360), (1920, 1080)]
-    if args.uhd:
-        sizes.append((3840, 2160))
-    for w, h in sizes:
-        for name, frame in scenes(w, h):
-            for mode in ("3bpp", "lossless"):
-                row = dict(scene=name, width=w, height=h, mode=mode, regime="iterative",
-                           unmeasured=["cuts-only", "HW", "PNG", "cold export"])
-                print(json.dumps({**row, **measure(frame, mode, args.repeats)}), flush=True)
+    for name, frame in inputs(args):
+        h, w, _ = frame.shape
+        for mode in ("3bpp", "lossless"):
+            row = dict(scene=name, width=w, height=h, mode=mode, regime="iterative",
+                       unmeasured=["cuts-only", "HW", "PNG", "cold export"])
+            print(json.dumps({**row, **measure(frame, mode, args.repeats)}), flush=True)
 
 
 if __name__ == "__main__":
