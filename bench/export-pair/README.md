@@ -265,3 +265,32 @@ reach the threshold in every scene. Each contrast has five alternating
 pairs. This report cannot replace the separate five-block HEVC screen
 or give changed bytes matched-quality credit. Treat the artifacts as
 trusted inputs from the fork job and keep the original build receipts.
+
+### Experimental RDNA4 AV1 encoder sweep
+
+Run `python3 amf_av1.py plan.json /tools/main10-bd trial.jsonl` with
+the [hardware corpus](hardware_corpus.md) plan, using `api=amf`,
+`codec=av1`, GPU and driver identity in `generation`, ≥120 frames per
+scene, and at least four rates. Only the I420 references are read.
+Use an isolated RDNA4 adapter and a single FFmpeg installation with
+av1_amf, libsvtav1, AV1 decode, ffprobe and libvmaf. NumPy is required.
+Leave room for one NV12 copy, decoded I420 and five movies in TMPDIR.
+
+The first trial uses peak VBR without PA and an original synthetic
+P010 signal. A one-code contrast reverses after six frames. It must
+survive native ten-bit AV1 decode within half a code on every frame.
+This conservative test can reject a lossy encoder. Passing it cannot
+establish HDR fidelity or exclude every dithered eight-bit intermediate.
+AMD's [AV1 API](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/master/amf/doc/AMF_Video_Encode_AV1_API.md)
+limits PA-dependent QVBR, HQVBR and HQCBR to eight bits.
+
+For SDR, compare SVT preset 8 with four peak-VBR requests in forward
+and reverse order. Add B2, then PA with 40-frame lookahead, then CAQ.
+The JSONL reports process wall times excluding packing and scoring.
+Identical ladders across adjacent AMF requests, inconsistent repeats,
+encoder warnings or missing curves invalidate the trial. A complete
+receipt still describes requested settings only. Confirm actual device
+and prediction structure independently before attributing a gain.
+Reject any positive BD-rate vs SVT, mean speed below 5× or no BD saving
+vs B2 on any plane, mean VMAF or worst 5% VMAF. An incomplete receipt
+is inconclusive. No result installs a calibration or changes Auto.
