@@ -1,0 +1,54 @@
+name: NVENC late trial checks
+on:
+  push:
+    branches: [10wh/astra20b-nvenc-lookahead-aq-r2348]
+permissions:
+  contents: read
+jobs:
+  nvenc:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    defaults:
+      run:
+        working-directory: helpers/craft-hwencode
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify lookahead credit and late IDR boundaries
+        run: |
+          set -euo pipefail
+          cargo test --bin hwencode-provider -- nvenc | tee "$RUNNER_TEMP/tests"
+          grep -F 'nvenc_trial_future_credit_cannot_shrink_until_eof ... ok' "$RUNNER_TEMP/tests"
+          grep -F 'nvenc_trial_rejects_late_resets_and_missing_cuts_even_on_drain ... ok' "$RUNNER_TEMP/tests"
+      - name: Require a clean drain and reject resets in the probe tail and movie
+        run: |
+          set -euo pipefail
+          cargo build --bin hwencode-provider
+          rustc --edition=2024 ../../.github/nvenc-peer.rs -o "$RUNNER_TEMP/ffmpeg"
+          chmod 755 "$RUNNER_TEMP/ffmpeg"
+          export EFFECTCRAFT_HW_FFMPEG="$RUNNER_TEMP/ffmpeg" EFFECTCRAFT_HW_PROVIDER=nvenc
+          truncate -s 32768 "$RUNNER_TEMP/frames"
+          for mode in control lookahead spatial temporal; do
+            for rate in 1000 4000 5000; do
+              echo "$mode $rate"
+              {
+                echo "{\"op\":\"hello\",\"version\":1,\"video\":1,\"frames\":\"$RUNNER_TEMP/frames\"}"
+                echo '{"op":"encode.open","job":1,"device":"nvenc","codec":"hevc","profile":"main","width":128,"height":128,"rate":[30,1],"bitrate_kbps":'"$rate"',"keyint":30,"colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},"slots":[{"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}}]}'
+                echo '{"op":"encode.surface","job":1,"frame":0,"slot":0,"layout":"nv12"}'
+                echo '{"op":"encode.surface","job":1,"frame":1,"slot":0,"layout":"nv12"}'
+                echo '{"op":"encode.flush","job":1,"out":{"offset":28672,"len":4096}}'
+                echo '{"op":"shutdown"}'
+              } | EFFECTCRAFT_NVENC_TRIAL="$mode" target/debug/hwencode-provider --effectcraft-helper | sed 's/^@ec-helper //' | tee "$RUNNER_TEMP/result"
+              jq -es --arg mode "$mode" --arg rate "$rate" '
+                if $rate == "1000" then
+                  .[1].nvenc_trial.requested == $mode and .[-1].op == "encode.flushed" and .[-1].frames == 2 and
+                  ([.[-2].packets[].key] == [true, false]) and ([.[-2].packets[].pts] == [0, 1])
+                else
+                  .[-1].op == "error" and (.[-1].message | contains("IDR schedule changed")) and
+                  all(.[]; .op != "encode.flushed" and ((.packets // []) | length == 0)) and
+                  (if $rate == "5000" then .[1].nvenc_trial.requested == $mode and .[-1].code == "encoder" else true end)
+                end' "$RUNNER_TEMP/result"
+            done
+          done
