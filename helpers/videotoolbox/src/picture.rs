@@ -261,7 +261,7 @@ impl Picture {
                         pair[..2].copy_from_slice(&align(*u, &mut bits));
                         pair[2..].copy_from_slice(&align(*v, &mut bits));
                     }
-                    validate_codes(bits)?;
+                    validate_codes(u64::from(bits))?;
                 } else {
                     for ((pair, &u), &v) in active.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
                         *pair = [u, v];
@@ -349,11 +349,21 @@ fn read_tight_main10_y(reader: &mut dyn Read, band: &mut [u8]) -> Result<(), Str
 }
 
 fn align_luma(bytes: &mut [u8]) -> Result<(), String> {
-    let mut bits = 0;
-    for word in bytes.as_chunks_mut::<2>().0 {
-        *word = align(*word, &mut bits);
+    // Valid lanes have six clear high bits, so a single left shift
+    // cannot carry into a neighbour. Check the original lanes before
+    // accepting the row. A short read may leave one to three words.
+    let (groups, tail) = bytes.as_chunks_mut::<8>();
+    let mut bits = 0_u64;
+    for group in groups {
+        let packed = u64::from_le_bytes(*group);
+        bits |= packed;
+        *group = (packed << 6).to_le_bytes();
     }
-    validate_codes(bits)
+    let mut tail_bits = 0;
+    for word in tail.as_chunks_mut::<2>().0 {
+        *word = align(*word, &mut tail_bits);
+    }
+    validate_codes(bits | u64::from(tail_bits))
 }
 
 /// Read the selected range in each row, skipping all other bytes and padding.
@@ -411,8 +421,8 @@ fn align(sample: [u8; 2], bits: &mut u16) -> [u8; 2] {
     (code << 6).to_le_bytes()
 }
 
-fn validate_codes(bits: u16) -> Result<(), String> {
-    if bits > 1023 {
+fn validate_codes(bits: u64) -> Result<(), String> {
+    if bits & 0xfc00_fc00_fc00_fc00 != 0 {
         return Err("expected a low-aligned ten-bit input sample".into());
     }
     Ok(())
@@ -671,6 +681,38 @@ mod tests {
                         wire[at] ^= 1 << bit;
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn padded_main10_luma_keeps_lane_boundaries_and_rejects_each_overflow_bit() {
+        let picture = Picture { width: 66, height: 4, ten_bit: true };
+        let row = picture.row_bytes();
+        let stride = row + 2;
+        let y = picture.height * row;
+        let mut wire = picture.grey();
+        for (i, word) in wire[..y].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *word = [1023_u16, 0, 513, 1, 64, 940, 1022][i % 7].to_le_bytes();
+        }
+        let mut expected = vec![0xff; picture.height * stride];
+        picture.pack(0, stride, &mut expected, &wire).unwrap();
+        // Neither the first active word nor the pitch needs u64 alignment.
+        let mut mapping = vec![0xff; 1 + expected.len()];
+        let dst = &mut mapping[1..];
+        let mut src = wire.as_slice();
+        let imported = picture.fill_plane(0, stride, dst, &mut Input::Planar(&mut src)).unwrap();
+        assert_eq!(dst, expected.as_slice());
+        assert_eq!(src, &wire[y..]);
+        assert_eq!(imported.slot, y as u64);
+        assert_eq!(imported.scratch, 0);
+        assert_eq!(imported.repacked, imported.slot);
+
+        for at in [0, 2, 4, 6, row - 4, row - 2, row, y - 2] {
+            for bit in 2..8 {
+                wire[at + 1] ^= 1 << bit;
+                assert!(picture.fill_plane(0, stride, dst, &mut Input::Planar(&mut wire.as_slice())).is_err());
+                wire[at + 1] ^= 1 << bit;
             }
         }
     }
