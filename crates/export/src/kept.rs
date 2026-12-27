@@ -29,6 +29,8 @@ use rayon::prelude::*;
 
 use crate::{Cx, Job, JobRenderer};
 
+pub(crate) mod anchors;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod inputs;
 #[cfg(not(target_arch = "wasm32"))]
@@ -665,6 +667,7 @@ pub(crate) struct Stream<'c, 'a> {
     cx: &'c Cx<'a>,
     kept: &'c Kept<'a>,
     comp: &'c Comp,
+    anchors: Option<anchors::Anchors>,
     grid: Grid,
     /// Packets of a frame (an alpha stream beside the colour).
     per_frame: usize,
@@ -794,7 +797,27 @@ impl<'c, 'a> Stream<'c, 'a> {
             && cx.frame_times.is_none()
             && crate::switch::Exact::SequenceRepeats.on();
         let sequence_generation = repeat.then(|| kept.cache.drop_generation());
-        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, sequence_generation, keys: OnceLock::new(), open: Mutex::default() })
+        let anchors = if matches!(grid, Grid::Every(1..)) && !placed && even.is_none() {
+            anchors::Anchors::new(cx.job, comp, total)
+        } else {
+            None
+        };
+        Some(Stream {
+            cx,
+            kept,
+            comp,
+            anchors,
+            grid,
+            per_frame,
+            total,
+            key,
+            placed,
+            whole,
+            even,
+            sequence_generation,
+            keys: OnceLock::new(),
+            open: Mutex::default(),
+        })
     }
 
     fn frame_keys(&self, on: JobRenderer) -> FrameKeys {
@@ -858,15 +881,22 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Number of pictures promised by this capture, including a short tail.
     /// A cut in the middle cannot turn a prefix into a reusable segment.
-    fn capture_frames(&self, start: u64) -> Option<u64> {
+    pub(crate) fn capture_frames(&self, start: u64) -> Option<u64> {
         if self.whole {
             return (start == 0 && self.history_fits()).then_some(self.total);
         }
         let Grid::Every(interval) = self.grid else { return None };
-        if !self.independent() || !start.is_multiple_of(interval) {
+        if !self.independent() {
             return None;
         }
-        let frames = self.total.checked_sub(start)?.min(interval);
+        let frames = if let Some(cuts) = &self.anchors {
+            cuts.end(start, interval)?.checked_sub(start)?
+        } else {
+            if !start.is_multiple_of(interval) {
+                return None;
+            }
+            self.total.checked_sub(start)?.min(interval)
+        };
         (1..=MAX_HISTORY_PACKETS / self.per_frame as u64).contains(&frames).then_some(frames)
     }
 
@@ -887,7 +917,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn independent_action(&self, frames: Range<u64>) -> Option<u128> {
         let on = self.cx.choice()?.renderer;
-        merkle::Fixed::new(self, on)?.index(&frames)?;
+        merkle::Fixed::new(self, on)?;
         let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
         self.piece_key(frames, &keys, on)
     }
@@ -902,7 +932,13 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
         let fixed = merkle::Fixed::new(self, on);
         if let Some(fixed) = fixed {
-            fixed.index(&frames)?;
+            if self.anchors.is_some() {
+                if self.capture_frames(frames.start)? != frames.end.checked_sub(frames.start)? {
+                    return None;
+                }
+            } else {
+                fixed.index(&frames)?;
+            }
         }
         let count = frames.end - frames.start;
         let start = frames.start;
@@ -979,7 +1015,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             return all;
         }
         let cache = self.kept.cache;
-        if !cache.has_encoded() {
+        if self.anchors.is_none() && !cache.has_encoded() {
             return all;
         }
         // Fixed grids make one membership probe per output unit. Avoid
@@ -995,6 +1031,9 @@ impl<'c, 'a> Stream<'c, 'a> {
             Some(keys) => keys.contains(&key),
             None => cache.contains(Kind::Encoded, key),
         };
+        if let (Some(anchors), Grid::Every(interval)) = (&self.anchors, self.grid) {
+            return anchors.pieces(self, interval, have);
+        }
         let choice = self.cx.choice();
         let on = |on: JobRenderer| {
             let keys = self.frame_keys(on);
@@ -1033,7 +1072,13 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn with_repeats(&self, pieces: Vec<Piece>, lanes: usize) -> Vec<Piece> {
         let Grid::Every(n) = self.grid else { return pieces };
         // (what a private or staged job stores is not for itself)
-        if !self.independent() || self.total <= n || self.total > MAX_FRAMES || self.cx.job.sink.is_some() || self.cx.job.options.staged_timeline {
+        if self.anchors.is_some()
+            || !self.independent()
+            || self.total <= n
+            || self.total > MAX_FRAMES
+            || self.cx.job.sink.is_some()
+            || self.cx.job.options.staged_timeline
+        {
             return pieces;
         }
         // Do not change the renderer trial batch or turn a parallel GPU

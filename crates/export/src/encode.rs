@@ -459,7 +459,15 @@ fn trim_gop_caches(format: OutputFormat, encoders: &mut [Box<dyn VideoEncoder + 
         trim_av1_caches(encoders, frames, keyint, |encoder| encoder.single_gop(interval));
         return;
     }
-    if format != OutputFormat::Hevc || interval == 0 || frames.is_empty() || !frames.start.is_multiple_of(interval) {
+    if format != OutputFormat::Hevc || interval == 0 || frames.is_empty() {
+        return;
+    }
+    // A fresh shot may start off the movie grid. HEVC's local replay cache
+    // indexes a predictor with absolute frame number modulo keyint.
+    if !frames.start.is_multiple_of(interval) {
+        for encoder in encoders {
+            encoder.single_gop(interval);
+        }
         return;
     }
     let full = (frames.end - frames.start) / interval;

@@ -229,6 +229,7 @@ impl Drop for Spool {
 }
 
 struct Prepared {
+    first_frame: i64,
     spool: Spool,
     session: Session,
     started: Instant,
@@ -236,14 +237,26 @@ struct Prepared {
 
 impl Prepared {
     fn valid(&self, job: &Job<'_>) -> bool {
-        // Check the first action before attaching the private cache. The
-        // movie planner independently derives every candidate from this job.
-        let Some(first) = self.session.groups.first() else { return false };
-        self.session.current()
+        if !self.session.current() || self.started.elapsed() > MAX_AGE {
+            return false;
+        }
+        let Some(comp) = job.project.comp(job.comp) else { return false };
+        let origin = job.settings.first_frame(comp);
+        let total = job.settings.frame_count(comp);
+        // A shorter requested span can start at a later prepared shot. Map
+        // only complete ranges into the new clock, then pay for one action
+        // walk. Position alone never authorizes a hit. The foreground planner
+        // independently derives each ordered closure and reopens its seal.
+        let candidate = self.session.groups.iter().find_map(|group| {
+            let absolute = self.first_frame.checked_add(i64::try_from(group.frames.start).ok()?)?;
+            let start = u64::try_from(absolute.checked_sub(origin)?).ok()?;
+            let end = start.checked_add(group.frames.end - group.frames.start)?;
+            (end <= total && self.spool.cache.holds_encoded(group.action)).then_some((start..end, group.action))
+        });
+        let Some((frames, expected)) = candidate else { return false };
+        eligible(job, frames.start).as_ref() == Some(&frames)
+            && action(job, &self.spool.cache, frames).ok().flatten() == Some(expected)
             && self.started.elapsed() <= MAX_AGE
-            && eligible(job, first.frames.start).as_ref() == Some(&first.frames)
-            && action(job, &self.spool.cache, first.frames.clone()).ok().flatten() == Some(first.action)
-            && self.spool.cache.holds_encoded(first.action)
             && self.session.current()
     }
 
@@ -327,12 +340,13 @@ impl Speculator {
             && !batch.groups.is_empty()
             && let Ok(Some(spool)) = result
         {
+            let first_frame = job.settings.first_frame(job.project.comp(job.comp).ok_or(ExportError::NoComp)?);
             self.receipt.prepared += batch.groups.len() as u64;
             self.receipt.wasted += cost.saturating_sub(batch.groups.iter().map(|g| g.cost).sum());
             self.receipt.wasted_frames += batch.pending;
             let session = Session { revision, groups: batch.groups.into() };
             *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::downgrade(&spool.cache), session.clone()));
-            self.ready = Some(Prepared { spool, session, started });
+            self.ready = Some(Prepared { first_frame, spool, session, started });
             return Ok(true);
         }
         self.receipt.wasted += cost;
@@ -395,9 +409,6 @@ impl Batch {
             return Ok(None);
         }
         let Some(spool) = Spool::open(revision)? else { return Ok(None) };
-        // Later groups have the same geometry and at most the admitted
-        // length. A short first group is already the final tail.
-        let width = first.end - first.start;
         {
             // A probe clones the project and constructs a codec description.
             // Share only that immutable description across this prediction.
@@ -406,13 +417,19 @@ impl Batch {
             let cx = Cx::new(&probe);
             let Some(stream) = descriptor(&cx)? else { return Ok(None) };
             for i in 0..plan.groups {
+                // The next shot can be longer than the first. Recheck both
+                // work limits before each write against the writer's partition.
+                let Some(width) = stream.capture_frames(start) else { break };
+                if width > MAX_GROUP_FRAMES || start + width > horizon {
+                    break;
+                }
                 if i != 0 {
-                    if start == total || (start + width).min(total) > horizon || !permitted(true) {
+                    if !permitted(true) {
                         break;
                     }
                     began = Instant::now();
                 }
-                let frames = start..(start + width).min(total);
+                let frames = start..start + width;
                 let Some(key) = stream.independent_action(frames.clone()) else { break };
                 start = frames.end;
                 if self.groups.iter().any(|g| g.action == key) {
@@ -452,10 +469,14 @@ fn eligible(job: &Job<'_>, start: u64) -> Option<Range<u64>> {
     let comp = job.project.comp(job.comp)?;
     let interval = u64::from(job.output.keyint(job.settings.rate(comp).as_f64()));
     let total = job.settings.frame_count(comp);
-    if interval == 0 || start >= total || total > 1 << 20 || !start.is_multiple_of(interval) {
+    if interval == 0 || start >= total || total > 1 << 20 {
         return None;
     }
-    let end = start.saturating_add(interval).min(total);
+    let end = match crate::kept::anchors::Anchors::new(job, comp, total) {
+        Some(cuts) => cuts.end(start, interval)?,
+        None if start.is_multiple_of(interval) => start.saturating_add(interval).min(total),
+        None => return None,
+    };
     let (w, h) = job.settings.output_size(comp);
     if end - start > MAX_GROUP_FRAMES || u64::from(w) * u64::from(h) > WINDOW_PIXELS {
         return None;
