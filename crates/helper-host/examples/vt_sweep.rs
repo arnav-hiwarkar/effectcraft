@@ -98,6 +98,17 @@ fn sweep(program: &str, reference: &str, quality: Option<&str>) -> Result<Vec<St
         rates.push(u32::try_from(rounded.clamp(min, max)).map_err(|_| "bitrate exceeds u32")?);
     }
     rates.dedup();
+    // The endpoints guarantee overlap with the reference and peak, but a
+    // short, high-fps trial's ±5% window can fall between consecutive bytes.
+    // Discard only that rate before crossing with QP. Other validation errors
+    // still reject the input rather than silently changing the experiment.
+    rates.retain(|&kbps| {
+        let target = u128::from(kbps) * unit;
+        (target * 19).div_ceil(scale) <= target * 21 / scale
+    });
+    if rates.is_empty() {
+        return Err("no sampled average admits a whole-byte VT payload".into());
+    }
 
     // Keep peak, source, GOP and project intent fixed. One table per trial
     // avoids duplicate rows with the same lookup key. Validate before printing.
@@ -117,6 +128,34 @@ mod tests {
     use super::*;
     use effectcraft_helper_host::video::vt::Calibration;
     use serde_json::{Value, json};
+
+    #[test]
+    fn an_empty_byte_interval_cannot_cancel_other_rates_or_equal_rate_qp_trials() -> Result<(), String> {
+        // Synthetic arithmetic boundary. At 1000 fps a one-frame target of
+        // 76 kbps is 9.5 bytes, so neither 9 nor 10 meets the ±5% guard.
+        let reference = json!({
+            "codec":"hevc", "profile":"main10", "bit_depth":10, "width":3840, "height":2160,
+            "rate":[1000,1], "frames":1, "keyint":1, "fallback_kbps":56, "project_quality":70,
+            "match_video_bytes":7, "max_kbps":100
+        });
+        let mut ceilings = std::collections::BTreeSet::new();
+        let mut equal = std::collections::BTreeSet::new();
+        for arg in sweep("helper", &reference.to_string(), None)? {
+            let raw = arg.strip_prefix("vt-rate-v1=").ok_or("missing selector")?;
+            let table: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            let row = &table["points"][0];
+            let kbps = row["bitrate_kbps"].as_u64().ok_or("missing average")?;
+            let qp = row["max_frame_qp"].as_u64().ok_or("missing ceiling")?;
+            assert!((7_u64..=10).any(|bytes| (bytes * 8).abs_diff(kbps) * 20 <= kbps));
+            ceilings.insert(qp);
+            if kbps == 56 {
+                assert!(equal.insert(qp));
+            }
+        }
+        assert!(ceilings.len() > 1);
+        assert_eq!(equal, ceilings);
+        Ok(())
+    }
 
     #[test]
     fn fractional_peak_keeps_feasible_qp_trials_when_the_top_rate_cannot_fit() -> Result<(), String> {
