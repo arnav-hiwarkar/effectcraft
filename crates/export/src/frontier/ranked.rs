@@ -357,6 +357,7 @@ impl Run<'_> {
         } else {
             None
         };
+        let mut peaks = Vec::new();
         loop {
             let score = self.choose(&candidates, &delivery, &mut ranking, &layout, &current, published)?;
             let Candidate { index, setting, mut pass, destination } = candidates.remove(score.slot);
@@ -368,6 +369,7 @@ impl Run<'_> {
                 budget: ranking.video,
                 limits: policy.max_error,
                 previous: published.last().map(|p| p.observations.as_slice()),
+                peaks: Some(&mut peaks),
             });
             let sharing = pictures.as_ref().map(super::Sharing::Across);
             let receipt = self.export(index, pass, &destination, Some(expires), sharing, review).await?;
@@ -416,7 +418,9 @@ pub async fn export_ranked_async<'a>(
 /// H.264 previews that fit the reference cache qualify. Supply shot losses
 /// and forecasts as total squared 8-bit Y, Cb and Cr sample errors. Include
 /// decode time in forecast overhead. Any failed audit stops the request and
-/// preserves earlier movies. The explicit peak limits require calibration.
+/// preserves earlier movies. Each upgrade must also preserve or reduce the
+/// peak error in each plane at every display time. The explicit peak limits
+/// require calibration.
 pub async fn export_audited_async<'a>(
     previews: Vec<Pass<'a>>,
     delivery: Pass<'a>,
@@ -513,7 +517,7 @@ pub async fn export_autotuned_async(
         index = pick.slot;
         job.output = &outputs[index];
         selected = Some(job.output.h264_preset);
-        let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None };
+        let review = Review { floors: ranking.shots, groups: ranking.groups, budget: ranking.video, limits: audit.max_error, previous: None, peaks: None };
         let pass = Pass { job, estimate: pick.cost };
         let sharing = Some(super::Sharing::Across(&pictures));
         let receipt = run.export(index, pass, &destination, Some(pick.expires), sharing, Some(review)).await?;
