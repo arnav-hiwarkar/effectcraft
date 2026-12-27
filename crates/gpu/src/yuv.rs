@@ -739,19 +739,29 @@ fn submit<'a, I: Into<MovieInput>>(
         g.poll_readbacks(wgpu::PollType::Poll).ok()?;
         Slot::reserve_for(&yp.pool, size, target, true)
     })?;
-    let MovieInput { canvas: img, composite } = render(e)?.into();
-    if (img.width, img.height) != input_size || !g.can_wait() {
-        return None;
-    }
-    // The resize shader derives its filter centres from textureDimensions.
-    // A padded texture could otherwise pull stale pixels into the right edge.
-    // Master crops carry the logical extent and check each load themselves.
-    if input_size != (w, h) && !matches!(path, Path::Master422 | Path::Master444) {
-        let extent = img.texture.size();
-        if (extent.width, extent.height) != input_size {
-            return None;
+    let valid = |input: &MovieInput| {
+        let img = &input.canvas;
+        if (img.width, img.height) != input_size || !g.can_wait() {
+            return false;
         }
-    }
+        // Resize derives filter centres from textureDimensions, so padding
+        // could leak stale edge pixels. Master crops check each logical load.
+        if input_size == (w, h) || matches!(path, Path::Master422 | Path::Master444) {
+            return true;
+        }
+        let extent = img.texture.size();
+        (extent.width, extent.height) == input_size
+    };
+    let Some(MovieInput { canvas: img, composite }) = render(e).map(Into::into).filter(valid) else {
+        // Only the canvas was exposed to render. No packing command, copy or
+        // map can reference this reservation yet, so its old stamp is intact.
+        if let Some(buffers) = cached
+            && g.check_health().is_ok()
+        {
+            slot.recycle(buffers);
+        }
+        return None;
+    };
     let reused = cached.is_some();
     let (pipe, extra, read_bytes) = match &composite {
         Some(c) => (&c.pipeline, Some(c), c.read_bytes()),
@@ -1078,6 +1088,36 @@ pub(crate) mod tests {
             assert_parity(g, &p.finish().unwrap(), &want, 0.0005, "earlier");
         }
         assert!(yp.pool.lock().unwrap().free.is_empty(), "trim invalidates outstanding returns");
+    }
+
+    #[test]
+    fn declined_render_returns_untouched_planes_unless_trimmed() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let src = g.ctx.upload_image(&noise(97, 61, 7)).unwrap();
+        let wrong = g.ctx.upload_image(&noise(96, 61, 9)).unwrap();
+        let to = Conversion::Main10;
+        let submit = || super::start_image(&mut Enc::new(&g.ctx), &yp, &src, [0.0; 3], to).unwrap();
+        let first = submit();
+        let mapped = first.buffers.mapped_buffer().clone();
+        let storage = first.buffers.output.storage.clone();
+        let expected = first.finish().unwrap();
+        let before = *yp.traffic.lock().unwrap();
+        for input in [None, Some(wrong.into())] {
+            assert!(super::start(&mut Enc::new(&g.ctx), &yp, (97, 61), [0.0; 3], to, |_| input).is_none());
+        }
+        assert_eq!(*yp.traffic.lock().unwrap(), before);
+        let retry = submit();
+        assert_eq!(retry.buffers.mapped_buffer(), &mapped);
+        assert_eq!(retry.buffers.output.storage, storage);
+        assert_eq!(retry.finish().unwrap(), expected);
+
+        let declined = super::start(&mut Enc::new(&g.ctx), &yp, (97, 61), [0.0; 3], to, |_| {
+            yp.trim();
+            None
+        });
+        assert!(declined.is_none());
+        assert_eq!(yp.bytes(), 0);
     }
 
     #[test]
