@@ -101,6 +101,33 @@ Never splice another encoder into the stream. Inspect the actual encoder
 receipt, including prior declines, before counting a run. Use an explicit
 pipe recipe after the shared recipe only if both installations are approved.
 
+## Independent helper joins
+
+**Unmeasured.** The Linux `helper_link` driver takes a complete raw
+shot at each editorial boundary. For a separate check of software
+parameter stability and FFmpeg decoding, supply trusted absolute paths
+and an independently approved helper digest to the Python 3.11+ oracle.
+
+```sh
+python3 -B helpers/ffmpeg/check_joins.py --driver /opt/bin/helper_link \
+  --recipe ffmpeg-x265 --helper /opt/bin/ffmpeg --helper-sha256 "$PIN" \
+  --ffmpeg /usr/bin/ffmpeg --ffprobe /usr/bin/ffprobe
+```
+
+Repeat per installation and recipe. The program generates 20 distinct
+shots, a single chroma-byte change and a shorter edit at 30000/1001 fps.
+It compares the independent MP4 configuration hashes and links 51 shots
+in one invocation. Require the expected reuse count, exact sample timing
+and sync flags, limited BT.709 metadata, unchanged compressed packets
+and decoded frames. At each of 50 joins it seeks inside the first sync
+picture with preroll retained and compares the entire shot again.
+Any difference holds that path for investigation, including differences
+from nondeterministic encoders. Preserve the JSON report with its pins.
+
+This synthetic video-only screen covers one decoder installation and
+one small raster. Other players, full-resolution content, audio sync,
+quality, bitrate cost and whole-export speed need independent evidence.
+
 ## FAV1 wire
 
 All integers are little-endian u32. Child fd 0 is a read-only mapping source
