@@ -373,14 +373,29 @@ fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::
             IoSliceMut::new(bytes)
         });
         let mut rest = &mut slices[..count];
-        while !rest.is_empty() {
+        let mut remaining = count * active.len();
+        while remaining != 0 {
             match reader.read_vectored(rest) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) if n > remaining => return Err(io::ErrorKind::InvalidData.into()),
                 Ok(n) => {
                     read += n as u64;
-                    IoSliceMut::advance_slices(&mut rest, n);
+                    remaining -= n;
+                    // A complete read needs no second walk of the descriptors.
+                    if remaining != 0 {
+                        IoSliceMut::advance_slices(&mut rest, n);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    // A prior short read may have stopped within a sample.
+                    // Only the unread suffixes are still in the descriptors.
+                    for suffix in rest {
+                        reader.read_exact(suffix)?;
+                        read += suffix.len() as u64;
+                    }
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -745,6 +760,70 @@ mod tests {
                 assert!(fill(&mut &wire[..len - 1], &mut dst).is_err());
             }
         }
+    }
+
+    #[test]
+    fn pitched_reads_refuse_excess_progress_after_a_short_read() {
+        struct Excess(bool);
+        impl Read for Excess {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("invalid progress cannot trigger scalar fallback")
+            }
+            fn read_vectored(&mut self, dst: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    dst[0][0] = 1;
+                    return Ok(1);
+                }
+                Ok(dst.iter().map(|row| row.len()).sum::<usize>() + 1)
+            }
+        }
+        let mut dst = [0; 10];
+        let err = read_rows(&mut Excess(true), &mut dst, 5, 0..4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn pitched_reads_resume_after_partial_vector_support_without_replaying_a_prefix() {
+        struct Limited<'a> {
+            src: &'a [u8],
+            prefix: usize,
+            error: io::ErrorKind,
+        }
+        impl Read for Limited<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.src.read(dst)
+            }
+            fn read_vectored(&mut self, dst: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+                let n = std::mem::take(&mut self.prefix);
+                if n == 0 {
+                    return Err(self.error.into());
+                }
+                self.src.read(&mut dst[0][..n])
+            }
+        }
+
+        let bytes: Vec<_> = (1..=TEN.wire_bytes() / 2).flat_map(|i| (i as u16).to_le_bytes()).collect();
+        let mut wire = bytes.clone();
+        wire.extend([0xde, 0xad]);
+        let mut src = Limited { src: &wire, prefix: 3, error: io::ErrorKind::Unsupported };
+        let mut input = Input::Planar(&mut src);
+        let mut receipt = Import::default();
+        for (index, stride) in [(0, 10), (1, 14)] {
+            let mut actual = vec![0xff; TEN.plane_bytes(index, stride).unwrap()];
+            let mut expected = actual.clone();
+            TEN.pack(index, stride, &mut expected, &bytes).unwrap();
+            receipt.add(TEN.fill_plane(index, stride, &mut actual, &mut input).unwrap());
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(src.src, &[0xde, 0xad]);
+        assert_eq!(receipt.slot, bytes.len() as u64);
+        assert_eq!(receipt.repacked, receipt.slot);
+        assert_eq!(receipt.scratch, receipt.slot / 3);
+
+        let mut failed = Limited { src: &wire, prefix: 3, error: io::ErrorKind::BrokenPipe };
+        let mut dst = vec![0; TEN.plane_bytes(0, 10).unwrap()];
+        assert!(TEN.fill_plane(0, 10, &mut dst, &mut Input::Planar(&mut failed)).is_err());
+        assert_eq!(failed.src, &wire[3..]);
     }
 
     #[test]
