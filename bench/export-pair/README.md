@@ -341,3 +341,24 @@ minimum and maximum paired process speedup, and the largest candidate
 file size divided by its paired baseline size. A size ratio above one
 means growth. Compare the range with the median before interpreting a
 short run on a shared host.
+
+### Cold H.264 demo gate
+
+Stage the same caller on both sides. Use distinct binary names and a fresh receipt path.
+
+```sh
+python3 run.py demo.jsonl /path/base /path/candidate --demo --repeat 5 --threads 4 --cpu
+python3 compare.py demo.jsonl base candidate --demo --repeat 5
+```
+
+This runs frames 0–299 of the 1080p intro at 4500 kb/s. The three-frame smoke
+case still starts at frame 12. Each pair alternates launch order. The gate needs
+five or more complete pairs, identical files and decoded frames, median paired
+export wall speedup ≥1.10× and no increase in peak RSS. Only PASS returns zero.
+The separate process ratio includes startup. Render and encode busy times may
+overlap. Do not add them or infer wall shares from them.
+
+Older drivers capped at 60 frames can use `--demo-window` on both commands
+for frames 12–71 and a moving 640×360 control. This reports process spread
+and output growth separately for each scene. A successful run means both
+windows decoded and matched. It cannot pass the full intro gate.

@@ -24,6 +24,7 @@ SMOKE += [
     ("alpha", "prores", 640, 360, 6),
     ("cards", "h264", 960, 540, 24),
 ]
+DEMO = [("demo-full", "h264", 1920, 1080, 300)]
 FULL = [(scene, "raw", 1920, 1080, 24 if scene.startswith("matte") else 12) for scene in SCENES] + SMOKE[len(SCENES):]
 
 
@@ -43,6 +44,8 @@ DELIVERY = [
 
 def add_suite_args(parser):
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--demo", action="store_true", help="complete cold H.264 intro, frames 0–299")
+    suite.add_argument("--demo-window", action="store_true", help="diagnostic frames 12–71 plus motion control")
     suite.add_argument("--full", action="store_true")
     suite.add_argument("--delivery", action="store_true",
                        help="pair raw controls with compressed exports of the same frames")
@@ -50,6 +53,10 @@ def add_suite_args(parser):
 
 
 def selected_cases(args):
+    if args.demo:
+        return DEMO
+    if args.demo_window:
+        return [("demo", "h264", 1920, 1080, 60), ("moving", "h264", 640, 360, 60)]
     cases = DELIVERY if args.delivery else FULL if args.full else SMOKE
     return [case for case in cases if not args.codecs_only or case[1] != "raw"]
 
