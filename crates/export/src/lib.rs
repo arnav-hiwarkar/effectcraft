@@ -61,6 +61,8 @@ mod out;
 #[cfg(target_os = "linux")]
 pub mod peak;
 mod pipeline;
+#[cfg(target_os = "linux")]
+mod placement;
 pub mod plan;
 mod png_cycle;
 mod preset;

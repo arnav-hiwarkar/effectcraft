@@ -2433,7 +2433,11 @@ impl<'a> Cx<'a> {
             Some(pools) if !self.deferred() => {
                 let mut done = None;
                 let frames = pools.encode.in_place_scope(|s| {
-                    s.spawn(|_| done = Some(catch_encode(encode)));
+                    s.spawn(|_| {
+                        #[cfg(target_os = "linux")]
+                        let _placement = crate::placement::encode_batch(pools.encode.current_num_threads());
+                        done = Some(catch_encode(encode));
+                    });
                     effectcraft_render::passes::block_on(frames)
                 });
                 let result = done.ok_or_else(|| crate::ExportError::Encode("the encoder stopped unexpectedly".into()))?;
