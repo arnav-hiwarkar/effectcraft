@@ -21,6 +21,12 @@ one to five objects in preference order, with each API listed once.
   helper name and the adjacent `ffmpeg` or `ffmpeg.exe`. For Linux QSV
   and VAAPI, `render_node` can supply the numeric suffix of the calibrated
   DRM render node. The provider checks its vendor before opening.
+  Recalibrate Linux QSV and VAAPI after installing this change. The host
+  checks that the character device matches sysfs and includes the PCI slot,
+  device and subsystem IDs, revision, bound kernel driver and kernel release
+  in the key. A missing or unreadable identity prevents automatic and paired
+  admission. Explicit probes remain available without a calibration key.
+  Userspace driver updates still require a new operator generation.
 - `generation` identifies the machine, driver, host build, render path
   and tested workload. During calibration set `EFFECTCRAFT_HW_PAIR_GENERATION`
   to this value. Run `hardware_export --probe` on the final installation
