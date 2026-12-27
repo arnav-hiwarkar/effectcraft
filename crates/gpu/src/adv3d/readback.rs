@@ -1,12 +1,54 @@
 //! Native colour and depth share one mapping when both fit the staging
 //! budget. Decode straight into the final vectors while the view is live.
 
-use super::{Enc, Target, half_to_f32};
+use effectcraft_raster::Image;
+
+use super::{BIG, Enc, GpuImage, Target, half_to_f32};
 use crate::context::STAGING_BUDGET;
 use crate::readback::Layout;
 
 fn pair_size(first: u64, second: u64, limit: u64) -> Option<u64> {
     first.checked_add(second).filter(|&size| size <= limit.min(STAGING_BUDGET))
+}
+
+/// Resolved depth is a tight storage buffer, one f32 per RGBA32F pixel.
+/// Its allocation can include a minimum-size tail even on a one-pixel run.
+pub(super) fn resolved(e: &mut Enc, img: &GpuImage, depth: &wgpu::Buffer) -> Option<(Image, Vec<f32>)> {
+    let (width, height) = (img.width, img.height);
+    let rect = [0, 0, width, height];
+    let c = e.download_layout(img, rect)?;
+    let depth_len = c.len / 4;
+    let depth_size = depth_len as u64;
+    if depth_size > depth.size() {
+        return None;
+    }
+    let read_depth = |bytes: &[u8]| {
+        pixels(bytes, c.row as usize / 4, width, height, |word| {
+            let z = f32::from_le_bytes(*word);
+            if z >= BIG * 0.5 { f32::INFINITY } else { z }
+        })
+    };
+    let Some(size) = pair_size(c.size, depth_size, e.g.device.limits().max_buffer_size) else {
+        let image = e.download(img)?;
+        let z = e.read_staged(depth_size, depth_len, 1, |enc, buf| enc.copy_buffer_to_buffer(depth, 0, buf, 0, depth_size), read_depth)?;
+        return Some((image, z));
+    };
+    let result = e.read_staged(
+        size,
+        c.len.checked_add(depth_len)?,
+        2,
+        |enc, buf| {
+            c.copy_texture(enc, &img.texture, rect, buf, 0);
+            enc.copy_buffer_to_buffer(depth, 0, buf, c.size, depth_size);
+        },
+        |view| {
+            let (cb, zb) = view.split_at_checked(c.size as usize).ok_or("short resolved colour map")?;
+            let data = crate::readback::rows(cb, c.row as usize, c.stride as usize, height as usize)?;
+            Ok((Image { width, height, data }, read_depth(zb)?))
+        },
+    )?;
+    e.g.transfers.float_downloaded(&c);
+    Some(result)
 }
 
 pub(super) fn raster(e: &mut Enc, color: &wgpu::Texture, depth: &wgpu::Texture, w: u32, h: u32) -> Option<Target> {
@@ -69,6 +111,50 @@ fn pixels<const N: usize, T>(view: &[u8], pitch: usize, w: u32, h: u32, convert:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_pairs_pitched_float_pixels_with_only_the_active_depth_words() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let ctx = g.context();
+        for (w, h) in [(1, 1), (37, 3)] {
+            let mut image = Image::new(w, h);
+            let mut bytes = Vec::new();
+            let mut expected = Vec::new();
+            for (i, pixel) in image.data.iter_mut().enumerate() {
+                *pixel = [i as f32, 0.25, -0.5, 0.75];
+                let z = if i % 3 == 0 { BIG } else { i as f32 - 2.0 };
+                bytes.extend_from_slice(&z.to_le_bytes());
+                expected.push(if i % 3 == 0 { f32::INFINITY } else { z });
+            }
+            bytes.resize(bytes.len().max(16), 0xff);
+            let src = ctx.upload_image(&image).unwrap();
+            let depth = ctx.buffer_init(None, &bytes, wgpu::BufferUsages::COPY_SRC);
+            let mut enc = Enc::new(ctx);
+            let before = ctx.transfer_stats();
+            assert!(enc.without_downloads(|e| resolved(e, &src, &depth)).is_none());
+            let (actual, z) = resolved(&mut enc, &src, &depth).unwrap();
+            assert_eq!(actual, image);
+            assert_eq!(z, expected);
+            let after = ctx.transfer_stats();
+            let layout = Layout::new(w, h, 16, u64::MAX).unwrap();
+            assert_eq!(after.readbacks - before.readbacks, 1);
+            assert_eq!(after.readback_bytes - before.readback_bytes, layout.len as u64 + u64::from(w * h) * 4);
+            assert_eq!(after.float_payload - before.float_payload, layout.len as u64);
+            assert_eq!(after.float_map_bytes - before.float_map_bytes, layout.size);
+        }
+    }
+
+    #[test]
+    fn short_depth_buffer_declines_before_downloading_colour() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let ctx = g.context();
+        let src = ctx.upload_image(&Image::new(3, 2)).unwrap();
+        let short = ctx.buffer_init(None, &[0; 20], wgpu::BufferUsages::COPY_SRC);
+        let before = ctx.transfer_stats();
+        assert!(resolved(&mut Enc::new(ctx), &src, &short).is_none());
+        assert_eq!(ctx.transfer_stats(), before);
+        assert!(ctx.check_health().is_ok());
+    }
 
     #[test]
     fn raster_ignores_independent_pitch_padding_and_rejects_truncated_depth() {

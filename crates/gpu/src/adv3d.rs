@@ -805,19 +805,7 @@ pub(crate) fn render_prepared(g: &GpuContext, prep: &Prepared) -> Option<Rendere
     let mut e = Enc::new(g);
     let Some(r) = resolve_run(&mut e, prep)? else { return Some(None) };
     let img = finish(&mut e, &r, !prep.linear, None);
-    let img = e.download(&img)?;
-    let px = r.width as u64 * r.height as u64;
-    let db = read_buffer(&mut e, &r.depth, px * 4)?;
-    let depth = db
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| {
-            let z = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            if z >= BIG * 0.5 { f32::INFINITY } else { z }
-        })
-        .collect();
-    Some(Some((img, depth)))
+    readback::resolved(&mut e, &img, &r.depth).map(Some)
 }
 
 /// [`render_prepared`] with deferred readbacks: the image and the depth are read back under the

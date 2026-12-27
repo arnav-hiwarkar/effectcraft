@@ -423,6 +423,12 @@ impl Transfers {
         self.frame_payload.fetch_add(std::mem::size_of_val(image.data.as_slice()) as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub(crate) fn float_downloaded(&self, layout: &crate::readback::Layout) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.float_payload.fetch_add(layout.len as u64, Relaxed);
+        self.float_map_bytes.fetch_add(layout.size, Relaxed);
+    }
+
     pub(crate) fn count(&self, up: bool, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let (n, b) = if up { (&self.ups, &self.up_bytes) } else { (&self.downs, &self.down_bytes) };
@@ -2664,25 +2670,28 @@ impl<'g> Enc<'g> {
         self.download_rect(img, [0, 0, img.width, img.height])
     }
 
-    /// Read only the requested RGBA float pixels, with the same residency and lifetime
-    /// checks as a full download.
-    pub fn download_rect(&mut self, img: &GpuImage, rect: [u32; 4]) -> Option<Image> {
-        let [x, y, width, height] = rect;
+    /// Check residency and register the pooled source before recording either
+    /// a standalone float read or a paired colour and depth download.
+    pub(crate) fn download_layout(&self, img: &GpuImage, [x, y, width, height]: [u32; 4]) -> Option<crate::readback::Layout> {
         if self.resident_only || x.checked_add(width)? > img.width || y.checked_add(height)? > img.height {
             return None;
         }
         self.uses(img);
-        let layout =
-            crate::readback::Layout::new(width, height, 16, self.g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu image readback: {e}")).ok()?;
+        crate::readback::Layout::new(width, height, 16, self.g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu image readback: {e}")).ok()
+    }
+
+    /// Read only the requested RGBA float pixels, with the same residency and lifetime
+    /// checks as a full download.
+    pub fn download_rect(&mut self, img: &GpuImage, rect: [u32; 4]) -> Option<Image> {
+        let [_, _, width, height] = rect;
+        let layout = self.download_layout(img, rect)?;
         // The mapped rows go straight into the image's pixels: one copy (#3335).
         let data: Vec<[f32; 4]> = self.read_texture_with(&img.texture, rect, 16, crate::readback::rows::<[f32; 4]>)?;
         if data.len() != layout.len / 16 {
             log::error!("gpu image readback size mismatch");
             return None;
         }
-        let transfers = &self.g.transfers;
-        transfers.float_payload.fetch_add(layout.len as u64, std::sync::atomic::Ordering::Relaxed);
-        transfers.float_map_bytes.fetch_add(layout.size, std::sync::atomic::Ordering::Relaxed);
+        self.g.transfers.float_downloaded(&layout);
         Some(Image { width, height, data })
     }
 
