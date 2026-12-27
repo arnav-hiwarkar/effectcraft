@@ -70,6 +70,7 @@ pub mod qos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod resources;
 mod reuse;
+mod sequence_census;
 mod sequence_encode;
 mod sequence_matte;
 mod switch;
@@ -686,6 +687,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let mut bytes = 0u64;
     let mut i = 0;
     while i < st.total {
+        let mut census = cx.png_census.then(|| sequence_census::Batch::new(cx));
         // Auto may have chosen CPU in the last batch. Start one capture
         // at the next requested frame without disturbing another cache.
         if after_probe && cx.choice().is_some() {
@@ -697,6 +699,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         if let Some(seed) = cycle.take_if(|store| i == store.end())
             && let Some(replayed) = seed.replay(cx, stream.as_ref(), st, f0)?
         {
+            if cx.png_census {
+                sequence_census::emit(format_args!("cycle first={i} end={}", st.total));
+            }
             bytes += replayed;
             break;
         }
@@ -704,6 +709,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let limit = cycle.as_ref().map_or(st.total, png_cycle::Cycle::end);
         let end = (i + cx.choice().and_then(|_| cx.cpu_cap()).map_or(window.frames, |cap| window.frames.min(cap.max(1) as u64))).min(limit);
         let mut ks: Vec<u64> = (i..end).filter(|k| !(cx.settings.skip_existing && cx.frame_exists(&sequence_path(cx.path, f0 + *k as i64)))).collect();
+        if let Some(c) = &mut census {
+            c.skipped = end - i - ks.len() as u64;
+        }
         // Let the in-memory hold and period paths finish their own runs.
         let recent = stream
             .as_ref()
@@ -750,6 +758,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             }
             ks = rest;
         }
+        if let Some(c) = &mut census {
+            c.cached = end - i - c.skipped - ks.len() as u64;
+        }
         let all = ks.clone();
         // Frames that show one picture are one file's bytes, written once per frame. (A strict
         // job into memory writes as it encodes, each file on its own budget.)
@@ -795,6 +806,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         previous_single = single;
         let going_on = held.take().filter(|file| file.continues(first, single));
         if let (Some(file), Some((_, run))) = (&going_on, runs.first()) {
+            if let Some(c) = &mut census {
+                c.carried = run.len();
+            }
             bytes += cx.timed(pipeline::Stage::Render, || write_all(run, &file.data))?;
         }
         let runs = &runs[usize::from(going_on.is_some())..];
@@ -822,6 +836,28 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let output = StillOutput { format: fmt, channels, size: (w, h), quality: cx.output.quality, png, parallel };
         // Frames of 8-bit pixels that change in part take the rest from the frame before.
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
+        if let Some(c) = &mut census {
+            c.representatives.clone_from(&ks);
+            c.unknown = runs.iter().filter(|(key, _)| key.is_none()).count();
+            c.parts = if parts.is_some() {
+                "enabled"
+            } else if streamed {
+                "streamed"
+            } else if reuse.is_some() {
+                "rgba_slot"
+            } else {
+                "renderer_or_layout"
+            };
+            c.slot = if cycle.is_some() {
+                "period"
+            } else if reuse.is_some() {
+                "rgba"
+            } else if matte.is_some() {
+                "matte"
+            } else {
+                "none"
+            };
+        }
         let compress = |_: u64, img: Image| {
             check_vector_draw(&cx.vector_failure)?;
             let encode = |img| {
@@ -896,6 +932,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                     let write = |data: &[u8]| write_all(run_of(k), data);
                     if let Some(data) = slot.lookup(&rgba) {
                         let n = write(data)?;
+                        if let Some(c) = &census {
+                            c.rgba.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         hit.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Ok(n);
                     }
@@ -939,8 +978,21 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 slot.replacement(rgba, data, capacity)
             });
         }
+        if let Some(c) = census {
+            c.finish(cx, i, end);
+        }
         st.advance(end - i)?;
         i = end;
+    }
+    if cx.png_census {
+        sequence_census::emit(format_args!(
+            "done total={} ns={} width={w} height={h} gpu_attached={} disk_configured={} disk_active={}",
+            st.total,
+            st.t0.elapsed().as_nanos(),
+            cx.accel.is_some(),
+            cx.options.kept.is_some(),
+            stream.is_some()
+        ));
     }
     Ok(Report {
         path: sequence_path(cx.path, f0),

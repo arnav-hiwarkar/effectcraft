@@ -1,0 +1,77 @@
+//! Opt-in PNG8 trace. One successful sequence per stderr capture. Compare
+//! finished pictures offline so the oracle never participates in rendering.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{Cx, Instant};
+
+pub(crate) fn emit(args: std::fmt::Arguments<'_>) {
+    // A closed diagnostics pipe must never fail an export.
+    let _ = writeln!(std::io::stderr().lock(), "png_census {args}");
+}
+
+pub(crate) struct Batch {
+    start: Instant,
+    matte: u64,
+    recent: u64,
+    pub skipped: u64,
+    pub cached: u64,
+    pub carried: usize,
+    pub unknown: usize,
+    pub representatives: Vec<u64>,
+    pub rgba: AtomicU64,
+    pub proof: &'static str,
+    pub parts: &'static str,
+    pub slot: &'static str,
+}
+
+impl Batch {
+    pub fn new(cx: &Cx) -> Self {
+        let proof = if cx.sink.is_some() && cx.options.strict_footage {
+            "streamed"
+        } else if !cx.options.strict_footage {
+            "non_strict"
+        } else if cx.frame_times.is_some() {
+            "frame_timing"
+        } else if cx.choice().is_none() {
+            "probing"
+        } else {
+            "eligible"
+        };
+        Self {
+            start: Instant::now(),
+            matte: cx.matte_hits.load(Ordering::Relaxed),
+            recent: cx.sequence_repeats.load(Ordering::Relaxed),
+            skipped: 0,
+            cached: 0,
+            carried: 0,
+            unknown: 0,
+            representatives: Vec::new(),
+            rgba: AtomicU64::default(),
+            proof,
+            parts: "inactive",
+            slot: "none",
+        }
+    }
+
+    pub fn finish(self, cx: &Cx, first: u64, end: u64) {
+        let ns = self.start.elapsed().as_nanos();
+        let recent = cx.sequence_repeats.load(Ordering::Relaxed) - self.recent;
+        let matte = cx.matte_hits.load(Ordering::Relaxed) - self.matte;
+        let held = end - first - self.skipped - self.cached - self.carried as u64 - self.representatives.len() as u64;
+        emit(format_args!(
+            "batch first={first} end={end} ns={ns} skipped={} disk={} recent={recent} carry={} held={held} proof={} unknown={} parts={} slot={} rgba={} matte={matte} renderer={:?} reps={:?}",
+            self.skipped,
+            self.cached - recent,
+            self.carried,
+            self.proof,
+            self.unknown,
+            self.parts,
+            self.slot,
+            self.rgba.into_inner(),
+            cx.choice().map(|c| c.renderer),
+            self.representatives
+        ));
+    }
+}
