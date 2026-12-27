@@ -3,13 +3,15 @@
 
 use effectcraft_color::{BlendMode, Label};
 use effectcraft_keyframe::{Keyframe, Value};
-use effectcraft_project::{AutoOrient, BitDepth, Comp, ItemId, ItemKind, Layer, LayerSource, MatteKind, Project, TrackMatte, build};
+use effectcraft_project::{
+    AutoOrient, BitDepth, Comp, Footage, FootageKind, ItemId, ItemKind, Layer, LayerSource, Marker, MatteKind, Project, TrackMatte, build,
+};
 use effectcraft_time::{FrameRate, Tick};
 
 use super::held::{FRAMES, position, scene};
 use super::{add_effect_200, solid};
 use crate::cache::FrameKeys;
-use crate::{Image, NoFootage, RenderOpts, Renderer};
+use crate::{FootageSource, Image, NoFootage, RenderOpts, Renderer};
 
 fn at(k: i64) -> Tick {
     FrameRate::FPS_30.tick_of(k)
@@ -128,6 +130,83 @@ fn an_edit_elsewhere_in_time_keeps_a_frames_key() {
     let top = p.add_item("Outer", Label::Red, None, ItemKind::Comp(outer.into()));
     let nested = kept(&p, top, "a short layer in a nested comp", true, |p| prop(p, cid, 1, "transform/opacity").value = Value::Scalar(20.0));
     assert_eq!(nested, away);
+}
+
+/// Inserting time moves what follows: those frames show at a later time what they did, under the
+/// same key, and the frames before stay as they are.
+#[test]
+fn inserting_time_moves_the_keys_of_what_follows() {
+    /// Every time has its own grey.
+    struct Ramp;
+    impl FootageSource for Ramp {
+        fn frame(&self, _: ItemId, f: &Footage, t: Tick) -> Option<std::sync::Arc<Image>> {
+            let v = (t.seconds() * 0.8 + 0.1) as f32;
+            let mut img = Image::new(f.width, f.height);
+            img.data.fill([v, v, v, 1.0]);
+            Some(img.into())
+        }
+    }
+    const CUT: i64 = 10;
+    const INSERTED: i64 = 5;
+    let frames = |p: &Project, comp| -> Vec<(u128, Image)> {
+        let r = Renderer::new(p, &Ramp, RenderOpts::default());
+        let keys = FrameKeys::new(&r, comp);
+        (0..FRAMES).map(|k| (r.frame_key(comp, at(k), &keys).unwrap(), r.comp_frame(comp, at(k)))).collect()
+    };
+
+    let (mut p, inner) = stack(|_, _| {});
+    let mut comp = Comp::new(200, 100, FrameRate::FPS_30, at(FRAMES));
+    let mut title = solid(&mut p, &comp, [0.4, 0.1, 0.1], 200, 100);
+    title.out_point = at(CUT);
+    let movie = Footage {
+        path: "ramp.mp4".into(),
+        kind: FootageKind::Video,
+        has_video: true,
+        width: 120,
+        height: 60,
+        pixel_aspect: 1.0,
+        duration: at(FRAMES),
+        frame_rate: comp.frame_rate,
+        loop_count: 1,
+        ..Default::default()
+    };
+    let item = p.add_item("Ramp", Label::Red, None, ItemKind::Footage(movie));
+    let mut graded = build::layer(&mut p, &comp, "Ramp", LayerSource::Footage { item }, (120, 60), None);
+    add_effect_200(&mut p, &mut graded, "ec.color.brightnesscontrast", &[("brightness", Value::Scalar(30.0))]);
+    let nest = build::layer(&mut p, &comp, "Inner", LayerSource::Comp { item: inner }, (200, 100), None);
+    comp.layers.extend([title, graded, nest]);
+    for l in comp.layers.iter_mut().skip(1) {
+        (l.start_time, l.in_point) = (at(CUT), at(CUT));
+    }
+    let cid = p.add_item("Edit", Label::Red, None, ItemKind::Comp(comp.into()));
+    let before = frames(&p, cid);
+
+    let comp = p.comp_mut(cid).unwrap();
+    comp.duration += at(INSERTED);
+    for l in comp.layers.iter_mut().skip(1) {
+        l.start_time += at(INSERTED);
+        l.in_point += at(INSERTED);
+        l.out_point += at(INSERTED);
+    }
+    let after = frames(&p, cid);
+    let (cut, inserted) = (CUT as usize, INSERTED as usize);
+    assert!(before[..cut] == after[..cut], "the frames before the cut");
+    assert!(before[cut..before.len() - inserted] == after[cut + inserted..], "the frames that moved");
+    assert!(after[cut..cut + inserted].iter().all(|gap| before.iter().all(|b| b.0 != gap.0)), "the gap showed nowhere before");
+}
+
+/// A stretched comp with a protected region plays the rest at a speed that goes by its length.
+#[test]
+fn the_length_of_a_comp_with_a_protected_region_counts() {
+    let (mut p, inner) = stack(|_, comp| {
+        comp.markers.push(Marker { time: at(30), duration: at(15), protected: true, ..Default::default() });
+    });
+    let mut outer = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(4.0));
+    let mut nest = build::layer(&mut p, &outer, "Inner", LayerSource::Comp { item: inner }, (200, 100), None);
+    (nest.stretch, nest.out_point) = (200.0, outer.duration);
+    outer.layers.push(nest);
+    let top = p.add_item("Outer", Label::Red, None, ItemKind::Comp(outer.into()));
+    kept(&p, top, "the nested comp's length", true, |p| p.comp_mut(inner).unwrap().duration += at(30));
 }
 
 /// A frame that shows more than the values at its own time: an edit at another time changes it.
