@@ -1,4 +1,4 @@
-//! Limited-range guards for accelerator Main10 output. A block reduction
+//! Limited-range guards for accelerator NV12 and Main10 output. A block reduction
 //! permits independent lane comparisons while bounding work on invalid data.
 
 const BLOCK_WORDS: usize = 4096;
@@ -30,6 +30,21 @@ fn planar_plane(codes: &[u16], max: u16) -> bool {
         }
         invalid == 0
     })
+}
+
+/// NV12 has separate luma and interleaved chroma limits. Reduce in blocks
+/// so a bad mapping can be abandoned without scanning the rest of it.
+pub(super) fn nv12(y: &[u8], uv: &[u8]) -> bool {
+    let valid = |bytes: &[u8], max: u8| {
+        bytes.chunks(BLOCK_WORDS).all(|block| {
+            let mut invalid = 0_u8;
+            for &code in block {
+                invalid |= u8::from(!(16..=max).contains(&code));
+            }
+            invalid == 0
+        })
+    };
+    valid(y, 235) && valid(uv, 240)
 }
 
 pub(super) fn p010(y: &[u8], uv: &[u8]) -> bool {

@@ -553,8 +553,12 @@ fn valid_surface_bytes(bytes: &[u8], format: SurfaceFormat, (w, h): (u32, u32)) 
     }
     let pixels = u64::from(w) * u64::from(h);
     let Some(samples) = pixels.checked_add(pixels / 2) else { return false };
-    if format != SurfaceFormat::P010Le {
-        return bytes.len() as u64 == samples;
+    if let SurfaceFormat::Nv12 { .. } = format {
+        if bytes.len() as u64 != samples {
+            return false;
+        }
+        let (y, uv) = bytes.split_at(pixels as usize);
+        return limited::nv12(y, uv);
     }
     if samples.checked_mul(2) != Some(bytes.len() as u64) {
         return false;
@@ -5034,6 +5038,30 @@ mod tests {
     }
 
     #[test]
+    fn nv12_maps_and_copies_require_limited_codes_through_the_last_chroma_byte() {
+        for dither in [true, false] {
+            let format = SurfaceFormat::Nv12 { dither };
+            let size = (130, 64);
+            let pixels = 130 * 64;
+            let mut bytes = vec![16; pixels * 3 / 2];
+            bytes[pixels - 1] = 235;
+            bytes[pixels] = 240;
+            let accepted = |data: &[u8]| {
+                let lease = effectcraft_render::SurfaceLease { format, size, storage: Box::new(data.to_vec()) };
+                assert_eq!(valid_surface(&lease, format, size), valid_surface_bytes(data, format, size));
+                valid_surface(&lease, format, size)
+            };
+            assert!(accepted(&bytes));
+            assert!(!accepted(&bytes[1..]));
+            for (index, code) in [(0, 15), (4096, 255), (pixels - 1, 236), (pixels, 15), (bytes.len() - 1, 241)] {
+                let mut invalid = bytes.clone();
+                invalid[index] = code;
+                assert!(!accepted(&invalid));
+            }
+        }
+    }
+
+    #[test]
     fn mapped_main10_requires_tight_matching_geometry_and_high_aligned_limited_codes() {
         let format = SurfaceFormat::P010Le;
         let valid = |size, words: &[u16]| {
@@ -5098,10 +5126,16 @@ mod tests {
                 format: SurfaceFormat,
             ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
                 let k = FrameRate::FPS_25.frame_at(t) as u8;
-                if k == 7 || k == 10 {
+                if matches!(k, 7 | 10 | 13) {
                     return None;
                 }
-                Some(Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(vec![k; 192]) })))
+                // Keep frame markers inside video range except for the two
+                // deliberate map and copy failures below.
+                let mut bytes = vec![16 + k; 192];
+                if k == 12 {
+                    bytes[127] = 236;
+                }
+                Some(Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(bytes) })))
             }
             fn comp_frame_surface_copy(
                 &self,
@@ -5112,7 +5146,15 @@ mod tests {
                 _: SurfaceFormat,
             ) -> Option<Pending420<'_, Vec<u8>>> {
                 let k = FrameRate::FPS_25.frame_at(t) as u8;
-                (k == 10).then(|| Pending420::new(move || Some(vec![k; 192])))
+                matches!(k, 10 | 13).then(|| {
+                    Pending420::new(move || {
+                        let mut bytes = vec![16 + k; 192];
+                        if k == 13 {
+                            bytes[191] = 241;
+                        }
+                        Some(bytes)
+                    })
+                })
             }
             fn comp_frame_resized_surface(
                 &self,
@@ -5127,7 +5169,8 @@ mod tests {
                 assert_eq!(resize.quality, ResizeQuality::High);
                 let size = resize.size;
                 let bytes = (size.0 * size.1 * 3 / 2) as usize;
-                (k != 7 && k != 9).then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![k; bytes]) })))
+                (k != 7 && k != 9)
+                    .then(|| Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size, storage: Box::new(vec![16 + k; bytes]) })))
             }
             fn comp_frame_resized_yuv420(
                 &self,
@@ -5160,7 +5203,7 @@ mod tests {
             ) -> Option<Pending420<'_, Vec<u8>>> {
                 let k = FrameRate::FPS_25.frame_at(t) as u8;
                 let len = (resize.size.0 * resize.size.1 * 3 / 2) as usize;
-                (k == 9).then(|| Pending420::new(move || Some(vec![k; len])))
+                (k == 9).then(|| Pending420::new(move || Some(vec![16 + k; len])))
             }
             fn supports_effect(&self, _: &str) -> bool {
                 false
@@ -5236,8 +5279,8 @@ mod tests {
             let mut sent = Vec::new();
             cx.send_planes(comp, &[6, 7, 8, 9, 10, 11], &Held::new(), (16, 8), input, |k, px| {
                 let value = match &*px {
-                    Pixels::Mapped(surface) if k != 7 && k != 10 => surface.bytes()[0],
-                    Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, bytes) if k == 10 => bytes[0],
+                    Pixels::Mapped(surface) if k != 7 && k != 10 => surface.bytes()[0] - 16,
+                    Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, bytes) if k == 10 => bytes[0] - 16,
                     Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0],
                     _ => panic!("a single surface decline must retain planar acceleration"),
                 };
@@ -5246,6 +5289,20 @@ mod tests {
             })
             .unwrap();
             assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11)]);
+            let mut retried = Vec::new();
+            cx.send_planes(comp, &[12, 13, 14], &Held::new(), (16, 8), input, |k, px| {
+                match px.as_ref() {
+                    Pixels::Surface(format, bytes) if k < 14 => {
+                        assert!(valid_surface_bytes(bytes, *format, (16, 8)));
+                        retried.push(k);
+                    }
+                    Pixels::Mapped(surface) if k == 14 => assert_eq!(surface.bytes()[0], 30),
+                    _ => panic!("incorrect GPU fallback at {k}"),
+                }
+                true
+            })
+            .unwrap();
+            assert_eq!(retried, [12, 13]);
             maps.high.store(0, Ordering::Relaxed);
         }
 
@@ -5270,7 +5327,7 @@ mod tests {
         let mut sent = Vec::new();
         cx.send_planes(comp, &[6, 7, 8], &Held::new(), (8, 4), input, |k, px| {
             match &*px {
-                Pixels::Mapped(lease) if k != 7 => assert_eq!(u64::from(lease.bytes()[0]), k),
+                Pixels::Mapped(lease) if k != 7 => assert_eq!(u64::from(lease.bytes()[0]), 16 + k),
                 Pixels::Surface(f, bytes) if k == 7 => {
                     assert_eq!(*f, format);
                     assert_eq!(bytes.len(), 8 * 4 * 3 / 2);
@@ -5285,7 +5342,7 @@ mod tests {
         cx.send_planes(comp, &[9], &Held::new(), (8, 4), input, |k, px| {
             let Pixels::Surface(f, bytes) = px.as_ref() else { panic!("lost resized copy") };
             assert_eq!(*f, format);
-            assert_eq!(bytes.as_slice(), &[k as u8; 8 * 4 * 3 / 2]);
+            assert_eq!(bytes.as_slice(), &[16 + k as u8; 8 * 4 * 3 / 2]);
             true
         })
         .unwrap();
