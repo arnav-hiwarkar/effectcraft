@@ -13,6 +13,13 @@ CASES += [("cards", "h264", 3840, 2160, 36)]
 REPEAT = 5
 
 
+def verified(row, requested):
+    counts = [row.get(key) for key in ("feed_attempts", "feed_applied", "feed_restored")]
+    return (row.get("feed_requested") is requested and all(type(n) is int for n in counts)
+            and counts[0] == counts[1] == counts[2]
+            and (counts[0] > 0 if requested else counts[0] == 0))
+
+
 def screen(rows, cases=CASES):
     trials = list(summarize(rows, cases, "os", "fast", REPEAT, same_binary=True))
     scores = aggregate(trials)
@@ -20,7 +27,7 @@ def screen(rows, cases=CASES):
         return dict(status="withhold", issues=[(case, status) for case, status, pair in trials if not pair])
     for case, _, pair in trials:
         for requested, group in zip((False, True), pair, strict=True):
-            if any(r.get("feed_requested") is not requested or r.get("feed_applied") is not requested for r in group):
+            if any(not verified(r, requested) for r in group):
                 return dict(status="withhold", unverified=case)
     # A fast screen still needs a scheduler trace for starvation and residency.
     mean, _, ratio = scores["process_s"]
@@ -49,7 +56,7 @@ def main():
                     row.update(measure(exe, case, args.results.parent, args.threads, fast_feed=arm == "fast"))
                     print(json.dumps(row), file=receipts, flush=True)
                     rows.append(row)
-                    if row["feed_applied"] != row["feed_requested"]:
+                    if not verified(row, arm == "fast"):
                         raise SystemExit(f"withhold: placement unverified for {case}, {arm}")
     result = screen(rows)
     print(json.dumps(result, indent=2))

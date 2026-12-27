@@ -105,7 +105,9 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, fast_f
             raise ValueError(f"decoded {len(hashes)} of {n}")
         extra = {}
         if fast_feed is not None:
-            extra.update(feed_requested=fast_feed, feed_applied="feed_applied" in report.splitlines())
+            counts, = (line.split()[1:] for line in report.splitlines() if line.startswith("feed_counts "))
+            attempts, applied, restored = map(int, counts)
+            extra.update(feed_requested=fast_feed, feed_attempts=attempts, feed_applied=applied, feed_restored=restored)
         if inspect_raw is not None:
             if codec != "raw" or info["pix_fmt"] != "rgb24":
                 raise ValueError("transition check requires native RGB24")

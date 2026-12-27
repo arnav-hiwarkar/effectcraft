@@ -278,14 +278,15 @@ python3 bench/export-pair/fast_feed.py "$OUT/stock" "$OUT/feed.jsonl" --threads 
 
 This uses five alternating pairs per case, one binary, and independent video
 decodes. Both arms install the same logger. Only the candidate requests
-EFFECTCRAFT_FAST_FEED=1. A marker confirms at least one successful thread
-mask readback per candidate process. Missing markers, incomplete pairs and
-changed pictures withhold the result. Check container differences separately.
+EFFECTCRAFT_FAST_FEED=1. Each candidate must request placement at least once
+and verify both the applied and restored masks for every request. The control
+must have zero requests. Missing counts, thermal fallback, incomplete pairs
+and changed pictures withhold the result. Check container differences separately.
 The process wall geomean must reach 1.05× with no case over 10% slower.
 These are cold CPU movies. Iterative, cuts-only, hardware and PNG remain
 unmeasured. No inference about other operating systems.
 
-A marker cannot prove CPU residency or fairness. Before enabling by default,
+Mask readbacks cannot prove CPU residency or fairness. Before enabling by default,
 trace scheduler switches and wakeups for export-encode and export-render
 workers in both arms, under competing foreground and background work, and
 repeat under sustained thermal load. Reject any starvation, 90% or higher

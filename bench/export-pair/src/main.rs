@@ -13,6 +13,7 @@ use effectcraft_raster::Image;
 use effectcraft_render::FootageSource;
 use effectcraft_time::{FrameRate, Tick};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const RATE: FrameRate = FrameRate::FPS_30;
 
@@ -265,8 +266,13 @@ impl log::Log for Census {
     fn flush(&self) {}
 }
 
-// One marker per process, only after successful affinity readback.
-struct FeedTrace;
+// Count events in memory. Emit a single receipt after the export has drained.
+#[derive(Default)]
+struct FeedTrace {
+    requested: AtomicUsize,
+    applied: AtomicUsize,
+    restored: AtomicUsize,
+}
 
 impl log::Log for FeedTrace {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
@@ -274,12 +280,14 @@ impl log::Log for FeedTrace {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        use std::io::Write;
-        static FIRST: std::sync::Once = std::sync::Once::new();
         if self.enabled(record.metadata()) {
-            FIRST.call_once(|| {
-                let _ = writeln!(std::io::stderr().lock(), "feed_applied");
-            });
+            let count = match record.args().as_str() {
+                Some("requested") => &self.requested,
+                Some("applied") => &self.applied,
+                Some("restored") => &self.restored,
+                _ => return,
+            };
+            count.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -287,8 +295,10 @@ impl log::Log for FeedTrace {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::var_os("EFFECTCRAFT_FEED_TRACE").is_some_and(|v| v == "1") {
-        log::set_logger(&FeedTrace).map_err(|_| "feed logger already in use")?;
+    static FEED: std::sync::LazyLock<FeedTrace> = std::sync::LazyLock::new(FeedTrace::default);
+    let trace_feed = std::env::var_os("EFFECTCRAFT_FEED_TRACE").is_some_and(|v| v == "1");
+    if trace_feed {
+        log::set_logger(&*FEED).map_err(|_| "feed logger already in use")?;
         log::set_max_level(log::LevelFilter::Debug);
     }
     if std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1") {
@@ -342,6 +352,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = export(&job, &mut |_| true)?;
     if report.frames != frames as u64 {
         return Err(format!("expected {frames} frames, got {}", report.frames).into());
+    }
+    if trace_feed {
+        println!("feed_counts {} {} {}", FEED.requested.load(Ordering::Relaxed), FEED.applied.load(Ordering::Relaxed), FEED.restored.load(Ordering::Relaxed));
     }
     let t = report.timing;
     println!("{} {} {} {} {:.9} {:.9} {:?}", report.width, report.height, report.frames, report.bytes, t.wall_seconds, t.render_seconds, t.encode_seconds);

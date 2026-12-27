@@ -49,6 +49,10 @@ impl Drop for Restore {
     fn drop(&mut self) {
         if let Err(error) = sched_setaffinity(None, &self.0) {
             log::warn!("could not restore export worker affinity: {error}");
+        } else if sched_getaffinity(None).ok() != Some(self.0) {
+            log::warn!("could not verify restored export worker affinity");
+        } else {
+            log::debug!(target: "effectcraft_feed", "restored");
         }
     }
 }
@@ -58,6 +62,7 @@ pub(super) fn encode_batch(workers: usize) -> Option<Restore> {
     if !*ENABLED.get_or_init(|| std::env::var_os("EFFECTCRAFT_FAST_FEED").is_some_and(|v| v == "1")) {
         return None;
     }
+    log::debug!(target: "effectcraft_feed", "requested");
     let allowed = sched_getaffinity(None).ok()?;
     let fast = fast_set(allowed, workers, |cpu| fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity")).ok()?.trim().parse().ok())?;
     if !cool(std::path::Path::new("/sys/class/thermal"))? {
@@ -69,7 +74,7 @@ pub(super) fn encode_batch(workers: usize) -> Option<Restore> {
     if sched_getaffinity(None).ok()? != fast {
         return None;
     }
-    log::debug!(target: "effectcraft_feed", "export feed affinity {allowed:?} -> {fast:?}");
+    log::debug!(target: "effectcraft_feed", "applied");
     Some(restore)
 }
 
