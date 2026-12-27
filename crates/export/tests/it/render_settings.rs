@@ -844,6 +844,31 @@ fn exports_that_skip_existing_frames_can_render_one_sequence_together() {
 }
 
 #[test]
+fn skip_existing_fails_when_the_only_frame_is_blocked_by_a_directory() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let dir = tempfile::tempdir().unwrap();
+    let pattern = dir.path().join("clip_[#####].png");
+    let blocked = dir.path().join("clip_00000.png");
+    std::fs::create_dir(&blocked).unwrap();
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &RenderSettings { skip_existing: true, ..custom(0.0, 0.04) },
+        output: &OutputModule::for_format(OutputFormat::PngSequence),
+        path: pattern.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let result = export(&job, &mut |_| true);
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Io(_))), "{result:?}");
+    assert!(blocked.is_dir());
+}
+
+#[test]
 fn cancelled_export_removes_only_files_it_opened() {
     use effectcraft_export::ExportError;
     let guard = tempfile::tempdir().unwrap();

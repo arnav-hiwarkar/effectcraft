@@ -1155,8 +1155,9 @@ impl Written {
             fs::create_dir_all(folder).map_err(export_io)?;
             #[cfg(unix)]
             self.reserve_folder(folder, Policy::Shared)?;
-            match fs::symlink_metadata(path) {
-                Ok(_) => return Ok(0),
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_file() => return Ok(0),
+                Ok(_) => return Err(export_io(format!("{path}: expected a frame file"))),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(export_io(format!("{path}: {e}"))),
             }
@@ -1168,7 +1169,7 @@ impl Written {
             match output.publish(dir, false) {
                 // The frame stays tracked: a failed or cancelled job removes only what it wrote.
                 Ok(()) => Ok(data.len() as u64),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && Path::new(path).is_file() => {
                     let Some(NewOutput { staged: Some(staged), guard, .. }) = self.created.pop() else {
                         return Err(export_io("missing staged frame"));
                     };
@@ -2703,6 +2704,22 @@ mod tests {
         second.publish(None).unwrap();
         drop((first, second));
         assert_eq!(names(dir.path()).unwrap(), ["clip_0.png", "clip_1.png", "clip_2.png"]);
+    }
+
+    #[test]
+    fn a_directory_created_during_staging_cannot_win_a_shared_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip_0.png");
+        let mut files = Written::default();
+        let late = |folder: &Path| {
+            fs::create_dir(&path).unwrap();
+            CleanupDir::create(folder)
+        };
+        assert!(files.shared_frame_with(path.to_str().unwrap(), b"mine", late).is_err());
+        assert_eq!(files.remove(), None);
+        drop(files);
+        assert!(path.is_dir());
+        assert_eq!(names(dir.path()).unwrap(), ["clip_0.png"]);
     }
 
     #[test]

@@ -145,9 +145,9 @@ mod worker;
 pub(crate) use broadcast::Broadcast;
 pub(crate) use storage::{Policy, Written};
 
-/// Whether `path` already exists (never for a sink: it has no memory of earlier jobs).
+/// Only a file can stand in for a finished frame. A sink has no memory of earlier jobs.
 pub(crate) fn exists(sink: Option<&Sink>, path: &str) -> bool {
-    sink.is_none() && std::path::Path::new(path).exists()
+    sink.is_none() && std::path::Path::new(path).is_file()
 }
 
 impl Out<'_> {
