@@ -620,6 +620,7 @@ pub(crate) struct Cx<'a> {
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
     caches: Caches<'a>,
     previews: Option<&'a PreviewCache>,
+    preview_lookups: std::sync::atomic::AtomicU64,
     effect_plan: Option<EffectPlan>,
     /// This job's own ([`Renderer::job`]).
     number: u64,
@@ -883,6 +884,7 @@ impl<'a> Cx<'a> {
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
+            preview_lookups: Default::default(),
             effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
                 .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1053,6 +1055,10 @@ impl<'a> Cx<'a> {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                let previews = self.preview_lookups.load(std::sync::atomic::Ordering::Relaxed);
+                if previews > 0 {
+                    label.push_str(&format!(", {previews} exact CPU preview lookup hits"));
+                }
                 if self.job.output.format == OutputFormat::ProRes {
                     label.push_str(", ");
                     label.push_str(&self.master_description());
@@ -1360,6 +1366,9 @@ impl<'a> Cx<'a> {
             return None;
         }
         let hit = cache.get_for_export(r, self.job.comp, t)?;
+        // An individual draw may still need its own packing or region fallback.
+        // Keep this count separate from completed frames and packet replays.
+        self.preview_lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         log::debug!(target: "effectcraft_export", "Reused CPU preview at tick {}", t.0);
         Some(hit)
     }
@@ -6567,8 +6576,12 @@ mod tests {
         assert_eq!(stats(), before, "neither path drew a layer");
         let files = cx.kept.get().unwrap().files(0).unwrap();
         assert!(files.is_empty() && files.is_complete() && files.since().is_some());
+        let hits = cx.preview_lookups.load(Ordering::Relaxed);
+        assert!(hits >= 2);
+        assert!(cx.timing(1.0, 1).encoder.contains("exact CPU preview"));
         drop(live);
         assert_eq!(cx.frame(comp, 0).data, expected.data);
+        assert_eq!(cx.preview_lookups.load(Ordering::Relaxed), hits);
         assert!(stats().misses > before.misses, "a cold frame renders normally");
     }
 
