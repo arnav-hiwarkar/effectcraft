@@ -162,3 +162,118 @@ fn wrong_context_size_cancellation_and_device_loss_cannot_deliver_results() {
     assert!(matches!(g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &live), Err(PackedError::Device(_))));
     assert!(g.ctx.yuv_pipe().unwrap().pool.lock().unwrap().free.is_empty());
 }
+
+// Only the matching word count leaves the device. The reference comes from the
+// independent CPU surface writer, including the UV order and P010 low bits.
+fn compare_surface(device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, expected: &[u8]) -> wgpu::Buffer {
+    use wgpu::util::DeviceExt;
+    assert_eq!(src.usage(), wgpu::BufferUsages::STORAGE);
+    assert_eq!(src.size(), expected.len() as u64);
+    let reference =
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("CPU surface"), contents: expected, usage: wgpu::BufferUsages::STORAGE });
+    let matched = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("matching surface words"),
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let shader = r#"
+        @group(0) @binding(0) var<storage, read> src: array<u32>;
+        @group(0) @binding(1) var<storage, read> golden: array<u32>;
+        @group(0) @binding(2) var<storage, read_write> matched: atomic<u32>;
+        @compute @workgroup_size(64)
+        fn compare(@builtin(global_invocation_id) id: vec3u) {
+            if id.x < arrayLength(&src) && src[id.x] == golden[id.x] {
+                atomicAdd(&matched, 1u);
+            }
+        }
+    "#;
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(shader.into()) });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("compare"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: src.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: reference.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: matched.as_entire_binding() },
+        ],
+    });
+    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups((src.size() / 4).div_ceil(64) as u32, 1, 1);
+    drop(pass);
+    matched
+}
+
+#[test]
+fn device_surface_matches_cpu_words_without_mapping_the_frame() {
+    use effectcraft_raster::yuv::surface::{Colour, Format, Plane, Surface};
+    let Some(g) = gpu() else { return };
+    let cancel = AtomicBool::new(false);
+    let bg = [0.125, 0.25, 0.5];
+    for (width, format) in [(68, Format::Nv12 { dither: false }), (68, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
+        let height = 34;
+        let mut s = Scene::new(BitDepth::Bpc32);
+        s.comp.width = width;
+        s.comp.height = height;
+        *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+        let mut card = s.solid([0.75, 0.5, 0.25], 24, 12);
+        card.switches.sampling = effectcraft_project::Sampling::Bilinear;
+        s.push(card);
+        let r = Renderer::new(&s.p, &Pattern, opts());
+        let rgba = r.comp_frame_cpu(s.cid, Tick::ZERO);
+        let stride = width as usize * if format == Format::P010Le { 2 } else { 1 };
+        let len = stride * height as usize;
+        let mut expected = vec![0; len + len / 2];
+        let (y, uv) = expected.split_at_mut(len);
+        Surface { format, colour: Colour::BT709_LIMITED, width, height, y: Plane { bytes: y, stride }, uv: Plane { bytes: uv, stride } }
+            .write_over(&rgba, bg)
+            .unwrap();
+        let before = g.ctx.transfer_stats();
+        let maps = g.ctx.packed_movie_traffic().map_requests;
+        let ticket = g.submit_device_surface(&r, s.cid, Tick::ZERO, bg, format, &cancel).unwrap();
+        assert!(ticket.fused());
+        let result = ticket.consume(g, (width, height), format, |device, enc, src| compare_surface(device, enc, src, &expected)).unwrap();
+        g.wait();
+        assert_eq!(before.readbacks, g.ctx.transfer_stats().readbacks);
+        assert_eq!(maps, g.ctx.packed_movie_traffic().map_requests);
+        assert_eq!(read_result(g, &result), ((expected.len() / 4) as u32).to_le_bytes(), "{format:?}");
+    }
+}
+
+#[test]
+fn device_surface_declines_invalid_consumers_before_recording() {
+    use effectcraft_raster::yuv::surface::Format;
+    let Some(other) = gpu() else { return };
+    let g = Gpu::try_headless().unwrap();
+    let mut s = Scene::new(BitDepth::Bpc8);
+    let size = (68, 34);
+    s.comp.width = size.0;
+    s.comp.height = size.1;
+    *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+    let r = Renderer::new(&s.p, &Pattern, opts());
+    let cancel = AtomicBool::new(false);
+    let format = Format::Nv12 { dither: false };
+    let submit = || g.submit_device_surface(&r, s.cid, Tick::ZERO, [0.0; 3], format, &cancel).unwrap();
+    let reject = |_: &wgpu::Device, _: &mut wgpu::CommandEncoder, _: &wgpu::Buffer| panic!("invalid consumer ran");
+    assert_eq!(submit().consume(other, size, format, reject), Err(PackedError::WrongContext));
+    assert_eq!(submit().consume(&g, (34, 68), format, reject), Err(PackedError::Unsupported));
+    assert_eq!(submit().consume(&g, size, Format::Nv12 { dither: true }, reject), Err(PackedError::Unsupported));
+    g.wait();
+    assert_eq!(submit().consume(&g, size, Format::P010Le, reject), Err(PackedError::Unsupported));
+    let stale = submit();
+    g.ctx.yuv_pipe().unwrap().trim();
+    assert_eq!(stale.consume(&g, size, format, reject), Err(PackedError::StaleGeneration));
+    let cancelled = submit();
+    cancel.store(true, Ordering::Release);
+    assert_eq!(cancelled.consume(&g, size, format, reject), Err(PackedError::Cancelled));
+}

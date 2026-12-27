@@ -1,6 +1,9 @@
 //! Native, in-process packed 4:2:0 consumption. Only the result can escape.
 //! The producer and consumer run consecutively on the compositor's queue.
 
+mod device;
+pub use device::DeviceSurfaceSubmission;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
