@@ -97,7 +97,7 @@ def analyze(trace, hashes):
         if digest in seen:
             recurring.add(i)
         seen.add(digest)
-    history_ns = 0
+    history_ns = encode_upper_ns = 0
     counts = Counter()
     modes = Counter()
     next_frame = charged = traced = 0
@@ -126,6 +126,15 @@ def analyze(trace, hashes):
         require(cached + b["carry"] + b["held"] + len(reps) == end - first
                 and b["rgba"] + b["matte"] <= len(reps) and b["unknown"] <= len(reps),
                 "inconsistent reuse counts")
+        require((not b["rgba"] or b["slot"] == "rgba") and (not b["matte"] or b["slot"] == "matte"),
+                "encode hit without matching reuse slot")
+        # Only representatives missing both encoded-file caches reach PNG.
+        # Batches are serial, but render, compression and writes inside one
+        # can overlap. Include its wall once in the upper bound only.
+        encodes = len(reps) - b["rgba"] - b["matte"]
+        counts["png_encodes"] += encodes
+        if encodes:
+            encode_upper_ns += b["ns"]
         for key in ("renderer", "slot", "parts"):
             modes[f"{key}={b[key]}"] += end - first - cached
         counts["representatives"] += len(reps)
@@ -163,7 +172,9 @@ def analyze(trace, hashes):
     counts["avoided_request_px"] = total * area - counts["requested_px"]
     verdict = ("kill_principal" if 4 * charged < wall else
                "insufficient_alone" if 169 * charged < 69 * wall else "needs_ablation")
-    return dict(export=done, recurring=len(recurring), unlimited_history_batch_share=history_ns / wall,
+    png_encode = dict(lower_ns=0, upper_ns=encode_upper_ns, upper_share=encode_upper_ns / wall,
+                      screen="below_15_percent" if 20 * encode_upper_ns < 3 * wall else "unresolved")
+    return dict(export=done, png_encode=png_encode, recurring=len(recurring), unlimited_history_batch_share=history_ns / wall,
                 adjacent_equal=len(identical), counts=dict(counts), modes=dict(modes),
                 candidate_batch_ns=charged, candidate_batch_share=charged / wall, verdict=verdict)
 

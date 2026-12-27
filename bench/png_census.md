@@ -53,3 +53,21 @@ measurement. They have no implied zero or speedup.
   a decline reason. Inspect observed scene lists, including declines, before
   promoting a path. A firing in fewer than two distinct scenes warrants
   only a cheap check absent template evidence. Repeated trials count once.
+
+## H97 exclusive PNG encode screen
+
+Use `png_encode.screen` independently of the adjacent-repeat verdict. Each
+representative except an RGBA or matte file hit requests one PNG encode.
+A full disk hit, carry, held follower or cycle replay needs none. Sum the
+wall of serial batches with at least one encode once each and divide by
+the same sequence's elapsed export wall. This gives `upper_share`. No
+worker times enter that sum. The receipts cannot separate compression
+from rendering, packing or publication inside a batch. The lower bound
+is zero even when all pictures are unique.
+
+Only a ceiling strictly below 15% screens out the encoder route for the
+observed trace. At or above 15% the result remains unresolved. A 90%
+mixed batch could contain almost no exposed compression. The bounds
+describe traced wall, not a measured speedup. Reanalyze old raw traces
+to populate the field. Older JSON reports retain a null bound in the
+corpus summary.
