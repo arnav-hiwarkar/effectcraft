@@ -2103,6 +2103,57 @@ async fn movie_batch(
     job.movie_frames(comp, ks, held, (channels, w, h), input).await
 }
 
+/// Mux a complete borrowed AVC sequence without constructing a video
+/// encoder. Both producers retain their packet backing until the last write.
+fn write_ready_avc<'p>(
+    job: &Cx,
+    comp: &Comp,
+    st: &mut State<'_>,
+    setup: MovieSetup<'_>,
+    entry: SampleEntry,
+    delay: Option<i64>,
+    mut packet_at: impl FnMut(u64) -> Result<(WriteSample<'p>, bool)>,
+) -> Result<Report> {
+    let MovieSetup { tracks, window, span_end, mut cursor, samples, .. } = setup;
+    let MovieTracks { rate, movie_ts, total, w, h, .. } = tracks;
+    let with_audio = tracks.audio.is_some();
+    check_movie_stop(job)?;
+    let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
+    let first = job.timed(Stage::Write, || job.create(&path))?;
+    let mut file = Broadcast { first, copies: Vec::new() };
+    let mut opts = WriterOptions::new(Brand::Mp4);
+    opts.movie_timescale = movie_ts;
+    let t = Instant::now();
+    let mux = fragment::Mux::new(&mut file, opts, job.options.fragmented_mp4, total).map_err(mux_err);
+    job.add_time(Stage::Write, t);
+    let mut mux: Writer = mux?;
+    let (video, mut audio) = tracks.add(job, comp, entry, delay, &mut mux)?;
+    let mut at = 0;
+    while let Some(end) = window.next_end(at, total) {
+        audio.drain(job, &mut mux)?;
+        job.timed(Stage::Write, || -> Result<()> {
+            for index in at..end {
+                check_movie_stop(job)?;
+                let (sample, replay) = packet_at(index)?;
+                mux.write_sample(video, sample).map_err(mux_err)?;
+                if replay {
+                    job.wrote_replay(1);
+                }
+            }
+            Ok(())
+        })?;
+        let until = if end == total { span_end } else { job.settings.frame_time(comp, end) };
+        audio.until(job, &mut mux, until, &mut cursor)?;
+        st.advance(end - at)?;
+        at = end;
+    }
+    check_movie_stop(job)?;
+    audio.finish(job, &mut mux, samples)?;
+    job.timed(Stage::Write, || mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err)))?;
+    let bytes = job.timed(Stage::Write, || file.first.finish())?;
+    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
+}
+
 /// None only for a proven pre-dispatch refusal, before progress, output or
 /// companions. A missing first packet says nothing about submitted input.
 async fn movie_attempt<'a>(
@@ -2112,6 +2163,20 @@ async fn movie_attempt<'a>(
     companions: &mut Option<&mut dyn Av1Muxes>,
     setup: MovieSetup<'a>,
 ) -> Result<Option<Report>> {
+    if companions.is_none()
+        && setup.external.is_none()
+        && let Some(link) = job.source_link.as_deref()
+        && let Some((entry, delay)) = link.complete_track(st.total)
+    {
+        let mut packets = link.packets();
+        let report = write_ready_avc(job, comp, st, setup, entry, delay, |_| {
+            let sample = packets.next().flatten().ok_or_else(|| enc("missing linked AVC sample"))?;
+            Ok((sample, false))
+        })?;
+        let _ = job.linked_samples.set(st.total);
+        let _ = job.passed_through.set("remuxed original samples");
+        return Ok(Some(report));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if companions.is_none()
         && job.cut_groups.is_none()

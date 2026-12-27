@@ -11,8 +11,8 @@ use effectcraft_render::memory::MemoryHolder;
 use schedule::{Group, Schedule};
 
 use super::{
-    Arc, Brand, Broadcast, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, OutputFormat, Packet, Pixels, Report,
-    Result, SampleEntry, Stage, State, VideoEncoder, Write, WriteSample, Writer, WriterOptions, Yuv420, check_movie_stop, h264_config, mux_err,
+    Arc, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, OutputFormat, Packet, Pixels, Report, Result, SampleEntry,
+    Stage, State, VideoEncoder, WriteSample, Yuv420, check_movie_stop, h264_config,
 };
 use crate::cert::ExactBatch;
 use crate::pipeline::Held;
@@ -380,48 +380,15 @@ pub(super) async fn select(job: &Cx<'_>, comp: &Comp, setup: &MovieSetup<'_>) ->
 
 impl Winner {
     pub(super) fn write(self, job: &Cx, comp: &Comp, st: &mut State<'_>, setup: MovieSetup<'_>) -> Result<Report> {
-        let MovieSetup { tracks, window, span_end, mut cursor, samples, .. } = setup;
-        let MovieTracks { rate, movie_ts, total, w, h, .. } = tracks;
-        let with_audio = tracks.audio.is_some();
+        let rate = setup.tracks.rate;
         let first = self.groups.first().ok_or_else(|| super::enc("missing H.264 seed"))?;
         let (entry, delay, k) = (first.entry.clone(), first.delay, first.packets.len());
-        check_movie_stop(job)?;
-        let path = job.place_stream(w, h, total, rate.as_f64(), with_audio);
-        let first = job.timed(Stage::Write, || job.create(&path))?;
-        let mut file = Broadcast { first, copies: Vec::new() };
-        let mut opts = WriterOptions::new(Brand::Mp4);
-        opts.movie_timescale = movie_ts;
-        let t = Instant::now();
-        let mux = super::fragment::Mux::new(&mut file, opts, job.options.fragmented_mp4, total).map_err(mux_err);
-        job.add_time(Stage::Write, t);
-        let mut mux: Writer = mux?;
-        let (video, mut audio) = tracks.add(job, comp, entry, delay, &mut mux)?;
-        let mut at = 0;
-        while let Some(end) = window.next_end(at, total) {
-            audio.drain(job, &mut mux)?;
-            job.timed(Stage::Write, || -> Result<()> {
-                for index in at..end {
-                    check_movie_stop(job)?;
-                    let group = self.order.get(index as usize / k).ok_or_else(|| super::enc("missing H.264 group"))?;
-                    let packet = &self.groups[group.slot].packets[index as usize % k];
-                    let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
-                    mux.write_sample(video, sample).map_err(mux_err)?;
-                    if group.replay {
-                        job.wrote_replay(1);
-                    }
-                }
-                Ok(())
-            })?;
-            let until = if end == total { span_end } else { job.settings.frame_time(comp, end) };
-            audio.until(job, &mut mux, until, &mut cursor)?;
-            st.advance(end - at)?;
-            at = end;
-        }
-        check_movie_stop(job)?;
-        audio.finish(job, &mut mux, samples)?;
-        job.timed(Stage::Write, || mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err)))?;
-        let bytes = job.timed(Stage::Write, || file.first.finish())?;
-        Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
+        super::write_ready_avc(job, comp, st, setup, entry, delay, |index| {
+            let group = self.order.get(index as usize / k).ok_or_else(|| super::enc("missing H.264 group"))?;
+            let packet = &self.groups[group.slot].packets[index as usize % k];
+            let sample = WriteSample { data: &packet.data, duration: rate.den as u32, composition_offset: packet.cto, is_sync: packet.key };
+            Ok((sample, group.replay))
+        })
     }
 }
 
