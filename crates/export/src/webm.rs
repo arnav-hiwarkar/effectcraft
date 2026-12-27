@@ -1071,7 +1071,7 @@ mod tests {
     #[test]
     fn vp9_pair_reuse_requires_a_complete_match_even_outside_the_probe() {
         let size = (33, 6);
-        let hints = priors::Priors { index: 7, size, source: None, repeated_rows: Some(priors::Confidence::Sampled), search: Vec::new() };
+        let hints = priors::Priors { index: 7, size, source: None, repeated_rows: Some(priors::Confidence::Sampled), still_input: false, search: Vec::new() };
         let mut pair: Vec<u8> = (0..size.0 * 8).map(|i| i as u8).collect();
         // Same probe prefix, different colour at the odd right edge of the bottom row.
         pair.copy_within(..64, size.0 as usize * 4);

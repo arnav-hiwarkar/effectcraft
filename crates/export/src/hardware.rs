@@ -1866,7 +1866,7 @@ mod tests {
             qp_delta: Some(-1),
             confidence: Confidence::Analytic,
         };
-        let prior = |source, index| Priors { index, size, source: Some(source), repeated_rows: None, search: Vec::new() };
+        let prior = |source, index| Priors { index, size, source: Some(source), repeated_rows: None, still_input: false, search: Vec::new() };
         let hints = prior(solid, 8);
         assert_eq!(analytic_prior(&hints, 8, size).and_then(|s| s.transition), solid.transition);
         assert!(analytic_prior(&hints, 9, size).is_none());

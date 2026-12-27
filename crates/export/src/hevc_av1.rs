@@ -12,7 +12,7 @@ mod still;
 
 use changes::Changes;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use craft_media::isobmff::{Av1Config, CodecConfig, FourCc, HevcConfig, SampleEntry};
 use effectcraft_project::BitDepth;
@@ -39,7 +39,7 @@ fn planes_of(bits: u8) -> Yuv420 {
 #[derive(Default)]
 struct Words {
     buf: Planes<u16>,
-    source: Option<Weak<Frame420>>,
+    source: Option<still::Source>,
 }
 
 impl Words {
@@ -49,13 +49,36 @@ impl Words {
             Frame420::Bits10(deep) => return deep,
         };
         let shared = shared.filter(|p| std::ptr::eq(p.as_ref(), frame));
-        if let (Some(last), Some(now)) = (&self.source, shared)
+        if let (Some(still::Source::Packed(last)), Some(now)) = (&self.source, shared)
             && last.as_ptr() == Arc::as_ptr(now)
         {
             log::debug!(target: "effectcraft_export", "verified held 4:2:0 input, reused widened planes");
             return &self.buf;
         }
-        self.source = shared.map(Arc::downgrade);
+        self.widen(f, shared.map(|p| still::Source::Packed(Arc::downgrade(p))))
+    }
+
+    fn prepare_still<'a>(&'a mut self, frame: &'a Frame420, owner: Option<still::Source>) -> &'a Planes<u16> {
+        let f = match frame {
+            Frame420::Bits8(f) => f,
+            Frame420::Bits10(deep) => return deep,
+        };
+        if self.source.as_ref().zip(owner.as_ref()).is_some_and(|(last, now)| last.same(now)) {
+            log::debug!(target: "effectcraft_export", "HEVC still prior reused bound input");
+            return &self.buf;
+        }
+        // Rebind a fresh allocation only after comparing every widened sample.
+        if hold::same(frame, &self.buf) {
+            self.source = owner;
+            log::debug!(target: "effectcraft_export", "HEVC still prior matched all widened input samples");
+            return &self.buf;
+        }
+        log::debug!(target: "effectcraft_export", "HEVC still prior declined=input-mismatch");
+        self.widen(f, owner)
+    }
+
+    fn widen(&mut self, f: &Planes<u8>, owner: Option<still::Source>) -> &Planes<u16> {
+        self.source = owner;
         let buf = &mut self.buf;
         for (to, from) in [(&mut buf.y, &f.y), (&mut buf.u, &f.u), (&mut buf.v, &f.v)] {
             to.clear();
@@ -435,7 +458,17 @@ impl Hevc<'_> {
                     self.previous = Some(index);
                     return Ok(vec![packet]);
                 }
-                HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
+                // The separate fixed-reference experiment already compared
+                // repacked input above. Avoid a second scan on its misses.
+                let still_input = self.bits == 8
+                    && (self.still.is_none() || self.gop.is_some())
+                    && hints.is_some_and(|h| h.still_input && h.follows((self.w, self.h), index, previous, self.enc.config().keyint));
+                let words = if still_input {
+                    self.planes.prepare_still(&frame, still::Source::new(pixels, serial))
+                } else {
+                    self.planes.prepare(&frame, shared)
+                };
+                HevcPlanes::Borrowed(words)
             }
         };
         let p = picture.planes();
@@ -685,6 +718,28 @@ mod tests {
         let observer = Arc::downgrade(&first);
         drop(first);
         assert!(observer.upgrade().is_none());
+    }
+
+    #[test]
+    fn false_still_replaces_the_last_cr_word_and_invalidates_the_old_owner() {
+        let picture = |last| {
+            let mut planes = Planes { y: vec![16; 18 * 16], u: vec![128; 9 * 8], v: vec![128; 9 * 8] };
+            *planes.v.last_mut().unwrap() = last;
+            Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(planes)))
+        };
+        let (a, copy, edit) = (picture(128), picture(128), picture(129));
+        let mut words = Words::default();
+        for px in [&a, &copy, &copy, &edit, &copy] {
+            let frame = px.planes(8, 18, 16).unwrap();
+            let actual = words.prepare_still(&frame, still::Source::new(px, Some(px)));
+            let mut ordinary = Words::default();
+            assert_eq!(actual, ordinary.prepare(&frame, None));
+        }
+        // An ordinary write between predictions must also retire the binding.
+        words.prepare(&edit.planes(8, 18, 16).unwrap(), None);
+        let restored = copy.planes(8, 18, 16).unwrap();
+        let actual = words.prepare_still(&restored, still::Source::new(&copy, Some(&copy)));
+        assert!(hold::same(&restored, actual));
     }
 
     fn check_hevc(profile: CodecProfile, mode: RateControlMode, interval: u32, frames: &[u8], skipped: usize) {
