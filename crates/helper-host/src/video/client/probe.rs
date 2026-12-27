@@ -369,6 +369,19 @@ impl Opened {
         (compact.inputs == checked + 1 && self.delay == 8 && compact.readback == expected).then_some((mode, checked))
     }
 
+    pub(super) fn matches_cqp_launch(&self, api: &str, p: &EncodeParams, depth: u8, mode: Option<&str>, qp: u8) -> bool {
+        if let Some(mode) = mode {
+            return self.confirmed_mode(api, p, depth, mode, Some(qp));
+        }
+        let Some(bridge) = &self.bridge else { return false };
+        // Plain CQP submits the entire preroll. Only an explicitly selected
+        // clone or surface preset can account for fewer input pictures.
+        bridge.requested_mode.is_none()
+            && bridge.requested_intel.is_none()
+            && bridge.probe_inputs.is_none_or(|count| count == bridge.probe_frames)
+            && self.live_packets(api, p) == Some(3)
+    }
+
     /// Validate the operator selection after open. For CQP the caller must
     /// also use open_cqp_encoder_bounded to verify the three actual samples.
     pub fn confirmed_mode(&self, api: &str, p: &EncodeParams, depth: u8, mode: &str, qp: Option<u8>) -> bool {

@@ -138,7 +138,9 @@ impl Fake {
                 EncodeCaps { codec: "hevc".into(), profiles: vec!["main".into()], bit_depths: vec![10], ..caps.clone() },
                 EncodeCaps { profiles: vec!["main10".into()], bit_depths: vec![8, 10], ..caps },
             ],
-            "cqp" => vec![EncodeCaps { codec: "hevc".into(), profiles: vec!["main".into()], rate_control: vec!["hevc_cqp".into()], ..caps }],
+            name if name.starts_with("cqp") => {
+                vec![EncodeCaps { codec: "hevc".into(), profiles: vec!["main".into()], rate_control: vec!["hevc_cqp".into()], ..caps }]
+            }
             "vt_quality" => vec![EncodeCaps { rate_control: vec!["vt_quality_permille".into()], ..caps }],
             "split_caps" => vec![
                 EncodeCaps { bit_depths: vec![10], ..caps.clone() },
@@ -156,7 +158,7 @@ impl Fake {
             ("videotoolbox:0", "VideoToolbox")
         } else if self.is("patch") || self.is("planar_repeat") {
             ("qsv", "qsv")
-        } else if self.scenario.starts_with("drain_") {
+        } else if self.scenario.starts_with("drain_") || self.scenario.starts_with("cqp_") {
             ("nvenc", "nvenc")
         } else {
             ("nvenc:0", "nvenc")
@@ -373,16 +375,31 @@ impl Fake {
                 let _ = writeln!(out, "{MAGIC}{reply}");
                 let _ = out.flush();
             }
-            VideoRequest::EncodeOpen(open) if self.is("cqp") => {
+            VideoRequest::EncodeOpen(open) if self.scenario.starts_with("cqp") => {
                 // Opaque synthetic config and probe bytes. Echo the actual wire
                 // values so a lost QP or a leaked bitrate fails negotiation.
-                let reply = serde_json::json!({
+                let mut reply = serde_json::json!({
                     "op":"encode.opened", "job":open.job, "codec_config":"AQID", "delay":1, "reorder":0, "hardware":true,
                     "provider":"nvenc", "profile":open.profile, "bit_depth":open.bit_depth, "probe_frames":11,
                     "requested_rate":{"mode":"cqp", "hevc_cqp":open.hevc_cqp, "average_kbps":open.bitrate_kbps,
                                       "peak_kbps":0, "buffer_kbits":0, "driver_readback":false},
                     "cqp_probe":["AQ==","Ag==","Aw=="]
                 });
+                if self.scenario.starts_with("cqp_") {
+                    reply["probe_frames"] = 4.into();
+                    reply["live_probe"] = serde_json::json!({
+                        "kind":"forced_idr","codec":open.codec,"width":open.width,"height":open.height,
+                        "rate":open.rate,"keyint":open.keyint,"checked_packets":3
+                    });
+                    match self.scenario.as_str() {
+                        "cqp_missing" => reply["live_probe"] = serde_json::Value::Null,
+                        "cqp_stale" => reply["live_probe"]["rate"] = serde_json::json!([24, 1]),
+                        "cqp_short" => reply["live_probe"]["checked_packets"] = 2.into(),
+                        "cqp_delay" => reply["probe_frames"] = 5.into(),
+                        "cqp_preset" => reply["requested_mode"] = "speed-cqp".into(),
+                        _ => {}
+                    }
+                }
                 let mut out = std::io::stdout().lock();
                 let _ = writeln!(out, "{MAGIC}{reply}");
                 let _ = out.flush();
@@ -1012,6 +1029,29 @@ fn check_capabilities(exe: &Path) -> bool {
             false => matches!(result, Some(Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))),
         };
         all &= check("video: a matching CQP echo still requires acceptance of the actual probe", seen && outcome, &result);
+    }
+
+    for scenario in ["cqp_live", "cqp_missing", "cqp_stale", "cqp_short", "cqp_delay", "cqp_preset", "cqp_override"] {
+        let mut cmd = command(exe, scenario);
+        cmd.env_remove("EFFECTCRAFT_HW_RATE").env_remove("EFFECTCRAFT_NVENC_TRIAL");
+        if scenario == "cqp_override" {
+            cmd.env("EFFECTCRAFT_HW_RATE", "vbr");
+        }
+        let point = EncodeParams { device: "nvenc".into(), codec: Codec::Hevc, profile: "main".into(), bitrate_kbps: 0, ..params() };
+        let mut seen = false;
+        let result = named(cmd).and_then(|mut h| {
+            h.open_cqp_encoder_bounded(&point, 22, 16 << 20, |_, _| {
+                seen = true;
+                true
+            })
+            .map(|_| ())
+        });
+        let ok = if scenario == "cqp_live" {
+            seen && result.is_ok()
+        } else {
+            !seen && matches!(result, Err(VideoError::Job { code: ErrorCode::Unsupported, .. }))
+        };
+        all &= check("video: only the selected live CQP session reaches sample verification", ok, (scenario, &result));
     }
 
     let mut h = start(exe, "vt_quality", 20_000).ok();
