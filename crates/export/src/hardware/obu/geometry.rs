@@ -94,18 +94,37 @@ impl Geometry {
         while !sample.is_empty() {
             let (kind, payload) = super::next(&mut sample)?;
             if matches!(kind, 3 | 6) {
-                return self.frame(&mut Bits(payload, 0));
+                return self.frame(payload, None);
             }
         }
         Err("missing AV1 frame geometry".into())
     }
 
-    fn frame(&self, b: &mut Bits<'_>) -> Result<(), String> {
-        let key = match b.read(4)? {
-            1 => true,
-            3 => false,
-            _ => return Err("expected one shown AV1 key or inter frame".into()),
-        };
+    /// Only slots refreshed by a showable hidden inter frame are eligible
+    /// for a repeat. The caller commits the mask after the complete unit.
+    pub(super) fn reordered_frame(&self, payload: &[u8], hidden: &mut u8) -> Result<(), String> {
+        if self.id != 0 {
+            return Err("reordered AV1 trial does not support frame IDs".into());
+        }
+        self.frame(payload, Some(hidden))
+    }
+
+    fn frame(&self, payload: &[u8], hidden: Option<&mut u8>) -> Result<(), String> {
+        let b = &mut Bits(payload, 0);
+        if b.flag()? {
+            let slot = b.read(3)?;
+            if !hidden.is_some_and(|mask| *mask & (1 << slot) != 0) || payload.len() != 1 || b.read(4)? != 8 {
+                return Err("AV1 repeat needs a showable hidden reference".into());
+            }
+            return Ok(());
+        }
+        let kind = b.read(2)?;
+        let shown = b.flag()?;
+        let key = kind == 0;
+        if kind > 1 || (!shown && (key || hidden.is_none())) {
+            return Err("expected an AV1 key or inter frame in the selected mode".into());
+        }
+        let showable = !shown && b.flag()?;
         let resilient = key || b.flag()?;
         b.read(1)?; // disable_cdf_update
         let screen = match self.screen {
@@ -118,7 +137,7 @@ impl Geometry {
         b.read(self.id)?;
         let explicit = b.flag()?;
         b.read(self.order)?;
-        let inherited = !key && self.references(b, resilient, explicit)?;
+        let (inherited, refresh) = if key { (false, 255) } else { self.references(b, resilient, explicit)? };
         let size = if explicit && !inherited { (b.read(self.width_bits)? + 1, b.read(self.height_bits)? + 1) } else { self.size };
         if size != self.size {
             return Err(format!("AV1 frame aperture {size:?} differs from requested {:?}", self.size));
@@ -131,14 +150,25 @@ impl Geometry {
         if !inherited && b.flag()? && (b.read(16)? + 1, b.read(16)? + 1) != self.size {
             return Err("AV1 render dimensions differ from the requested output".into());
         }
+        if let Some(mask) = hidden {
+            // A resilient inter can invalidate prior references via
+            // ref_order_hint. Never accept a repeat from an uncertain slot.
+            if resilient && self.order != 0 {
+                *mask = 0;
+            }
+            *mask &= !refresh;
+            if showable {
+                *mask |= refresh;
+            }
+        }
         Ok(())
     }
 
-    fn references(&self, b: &mut Bits<'_>, resilient: bool, explicit: bool) -> Result<bool, String> {
+    fn references(&self, b: &mut Bits<'_>, resilient: bool, explicit: bool) -> Result<(bool, u8), String> {
         if !resilient {
             b.read(3)?; // primary_ref_frame
         }
-        b.read(8)?; // refresh_frame_flags
+        let refresh = b.read(8)? as u8; // refresh_frame_flags
         if resilient {
             for _ in 0..8 {
                 b.read(self.order)?;
@@ -159,11 +189,11 @@ impl Geometry {
         if explicit && !resilient {
             for _ in 0..7 {
                 if b.flag()? {
-                    return Ok(true);
+                    return Ok((true, refresh));
                 }
             }
         }
-        Ok(false)
+        Ok((false, refresh))
     }
 }
 
@@ -198,6 +228,43 @@ mod tests {
         }
         data[1] = (data.len() - 2) as u8;
         data
+    }
+
+    #[test]
+    fn reordered_frames_check_every_aperture_and_only_repeat_hidden_inter_slots() {
+        let sequence = unit(1, &[(24, 0), (5, 4), (4, 9), (4, 8), (10, 639), (9, 359), (11, 0), (1, 0), (10, 0), (1, 1)]);
+        let g = Geometry::new(&sequence, (640, 360), 8).unwrap();
+        let key = [sequence, unit(6, &[(4, 1), (3, 0)])].concat();
+        let inter = |hidden: bool, refresh, wrong: bool| {
+            let mut fields = vec![(4, if hidden { 2 } else { 3 })];
+            if hidden {
+                fields.push((1, 1)); // showable_frame
+            }
+            fields.extend([(3, 0), (3, 0), (8, refresh), (21, 0), (1, u32::from(wrong))]);
+            if wrong {
+                fields.extend([(16, 2), (16, 3)]);
+            }
+            unit(6, &fields)
+        };
+        let repeat = unit(3, &[(1, 1), (3, 2), (4, 8)]);
+        let shown = inter(false, 1, false);
+        let group = [inter(true, 4, false), inter(true, 2, false), shown.clone()].concat();
+        let parse = |data: &[u8], mask: &mut u8| super::super::reordered_picture(data, &g, mask);
+        let mut mask = 0;
+        assert!(parse(&key, &mut mask).unwrap());
+        assert!(parse(&repeat, &mut mask).is_err());
+        assert!(!parse(&group, &mut mask).unwrap());
+        assert!(!parse(&repeat, &mut mask).unwrap());
+        assert!(g.sample(&group).is_err());
+        assert!(g.sample(&repeat).is_err());
+        assert!(parse(&[inter(true, 4, true), shown.clone()].concat(), &mut mask).is_err());
+        assert!(parse(&[shown.clone(), shown].concat(), &mut mask).is_err());
+        assert!(parse(&inter(true, 4, false), &mut mask).is_err());
+        parse(&inter(false, 4, false), &mut mask).unwrap();
+        assert!(parse(&repeat, &mut mask).is_err());
+        parse(&group, &mut mask).unwrap();
+        parse(&key, &mut mask).unwrap();
+        assert!(parse(&repeat, &mut mask).is_err());
     }
 
     #[test]

@@ -13,6 +13,8 @@ mod nvenc;
 mod software;
 #[cfg(target_os = "linux")]
 pub use software::link::{HelperLinker, LinkedShot, PreparedShot, ShotInput};
+#[cfg(target_os = "linux")]
+pub use software::reordered::{inspect_reordered_av1, reordered_av1_trial};
 mod vt;
 
 use std::collections::HashSet;

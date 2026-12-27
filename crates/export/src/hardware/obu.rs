@@ -69,6 +69,103 @@ pub(super) fn picture(sample: &[u8]) -> Result<bool, String> {
     }
 }
 
+/// Offline AV1 admission only. All current live providers still call
+/// `picture`. A repeat carries a slot index, never a standalone frame type.
+pub struct ReorderedAv1 {
+    geometry: geometry::Geometry,
+    sequence: Vec<u8>,
+    config: Vec<u8>,
+    hidden: u8,
+    count: u64,
+    frames: u64,
+    keyint: u64,
+}
+
+impl ReorderedAv1 {
+    /// Start at a clean key, then call `push` on every remaining MP4 sample
+    /// in temporal-unit order. Keep all results provisional until `finish`.
+    pub fn start(request: &HardwareRequest, first: &[u8]) -> Result<Self, String> {
+        if request.codec != super::HardwareCodec::Av1 || request.frames < 33 || request.keyint < 33 || !picture(first)? {
+            return Err("reordered trial needs a clean key and two complete 16-frame groups".into());
+        }
+        let entry = configuration(first, request, false)?;
+        let geometry = geometry::Geometry::new(&entry.config_obus, (request.width, request.height), 8)?;
+        let mut state = Self {
+            config: entry.to_bytes(),
+            sequence: entry.config_obus,
+            geometry,
+            hidden: 0,
+            count: 0,
+            frames: request.frames,
+            keyint: request.keyint.into(),
+        };
+        state.push(first)?;
+        Ok(state)
+    }
+
+    pub fn push(&mut self, sample: &[u8]) -> Result<bool, String> {
+        if self.count >= self.frames {
+            return Err("extra reordered AV1 sample".into());
+        }
+        validate(&self.sequence, sample)?;
+        let mut hidden = self.hidden;
+        let key = reordered_picture(sample, &self.geometry, &mut hidden)?;
+        if key != self.count.is_multiple_of(self.keyint) {
+            return Err("unexpected reordered AV1 sync position".into());
+        }
+        self.hidden = hidden;
+        self.count += 1;
+        Ok(key)
+    }
+
+    /// Return the AV1 configuration record only after the expected count.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        if self.count != self.frames {
+            return Err("incomplete reordered AV1 stream".into());
+        }
+        Ok(self.config)
+    }
+}
+
+fn reordered_picture(mut rest: &[u8], geometry: &geometry::Geometry, hidden: &mut u8) -> Result<bool, String> {
+    let mut sequence = false;
+    let mut coded = false;
+    let mut shown = None;
+    let mut separate = false;
+    let mut tiles = false;
+    while !rest.is_empty() {
+        let (kind, payload) = next(&mut rest)?;
+        match kind {
+            SEQUENCE if !sequence && !coded && shown.is_none() => sequence = true,
+            3 | 6 if shown.is_none() && !payload.is_empty() => {
+                if separate && !tiles {
+                    return Err("missing AV1 tiles before next frame".into());
+                }
+                let repeat = payload[0] & 128 != 0;
+                shown = match payload[0] >> 4 {
+                    1 if sequence && !coded => Some(true),
+                    2 => None,
+                    3 => Some(false),
+                    _ if repeat && kind == 3 => Some(false),
+                    _ => return Err("invalid reordered AV1 picture type or missing key sequence".into()),
+                };
+                geometry.reordered_frame(payload, hidden)?;
+                coded = true;
+                separate = kind == 3 && !repeat;
+                tiles = false;
+            }
+            4 if separate && !payload.is_empty() => tiles = true,
+            5 if !payload.is_empty() => {}
+            15 => {}
+            _ => return Err("unexpected AV1 unit or multiple displayed frames".into()),
+        }
+    }
+    if separate && !tiles {
+        return Err("missing AV1 tile group".into());
+    }
+    shown.ok_or_else(|| "no displayed AV1 frame".into())
+}
+
 /// The sequence header of a key frame's sample, as an `av1C` record keeps it.
 fn sequence_unit(sample: &[u8]) -> Result<Option<&[u8]>, String> {
     let mut rest = sample;

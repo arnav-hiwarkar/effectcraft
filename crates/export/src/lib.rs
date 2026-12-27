@@ -107,7 +107,7 @@ pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
 pub use encode::fragment::{FragmentStream, FragmentedMp4, ResumingStream};
 pub use hardware::{
-    HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key,
+    HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, ReorderedAv1, SharedI420, WeakI420, av1_sample_is_key,
 };
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};

@@ -9,6 +9,7 @@ mod provider;
 mod ring;
 mod scene;
 
+pub use packets::{Av1Grid, read_reordered_ivf};
 pub use ring::{CapabilityReceipt, PlanesMut, RingUsage, encode_into, probe};
 pub use scene::SceneNoise;
 

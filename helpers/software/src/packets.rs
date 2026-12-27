@@ -3,6 +3,7 @@ use std::io::{self, BufRead};
 use crate::{Packet, Picture, Request};
 
 mod av1;
+pub use av1::{Av1Grid, read_reordered_ivf};
 mod hevc;
 
 pub(super) const MAX_PACKET: usize = 16 * 1024 * 1024;

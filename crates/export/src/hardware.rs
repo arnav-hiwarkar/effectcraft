@@ -12,6 +12,7 @@ mod b1;
 mod headers;
 mod hevc_order;
 mod obu;
+pub use obu::ReorderedAv1;
 mod patch;
 mod planar;
 mod screen;
