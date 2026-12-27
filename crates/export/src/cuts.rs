@@ -21,7 +21,7 @@ impl Cuts {
         let rate = settings.rate(comp);
         let total = settings.frame_count(comp);
         let limit = u64::from(job.output.keyint(rate.as_f64()));
-        if cuts.is_empty() || cuts.len() as u64 > (total - 1) / 2 {
+        if total == 0 || limit < 2 || cuts.len() as u64 > (total - 1) / 2 {
             return Err(reject("Supply interior cuts with at least two pictures before each cut"));
         }
         let mut ends = Vec::new();
@@ -89,7 +89,8 @@ impl Cuts {
 }
 
 /// Export progressive software H.264 with one closed group per shot. Supply
-/// strictly increasing interior cut times in composition time. Each starts
+/// strictly increasing interior cut times in composition time, or an empty
+/// slice for one shot within the keyframe interval. Each cut starts
 /// on the first output picture at or after that time. Each nonfinal shot
 /// needs at least two pictures and all shots must fit the keyframe interval.
 /// Invalid partitions fail before opening the output. Each shot gets a fresh

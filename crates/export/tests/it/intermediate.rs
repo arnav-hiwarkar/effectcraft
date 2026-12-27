@@ -533,3 +533,69 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     assert!(matches!(error, ExportError::Io(_)));
     assert_eq!(std::fs::read(dest).unwrap(), previous);
 }
+
+#[test]
+fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() {
+    use std::collections::BTreeMap;
+
+    use craft_media::isobmff::open;
+    use effectcraft_export::AvcIntermediate;
+    use effectcraft_export::render_queue::H264Preset;
+
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let output =
+        OutputModule { keyframe_interval: 8, audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let rate = FrameRate::new(10, 1);
+    let mut edit = Project::default();
+    let mut sources = BTreeMap::new();
+    let mut capture = |name: &str, background: [f32; 3], length: i64, cuts: &[i64]| {
+        let (mut p, id) = crate::support::project(None);
+        let comp = p.comp_mut(id).unwrap();
+        comp.background = background;
+        comp.duration = rate.tick_of(length);
+        comp.work_area = (Tick::ZERO, comp.duration);
+        let cuts = cuts.iter().map(|&i| rate.tick_of(i)).collect::<Vec<_>>();
+        let source = job(&p, id, &pool, &settings, &output, name);
+        let clip = block_on(AvcIntermediate::render(source, &cuts, 1 << 20, &mut |_| true)).unwrap();
+        let (footage, _) = pool.probe_and_add_bytes(name, clip.bytes(), false).unwrap();
+        let item = edit.add_item(name, Label::Aqua, None, ItemKind::Footage(footage));
+        sources.insert(item, clip);
+        item
+    };
+    let a = capture("a.mp4", [0.1, 0.8, 0.3], 12, &[3, 6, 9]);
+    let b = capture("b.mp4", [0.2, 0.1, 0.9], 6, &[]);
+    let ItemKind::Footage(f) = &edit.item(a).unwrap().kind else { panic!("expected footage") };
+    let mut comp = Comp::new(f.width, f.height, rate, rate.tick_of(15));
+    // Stack order differs from display order. B[0..6] and A[6..12] must
+    // never coalesce even though the source sample numbers are contiguous.
+    for (item, name, start, end, from) in [(a, "tail", 9, 15, 6), (b, "middle", 3, 9, 0), (a, "head", 0, 3, 0)] {
+        let mut layer = build::layer(&mut edit, &comp, name, LayerSource::Footage { item }, (comp.width, comp.height), None);
+        layer.start_time = rate.tick_of(start - from);
+        layer.in_point = rate.tick_of(start);
+        layer.out_point = rate.tick_of(end);
+        comp.layers.push(layer);
+    }
+    let id = edit.add_item("Assembly", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("assembly.mp4");
+    let target = job(&edit, id, &pool, &settings, &output, path.to_str().unwrap());
+    let report = block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("15 samples copied, 0 re-encoded"));
+    let bytes = std::fs::read(&path).unwrap();
+    let output_movie = open(bytes.as_slice()).unwrap();
+    let mut dst = 0;
+    for (item, range) in [(a, 0..3), (b, 0..6), (a, 6..12)] {
+        let input = sources[&item].bytes();
+        let movie = open(input.as_ref()).unwrap();
+        for src in range {
+            assert_eq!(output_movie.read_sample(bytes.as_slice(), 0, dst).unwrap(), movie.read_sample(input.as_ref(), 0, src).unwrap());
+            dst += 1;
+        }
+    }
+    // Same recipe, dimensions and sample clock cannot vouch for another file.
+    let wrong = sources[&a].clone();
+    sources.insert(b, wrong);
+    let report = block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
+    assert!(!report.timing.encoder.contains("passthrough"));
+}

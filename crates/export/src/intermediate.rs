@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use craft_media::isobmff::{self, Brand, Mp4Writer, SampleEntry, TrackConfig, TrackKind, WriteSample, WriterOptions};
-use effectcraft_project::{Comp, ItemKind, Layer, LayerSource, Project, ProjectSettings, build};
+use effectcraft_project::{Comp, ItemId, ItemKind, Layer, LayerSource, Project, ProjectSettings, build};
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::pipeline::Stage;
@@ -157,6 +157,10 @@ impl Movie {
     fn matches_source(&self, job: &Job<'_>, comp: &Comp) -> bool {
         let Some(layer) = comp.layers.first() else { return false };
         let LayerSource::Footage { item } = layer.source else { return false };
+        self.matches_item(job, item)
+    }
+
+    fn matches_item(&self, job: &Job<'_>, item: ItemId) -> bool {
         let Some(source) = job.project.item(item).filter(|i| i.proxy.is_none()) else { return false };
         let ItemKind::Footage(f) = &source.kind else { return false };
         if (f.width, f.height) != self.size
@@ -177,8 +181,10 @@ impl Movie {
 
     fn plain_layers(&self, job: &Job<'_>, comp: &Comp) -> bool {
         let Some(first) = comp.layers.first() else { return false };
-        let LayerSource::Footage { item } = first.source else { return false };
-        let Some(source) = job.project.item(item) else { return false };
+        comp.layers.iter().all(|layer| layer.source == first.source) && self.plain_footage(job, comp)
+    }
+
+    fn plain_footage(&self, job: &Job<'_>, comp: &Comp) -> bool {
         let mut expected = Comp::new(self.size.0, self.size.1, self.rate, comp.duration);
         expected.work_area = comp.work_area;
         // Rebuild each layer against the same empty comp. Only its timing
@@ -186,7 +192,9 @@ impl Movie {
         // effects, expressions and any future additions to the layer model.
         let mut project = Project::default();
         for layer in &comp.layers {
-            if layer.source != first.source || layer.id.0 > u64::MAX / 2 {
+            let LayerSource::Footage { item } = layer.source else { return false };
+            let Some(source) = job.project.item(item) else { return false };
+            if layer.id.0 > u64::MAX / 2 {
                 return false;
             }
             project.next_id = layer.id.0;
@@ -226,6 +234,22 @@ impl Movie {
     }
 
     fn cuts(&self, comp: &Comp, span: (Tick, Tick), total: u64) -> Option<Vec<Range<usize>>> {
+        let mut cuts: Vec<Range<usize>> = Vec::new();
+        self.visit_cuts(comp, span, total, |layer, start, stop| {
+            let range = self.source_range(layer, start, stop)?;
+            if let Some(last) = cuts.last_mut()
+                && last.end == range.start
+            {
+                last.end = range.end;
+            } else {
+                cuts.push(range);
+            }
+            Some(())
+        })?;
+        Some(cuts)
+    }
+
+    fn visit_cuts(&self, comp: &Comp, span: (Tick, Tick), total: u64, mut visit: impl FnMut(&Layer, Tick, Tick) -> Option<()>) -> Option<()> {
         let (mut cursor, end) = span;
         let frames = self.frame(end)?.checked_sub(self.frame(cursor)?)?;
         if frames == 0 || frames as u64 != total {
@@ -233,7 +257,6 @@ impl Movie {
         }
         let mut layers: Vec<_> = comp.layers.iter().collect();
         layers.sort_unstable_by_key(|layer| layer.in_point);
-        let mut cuts: Vec<Range<usize>> = Vec::new();
         for layer in layers {
             let start = layer.in_point.max(span.0);
             let stop = layer.out_point.min(end);
@@ -245,17 +268,10 @@ impl Movie {
             if start != cursor {
                 return None;
             }
-            let range = self.source_range(layer, start, stop)?;
-            if let Some(last) = cuts.last_mut()
-                && last.end == range.start
-            {
-                last.end = range.end;
-            } else {
-                cuts.push(range);
-            }
+            visit(layer, start, stop)?;
             cursor = stop;
         }
-        (cursor == end).then_some(cuts)
+        (cursor == end).then_some(())
     }
 
     // A full copy needs no index. On the first cut validate the complete

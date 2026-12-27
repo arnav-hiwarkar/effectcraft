@@ -1,5 +1,6 @@
 //! Only an immutable movie produced by our independent AVC encoders can
 //! supply packets. A demuxer's sync flag cannot establish a closed group.
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -119,7 +120,19 @@ impl AvcIntermediate {
     /// An interior one-frame fragment declines reuse to avoid adjacent IDRs
     /// from independent encoders with the same identifier.
     pub async fn export(&self, job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
-        let Some((cuts, link)) = self.plan(job) else { return crate::export_async(job, progress).await };
+        Self::deliver(job, Self::plan(job, |_| Some(self)), progress).await
+    }
+
+    /// Assemble straight cuts across multiple captures. Key the handles by
+    /// project footage item, independent of layer order or source filename.
+    /// Every active item must match its own bytes, frame clock and recipe.
+    /// Missing or incompatible sources fall back to the normal export.
+    pub async fn export_assembly(job: &Job<'_>, sources: &BTreeMap<ItemId, Self>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+        Self::deliver(job, Self::plan(job, |item| sources.get(&item)), progress).await
+    }
+
+    async fn deliver(job: &Job<'_>, plan: Option<(Cuts, Link)>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+        let Some((cuts, link)) = plan else { return crate::export_async(job, progress).await };
         crate::export_with_setup(
             job,
             progress,
@@ -135,16 +148,8 @@ impl AvcIntermediate {
         .await
     }
 
-    fn plan(&self, job: &Job<'_>) -> Option<(Cuts, Link)> {
-        let source = &self.source;
-        let video = OutputModule {
-            audio: source.output.audio,
-            audio_sample_rate: source.output.audio_sample_rate,
-            audio_channels: source.output.audio_channels,
-            audio_format: source.output.audio_format,
-            ..job.output.clone()
-        };
-        if job.options.fragmented_mp4.is_some() || !source.matches_video_recipe(job, &video) {
+    fn plan<'a>(job: &Job<'_>, resolve: impl Fn(ItemId) -> Option<&'a Self>) -> Option<(Cuts, Link)> {
+        if job.options.fragmented_mp4.is_some() || !job.options.strict_footage || job.output.format != OutputFormat::H264 {
             return None;
         }
         let comp = job.project.comp(job.comp)?;
@@ -160,27 +165,67 @@ impl AvcIntermediate {
                     .item(item)
                     .is_some_and(|i| i.proxy.is_none() && matches!(&i.kind, ItemKind::Footage(f) if f.kind == FootageKind::Audio && !f.has_video))
         });
-        if !source.plain_layers(job, &picture) || !source.matches_source(job, &picture) {
+        let span = job.settings.span(comp);
+        // Layer structure is checked even outside the span. A solo layer
+        // there can still hide the visible layers inside the export.
+        let first = picture.layers.iter().find(|l| l.in_point < span.1 && l.out_point > span.0)?;
+        let LayerSource::Footage { item } = first.source else { return None };
+        let source = &resolve(item)?.source;
+        if !source.plain_footage(job, &picture) {
             return None;
         }
-        let LayerSource::Footage { item } = picture.layers.first()?.source else { return None };
         let total = job.settings.frame_count(comp);
-        let ranges = source.cuts(&picture, job.settings.span(comp), total)?;
+        let mut clips = BTreeMap::new();
+        let mut ranges: Vec<(ItemId, Range<usize>)> = Vec::new();
+        source.visit_cuts(&picture, span, total, |layer, start, stop| {
+            let LayerSource::Footage { item } = layer.source else { return None };
+            // A long edit can reference the same on-disk source thousands
+            // of times. Prove each registration only once per pass.
+            let clip = match clips.entry(item) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let clip = resolve(item)?;
+                    let movie = &clip.source;
+                    let video = OutputModule {
+                        audio: movie.output.audio,
+                        audio_sample_rate: movie.output.audio_sample_rate,
+                        audio_channels: movie.output.audio_channels,
+                        audio_format: movie.output.audio_format,
+                        ..job.output.clone()
+                    };
+                    if movie.rate != source.rate || movie.size != source.size || !movie.matches_video_recipe(job, &video) || !movie.matches_item(job, item) {
+                        return None;
+                    }
+                    e.insert(clip.clone())
+                }
+            };
+            let range = clip.source.source_range(layer, start, stop)?;
+            if let Some((previous, last)) = ranges.last_mut()
+                && *previous == item
+                && last.end == range.start
+            {
+                last.end = range.end;
+            } else {
+                ranges.push((item, range));
+            }
+            Some(())
+        })?;
         let mut ends = Vec::new();
         let mut copies = Vec::new();
         let mut at = 0u64;
-        for range in ranges {
+        for (item, range) in ranges {
+            let index = &clips.get(&item)?.index;
             let mut pos = range.start;
-            let mut group = self.index.ends.partition_point(|&end| end <= pos);
+            let mut group = index.ends.partition_point(|&end| end <= pos);
             while pos < range.end {
                 // A short source can be repeated across a very long timeline.
                 if ends.len() >= 65_536 {
                     return None;
                 }
-                let end = *self.index.ends.get(group)?;
+                let end = *index.ends.get(group)?;
                 let stop = end.min(range.end);
-                if self.index.samples.get(pos)?.sync && stop == end {
-                    copies.push(CopyRun { at, source: pos..end });
+                if index.samples.get(pos)?.sync && stop == end {
+                    copies.push(CopyRun { at, item, source: pos..end });
                 }
                 at = at.checked_add((stop - pos) as u64)?;
                 ends.push(at);
@@ -191,31 +236,32 @@ impl AvcIntermediate {
         if copies.is_empty() {
             return None;
         }
-        let cuts = Cuts::linked(ends, total, video.keyint(source.rate.as_f64()))?;
-        Some((cuts, Link { clip: self.clone(), item, copies }))
+        let cuts = Cuts::linked(ends, total, job.output.keyint(source.rate.as_f64()))?;
+        Some((cuts, Link { clips, copies }))
     }
 }
 
 struct CopyRun {
+    item: ItemId,
     at: u64,
     source: Range<usize>,
 }
 
 pub(crate) struct Link {
-    clip: AvcIntermediate,
-    item: ItemId,
+    clips: BTreeMap<ItemId, AvcIntermediate>,
     copies: Vec<CopyRun>,
 }
 
 impl Link {
     pub(crate) fn compatible(&self, entry: &SampleEntry, delay: i64) -> bool {
-        let source = &self.clip.index;
-        source.edit == -delay && source.entry.format == entry.format && source.entry.codec == entry.codec && source.entry.video == entry.video
+        self.clips.values().all(|clip| {
+            let source = &clip.index;
+            source.edit == -delay && source.entry.format == entry.format && source.entry.codec == entry.codec && source.entry.video == entry.video
+        })
     }
 
     pub(crate) fn current(&self, job: &Job<'_>) -> bool {
-        let Some(ItemKind::Footage(f)) = job.project.item(self.item).map(|i| &i.kind) else { return false };
-        job.footage.matches_movie(self.item, f, &self.clip.source.movie)
+        self.clips.iter().all(|(&item, clip)| clip.source.matches_item(job, item))
     }
 
     pub(crate) fn first(&self) -> u64 {
@@ -228,10 +274,11 @@ impl Link {
             if run.at != *at {
                 return Ok(run.at);
             }
-            for sample in &self.clip.index.samples[run.source.clone()] {
-                let data = &self.clip.source.movie[sample.bytes.clone()];
+            let clip = self.clips.get(&run.item).ok_or_else(|| io("Missing AVC source"))?;
+            for sample in &clip.index.samples[run.source.clone()] {
+                let data = &clip.source.movie[sample.bytes.clone()];
                 *at += 1;
-                emit(WriteSample { data, duration: self.clip.source.rate.den as u32, composition_offset: sample.offset, is_sync: sample.sync }, *at)?;
+                emit(WriteSample { data, duration: clip.source.rate.den as u32, composition_offset: sample.offset, is_sync: sample.sync }, *at)?;
             }
         }
         Ok(total)
