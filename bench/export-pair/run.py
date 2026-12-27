@@ -10,7 +10,9 @@ import time
 
 SCENES = ("moving", "matte", "matte-blur", "motion-blur", "matte-screen", "adjust",
           "pre-blur", "pre-echo", "hidden", "exposed", "cards", "title")
-SMOKE = [(scene, "raw", 960, 540, 4) for scene in SCENES]
+# During frames 12–23 the moving solid covers its whole matte. Keep the
+# transition and the following exposed edge in both runs.
+SMOKE = [(scene, "raw", 960, 540, 24 if scene.startswith("matte") else 4) for scene in SCENES]
 SMOKE += [
     ("demo", "h264", 1920, 1080, 3),
     ("alpha", "raw", 641, 359, 5),
@@ -22,7 +24,7 @@ SMOKE += [
     ("alpha", "prores", 640, 360, 6),
     ("cards", "h264", 960, 540, 24),
 ]
-FULL = [(scene, "raw", 1920, 1080, 12) for scene in SCENES] + SMOKE[len(SCENES):]
+FULL = [(scene, "raw", 1920, 1080, 24 if scene.startswith("matte") else 12) for scene in SCENES] + SMOKE[len(SCENES):]
 
 
 def digest(path):
