@@ -1717,6 +1717,18 @@ struct MovieRuns {
     capture: Option<period_packets::PeriodPackets>,
 }
 
+impl MovieRuns {
+    /// Source copies bound both prefetch and encoding. When the first
+    /// picture is copied, only the opening encoder's configuration is needed.
+    fn with_source(mut self, link: Option<&crate::intermediate::avc::Link>) -> Self {
+        if let Some(link) = link {
+            self.fresh_end = link.first();
+            self.first_run = (self.fresh_end > 0).then_some(self.fresh_end);
+        }
+        self
+    }
+}
+
 fn movie_stream<'c, 'a>(
     job: &'c Cx<'a>,
     comp: &'c Comp,
@@ -1944,7 +1956,14 @@ impl MovieEncoders {
         opening.finish(fresh.is_some(), || self.make(job, tracks.total, true))
     }
 
-    fn start<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, workers: usize, external: Option<crate::hardware::Hardware<'a>>) -> Result<MovieOpening<'a>> {
+    fn start<'a>(
+        &self,
+        job: &Cx<'a>,
+        comp: &Comp,
+        tracks: &MovieTracks,
+        workers: usize,
+        external: Option<crate::hardware::Hardware<'a>>,
+    ) -> Result<MovieOpening<'a>> {
         if let Some(encoder) = external {
             // The helper owns one continuous stream. Admission excluded replay before open.
             let stream: Box<dyn VideoEncoder + '_> = Box::new(encoder);
@@ -1953,7 +1972,11 @@ impl MovieEncoders {
             // MOV frames are independent.
             Ok(crate::gop::Opening::serial((0..workers).map(|_| self.make(job, tracks.total, false)).collect::<Result<Vec<_>>>()?))
         } else {
-            self.opening(job, 0..tracks.total, None)
+            let opening = self.opening(job, 0..tracks.total, None)?;
+            if job.output.format == OutputFormat::Hevc {
+                job.admit_hevc_rows(comp, (self.w, self.h));
+            }
+            Ok(opening)
         }
     }
 }
@@ -2045,6 +2068,24 @@ async fn movie_attempt<'a>(
     write_movie_stream(job, comp, st, companions, setup).await
 }
 
+/// Finalize the primary output before recording reuse and finishing its
+/// copies. A failed primary must never produce a successful copy receipt.
+fn finish_movie_files(job: &Cx, file: Broadcast<Out<'_>, Out<'static>>, companions: &mut Option<&mut dyn Av1Muxes>, linked: u64, saved: u64) -> Result<u64> {
+    let bytes = job.timed(Stage::Write, || file.first.finish())?;
+    if linked > 0 {
+        let _ = job.linked_samples.set(linked);
+    }
+    if saved > 0
+        && let Some(stats) = &job.raw_mov_vfr
+    {
+        let _ = stats.set(saved);
+    }
+    if let Some(outputs) = companions {
+        job.timed(Stage::Write, || outputs.finish_copies(file.copies, bytes));
+    }
+    Ok(bytes)
+}
+
 /// Ordinary packet path, including replay and any additional muxers.
 async fn write_movie_stream<'a>(
     job: &Cx<'a>,
@@ -2063,10 +2104,7 @@ async fn write_movie_stream<'a>(
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
-    let opening = encoders.start(job, &tracks, workers, external)?;
-    if !using_external && fmt == OutputFormat::Hevc {
-        job.admit_hevc_rows(comp, (w, h));
-    }
+    let opening = encoders.start(job, comp, &tracks, workers, external)?;
     let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
     check_movie_stop(job)?;
     let initial = opening.first()?;
@@ -2074,15 +2112,8 @@ async fn write_movie_stream<'a>(
     let link = job.source_link.as_deref().filter(|link| link.compatible(&initial.sample_entry(), delay));
     let mut runs = Runs::movie(stream.as_ref(), total, plan.ahead(window.frames), rate.den, delay);
     runs.repeat(opening.lanes());
-    let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, opening.first()?.as_ref(), &mut runs)?;
-    // Source runs use the same prefetch and encoder limits as cache replay.
-    // A copy at frame zero needs only the opening encoder's configuration.
-    let first_run = if let Some(link) = link {
-        fresh_end = link.first();
-        (fresh_end > 0).then_some(fresh_end)
-    } else {
-        first_run
-    };
+    let runs_plan = movie_runs(job, comp, &tracks, keyint, initial.as_ref(), &mut runs)?;
+    let MovieRuns { first_run, mut fresh_end, mut capture } = runs_plan.with_source(link);
     let mut linked = 0;
     let replay_parallel = first_run.is_none() && opening.parallel();
     let mut gops = encoders.initial_run(job, &tracks, opening, first_run)?;
@@ -2410,18 +2441,7 @@ async fn write_movie_stream<'a>(
     finished?;
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
-    let bytes = job.timed(Stage::Write, || file.first.finish())?;
-    if linked > 0 {
-        let _ = job.linked_samples.set(linked);
-    }
-    if holds.saved > 0
-        && let Some(stats) = &job.raw_mov_vfr
-    {
-        let _ = stats.set(holds.saved);
-    }
-    if let Some(outputs) = companions {
-        job.timed(Stage::Write, || outputs.finish_copies(file.copies, bytes));
-    }
+    let bytes = finish_movie_files(job, file, companions, linked, holds.saved)?;
     Ok(Some(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() }))
 }
 
