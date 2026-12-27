@@ -2,6 +2,7 @@
 //! No encoder execution, default selection or permission to publish.
 
 mod curve;
+mod hw_table;
 mod measure;
 mod vt_v1;
 
@@ -129,6 +130,13 @@ fn positive(s: &str) -> Result<u64, &'static str> {
     s.parse().ok().filter(|&n| n > 0).ok_or("expected a positive integer")
 }
 
+fn median(values: &[&str]) -> Result<u64, &'static str> {
+    let [a, b, c, d, e] = values else { return Err("expected five whole-export times") };
+    let mut times = [positive(a)?, positive(b)?, positive(c)?, positive(d)?, positive(e)?];
+    times.sort_unstable();
+    Ok(times[2])
+}
+
 impl Corpus {
     fn new(run: &Run<'_>) -> Self {
         // Quality-only runs name both routes explicitly. An AV1 recipe can
@@ -180,12 +188,6 @@ impl Corpus {
         let (range, unit) = if run.helper == "kvazaar-holds" { (1..=100, "quality") } else { (50..=100_000, "kbps") };
         let target = target.parse::<u32>().ok().filter(|n| range.contains(n)).ok_or("invalid target")?;
         let bytes = positive(bytes)?;
-        let median = |values: &[&str]| {
-            let [a, b, c, d, e] = values else { return Err("expected five whole-export times") };
-            let mut times = [positive(a)?, positive(b)?, positive(c)?, positive(d)?, positive(e)?];
-            times.sort_unstable();
-            Ok(times[2])
-        };
         let (quality, micros) = match run.mode {
             Mode::Promotion | Mode::Intra => {
                 let [y, u, v, times @ ..] = evidence else {
@@ -378,6 +380,11 @@ fn main() -> ExitCode {
         && flag == "--vt-v1"
     {
         return vt_v1::main(rest);
+    }
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--hw-table"
+    {
+        return hw_table::main(rest);
     }
     match report(&args) {
         Ok(Verdict::Pass) => {
