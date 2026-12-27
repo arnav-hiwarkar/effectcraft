@@ -4,31 +4,10 @@ use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::{BLOCK_ID, Device, EncodeOpen, VideoError};
 use crate::blocklist;
-
-// The bridge reports API names, not independent physical engines. Until
-// a simultaneous throughput trial proves headroom, admit one probe or
-// movie at a time, including across APIs. Never wait on a nested export.
-static BRIDGE_BUSY: AtomicBool = AtomicBool::new(false);
-
-pub(super) struct BridgePermit(());
-
-impl BridgePermit {
-    pub(super) fn acquire() -> Result<Arc<Self>, VideoError> {
-        BRIDGE_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).map(|_| Arc::new(Self(()))).map_err(|_| VideoError::EngineBusy)
-    }
-}
-
-impl Drop for BridgePermit {
-    fn drop(&mut self) {
-        BRIDGE_BUSY.store(false, Ordering::Release);
-    }
-}
 
 pub(super) fn setting(cmd: &Command, name: &str) -> Option<OsString> {
     match cmd.get_envs().find(|(key, _)| *key == name) {
@@ -112,13 +91,28 @@ impl Adapter {
             blocklist::ProbeFailure::Unsupported => VideoError::CachedUnsupported,
             blocklist::ProbeFailure::TimedOut(_) => VideoError::CachedTimeout,
         })?;
-        Ok(Probe { block_id, plan })
+        Ok(Probe { block_id, plan, settings: key.finish() })
     }
 }
 
 pub(super) struct Probe {
     pub block_id: String,
     pub plan: blocklist::ProbeTicket,
+    settings: u64,
+}
+
+impl Probe {
+    pub fn pair_key(&self, frames: u64) -> Option<u64> {
+        // Device strings alone may only identify an API. Also pin an
+        // operator-maintained generation for the machine and driver stack.
+        let generation = std::env::var("EFFECTCRAFT_HW_PAIR_GENERATION").ok()?;
+        if generation.trim().is_empty() || frames == 0 {
+            return None;
+        }
+        let mut key = DefaultHasher::new();
+        (generation, self.settings, frames).hash(&mut key);
+        Some(key.finish())
+    }
 }
 
 #[cfg(test)]
