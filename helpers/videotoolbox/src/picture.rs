@@ -91,7 +91,7 @@ impl Picture {
                         return Err(format!("unexpected surface field {key}"));
                     }
                 }
-                file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                self.seek_slot(file, offset)?;
                 Ok(Input::Surface(file))
             }
             Some("encode.frame") => {
@@ -102,11 +102,22 @@ impl Picture {
                     }
                 }
                 self.validate_planes(&request["planes"], offset)?;
-                file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                self.seek_slot(file, offset)?;
                 Ok(Input::Planar(file))
             }
             _ => Err("expected a picture request".into()),
         }
+    }
+
+    // A surface has no plane descriptors to check its final offset.
+    // Both fresh inputs need the cursor at the exact start before a
+    // borrow can be handed to the independently pitched plane readers.
+    fn seek_slot(self, file: &mut impl Seek, offset: u64) -> Result<(), String> {
+        offset.checked_add(self.wire_bytes() as u64).ok_or("input slot offset overflow")?;
+        if file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())? != offset {
+            return Err("unexpected input slot position".into());
+        }
+        Ok(())
     }
 
     // The protocol gives sizes in samples, strides and lengths in bytes.
@@ -119,9 +130,13 @@ impl Picture {
             let (w, h) = (self.width / scale, self.height / scale);
             let stride = self.row_bytes() / scale;
             let len = (stride * h) as u64;
+            let size_matches = matches!(
+                plane["size"].as_array().map(Vec::as_slice),
+                Some([width, height]) if width.as_u64() == Some(w as u64) && height.as_u64() == Some(h as u64)
+            );
             if plane.as_object().is_none_or(|fields| fields.len() != 4)
                 || plane["offset"].as_u64() != Some(at)
-                || plane["size"] != json!([w, h])
+                || !size_matches
                 || plane["stride"].as_u64() != Some(stride as u64)
                 || plane["len"].as_u64() != Some(len)
             {
@@ -621,6 +636,34 @@ mod tests {
     }
 
     #[test]
+    fn fresh_inputs_require_the_exact_slot_position_and_a_representable_end() {
+        struct Misplaced;
+        impl Read for Misplaced {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("a misplaced cursor cannot supply a picture")
+            }
+        }
+        impl Seek for Misplaced {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                Ok(63)
+            }
+        }
+
+        let request = json!({"op":"encode.surface", "job":1, "frame":0, "slot":0, "layout":"p010le"});
+        let mut file = Cursor::new(Vec::new());
+        let last = u64::MAX - TEN.wire_bytes() as u64;
+        assert!(TEN.input(&request, last + 1, &mut file, true).is_err());
+        assert_eq!(file.position(), 0);
+        assert!(TEN.input(&request, 64, &mut Misplaced, true).is_err());
+        let planar = json!({"op":"encode.frame", "job":1, "frame":0, "slot":0, "planes":[
+            {"offset":64, "size":[4,4], "stride":8, "len":32},
+            {"offset":96, "size":[2,2], "stride":4, "len":8},
+            {"offset":104, "size":[2,2], "stride":4, "len":8}
+        ]});
+        assert!(TEN.input(&planar, 64, &mut Misplaced, true).is_err());
+    }
+
+    #[test]
     fn surface_cannot_override_negotiation_or_supply_plane_descriptors() {
         let mut file = Cursor::new(vec![0; TEN.wire_bytes()]);
         let request = json!({"op":"encode.surface", "job":1, "frame":0, "slot":0, "layout":"p010le"});
@@ -945,6 +988,11 @@ mod tests {
         ]);
         assert!(TEN.validate_planes(&planes, 64).is_ok());
         assert!(TEN.validate_planes(&planes, 0).is_err());
+        for size in [json!([2]), json!([2, 2, 1]), json!([2.0, 2]), json!(["2", 2]), json!([2, 3])] {
+            let mut bad = planes.clone();
+            bad[1]["size"] = size;
+            assert!(TEN.validate_planes(&bad, 64).is_err());
+        }
         for (i, field, value) in [(0usize, "stride", 4), (1, "stride", 2), (1, "len", 4), (2, "offset", 96), (2, "len", 9)] {
             let mut bad = planes.clone();
             bad[i][field] = json!(value);
