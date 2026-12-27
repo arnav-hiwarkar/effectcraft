@@ -83,7 +83,7 @@ fn scene(name: &str, clip: &Path) -> Result<(Project, ItemId)> {
         }
         "fractal" => {
             let mut l = solid(&mut p, &c, [0.5; 3], W, H);
-            effect(&mut p, &mut l, "ec.noise.fractalnoise")?;
+            effect(&mut p, &mut l, "ec.noise.fractal")?;
             l.props.prop_mut("effects/#1/evolution").ok_or("no evolution")?.keys =
                 vec![Keyframe::new(at(0), Value::Scalar(0.0)), Keyframe::new(at(FRAMES), Value::Scalar(360.0))];
             c.layers.push(l);
