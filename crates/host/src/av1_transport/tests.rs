@@ -148,21 +148,98 @@ fn replay(
     file: &File,
     sent: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let (req, _) = stream();
     let mut input = Vec::new();
     for reply in replies {
         reply.write_to(&mut input)?;
     }
+    replay_input(input.as_slice(), frames, consume, file, sent)
+}
+
+fn replay_input(
+    input: impl BufRead + Send,
+    frames: impl Iterator<Item = Picture>,
+    consume: impl FnMut(Message) -> io::Result<()>,
+    file: &File,
+    sent: &mut Vec<u8>,
+) -> io::Result<()> {
+    let (req, _) = stream();
     file.set_len(req.exchange_bytes(4)? as u64)?;
     let file = file.try_clone()?;
     thread::scope(|scope| {
         let (tx, events) = sync_channel(1);
         scope.spawn(move || {
-            let result = transfer(req, 4, file, input.as_slice(), sent, &tx, &AtomicBool::new(false));
+            let result = transfer(req, 4, file, input, sent, &tx, &AtomicBool::new(false));
             let _ = tx.send(Event::Done(result));
         });
         pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames.map(Ok), consume)
     })
+}
+
+#[test]
+fn fragmented_packets_arrive_before_the_next_pull_and_survive_drain() {
+    struct Fragments<'a>(&'a [u8]);
+
+    impl Read for Fragments<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    let mut wire = Vec::new();
+    hello().write_to(&mut wire).unwrap();
+    stream().1.write_to(&mut wire).unwrap();
+    let mut expected = Vec::new();
+    for i in 0..32u8 {
+        let pts = i64::from(i) * 1001;
+        Message::Frame { slot: i % 2, pts }.write_to(&mut wire).unwrap();
+        let bytes = vec![i; usize::from(i % 5) + 1];
+        Message::Packet { pts, dts: pts, keyframe: true, bytes: bytes.clone() }.write_to(&mut wire).unwrap();
+        expected.push(bytes);
+    }
+    Message::Flush.write_to(&mut wire).unwrap();
+
+    let delivered = std::cell::Cell::new(0);
+    let frames = (0..32u8).map(|i| {
+        assert_eq!(delivered.get(), usize::from(i.saturating_sub(1)));
+        picture(i)
+    });
+    let mut retained = Vec::new();
+    let consume = |message| {
+        if let Message::Packet { bytes, .. } = message {
+            retained.push(bytes);
+            delivered.set(retained.len());
+        }
+        Ok(())
+    };
+    replay_input(BufReader::new(Fragments(&wire)), frames, consume, &tempfile::tempfile().unwrap(), &mut Vec::new()).unwrap();
+    assert_eq!(retained, expected);
+}
+
+#[test]
+fn a_rejected_or_cancelled_delivery_cannot_pull_its_paired_input() {
+    for first in [stream().1, packet(0)] {
+        let abort = AtomicBool::new(false);
+        let (tx, events) = sync_channel(1);
+        let (reply, rx) = sync_channel(1);
+        tx.send(Event::Input { first: Some(first), size: (3, 3), reply }).unwrap();
+        drop(tx);
+        let mut frames = std::iter::from_fn(|| panic!("pulled after failure"));
+        let consume = |message| {
+            if matches!(message, Message::Opened(_)) {
+                return Err(io::Error::other("rejected"));
+            }
+            abort.store(true, Ordering::Release);
+            Ok(())
+        };
+        let err = pump(&events, &abort, || Ok(()), &mut frames, consume).unwrap_err();
+        if abort.load(Ordering::Acquire) {
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        } else {
+            assert_eq!(err.to_string(), "rejected");
+        }
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
 }
 
 #[test]
@@ -239,7 +316,7 @@ fn a_pending_odd_picture_sheds_spare_capacity_and_moves_tight_planes() {
     let mut frames = std::iter::once(Ok((pts, Frame420::Bits8(planes))));
     let (tx, events) = sync_channel(2);
     let (reply, rx) = sync_channel(1);
-    tx.send(Event::Input { size: (3, 3), reply }).unwrap();
+    tx.send(Event::Input { first: None, size: (3, 3), reply }).unwrap();
     tx.send(Event::Done(Ok(()))).unwrap();
     pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames, |_| Ok(())).unwrap();
 
@@ -259,7 +336,7 @@ fn unsupported_depth_and_malformed_planes_never_cross_the_input_channel() {
     ] {
         let (tx, events) = sync_channel(1);
         let (reply, rx) = sync_channel(1);
-        tx.send(Event::Input { size: (3, 3), reply }).unwrap();
+        tx.send(Event::Input { first: None, size: (3, 3), reply }).unwrap();
         drop(tx);
         let mut frames = std::iter::once(Ok((0, frame)));
         let err = pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames, |_| Ok(())).unwrap_err();
@@ -281,7 +358,7 @@ fn flush_cannot_hide_lost_output_or_trailing_bytes() {
 fn cancellation_wins_over_a_queued_request_and_sink_failure_stops_the_stream() {
     let (tx, events) = sync_channel(1);
     let (reply, rx) = sync_channel(1);
-    tx.send(Event::Input { size: (3, 3), reply }).unwrap();
+    tx.send(Event::Input { first: None, size: (3, 3), reply }).unwrap();
     let err = pump(&events, &AtomicBool::new(true), || Ok(()), &mut std::iter::once(Ok(picture(0))), |_| Ok(())).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     drop(tx);
@@ -341,7 +418,7 @@ fn a_clean_exit_permits_done_but_never_another_input_pull() {
     let mut frames = std::iter::from_fn(|| panic!("pulled after helper exit"));
     let (tx, events) = sync_channel(1);
     let (reply, _rx) = sync_channel(1);
-    tx.send(Event::Input { size: (3, 3), reply }).unwrap();
+    tx.send(Event::Input { first: None, size: (3, 3), reply }).unwrap();
     let err = pump(&events, &abort, || process.running(), &mut frames, |_| Ok(())).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
 
