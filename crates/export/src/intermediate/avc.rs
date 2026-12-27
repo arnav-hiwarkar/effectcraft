@@ -34,6 +34,8 @@ pub enum AvcEligibility {
     NoLegalJoin,
     /// Potential savings before the final sample-entry and delay checks.
     Eligible { copied: u64, rendered: u64 },
+    /// Only available through the opt-in fresh-picture bridge.
+    Bridge { copied: u64, rendered: u64 },
 }
 
 struct Sample {
@@ -147,6 +149,14 @@ impl AvcIntermediate {
         Self::deliver(job, Self::plan(job, |item| sources.get(&item)), progress).await
     }
 
+    /// Like export_assembly, but if a singleton blocks every legal join,
+    /// allow new independent boundaries inside newly rendered footage.
+    /// This can change rate control and encoded bytes at the seam.
+    pub async fn export_bridged(job: &Job<'_>, sources: &BTreeMap<ItemId, Self>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+        let plan = Self::prepare(job, |item| sources.get(&item)).and_then(|candidate| candidate.finish(true).map(|(plan, _)| plan));
+        Self::deliver(job, plan, progress).await
+    }
+
     /// Inspect the same strict assembly plan without rendering or opening a sink.
     pub fn census(job: &Job<'_>, sources: &BTreeMap<ItemId, Self>) -> AvcEligibility {
         let Some(candidate) = Self::prepare(job, |item| sources.get(&item)) else { return AvcEligibility::Unverified };
@@ -154,9 +164,10 @@ impl AvcIntermediate {
             return AvcEligibility::NoWholeGroup;
         }
         let total = candidate.total;
-        let Some((_, link)) = candidate.finish() else { return AvcEligibility::NoLegalJoin };
+        let Some(((_, link), bridged)) = candidate.finish(true) else { return AvcEligibility::NoLegalJoin };
         let copied = link.copies.iter().map(|run| run.source.len() as u64).sum();
-        AvcEligibility::Eligible { copied, rendered: total - copied }
+        let rendered = total - copied;
+        if bridged { AvcEligibility::Bridge { copied, rendered } } else { AvcEligibility::Eligible { copied, rendered } }
     }
 
     async fn deliver(job: &Job<'_>, plan: Option<(Cuts, Link)>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
@@ -177,7 +188,7 @@ impl AvcIntermediate {
     }
 
     fn plan<'a>(job: &Job<'_>, resolve: impl Fn(ItemId) -> Option<&'a Self>) -> Option<(Cuts, Link)> {
-        Self::prepare(job, resolve)?.finish()
+        Some(Self::prepare(job, resolve)?.finish(false)?.0)
     }
 
     fn prepare<'a>(job: &Job<'_>, resolve: impl Fn(ItemId) -> Option<&'a Self>) -> Option<Candidate> {
@@ -324,10 +335,17 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn finish(self) -> Option<(Cuts, Link)> {
+    fn finish(self, allow_bridge: bool) -> Option<((Cuts, Link), bool)> {
         let Self { groups, total, limit, clips } = self;
-        let (cuts, copies) = stitch(groups, total, limit)?;
-        Some((cuts, Link { clips, copies }))
+        let (cuts, copies, bridged) = if let Some((cuts, copies)) = stitch(&groups, total, limit) {
+            (cuts, copies, false)
+        } else if allow_bridge {
+            let (cuts, copies) = partition(&groups, total, limit, true)?;
+            (cuts, copies, true)
+        } else {
+            return None;
+        };
+        Some(((cuts, Link { clips, copies }), bridged))
     }
 }
 
@@ -387,7 +405,7 @@ struct Group {
 // only existing boundaries, maximizing copied pictures and then retained
 // cuts. No optimal join needs four pieces: split after two and both sides
 // already contain at least two pictures. Three pieces cover a singleton on each side of a shot.
-fn stitch(mut groups: Vec<Group>, total: u64, limit: u32) -> Option<(Cuts, Vec<CopyRun>)> {
+fn stitch(groups: &[Group], total: u64, limit: u32) -> Option<(Cuts, Vec<CopyRun>)> {
     // Most edits already have legal boundaries. Avoid the planning table
     // and a reverse traversal when no interior singleton needs repair.
     let mut previous = 0;
@@ -398,9 +416,35 @@ fn stitch(mut groups: Vec<Group>, total: u64, limit: u32) -> Option<(Cuts, Vec<C
     });
     if !repair {
         let cuts = Cuts::linked(groups.iter().map(|group| group.end).collect(), total, limit)?;
-        let copies: Vec<_> = groups.into_iter().filter_map(|group| group.copy).collect();
+        let copies: Vec<_> = groups.iter().filter_map(|group| group.copy.clone()).collect();
         return (!copies.is_empty()).then_some((cuts, copies));
     }
+    partition(groups, total, limit, false)
+}
+
+// For limit >= 3, any fresh span of at least two pictures can be
+// partitioned into twos and threes. The same three-piece bound applies:
+// split any longer sequence after two pieces and both sides are feasible.
+fn partition(groups: &[Group], total: u64, limit: u32, bridge: bool) -> Option<(Cuts, Vec<CopyRun>)> {
+    if limit < 2 || groups.last()?.end != total || groups.iter().all(|g| g.copy.is_none()) {
+        return None;
+    }
+    if bridge && limit == 2 {
+        // Only one possible grid. Odd-length fresh spans are legal only
+        // at the tail, even when they cover many discarded source groups.
+        if total > 2 * 65_536 {
+            return None;
+        }
+        let cuts = Cuts::linked((2..total).step_by(2).chain([total]).collect(), total, limit)?;
+        let copies: Vec<_> = groups
+            .iter()
+            .filter_map(|g| g.copy.as_ref())
+            .filter(|c| c.at.is_multiple_of(2) && (c.source.len() == 2 || (c.source.len() == 1 && c.at + 1 == total)))
+            .cloned()
+            .collect();
+        return (!copies.is_empty()).then_some((cuts, copies));
+    }
+    let limit64 = u64::from(limit);
     // Best (copied pictures, cuts, previous prefix length) for each prefix.
     let mut best = vec![None; groups.len() + 1];
     best[0] = Some((0u64, 0usize, 0usize));
@@ -409,10 +453,10 @@ fn stitch(mut groups: Vec<Group>, total: u64, limit: u32) -> Option<(Cuts, Vec<C
         for start in n.saturating_sub(3)..n {
             let Some((copied, cuts, _)) = best[start] else { continue };
             let len = end.checked_sub(if start == 0 { 0 } else { groups[start - 1].end })?;
-            if len == 0 || len > u64::from(limit) || (len == 1 && end != total) {
+            if len == 0 || (!bridge && len > limit64) || (len == 1 && end != total) {
                 continue;
             }
-            let saved = if start + 1 == n && groups[start].copy.is_some() { len } else { 0 };
+            let saved = if start + 1 == n && len <= limit64 && groups[start].copy.is_some() { len } else { 0 };
             best[n] = best[n].max(Some((copied + saved, cuts + 1, start)));
         }
     }
@@ -421,11 +465,22 @@ fn stitch(mut groups: Vec<Group>, total: u64, limit: u32) -> Option<(Cuts, Vec<C
     let mut n = groups.len();
     while n > 0 {
         let (_, _, start) = best[n]?;
-        ends.push(groups[n - 1].end);
-        if start + 1 == n
-            && let Some(copy) = groups[start].copy.take()
+        let end = groups[n - 1].end;
+        let begin = if start == 0 { 0 } else { groups[start - 1].end };
+        let len = end - begin;
+        let count = len.div_ceil(limit64);
+        if count > 65_536 - ends.len() as u64 {
+            return None;
+        }
+        // Balance only fresh spans. A copied group always stays intact.
+        for i in (1..=count).rev() {
+            ends.push(begin + i * (len / count) + i.min(len % count));
+        }
+        if count == 1
+            && start + 1 == n
+            && let Some(copy) = &groups[start].copy
         {
-            copies.push(copy);
+            copies.push(copy.clone());
         }
         n = start;
     }
@@ -437,6 +492,7 @@ fn stitch(mut groups: Vec<Group>, total: u64, limit: u32) -> Option<(Cuts, Vec<C
     Some((Cuts::linked(ends, total, limit)?, copies))
 }
 
+#[derive(Clone)]
 struct CopyRun {
     item: ItemId,
     at: u64,
@@ -565,13 +621,53 @@ mod tests {
     #[test]
     fn joining_one_frame_keeps_the_most_complete_source_pictures() {
         // A greedy forward join would discard the larger group.
-        let (_, copies) = stitch(groups(&[2, 1, 5]), 8, 6).unwrap();
+        let (_, copies) = stitch(&groups(&[2, 1, 5]), 8, 6).unwrap();
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].at, 3);
         // Joining the center to both singletons saves both outer groups.
-        let (_, copies) = stitch(groups(&[5, 1, 2, 1, 5]), 14, 5).unwrap();
+        let (_, copies) = stitch(&groups(&[5, 1, 2, 1, 5]), 14, 5).unwrap();
         assert!(copies.iter().map(|run| run.at).eq([0, 9]));
         // Neither neighbor fits. Never introduce a new cut inside a GOP.
-        assert!(stitch(groups(&[5, 1, 5, 2]), 13, 5).is_none());
+        assert!(stitch(&groups(&[5, 1, 5, 2]), 13, 5).is_none());
+    }
+
+    #[test]
+    fn bridge_matches_frame_by_frame_oracle() {
+        // Independent reference: start a fresh group at any picture, or
+        // take an entire donor at its exact position. No three-piece bound.
+        for limit in 2..=6usize {
+            for code in 0..limit.pow(6) {
+                let lengths: [usize; 6] = std::array::from_fn(|i| 1 + code / limit.pow(i as u32) % limit);
+                let mut input = groups(&lengths);
+                if code % 2 == 0 {
+                    input[2].copy = None;
+                }
+                let total = lengths.iter().sum::<usize>();
+                let mut best = vec![None; total + 1];
+                best[0] = Some(0usize);
+                for at in 0..total {
+                    let Some(saved) = best[at] else { continue };
+                    for end in at + 1..=(at + limit).min(total) {
+                        if end == at + 1 && end != total {
+                            continue;
+                        }
+                        let donor = input.iter().any(|g| g.end == end as u64 && g.copy.as_ref().is_some_and(|c| c.at == at as u64));
+                        best[end] = best[end].max(Some(saved + if donor { end - at } else { 0 }));
+                    }
+                }
+                let plan = partition(&input, total as u64, limit as u32, true);
+                let copied = plan.map_or(0, |(cuts, runs)| {
+                    for run in &runs {
+                        let end = run.at + run.source.len() as u64;
+                        for i in run.at + 1..=end {
+                            assert_eq!(Cuts::finished(Some(&cuts), i, total as u64, limit as u64), i == end);
+                        }
+                        assert!(run.at == 0 || Cuts::finished(Some(&cuts), run.at, total as u64, limit as u64));
+                    }
+                    runs.iter().map(|c| c.source.len()).sum::<usize>()
+                });
+                assert_eq!(copied, best[total].unwrap(), "{lengths:?}, limit {limit}");
+            }
+        }
     }
 }
