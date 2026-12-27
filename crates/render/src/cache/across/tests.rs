@@ -161,6 +161,7 @@ fn repeat_solid_edits_preserve_only_matching_overlap_pictures() {
     let green = build::layer(&mut base, &comp, "Green", LayerSource::Solid { item }, (40, 40), None);
     base.comp_mut(id).unwrap().layers.push(green);
     let mut history = HashMap::new();
+    let (mut equal, mut retained, mut ordinary) = (0usize, 0usize, 0usize);
     let mut seed = 54_u32;
     let rate = FrameRate::FPS_30;
     for case in 0..64 {
@@ -188,29 +189,42 @@ fn repeat_solid_edits_preserve_only_matching_overlap_pictures() {
             let r = Renderer::new(&revision, &NoFootage, RenderOpts::default());
             let keys = FrameKeys::export_plan(&r, id, 16, true);
             assert!(keys.solid_spans);
+            let default_keys = FrameKeys::export_plan(&r, id, 16, false);
             let mut current = Vec::new();
             let mut changed = 0;
             for slot in 0..16 {
                 let t = rate.tick_of(((slot * 7 + case) % 16) as i64);
                 let key = r.frame_key(id, t, &keys).unwrap();
+                let default_key = r.frame_key(id, t, &default_keys).unwrap();
                 let cold = r.comp_frame(id, t);
                 assert!(*history.entry(key).or_insert_with(|| cold.clone()) == cold, "stale hit {case} {edit} {t:?}");
-                if let Some(old) = previous.get(slot) {
+                if let Some(&(old, prior_default)) = previous.get(slot) {
                     // Replaying the preceding revision must expose each visible edit.
-                    changed += usize::from(history[old] != cold);
+                    if history[&old] == cold {
+                        equal += 1;
+                        retained += usize::from(old == key);
+                        ordinary += usize::from(prior_default == default_key);
+                    } else {
+                        changed += 1;
+                    }
                 }
-                current.push(key);
+                current.push((key, default_key));
             }
             match edit {
                 "seed" => original = current.clone(),
-                "trim front" | "trim back" => assert_eq!(current, previous, "lost replay {case} {edit}"),
-                "undo" => assert_eq!(current, original),
+                "trim front" | "trim back" => assert!(current.iter().zip(&previous).all(|(a, b)| a.0 == b.0), "lost replay {case} {edit}"),
+                "undo" => {
+                    assert!(changed > 0, "invisible undo {case}");
+                    assert_eq!(current, original);
+                }
                 "cross" => assert_eq!(changed, 1, "case {case}"),
                 _ => assert!(changed > 0, "invisible edit {case} {edit}"),
             }
             previous = current;
         }
     }
+    eprintln!("repeat overlap unchanged pictures {equal}, retained {retained}, ordinary {ordinary}");
+    assert!(equal > 0 && retained * 100 >= equal * 98);
 }
 
 #[test]
