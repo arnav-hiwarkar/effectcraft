@@ -438,3 +438,24 @@ fn scalar_proof_matches_the_vm_and_the_error_fallback() {
         }
     }
 }
+
+/// A repeated scale result can look shareable even though executing its
+/// script also writes a binding that another property reads. Compare the
+/// whole sequence so a future change to scope rules applies to both hosts.
+#[test]
+fn identical_slider_results_preserve_later_expression_observations() {
+    let mut f = fx();
+    let scale = "transform/scale";
+    for id in [f.title, f.shape] {
+        f.set_expr(id, scale, r#"var s = thisComp.layer("A").effect(1)("Slider").value; [s, s, 100]"#);
+    }
+    f.set_expr(f.b, ROT, "var s = 11; s");
+    f.set_expr(f.b, OPA, "typeof s === 'number' ? s : 0");
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let sequence = |host: &dyn ExprHost| {
+        [(f.title, scale), (f.b, ROT), (f.b, OPA), (f.shape, scale), (f.b, OPA)].map(|(owner, path)| run(host, &p, f.cid, owner, path, 0.25).0)
+    };
+    let expected = sequence(&Expressions);
+    assert_eq!(sequence(planned.as_ref()), expected);
+}
