@@ -113,7 +113,7 @@ pub use hardware::{
     av1_sample_is_key,
 };
 pub use intermediate::ProResIntermediate;
-pub use intermediate::avc::AvcIntermediate;
+pub use intermediate::avc::{AvcEligibility, AvcIntermediate};
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};

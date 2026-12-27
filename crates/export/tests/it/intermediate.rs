@@ -613,6 +613,11 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
 
     let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
     let edited = job(&p, id, &pool, &trim, &output, path);
+    use effectcraft_export::AvcEligibility;
+    let LayerSource::Footage { item } = p.comp(id).unwrap().layers[0].source else { panic!("expected footage") };
+    let sources = std::collections::BTreeMap::from([(item, clip.clone())]);
+    assert_eq!(AvcIntermediate::census(&edited, &sources), AvcEligibility::Eligible { copied: 6, rendered: 4 });
+    assert_eq!(AvcIntermediate::census(&edited, &Default::default()), AvcEligibility::Unverified);
     let report = block_on(clip.export(&edited, &mut |_| true)).unwrap();
     assert!(report.timing.encoder.contains("6 samples copied, 4 re-encoded"));
     let bytes = std::fs::read(&dest).unwrap();
@@ -867,4 +872,72 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
     let target = job(&edit, id, &pool, &settings, &output, path.to_str().unwrap());
     let report = block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
     assert!(!report.timing.encoder.contains("passthrough"));
+}
+
+#[test]
+fn avc_bridge_restarts_after_a_full_interval_and_refuses_changed_pictures() {
+    use craft_media::isobmff::{CodecConfig, open};
+    use craft_video::h264::decode::Decoder;
+    use effectcraft_export::render_queue::H264Preset;
+    use effectcraft_export::{AvcEligibility, AvcIntermediate};
+
+    let pool = MediaPool::new();
+    let (p, id) = crate::support::project(None);
+    let rate = p.comp(id).unwrap().frame_rate;
+    let settings = RenderSettings::default();
+    let output =
+        OutputModule { keyframe_interval: 4, audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let source = job(&p, id, &pool, &settings, &output, "source.mp4");
+    let clip = block_on(AvcIntermediate::render(source, &[rate.tick_of(4), rate.tick_of(8)], 1 << 20, &mut |_| true)).unwrap();
+    let original = clip.bytes();
+    let (p, id, item) = import_bytes(&pool, original.clone(), "bridge.mp4");
+    let sources = std::collections::BTreeMap::from([(item, clip)]);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("edit.mp4");
+    let path = dest.to_str().unwrap();
+    let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(12) }, ..settings };
+    let target = job(&p, id, &pool, &trim, &output, path);
+    assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Bridge { copied: 4, rendered: 5 });
+    // A partial group has no donor. With one complete group after the
+    // singleton the bridge must sacrifice it, leaving nothing to copy.
+    for (end, expected) in [(6, AvcEligibility::NoWholeGroup), (8, AvcEligibility::NoLegalJoin)] {
+        let short = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(end) }, ..trim.clone() };
+        assert_eq!(AvcIntermediate::census(&job(&p, id, &pool, &short, &output, path), &sources), expected);
+    }
+    let png = OutputModule::for_format(OutputFormat::PngSequence);
+    assert_eq!(AvcIntermediate::census(&job(&p, id, &pool, &trim, &png, path), &sources), AvcEligibility::Unverified);
+    assert!(!dest.exists());
+    let report = block_on(AvcIntermediate::export_bridged(&target, &sources, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("4 samples copied, 5 re-encoded"));
+    let bytes = std::fs::read(&dest).unwrap();
+    let movie = open(bytes.as_slice()).unwrap();
+    let source = open(original.as_ref()).unwrap();
+    let track = &movie.tracks[0];
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    let mut decoder = Decoder::with_threads(1);
+    decoder.configure_avcc(&config.to_bytes()).unwrap();
+    let mut displayed = Vec::new();
+    for (i, sample) in track.samples.iter().enumerate() {
+        let packet = movie.read_sample(bytes.as_slice(), 0, i).unwrap();
+        if i >= 5 {
+            assert_eq!(packet, source.read_sample(original.as_ref(), 0, i + 3).unwrap());
+        }
+        displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+    }
+    displayed.extend(decoder.flush());
+    assert!(decoder.take_error().is_none());
+    assert!(displayed.iter().map(|p| p.pts).eq((0..9).map(|i| i * rate.den)));
+
+    let mut colour = p.clone();
+    colour.settings.output_space = Some(ColorSpace::Rec709);
+    let mut opacity = p.clone();
+    opacity.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(99.0);
+    for changed in [&colour, &opacity] {
+        let target = job(changed, id, &pool, &trim, &output, path);
+        assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Unverified);
+        let report = block_on(AvcIntermediate::export_bridged(&target, &sources, &mut |_| true)).unwrap();
+        assert!(!report.timing.encoder.contains("passthrough"));
+    }
+    pool.add_bytes("bridge.mp4", Arc::from([0u8]));
+    assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Unverified);
 }
