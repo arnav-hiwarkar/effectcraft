@@ -1,0 +1,36 @@
+name: Ordered PNG and EXR buffers
+on:
+  push:
+    branches: [10wh/astra20b-imageseq-parallel-r2348]
+permissions:
+  contents: read
+jobs:
+  sequence:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+      EFFECTCRAFT_SEQUENCE_PARALLEL: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify queued bytes, ordered cancellation and sequence file identity
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/ordered-sequence.log"
+          cargo test --locked -p effectcraft-export --lib --test it -- --show-output --test-threads=1 \
+            sequence_encode::tests:: \
+            h264_gpu_yuv::image_sequence_capped_windows_preserve_files_across_resume_and_a_short_tail \
+            render_settings::cancelled_export_removes_only_files_it_opened \
+            render_settings::failed_sequence_preserves_prior_frames_and_reports_the_blocked_output \
+            | tee "$log"
+          grep -F 'sequence_encode::tests::slow_first_still_releases_later_buffers_before_the_next_batch ... ok' "$log"
+          grep -F 'sequence_encode::tests::cancelled_still_drain_stops_before_later_renders_even_after_device_loss ... ok' "$log"
+          grep -F 'h264_gpu_yuv::image_sequence_capped_windows_preserve_files_across_resume_and_a_short_tail ... ok' "$log"
+          grep -F 'render_settings::cancelled_export_removes_only_files_it_opened ... ok' "$log"
+          grep -F 'render_settings::failed_sequence_preserves_prior_frames_and_reports_the_blocked_output ... ok' "$log"

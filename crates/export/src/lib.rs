@@ -860,24 +860,22 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             })
         } else if parallel
             && reuse.is_none()
-            && let Some(files) = cx.timed(pipeline::Stage::Render, || cx.overlap_stills(comp, &ks, compress))
-        {
-            check_vector_draw(&cx.vector_failure)?;
-            // Workers never choose storage paths. Drain by run, in frame order,
-            // before the progress callback or the next admission window.
-            cx.timed(pipeline::Stage::Render, || -> Result<()> {
-                for ((_, run), file) in runs.iter().zip(files) {
+            && let Some(done) = cx.timed(pipeline::Stage::Render, || {
+                // Only this ordered drain chooses storage paths. Release each
+                // batch before rendering more, keeping the same progress window.
+                cx.overlap_stills(comp, &ks, output, compress, |k, file| {
+                    check_vector_draw(&cx.vector_failure)?;
                     if cx.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
                         return Err(ExportError::Cancelled);
                     }
                     let data = file?;
-                    bytes += write_all(run, &data)?;
-                    if let Some(&k) = run.first() {
-                        keep(k, data);
-                    }
-                }
-                Ok(())
-            })?;
+                    bytes += write_all(run_of(k), &data)?;
+                    keep(k, data);
+                    Ok(())
+                })
+            })
+        {
+            done?;
             Vec::new()
         } else {
             cx.frames(comp, ks, |k, img| {
