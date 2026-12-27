@@ -397,6 +397,10 @@ fn write_at(file: &mut File, at: u64, bytes: &[u8]) -> Result<(), VideoError> {
 
 struct JobState {
     sparse: Vec<sparse::Slot>,
+    /// Slot proving the contents of the VT session's retained picture.
+    /// The helper owns that picture independently of the exchange slot.
+    retained_slot: Option<usize>,
+    proven_repeats: u64,
     elided_bytes: u128,
     pressure: Option<pressure::Observed>,
     picture: PictureLayout,
@@ -811,6 +815,8 @@ impl<'a> VideoHelper<'a> {
             job,
             JobState {
                 sparse,
+                retained_slot: None,
+                proven_repeats: 0,
                 elided_bytes: 0,
                 pressure: if amf_qsv.is_some_and(|b| b.requested_mode.is_some()) {
                     Some(pressure::Observed::amf_qsv())
@@ -938,15 +944,41 @@ impl<'a> VideoHelper<'a> {
                 Err(e) => return Err(VideoError::Request(e.to_string())),
             }
         };
+        // The previous VT frame must have been acknowledged by this job
+        // before its IOSurface can be reused by proof. Never wait just to
+        // obtain that proof. Slot pressure may already have delivered it.
+        let start = Instant::now();
+        let mut proven = false;
+        let input = match input {
+            Input::Surface(bytes) => {
+                if let Some(st) = self.state.get(&job)
+                    && st.sent.is_empty()
+                    && let Some(previous) = st.previous_surface
+                    && previous.checked_add(1) == Some(frame)
+                    && let Some(cache) = st.retained_slot.and_then(|i| st.sparse.get(i))
+                    && cache.proves(bytes)
+                {
+                    proven = true;
+                    Input::Repeat(previous)
+                } else {
+                    Input::Surface(bytes)
+                }
+            }
+            other => other,
+        };
+        let surface = matches!(input, Input::Surface(_));
         let planar = matches!(input, Input::Eight(_) | Input::Ten(_));
         let upload = !matches!(input, Input::Repeat(_));
         let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
-        let start = Instant::now();
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
-            if upload && let Some(st) = self.state.get_mut(&job) {
+            if (upload || proven)
+                && let Some(st) = self.state.get_mut(&job)
+            {
                 st.input_write_time = st.input_write_time.saturating_add(start.elapsed());
-                st.input_bytes += u128::from(written);
-                st.elided_bytes += u128::from(st.picture.len - written);
+                if upload {
+                    st.input_bytes += u128::from(written);
+                    st.elided_bytes += u128::from(st.picture.len - written);
+                }
             }
             self.undispatched = None;
             self.send(&request, self.opts.frame_timeout)
@@ -957,6 +989,12 @@ impl<'a> VideoHelper<'a> {
         }
         sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            if surface && st.repeat_surface && !st.sparse.is_empty() {
+                st.retained_slot = Some(slot as usize);
+            }
+            if proven {
+                st.proven_repeats += 1;
+            }
             if dependent && let Some(observed) = &mut st.pressure {
                 observed.dependent_input();
             }
@@ -1275,10 +1313,11 @@ impl<'a> VideoHelper<'a> {
                             Ok(summary) => summary.map(|mut text| {
                                 if !st.sparse.is_empty() {
                                     text.push_str(&format!(
-                                        ", host input {} B written, {} B reused in slots ({} ns)",
+                                        ", host input {} B written, {} B reused in slots ({} ns), {} proven VT repeats",
                                         st.input_bytes,
                                         st.elided_bytes,
-                                        st.input_write_time.as_nanos()
+                                        st.input_write_time.as_nanos(),
+                                        st.proven_repeats
                                     ));
                                 }
                                 (*job, text)
@@ -1455,6 +1494,11 @@ impl<'a> VideoHelper<'a> {
         let Some(planes) = state.slots.get(slot as usize).and_then(|s| picture.at(s.input)) else {
             return Err(VideoError::Request("the picture does not fit the reserved slot".into()));
         };
+        // Invalidate before any write, including one that fails midway or
+        // succeeds locally but cannot be dispatched. Repeats touch no slot.
+        if !matches!(input, Input::Repeat(_)) {
+            state.retained_slot = None;
+        }
         let mut sparse = state.sparse.get_mut(slot as usize);
         if matches!(input, Input::Eight(_) | Input::Ten(_))
             && let Some(cache) = sparse.as_mut()
