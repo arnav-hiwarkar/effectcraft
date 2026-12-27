@@ -2,7 +2,7 @@
 //! Only protocol metadata is checked. Callers must validate the actual AV1 before publication.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, IoSlice, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -207,7 +207,7 @@ pub fn run(
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let worker = thread::Builder::new().name("av1-transport".into()).spawn(move || {
-        let result = transfer(request, slots, file, BufReader::new(stdout), stdin, &tx, &worker_stop);
+        let result = transfer(request, slots, file, stdout, stdin, &tx, &worker_stop);
         let _ = tx.send(Event::Done(result));
     })?;
     let result = pump(
@@ -298,15 +298,38 @@ fn receive_progress(input: &mut impl BufRead, session: &mut Session, events: &Sy
     Ok(())
 }
 
+// Check shutdown at pipe reads, not every field served by the buffer. A
+// descendant may still be writing fragments after the direct child exits.
+struct Replies<'a, R> {
+    source: R,
+    stop: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Replies<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            // read_exact retries Interrupted, so shutdown needs a terminal error.
+            if self.stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "AV1 transport stopped"));
+            }
+            match self.source.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
 fn transfer(
     request: Mp4Request,
     slots: u8,
     mut file: File,
-    mut input: impl BufRead,
+    input: impl Read,
     mut output: impl Write,
     events: &SyncSender<Event>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    let mut input = BufReader::new(Replies { source: input, stop });
     let mut session = Session::default();
     receive(&mut input, &mut session)?;
     send_control(&mut output, session.open_requested(request, slots)?, stop)?;
