@@ -154,6 +154,17 @@ impl<'a> Evidence<'a> {
                 for (plane, bd) in worst.iter_mut().enumerate() {
                     let why = |reason: &str| format!("{label}: {scene} {} {reason}", METRICS[plane]);
                     let delta = pair.compare(plane, true).map_err(why)?;
+                    if self.request.api == "VideoToolbox" {
+                        if delta.rate.mean_log > 0.0 {
+                            return Err(why(&format!("BD-rate loss {:+.6}%", delta.rate.mean_log.exp_m1() * 100.0)));
+                        }
+                        if plane < 3 {
+                            let (loss, bytes) = super::curve::worst_psnr_loss(&pair.base, &pair.candidate, plane).map_err(why)?;
+                            if loss > 1e-9 {
+                                return Err(why(&format!("loses {loss:.6} dB at equal payload near {bytes:.0} bytes")));
+                            }
+                        }
+                    }
                     // A key admits one exact bitrate, so an average gain must
                     // not hide a loss there. The peak also bounds the mean.
                     let peak = delta.rate.peak_log.exp_m1() * 100.0;
@@ -293,6 +304,41 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn vt_rejects_local_chroma_loss_even_when_the_average_saves_bytes() {
+        let run = |api| {
+            table_for(api, |scene, hw, level, row| {
+                if hw {
+                    if api == "VideoToolbox" {
+                        row[5] = "vt-screened".into();
+                    }
+                    if scene == "cards" && level == 2 {
+                        row[8] = (2000 << level).to_string();
+                        row[14] = "32/31.99/32/32/cards/hw".into();
+                    }
+                }
+            })
+        };
+        assert!(run("qsv").is_ok());
+        let reason = run("VideoToolbox").unwrap_err();
+        assert!(reason.contains("cards U") && reason.contains("equal payload"), "{reason}");
+    }
+
+    #[test]
+    fn vt_needs_payload_overlap_and_no_average_rate_loss() {
+        let run = |bytes: u32| {
+            table_for("VideoToolbox", |_, hw, level, row| {
+                if hw {
+                    row[5] = "vt-screened".into();
+                    row[8] = (bytes << level).to_string();
+                }
+            })
+        };
+        assert!(run(2000_u32).is_ok());
+        assert!(run(2010).unwrap_err().contains("BD-rate"));
+        assert!(run(400).unwrap_err().contains("payload overlap"));
     }
 
     #[test]
