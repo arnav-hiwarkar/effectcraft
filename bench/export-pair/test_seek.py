@@ -61,3 +61,43 @@ class SeekTest(unittest.TestCase):
         for invalid in ([0, 2002, 1000], [0, 1001, 1001]):
             with self.assertRaises(ValueError):
                 probe(invalid)
+
+
+class SeekTiming(unittest.TestCase):
+    def rows(self):
+        rows = []
+        for order in [("base", "head"), ("head", "base")] * 5:
+            base = dict(output=24, requested_positions=48, pictures=28000, packets=28004,
+                        process_ns=11_000_000_000, wall_seconds=10, decode_ns=9_500_000_000)
+            head = dict(base, pictures=1200, packets=1204, process_ns=1_000_000_000,
+                        wall_seconds=.8, decode_ns=100_000_000)
+            rows.append({arm: base if arm == "base" else head for arm in order})
+        return rows
+
+    def test_decoder_work_is_not_a_process_speedup(self):
+        rows = self.rows()
+        self.assertTrue(seek.abba(rows)["tenfold_both_clocks_and_orders"])
+        for pair in rows:
+            pair["head"]["process_ns"] *= 2
+        result = seek.abba(rows)
+        self.assertGreater(result["base_over_head"]["pictures"]["median"], 10)
+        self.assertFalse(result["tenfold_both_clocks_and_orders"])
+
+    def test_order_effect_and_partial_blocks_do_not_count(self):
+        rows = self.rows()
+        for pair in rows[1::2]:
+            pair["base"]["process_ns"] = 9_500_000_000
+        result = seek.abba(rows)
+        self.assertGreater(result["base_over_head"]["process_ns"]["median"], 10)
+        self.assertFalse(result["tenfold_both_clocks_and_orders"])
+        for invalid in (rows[:-1], rows[::-1]):
+            with self.assertRaises(ValueError):
+                seek.abba(invalid)
+
+    def test_missing_or_overlapping_decoder_clock_has_no_ceiling(self):
+        rows = self.rows()
+        self.assertLess(seek.decode_ceiling(rows, "head"), seek.decode_ceiling(rows, "base"))
+        del rows[0]["head"]["decode_ns"]
+        rows[0]["base"]["decode_ns"] = rows[0]["base"]["process_ns"]
+        for arm in ("base", "head"):
+            self.assertIsNone(seek.decode_ceiling(rows, arm))
