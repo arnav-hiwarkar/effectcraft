@@ -378,7 +378,17 @@ impl Software {
             .map_or_else(String::new, |d| format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height));
         let rate = match (request.provider, request.provider.fixed_qp()) {
             (Provider::SvtAv1Offline(crf), _) => {
-                format!("CRF {crf} requested, 3 hierarchical levels, no lookahead or overlays, {} logical processors requested", request.threads)
+                format!(
+                    "CRF {crf} requested, 3 hierarchical levels, no lookahead or overlays, --lp {} requested (worker count unverified, bytes may change)",
+                    request.svt_parallelism_level()
+                )
+            }
+            (Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_), _) => {
+                format!(
+                    "{} kbps, preset 10 and --lp {} requested (effective settings unverified, bytes may change)",
+                    request.target_kbps,
+                    request.svt_parallelism_level(),
+                )
             }
             (_, Some(qp)) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
             _ => format!("{} kbps requested", request.target_kbps),
