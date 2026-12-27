@@ -1,7 +1,7 @@
 //! What a session reports for each property, beside what was asked for.
 //! A setter can succeed and the driver still keep another value, so only a
-//! matching read counts as confirmed. Diagnostic: refusals stay in `vt`.
-use crate::rate::confirmed;
+//! matching read counts as confirmed. Gate each reply on its own observations.
+use crate::rate::{Target, confirmed, quality_bits};
 use serde_json::{Map, Value, json};
 
 /// Read even when not set, because the driver's own choice changes a comparison.
@@ -26,6 +26,9 @@ pub struct Settings {
 
 /// Whole numbers print without a fraction, so 60 and 60.0 compare equal.
 pub fn number(n: f64) -> Value {
+    if !n.is_finite() {
+        return Value::Null;
+    }
     if n.fract() == 0.0 && n.abs() < 9e15 { json!(n as i64) } else { json!(n) }
 }
 
@@ -75,6 +78,35 @@ impl Settings {
         (!self.unconfirmed.is_empty()).then(|| self.unconfirmed.iter().map(one).collect::<Vec<_>>().join("; "))
     }
 
+    /// Build the scalar evidence from the very rows sent to the host. A second
+    /// read could return the other legal precision or even another rate mode.
+    pub fn reconcile(&self, target: Target) -> Result<Option<u64>, String> {
+        if let Some(why) = self.describe() {
+            return Err(format!("unconfirmed VideoToolbox settings: {why}"));
+        }
+        let average = self.properties.get("AverageBitRate").ok_or("missing VT average bitrate observation")?;
+        match target {
+            Target::QualityPermille(q) => {
+                let quality = self.properties.get("Quality").ok_or("missing VT quality observation")?;
+                if quality["state"] != "confirmed" || quality["requested"].as_f64() != Some(f64::from(q) / 1000.0) {
+                    return Err("VT quality request differs from the launch point".into());
+                }
+                // An unrequested property can be unavailable without appearing
+                // in `unconfirmed`. Scalar quality specifically needs a live zero.
+                if average["state"] != "not_set" || average["status"] != 0 {
+                    return Err("VT quality requires a readable, unrequested average bitrate".into());
+                }
+                quality_bits(q, quality["observed"].as_f64(), average["observed"].as_f64()).map(Some)
+            }
+            Target::AverageBps(bps) => {
+                if average["state"] != "confirmed" || average["observed"].as_i64() != Some(i64::from(bps)) {
+                    return Err("VT average bitrate differs from the launch point".into());
+                }
+                Ok(None)
+            }
+        }
+    }
+
     pub fn receipt(self) -> Value {
         json!({"properties": self.properties, "unconfirmed": self.unconfirmed})
     }
@@ -83,6 +115,51 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scalar(observed: Option<Value>, status: i32, average: Option<Value>) -> Settings {
+        let mut settings = Settings::default();
+        settings.add("Quality", Some(number(0.825)), 0, observed);
+        settings.add("AverageBitRate", None, status, average);
+        settings.add("EncoderID", None, -1, None);
+        settings
+    }
+
+    #[test]
+    fn each_boundary_uses_its_own_observed_precision_and_rejects_drift() {
+        let target = Target::QualityPermille(825);
+        let snapshot = |n| scalar(Some(number(n)), 0, Some(number(0.0)));
+        for actual in [0.825, f64::from(0.825_f32)] {
+            let boundary = snapshot(actual);
+            assert_eq!(boundary.reconcile(target), Ok(Some(actual.to_bits())));
+            assert!(boundary.reconcile(Target::QualityPermille(826)).is_err());
+            let receipt = boundary.receipt();
+            assert_eq!(receipt["properties"]["Quality"]["observed"].as_f64(), Some(actual));
+        }
+        let mut drain = snapshot(0.825);
+        drain.add("RealTime", Some(json!(false)), 0, Some(json!(true)));
+        assert!(drain.reconcile(target).is_err());
+        assert!(snapshot(0.82501).reconcile(target).is_err());
+    }
+
+    #[test]
+    fn absent_failed_or_nonnumeric_evidence_cannot_prove_quality() {
+        let target = Target::QualityPermille(825);
+        let good = Some(number(0.825));
+        for bad in [None, Some(json!(false)), Some(json!("0")), Some(number(f64::NAN)), Some(number(f64::INFINITY)), Some(number(f64::NEG_INFINITY))] {
+            assert!(scalar(good.clone(), 0, bad.clone()).reconcile(target).is_err());
+            assert!(scalar(bad, 0, Some(json!(0))).reconcile(target).is_err());
+        }
+        assert!(scalar(good.clone(), -1, Some(json!(0))).reconcile(target).is_err());
+        assert!(scalar(good.clone(), 0, Some(json!(1))).reconcile(target).is_err());
+        let mut missing = Settings::default();
+        missing.add("Quality", good.clone(), 0, good);
+        assert!(missing.reconcile(target).is_err());
+        let mut average = Settings::default();
+        average.add("AverageBitRate", Some(json!(12000000)), 0, Some(number(12_000_000.0)));
+        assert_eq!(average.reconcile(Target::AverageBps(12_000_000)), Ok(None));
+        assert!(average.reconcile(Target::AverageBps(12_000_001)).is_err());
+        assert!(average.reconcile(target).is_err());
+    }
 
     #[test]
     fn failed_reads_and_unrepresentable_values_cannot_confirm_a_request() {

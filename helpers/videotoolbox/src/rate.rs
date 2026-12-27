@@ -203,7 +203,8 @@ impl VtConfig {
 
 /// Only the requested double or its exact single-precision representation is accepted.
 pub fn confirmed(actual: Option<f64>, expected: f64) -> bool {
-    actual == Some(expected) || actual == Some(f64::from(expected as f32))
+    let Some(actual) = actual else { return false };
+    expected.is_finite() && actual.is_finite() && (actual == expected || actual == f64::from(expected as f32))
 }
 
 /// Keep the observed precision across JSON. A rounded permille echo alone
@@ -656,6 +657,10 @@ mod tests {
 
     #[test]
     fn exact_scalar_readback_allows_only_the_float_round_trip() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!confirmed(Some(invalid), invalid));
+            assert!(!confirmed(Some(invalid), f64::MAX.copysign(invalid)));
+        }
         for point in [0.001, 0.825, request_fps()] {
             assert!(confirmed(Some(point), point));
             assert!(confirmed(Some(f64::from(point as f32)), point));
