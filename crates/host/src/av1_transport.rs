@@ -2,7 +2,7 @@
 //! Only protocol metadata is checked. Callers must validate the actual AV1 before publication.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +93,26 @@ impl PendingPicture {
             return Err(invalid("wrong AV1 plane lengths"));
         }
         Ok(Self { pts, planes: [planes.y, planes.u, planes.v].map(Vec::into_boxed_slice) })
+    }
+
+    // The file is positioned at the reserved slot. A short write may end in
+    // any plane, including on writers that only handle the first slice.
+    fn write_planes(self, file: &mut impl Write, slot_bytes: usize) -> io::Result<()> {
+        let end = self.planes.iter().try_fold(0usize, |n, plane| n.checked_add(plane.len()));
+        if end != Some(slot_bytes) {
+            return Err(invalid("AV1 planes do not fill the reserved slot"));
+        }
+        let mut slices = self.planes.each_ref().map(|plane| IoSlice::new(plane));
+        let mut pending = &mut slices[..];
+        while !pending.is_empty() {
+            match file.write_vectored(pending) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short AV1 exchange write")),
+                Ok(n) => IoSlice::advance_slices(&mut pending, n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -273,7 +293,8 @@ fn transfer(
         }
         let (tx, rx) = sync_channel(1);
         events.send(Event::Input { size: (config.width, config.height), reply: tx }).map_err(disconnected)?;
-        let Some(PendingPicture { pts, planes }) = rx.recv().map_err(disconnected)? else { break };
+        let Some(picture) = rx.recv().map_err(disconnected)? else { break };
+        let pts = picture.pts;
         let slot = loop {
             if let Some(slot) = session.acquire(pts)? {
                 break slot;
@@ -283,9 +304,7 @@ fn transfer(
         };
         let range = session.ring()?.writable_range(slot, pts)?;
         file.seek(SeekFrom::Start(range.start as u64))?;
-        for plane in planes {
-            file.write_all(&plane)?;
-        }
+        picture.write_planes(&mut file, range.len())?;
         session.submit(slot, pts)?.write_to(&mut output)?;
         output.flush()?;
     }

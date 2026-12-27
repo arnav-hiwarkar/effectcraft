@@ -33,6 +33,54 @@ fn packet(pts: i64) -> Message {
     Message::Packet { pts, dts: pts, keyframe: pts == 0, bytes: vec![1] }
 }
 
+#[test]
+fn short_exchange_writes_resume_inside_the_next_plane_after_an_interrupt() {
+    struct SplitWrite {
+        bytes: Vec<u8>,
+        interrupt: bool,
+    }
+
+    impl Write for SplitWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[IoSlice::new(buf)])
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            let before = self.bytes.len();
+            if before > 0 && std::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // Split the first write two bytes into U and the second inside V.
+            let limit = if before == 0 { 11 } else { 3 };
+            self.bytes.extend(bufs.iter().flat_map(|buf| buf.iter().copied()).take(limit));
+            Ok(self.bytes.len() - before)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let planes = Planes { y: (0..9).collect(), u: (9..13).collect(), v: (13..17).collect() };
+    let picture = PendingPicture::new((0, Frame420::Bits8(planes)), (3, 3)).unwrap();
+    let mut out = SplitWrite { bytes: Vec::new(), interrupt: true };
+    picture.write_planes(&mut out, 17).unwrap();
+    assert_eq!(out.bytes, (0..17).collect::<Vec<u8>>());
+}
+
+#[test]
+fn a_slot_mismatch_writes_nothing_and_a_partial_slot_cannot_succeed() {
+    let frame = || PendingPicture::new(picture(0), (3, 3)).unwrap();
+    for size in [16, 18] {
+        let mut out = Vec::new();
+        assert!(frame().write_planes(&mut out, size).is_err());
+        assert!(out.is_empty());
+    }
+    let mut short = [0u8; 16];
+    let err = frame().write_planes(&mut short.as_mut_slice(), 17).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+}
+
 fn replay(
     replies: impl IntoIterator<Item = Message>,
     frames: impl Iterator<Item = Picture>,
