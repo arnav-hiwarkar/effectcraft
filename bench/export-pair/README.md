@@ -341,3 +341,24 @@ minimum and maximum paired process speedup, and the largest candidate
 file size divided by its paired baseline size. A size ratio above one
 means growth. Compare the range with the median before interpreting a
 short run on a shared host.
+
+## HEVC Main revision screen (H07)
+
+On Linux run `python3 -B bench/export-pair/hevc_revision.py /absolute/path/to/export-pair > revision.jsonl`
+with FFmpeg and ffprobe on PATH. This opt-in experiment uses the driver's own
+procedural scenes. It treats six 6-frame shots as independently exported MP4s.
+Both arms render changed shots with the same binary and copy-mux a new silent
+320×180 movie. Full rebuild renders all six. Reuse checks the original file
+digest before retaining a shot at its original position. The fixed scene names
+are valid identities only within this process and these frozen settings.
+
+Five alternating pairs per revision include child startup, lookup, encoding
+and final mux in process wall. Seed cost and retained storage are separate.
+Peak KiB is the largest child RSS, excluding Python. Outside the timer, check
+the sample clock, sync grid, edit footprint, independent shot decodes and every
+decoded picture against the fresh rebuild. Exit nonzero on any mismatch or
+either local median below 1.2×. The global replacement is a no-hit control.
+Compare only against the same segmented rebuild.
+Encoder restarts, short clips and process overhead
+can inflate savings relative to a continuous export. This does not measure
+the app's disk-cache eligibility, a persistent key, or in-movie replay.
