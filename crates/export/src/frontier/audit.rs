@@ -270,13 +270,13 @@ impl Review<'_> {
         }
         let avcc = config.to_bytes();
         let mut prefix = Prefix::default();
-        let mut buffered = None;
         let mut recording = None;
         if let Some(history) = &mut self.history {
             // payloads checked the timestamp addition and every GOP before
             // this comparison. Same-size samples alone are insufficient.
             let calls = track.samples.iter().map(|sample| (sample.size, sample.pts + track.edit_offset));
-            if let Some(mut prior) = history.inputs.take().filter(|p| self.previous.is_some() && p.matches(&avcc, calls)) {
+            let prior = history.inputs.take().filter(|_| self.previous.is_some()).and_then(|p| p.trim(&avcc, calls));
+            if let Some(mut prior) = prior {
                 prefix = prior.replace(|i| {
                     run.remaining(job)?;
                     movie.read_sample(&file, 0, i).map_err(failed)
@@ -287,7 +287,7 @@ impl Review<'_> {
                     // Identical calls cannot pass accept's strict gain test.
                     return Err(no_improvement());
                 }
-                buffered = Some(prior);
+                recording = Some(prior);
             } else if history.retain {
                 recording = Inputs::new(&avcc, track, pictures.spare);
             }
@@ -330,26 +330,37 @@ impl Review<'_> {
             Ok(())
         };
 
+        // Only the portion read during comparison is already buffered.
+        // Appending the streamed tail must never advance this boundary.
+        let buffered = recording.as_ref().map_or(0, Inputs::len);
         let mut offset = 0_usize;
         for (i, sample) in track.samples.iter().enumerate() {
             run.remaining(job)?;
             // The immutable sample table and edit offset were checked above.
             let pts = sample.pts + track.edit_offset;
             let owned;
-            let bytes = if let Some(inputs) = &buffered {
+            let bytes = if i < buffered {
+                let inputs = recording.as_ref().ok_or_else(|| reject("missing buffered preview input"))?;
                 let end = offset.checked_add(sample.size as usize).ok_or_else(|| reject("preview sample size overflow"))?;
                 let bytes = inputs.bytes().get(offset..end).ok_or_else(|| reject("short buffered preview sample"))?;
                 offset = end;
                 bytes
             } else {
                 owned = movie.read_sample(&file, 0, i).map_err(failed)?;
-                if let Some(inputs) = &mut recording {
+                if owned.len() != sample.size as usize {
+                    return Err(reject("short preview access unit"));
+                }
+                if let Some(inputs) = &mut recording
+                    && inputs.can_append(i, owned.len())
+                {
                     inputs.record(pts, &owned)?;
                 }
                 owned.as_slice()
             };
             let decoded = decoder.decode(bytes, pts).map_err(failed)?;
-            if let Some(inputs) = buffered.as_mut().or(recording.as_mut()) {
+            if let Some(inputs) = &mut recording
+                && i < inputs.len()
+            {
                 inputs.emitted(i, decoded.len(), &prefix)?;
             }
             for picture in decoded {
@@ -369,7 +380,7 @@ impl Review<'_> {
         if let Some(history) = &mut self.history
             && history.retain
         {
-            history.inputs = buffered.or(recording);
+            history.inputs = recording;
         }
         Ok(observations)
     }

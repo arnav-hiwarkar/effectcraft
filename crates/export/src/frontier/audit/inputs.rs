@@ -33,8 +33,26 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub(super) fn new(avcc: &[u8], track: &Track, spare: usize) -> Option<Self> {
-        let bytes = track.samples.iter().try_fold(0_usize, |n, sample| n.checked_add(sample.size as usize))?;
-        Self::reserve(avcc, track.samples.len(), bytes, spare)
+        Self::bounded(avcc, track.samples.iter().map(|sample| sample.size), spare)
+    }
+
+    // A large last shot must not disqualify a small, identical prefix. Stop
+    // before the first access unit that cannot fit, never retain a fragment.
+    fn bounded(avcc: &[u8], sizes: impl Iterator<Item = u32>, spare: usize) -> Option<Self> {
+        let overhead = size_of::<Self>() + 128;
+        let mut room = spare.min(MAX_BYTES).checked_sub(overhead)?.checked_sub(avcc.len())?;
+        let mut count = 0;
+        let mut bytes = 0;
+        for size in sizes {
+            let Some(left) = room.checked_sub(size_of::<Call>()).and_then(|n| n.checked_sub(size as usize)) else { break };
+            room = left;
+            count += 1;
+            bytes += size as usize;
+        }
+        if count == 0 {
+            return None;
+        }
+        Self::reserve(avcc, count, bytes, spare)
     }
 
     fn reserve(avcc: &[u8], count: usize, bytes: usize, spare: usize) -> Option<Self> {
@@ -58,7 +76,7 @@ impl Inputs {
     }
 
     pub(super) fn record(&mut self, pts: i64, bytes: &[u8]) -> Result<(), Status> {
-        if self.calls.len() == self.calls.capacity() || bytes.len() > self.payload.capacity() - self.payload.len() {
+        if !self.can_append(self.calls.len(), bytes.len()) {
             return Err(reject("preview sample exceeds its checked size"));
         }
         self.calls.push(Call { size: bytes.len() as u32, pts, emitted: 0 });
@@ -78,11 +96,36 @@ impl Inputs {
         Ok(())
     }
 
-    pub(super) fn matches(&self, avcc: &[u8], calls: impl Iterator<Item = (u32, i64)>) -> bool {
-        self.config == avcc && self.calls.iter().map(|c| (c.size, c.pts)).eq(calls)
+    fn common(&self, avcc: &[u8], calls: impl Iterator<Item = (u32, i64)>) -> usize {
+        if self.config != avcc {
+            return 0;
+        }
+        self.calls.iter().map(|c| (c.size, c.pts)).zip(calls).take_while(|(old, new)| old == new).count()
     }
 
-    /// Only called after all boundaries and timestamps match. Replace in
+    /// Keep only the leading calls that can be compared in place. Discard
+    /// stale bytes even if a later packet happens to have the old shape.
+    pub(super) fn trim(mut self, avcc: &[u8], calls: impl Iterator<Item = (u32, i64)>) -> Option<Self> {
+        let count = self.common(avcc, calls);
+        if count == 0 {
+            return None;
+        }
+        self.calls.truncate(count);
+        self.payload.truncate(self.calls.iter().map(|c| c.size as usize).sum());
+        Some(self)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    // Stream all uncovered samples, even when their size grows beyond the
+    // previous allocation. After the first miss no later call may fill a gap.
+    pub(super) fn can_append(&self, index: usize, bytes: usize) -> bool {
+        index == self.calls.len() && index < self.calls.capacity() && bytes <= self.payload.capacity() - self.payload.len()
+    }
+
+    /// Only called after retained boundaries and timestamps match. Replace in
     /// place so even a last-byte miss needs neither a second recording nor
     /// a second file read. The old stream is no longer needed on failure.
     pub(super) fn replace(&mut self, mut read: impl FnMut(usize) -> Result<Vec<u8>, Status>) -> Result<Prefix, Status> {
@@ -124,10 +167,10 @@ mod tests {
         inputs.record(1, &[3, 4]).unwrap();
         inputs.record(0, &[5, 6, 7]).unwrap();
         let calls = [(2, 1), (3, 0)];
-        assert!(inputs.matches(&config, calls.into_iter()));
-        assert!(!inputs.matches(&[1, 3], calls.into_iter()));
-        assert!(!inputs.matches(&config, [(1, 1), (4, 0)].into_iter()));
-        assert!(!inputs.matches(&config, [(2, 0), (3, 1)].into_iter()));
+        assert_eq!(inputs.common(&config, calls.into_iter()), 2);
+        assert_eq!(inputs.common(&[1, 3], calls.into_iter()), 0);
+        assert_eq!(inputs.common(&config, [(1, 1), (4, 0)].into_iter()), 0);
+        assert_eq!(inputs.common(&config, [(2, 0), (3, 1)].into_iter()), 0);
         let replay = |i| Ok(if i == 0 { vec![3, 4] } else { vec![5, 6, 7] });
         assert_eq!(inputs.replace(replay).unwrap().calls, 2);
         assert_eq!(inputs.replace(|i| if i == 0 { replay(i) } else { Ok(vec![5, 6, 8]) }).unwrap().calls, 1);
@@ -148,6 +191,37 @@ mod tests {
         assert_eq!(prefix, Prefix { calls: 2, displayed: 1 });
         assert!(inputs.emitted(0, 1, &prefix).is_err());
         assert!(inputs.emitted(2, 1, &prefix).is_ok());
+    }
+
+    #[test]
+    fn a_longer_tail_cannot_leave_stale_bytes_or_turn_a_prefix_into_a_duplicate() {
+        let mut inputs = Inputs::bounded(&[1], [2, 2, 1].into_iter(), MAX_BYTES).unwrap();
+        for i in 0..3 {
+            let sample: &[u8] = if i == 2 { &[9] } else { &[3, 4] };
+            inputs.record(i as i64, sample).unwrap();
+            inputs.emitted(i, 1, &Prefix::default()).unwrap();
+        }
+        let calls = [(2, 0), (4, 1), (1, 2)];
+        let mut inputs = inputs.trim(&[1], calls.into_iter()).unwrap();
+        assert_eq!(inputs.bytes(), &[3, 4]);
+        let prefix = inputs.replace(|_| Ok(vec![3, 4])).unwrap();
+        assert_eq!(prefix.displayed, 1);
+        assert!(prefix.calls < calls.len());
+        assert!(!inputs.can_append(1, 4));
+        assert!(!inputs.can_append(2, 1));
+        assert_eq!(inputs.common(&[1], calls.into_iter()), 1);
+        assert!(inputs.can_append(1, 3));
+        inputs.record(1, &[7, 8, 9]).unwrap();
+        assert_eq!(inputs.bytes(), &[3, 4, 7, 8, 9]);
+        assert_eq!(inputs.common(&[1], [(2, 0), (3, 2)].into_iter()), 1);
+    }
+
+    #[test]
+    fn a_recording_never_skips_an_oversized_sample_to_fit_a_later_one() {
+        let inputs = Inputs::bounded(&[1], [1, u32::MAX, 1].into_iter(), 1024).unwrap();
+        assert!(inputs.can_append(0, 1));
+        assert!(!inputs.can_append(0, 2));
+        assert!(Inputs::bounded(&[1], [u32::MAX, 1].into_iter(), 1024).is_none());
     }
 
     #[test]
