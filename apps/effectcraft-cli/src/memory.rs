@@ -89,15 +89,16 @@ fn credit_report() -> Value {
 #[cfg(target_os = "linux")]
 fn report(args: &Args) -> Option<Value> {
     if let Some(r) = peak::receipt() {
-        let status = if r.unavailable || r.peak_kib.is_none() {
-            "unavailable"
-        } else if r.peak_kib.is_some_and(|n| n > r.limit_kib) {
+        let status = if r.first_excess_kib.is_some() {
             "exceeded"
+        } else if r.unavailable || r.peak_kib.is_none() {
+            "unavailable"
         } else {
             "within_limit"
         };
         return Some(json!({
             "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
+            "first_excess_kib": r.first_excess_kib, "telemetry_lost": r.unavailable,
             "batch_budget_bytes": r.batch_budget_bytes, "credits": credit_report(),
             "peak_kib": r.peak_kib, "system_peak_kib": r.system_peak_kib, "limit_kib": r.limit_kib,
         }));
@@ -130,9 +131,15 @@ pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(super) fn on_error(response: &mut Value, args: &Args) {
-    // Preserve the actual render failure even if the last sample also failed.
-    let _ = enforce();
+pub(super) fn on_error(response: &mut Value, args: &Args, message: &mut String) {
+    // A worker that sees the stop flag first can report only "User Stopped".
+    // Retain the worker's own error and any cleanup details alongside the cause.
+    if let Err(reason) = enforce()
+        && !message.contains(&reason)
+    {
+        message.push_str(". ");
+        message.push_str(&reason);
+    }
     if let Some(mut memory) = report(args) {
         if !guarded() {
             memory["status"] = "failed_export".into();

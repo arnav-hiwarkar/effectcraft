@@ -13,6 +13,9 @@ pub struct Receipt {
     pub system_peak_kib: u64,
     pub limit_kib: u64,
     pub peak_kib: Option<u64>,
+    /// First breach, only if the limit was crossed before telemetry was lost.
+    /// Later reads can raise the peak without rewriting the cause of a stop.
+    pub first_excess_kib: Option<u64>,
     pub unavailable: bool,
     /// Effective limit used for the frame window, before the one-frame floor.
     pub batch_budget_bytes: Option<u64>,
@@ -21,7 +24,14 @@ pub struct Receipt {
 impl Receipt {
     fn new(system_peak_kib: u64) -> Option<Self> {
         let limit_kib = system_peak_kib.checked_add(system_peak_kib / 5)?;
-        (system_peak_kib > 0).then_some(Self { system_peak_kib, limit_kib, peak_kib: None, unavailable: false, batch_budget_bytes: None })
+        (system_peak_kib > 0).then_some(Self {
+            system_peak_kib,
+            limit_kib,
+            peak_kib: None,
+            first_excess_kib: None,
+            unavailable: false,
+            batch_budget_bytes: None,
+        })
     }
 
     fn headroom(&self) -> u64 {
@@ -49,16 +59,17 @@ impl Receipt {
     fn record(&mut self, reading: Option<u64>) -> Result<()> {
         if let Some(peak) = reading {
             self.peak_kib = self.peak_kib.max(Some(peak));
+            if !self.unavailable && peak > self.limit_kib {
+                self.first_excess_kib.get_or_insert(peak);
+            }
         } else {
             self.unavailable = true;
         }
+        if let Some(peak) = self.first_excess_kib {
+            return Err(ExportError::Unsupported(format!("process peak RSS {peak} KiB exceeds the {} KiB export limit", self.limit_kib)));
+        }
         if self.unavailable {
             return Err(ExportError::Io("process peak RSS unavailable".into()));
-        }
-        if let Some(peak) = self.peak_kib
-            && peak > self.limit_kib
-        {
-            return Err(ExportError::Unsupported(format!("process peak RSS {peak} KiB exceeds the {} KiB export limit", self.limit_kib)));
         }
         Ok(())
     }
@@ -121,6 +132,22 @@ mod tests {
         assert!(guard.record(Some(900)).is_err());
         assert!(Receipt::new(0).is_none());
         assert!(Receipt::new(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn cancellation_and_drain_keep_the_first_refusal_and_the_highest_reading() {
+        let pool = crate::credits::Pool::new(usize::MAX);
+        for (first, second) in [(Some(1300), None), (None, Some(1300))] {
+            let mut guard = Receipt::new(1000).unwrap();
+            let reason = guard.sample(first, &pool).unwrap_err().to_string();
+            for reading in [second, Some(1500)] {
+                assert_eq!(guard.sample(reading, &pool).unwrap_err().to_string(), reason);
+            }
+            assert_eq!(guard.first_excess_kib, first);
+            assert!(guard.unavailable);
+            assert_eq!(guard.peak_kib, Some(1500));
+            assert_eq!(guard.headroom(), 0);
+        }
     }
 
     #[test]

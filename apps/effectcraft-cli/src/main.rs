@@ -513,9 +513,9 @@ pub(crate) fn main() {
                 Failure::Deadline(_, receipt) => json!({"deadline": receipt}),
                 _ => json!({}),
             };
-            let e = error.message();
+            let mut e = error.message();
+            memory::on_error(&mut response, &args, &mut e);
             response["error"] = json!(e);
-            memory::on_error(&mut response, &args);
             if json_out {
                 say!("{response}");
             }
