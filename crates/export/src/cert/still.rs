@@ -1,6 +1,9 @@
 //! Event boundaries for long runs of independent generated artwork.
 //! No bit mask or per-frame pose table. The movie caller owns codec eligibility.
 
+use std::ops::Range;
+use std::sync::Mutex;
+
 use effectcraft_project::keyframe::{Interp, spatial_tangents};
 use effectcraft_project::render_queue::OutputFormat;
 use effectcraft_project::{Property, Value};
@@ -10,7 +13,14 @@ use super::{
     soundtrack, transform_properties,
 };
 
-pub(crate) struct StillSpans<'a>(&'a Comp);
+pub(crate) struct StillSpans<'a> {
+    comp: &'a Comp,
+    // One complete intersection for this immutable composition. A hit
+    // proves only time invariance, never permission to use a saved picture.
+    last: Mutex<Range<Tick>>,
+    #[cfg(test)]
+    pub(crate) proof_walks: std::sync::atomic::AtomicUsize,
+}
 
 /// The transform schema has already ruled out expressions, muted keys and
 /// nonfinite values. A linear scalar uses a + (b - a) * t. A position can
@@ -97,7 +107,12 @@ impl<'a> StillSpans<'a> {
             comp.duration.0.checked_sub(layer.start_time.0)?;
             picture = true;
         }
-        picture.then_some(Self(comp))
+        picture.then_some(Self {
+            comp,
+            last: Mutex::new(Tick::ZERO..Tick::ZERO),
+            #[cfg(test)]
+            proof_walks: Default::default(),
+        })
     }
 
     /// Exclusive limit of a constant interval starting at `at`. Returning
@@ -108,13 +123,22 @@ impl<'a> StillSpans<'a> {
 
     /// Intersect each layer's half-open interval so a sparse pass can also
     /// reuse a later reference. Never round key boundaries to output frames.
-    pub(crate) fn interval(&self, at: Tick) -> Option<std::ops::Range<Tick>> {
-        if at < Tick::ZERO || at >= self.0.duration {
+    pub(crate) fn interval(&self, at: Tick) -> Option<Range<Tick>> {
+        if at < Tick::ZERO || at >= self.comp.duration {
             return None;
         }
+        // Never serialize parallel passes on a proof walk. On contention
+        // either worker may recompute or replace the hint independently.
+        if let Ok(last) = self.last.try_lock()
+            && last.contains(&at)
+        {
+            return Some(last.clone());
+        }
+        #[cfg(test)]
+        self.proof_walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut start = Tick::ZERO;
-        let mut end = self.0.duration;
-        for layer in &self.0.layers {
+        let mut end = self.comp.duration;
+        for layer in &self.comp.layers {
             if matches!(layer.source, LayerSource::Footage { .. }) {
                 continue; // Only an independent soundtrack passed validation.
             }
@@ -145,6 +169,9 @@ impl<'a> StillSpans<'a> {
                 }
                 end = end.min(Tick(layer.start_time.0.checked_add(boundary.time.0)?));
             }
+        }
+        if let Ok(mut last) = self.last.try_lock() {
+            *last = start..end;
         }
         Some(start..end)
     }
