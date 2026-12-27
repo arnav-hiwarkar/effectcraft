@@ -2555,13 +2555,23 @@ impl<'a> Renderer<'a> {
             let source = Renderer { compact: r.compact_for(ctx, layer), ..source };
             let mut buf = source.effect_source(ctx, layer)?;
             if r.trims(ctx, layer) {
-                buf.trim();
+                self.trim_effect_input(layer, &mut buf);
             }
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let files = if nested.is_some() { self.unkeyed(&files) } else { files };
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
         Some((buf, key, files))
+    }
+
+    /// Count real reductions, including compact sources requested by Echo.
+    pub(crate) fn trim_effect_input(&self, layer: &Layer, buf: &mut Buf) {
+        let before = u64::from(buf.img.width) * u64::from(buf.img.height);
+        buf.trim();
+        if matches!(layer.source, LayerSource::Comp { .. }) {
+            let after = u64::from(buf.img.width) * u64::from(buf.img.height);
+            log::trace!(target: "effectcraft_cover", "cpu_nested_trim job={:?} before={before} after={after}", self.job);
+        }
     }
 
     /// Echo makes its picture of the layer's own pictures alone, as large as those are.
@@ -2640,7 +2650,7 @@ impl<'a> Renderer<'a> {
             let ctx = &r.with_reads(ctx);
             let mut buf = r.effect_source(ctx, layer)?;
             if compact {
-                buf.trim();
+                self.trim_effect_input(layer, &mut buf);
             }
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);

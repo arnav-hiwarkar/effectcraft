@@ -896,3 +896,40 @@ fn covered_holds_stop_at_the_cover_cut_and_at_animated_grades() {
     p.comp_mut(id).unwrap().layers[1].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(100.0);
     assert!(check(&p, 2).0.is_none(), "an animated adjustment must still be evaluated");
 }
+
+#[test]
+fn nested_warmup_counts_only_uncovered_samples_and_tracks_the_compact_echo_key() {
+    use effectcraft_project::ItemKind;
+
+    let (mut p, inner, mut outer) = setup();
+    let dot = solid(&mut p, &outer, [0.3, 0.6, 0.1], 24, 24);
+    p.comp_mut(inner).unwrap().layers.push(dot);
+    let t = outer.frame_duration();
+    let mut cover = solid(&mut p, &outer, [0.5; 3], 200, 100);
+    cover.out_point = t + t;
+    let mut nested = build::layer(&mut p, &outer, "Nested", LayerSource::Comp { item: inner }, (200, 100), None);
+    add_effect_200(&mut p, &mut nested, "ec.time.echo", &[]);
+    outer.layers.extend([cover, nested]);
+    let id = p.add_item("Outer", effectcraft_color::Label::Red, None, ItemKind::Comp(outer.into()));
+    let times = [Tick::ZERO, t, t + t, t + t + t];
+    for opaque in [true, false] {
+        if !opaque {
+            p.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(75.0);
+        }
+        let cache = crate::LayerCache::default();
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        (r.cache, r.job) = (Some(&cache), Some(1));
+        assert_eq!(r.shared_nested(id, &times[..3]).is_empty(), opaque);
+        let shared = r.shared_nested(id, &times);
+        assert_eq!(shared.len(), 1);
+        if opaque {
+            assert!(shared[0].0 >= t + t);
+        }
+        r.draw_nested(id, shared[0]);
+        assert!(r.shared_nested(id, &times).is_empty());
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        for at in times {
+            assert_eq!(r.comp_frame_cpu(id, at), reference.comp_frame_cpu(id, at));
+        }
+    }
+}

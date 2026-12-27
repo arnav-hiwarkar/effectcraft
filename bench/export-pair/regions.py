@@ -20,7 +20,7 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
     draws = {}
     batches = []
     for line in lines:
-        if not line.startswith(("split_census ", "cpu_regions ", "cpu_band_batch ", "cpu_cover ", "cpu_footage ", "cpu_skip ", "cpu_hold ", "cpu_grade ")):
+        if not line.startswith(("split_census ", "cpu_regions ", "cpu_band_batch ", "cpu_cover ", "cpu_footage ", "cpu_skip ", "cpu_hold ", "cpu_grade ", "cpu_nested_warm ", "cpu_nested_trim ")):
             continue
         kind, fields = line.split(" ", 1)
         fields, _, regions = fields.partition(" rects=")
@@ -41,6 +41,16 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
             if k in draws or not 0 < k < n or not 2 <= count <= 4:
                 raise ValueError("ambiguous split draw")
             draws[k] = (count, pixels)
+        elif kind == "cpu_nested_warm":
+            culls["nested_warm_calls"] += 1
+        elif kind == "cpu_nested_trim":
+            before, after = int(data["before"]), int(data["after"])
+            if not 0 <= after <= before:
+                raise ValueError("invalid precomp trim")
+            culls["nested_trim_calls"] += 1
+            if after < before:
+                culls["nested_reductions"] += 1
+                culls["nested_trim_pixels"] += before - after
         elif kind == "cpu_cover":
             culls["passes"] += 1
             for key in ("candidates", "overwritten", "solid"):
@@ -198,6 +208,14 @@ def main():
         shots = inspect(decoded(head, hashes, w, h), rows, args.cuts)
         if identities != [digest(exe) for exe in (args.base, args.candidate)]:
             raise ValueError("binary changed during census")
+        if args.scene == "pre-covered" and (not culls["nested_covered"] or culls["nested_warm_calls"]):
+            raise ValueError("hidden precomp was warmed or the proof never ran")
+        if args.scene == "pre-translucent" and (culls["nested_covered"] or not culls["nested_warm_calls"]):
+            raise ValueError("translucent panel must retain nested demand")
+        if args.scene == "pre-reveal" and n >= 6 and (not culls["nested_covered"] or not culls["nested_warm_calls"] or hashes[2] == hashes[3]):
+            raise ValueError("missing covered samples or reveal")
+        if args.scene in ("pre-blur", "pre-echo") and w >= 640 and h >= 360 and not culls["nested_reductions"]:
+            raise ValueError("precomp trim failed to reduce any buffer")
         if args.bands and args.scene == "moving" and (w, h) == (1920, 1080) and not args.cuts and not culls["regions_4"]:
             raise ValueError("four-row positive control did not draw four regions")
         if args.covered_holds and args.scene in ("hidden", "graded-cover") and not culls["cover_keys"]:

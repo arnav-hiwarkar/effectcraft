@@ -132,6 +132,26 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
             let item = p.add_item("Generated", Label::Aqua, None, ItemKind::Footage(f));
             c.layers.push(build::layer(&mut p, &c, "Generated", LayerSource::Footage { item }, size, None));
         }
+        "pre-covered" | "pre-reveal" | "pre-translucent" => {
+            // The foreground keeps the export moving while the middle
+            // panel controls demand for a static, expensive nested layer.
+            let mut marker = solid(&mut p, &c, (34, 18), [0.9, 0.1, 0.2]);
+            motion(&mut marker, w as f64 / 4.0, h as f64 / 3.0);
+            c.layers.push(marker);
+            let mut panel = solid(&mut p, &c, size, [0.1, 0.2, 0.4]);
+            if name == "pre-reveal" {
+                panel.out_point = RATE.tick_of(15);
+            } else if name == "pre-translucent" {
+                panel.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(75.0);
+            }
+            c.layers.push(panel);
+            let mut nested = Comp::new(w, h, RATE, c.duration);
+            let mut paint = solid(&mut p, &nested, size, [0.8, 0.3, 0.1]);
+            effect(&mut p, &mut paint, "ec.blur.gaussian", "blurriness", 22.0, size);
+            nested.layers.push(paint);
+            let item = p.add_item("Underlay", Label::Red, None, ItemKind::Comp(nested.into()));
+            c.layers.push(build::layer(&mut p, &c, "Underlay", LayerSource::Comp { item }, size, None));
+        }
         "pre-blur" | "pre-echo" => {
             for i in 0..5 {
                 let mut nested = Comp::new(w, h, RATE, c.duration);
