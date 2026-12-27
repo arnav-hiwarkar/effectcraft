@@ -137,13 +137,47 @@ pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, 
 }
 
 fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+    blend_region(e, dst, (src, origin), mode, opacity, seed, (levels, false))
+}
+
+/// When the backdrop is private and its exterior already has the
+/// requested precision, only the cropped result needs a new texture.
+/// Finish the compute pass before copying it back into the backdrop.
+fn blend_local(e: &mut Enc, dst: &mut GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+    let pixels = u64::from(src.width) * u64::from(src.height);
+    if matches!(mode, BlendMode::Normal | BlendMode::Screen)
+        && dst.levels == levels
+        && pixels * 8 < u64::from(dst.width) * u64::from(dst.height)
+        && origin[0].checked_add(src.width).is_some_and(|end| end <= dst.width)
+        && origin[1].checked_add(src.height).is_some_and(|end| end <= dst.height)
+        && e.private_canvas(dst)
+    {
+        let patch = blend_region(e, dst, (src, origin), mode, opacity, seed, (levels, true));
+        e.copy_into(&patch, dst, origin[0], origin[1]);
+        return dst.clone();
+    }
+    blend_at(e, dst, (src, origin), mode, opacity, seed, levels)
+}
+
+fn blend_region(
+    e: &mut Enc,
+    dst: &GpuImage,
+    (src, origin): (&GpuImage, [u32; 2]),
+    mode: BlendMode,
+    opacity: f32,
+    seed: u32,
+    (levels, local): (Option<f32>, bool),
+) -> GpuImage {
     let mut p = Params::default();
     p.u[0] = [mode_id(mode), 0, seed, 0];
-    if (src.width, src.height) != (dst.width, dst.height) {
+    if local {
+        p.u[2][..2].copy_from_slice(&origin);
+    } else if (src.width, src.height) != (dst.width, dst.height) {
         p.u[1] = [origin[0], origin[1], src.width, src.height];
     }
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
-    let mut out = e.scratch(dst.width, dst.height);
+    let extent = if local { src } else { dst };
+    let mut out = e.scratch(extent.width, extent.height);
     e.pixels("blend_full", &p, src, Some(dst), &out, None);
     out.levels = levels;
     out

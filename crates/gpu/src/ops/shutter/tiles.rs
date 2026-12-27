@@ -173,7 +173,7 @@ mod tests {
             let clear = e.zeros(w, h);
             let sum = ops::accumulate_warps(&mut e, clear.clone(), &src, &pl.matrices, pl.sampling);
             let dense = ops::blend_full(&mut e, &clear, &sum, BlendMode::Normal, 0.81, pl.seed, None);
-            let tiled = blend(&mut e, &clear, &src, &pl, BlendMode::Normal, 0.81, None);
+            let tiled = blend(&mut e, &mut clear.clone(), &src, &pl, BlendMode::Normal, 0.81, None);
             if !g.has_kernel("warp_tiles") && w == 513 {
                 assert!(tiled.is_none());
                 continue;

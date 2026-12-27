@@ -623,7 +623,7 @@ fn composite_src(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, shape:
     let levels = r.pipe().levels;
     let track = r.track_matte(ctx, layer);
     if track.is_none() && !layer.preserve_transparency {
-        *canvas = place_uploaded(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
+        *canvas = place_on_canvas(e, canvas, &src, &at, layer.blend_mode, opacity, levels);
         return Some(());
     }
     // Plan the body first. Dense bodies keep the original evaluation order
@@ -923,6 +923,20 @@ fn place(
 pub(crate) fn place_uploaded(
     e: &mut Enc,
     target: &GpuImage,
+    src: &GpuImage,
+    pl: &effectcraft_render::Placement,
+    mode: BlendMode,
+    opacity: f32,
+    levels: Option<f32>,
+) -> GpuImage {
+    // This caller keeps its original picture, including transparent
+    // targets shared between several isolated passes.
+    place_on_canvas(e, &mut target.clone(), src, pl, mode, opacity, levels)
+}
+
+fn place_on_canvas(
+    e: &mut Enc,
+    target: &mut GpuImage,
     src: &GpuImage,
     pl: &effectcraft_render::Placement,
     mode: BlendMode,

@@ -199,7 +199,7 @@ fn staging_counts_concurrent_returns_of_the_same_size() {
     assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
 }
 
-/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
+/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable while shared).
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
 #[derive(Clone, Debug)]
@@ -2359,6 +2359,16 @@ impl<'g> Enc<'g> {
         }
     }
 
+    /// A later command in this encoder may update a private working
+    /// canvas. Never touch uploads, shared clears, retained pictures or
+    /// images another encoder could still be reading.
+    pub(crate) fn private_canvas(&self, img: &mut GpuImage) -> bool {
+        self.owner != UPLOAD_OWNER
+            && img._lease.as_mut().and_then(Arc::get_mut).is_some_and(|lease| {
+                lease.owner == self.owner && !*lease.escaped.get_mut() && std::ptr::eq(lease.pool.as_ptr(), Arc::as_ptr(&self.g.pool))
+            })
+    }
+
     /// Steps (dispatches, copies, mip passes) recorded since the last submit.
     #[cfg(test)]
     pub(crate) fn pending_dispatches(&self) -> usize {
@@ -2534,7 +2544,7 @@ impl<'g> Enc<'g> {
         self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
     }
 
-    /// Copy `src` into a larger zeroed image at (`x`, `y`) (Buf::pad).
+    /// Copy `src` into a larger image at (`x`, `y`), preserving the exterior.
     pub fn copy_into(&mut self, src: &GpuImage, dst: &GpuImage, x: u32, y: u32) {
         let enc = self.record(&[src, dst]);
         enc.copy_texture_to_texture(

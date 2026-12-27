@@ -108,7 +108,9 @@ fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let mode = P.u[0].x;
-    let d = textureLoad(aux, p, 0);
+    // A compact output reads its backdrop at the absolute destination.
+    // The offset is zero on full-frame blends.
+    let d = textureLoad(aux, p + vec2<i32>(P.u[2].xy), 0);
     // For a cropped shutter sum, u[1] holds its origin and dimensions.
     // Outside its support still run the usual stencil and quantization.
     var s = vec4<f32>(0.0);
