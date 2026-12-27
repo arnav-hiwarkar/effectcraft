@@ -12,38 +12,55 @@ SCENES = ("demo", "title", "cards", "moving", "grid", "footage", "fractal", "thr
 SIDES = ("base", "head")
 
 
-def decision(results):
+def hevc_plan(plan):
+    if plan["fmt"] == "hevc":
+        return plan
+    return dict(plan, fmt="hevc", opts=plan["opts"] + ["--profile", "main10", "--rate-control",
+                                                     "quality", "--video-quality", "70"])
+
+
+def block_ratio(rows, metric):
+    # Equal weight per ABBA block, including both execution orders.
+    return statistics.median(
+        sum(r["base"][metric] for r in rows[i:i+2]) / sum(r["plain"][metric] for r in rows[i:i+2])
+        for i in range(0, len(rows), 2)
+    )
+
+
+def decision(results, *, codec=True, screened=False):
     if set(results) != set(SCENES):
         raise ValueError("incomplete HEVC corpus")
     holds = {}
-    ratios = {}
+    ratios, rss = {}, {}
     for scene, result in results.items():
         rows = result["rows"]
         expected = [("base", "plain"), ("plain", "base")] * 5
         if [tuple(pair) for pair in rows] != expected:
             raise ValueError("expected five complete ABBA blocks")
         issues = list(result["issues"])
+        if screened:
+            issues.extend(issue for issue in result["quality"]["issues"] if issue not in issues)
         for pair in rows:
             for row in pair.values():
-                if min(row["ns"], row["kib"]) <= 0 or row["cache"] or row["timing"].get("gpu_fallback_frames"):
+                if (min(row["ns"], row["kib"]) <= 0 or row["cache"]
+                        or row["timing"].get("gpu_fallback_frames") or row["timing"].get("reused_frames")):
                     raise ValueError("invalid measurement or unexpected fallback/cache")
-        if len({r["digest"] for pair in rows for r in pair.values()}) != 1:
+        if not screened and len({r["digest"] for pair in rows for r in pair.values()}) != 1:
             issues.append("changed bytes require independent matched-quality review")
+        ratios[scene] = block_ratio(rows, "ns")
+        rss[scene] = block_ratio(rows, "kib")
         if issues:
             holds[scene] = issues
-            continue
-        # Each block samples both orders. Do not let one very short trial
-        # disproportionately weight the block by averaging reciprocal ratios.
-        ratios[scene] = statistics.median(
-            sum(r["base"]["ns"] for r in rows[i:i+2]) / sum(r["plain"]["ns"] for r in rows[i:i+2])
-            for i in range(0, len(rows), 2)
-        )
-    if holds:
-        return dict(status="HOLD", held=holds)
     worst = min(ratios, key=ratios.get)
     mean = statistics.geometric_mean(ratios.values())
-    status = "KILL" if mean < 1.5 else "HOLD" if ratios[worst] < 1 / 1.05 else "PASS"
+    # A timing or size hold cannot turn a failed codec threshold into
+    # an inconclusive run. Never publish aggregate credit for held output.
+    killed = codec and mean < 1.5
+    if holds:
+        return dict(status="KILL" if killed else "HOLD", held=holds)
+    status = "KILL" if killed else "HOLD" if ratios[worst] < 1 / 1.05 else "PASS"
     return dict(status=status, geomean=mean, ratios=ratios, worst=worst,
+                rss=dict(geomean=statistics.geometric_mean(rss.values()), ratios=rss, worst=min(rss, key=rss.get)),
                 worst_regression_pct=max(0, 100 * (1 / ratios[worst] - 1)))
 
 
@@ -97,10 +114,7 @@ def main():
                                  generator=os.environ["GENERATOR"], census=os.environ["CENSUS"]))
     results = {}
     for scene in SCENES:
-        plan = census.plan_for(scene)
-        if plan["fmt"] != "hevc":
-            plan.update(fmt="hevc", opts=plan["opts"] + ["--profile", "main10", "--rate-control",
-                                                          "quality", "--video-quality", "70"])
+        plan = hevc_plan(census.plan_for(scene))
         data = measure(gate, scene, plan, census.inputs(), root)
         census.save(scene, data)
         results[scene] = data
