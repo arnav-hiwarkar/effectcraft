@@ -48,8 +48,7 @@ const AHEAD_MAX_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
 /// at least 1.
 pub(crate) const GPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_GPU_INFLIGHT";
 
-/// The generated packing probe covers one resize ratio and one shader.
-/// It cannot establish parity for arbitrary phases or fused composition.
+/// Mapped output and the separate fused composition shader remain explicit.
 pub(crate) fn gpu_packing_enabled(name: &str) -> bool {
     !cfg!(target_arch = "wasm32") && std::env::var_os(name).is_some_and(|value| value == "1")
 }
@@ -537,6 +536,44 @@ enum PlaneSource {
     Surface(SurfaceFormat),
 }
 
+#[derive(Clone, Copy)]
+enum PlanarResize {
+    Off,
+    Half,
+    Explicit,
+}
+
+impl PlanarResize {
+    fn setting(value: Option<&std::ffi::OsStr>) -> Self {
+        match value {
+            _ if cfg!(target_arch = "wasm32") => Self::Off,
+            None => Self::Half,
+            Some(v) if v == "1" => Self::Explicit,
+            _ => Self::Off,
+        }
+    }
+
+    fn allows(self, source: (u32, u32), size: (u32, u32)) -> bool {
+        match self {
+            Self::Off => false,
+            // The device probe exercises half-pixel centres on both axes,
+            // including chroma row padding, but no incomplete 2x2 cells.
+            Self::Half => {
+                size.0.is_multiple_of(2) && size.1.is_multiple_of(2) && size.0.checked_mul(2) == Some(source.0) && size.1.checked_mul(2) == Some(source.1)
+            }
+            Self::Explicit => true,
+        }
+    }
+}
+
+/// Either representation may be declined independently. Both include
+/// the same output filter and use the same visible dimensions.
+struct ResizePacking {
+    resize: SurfaceResize,
+    surface: Option<SurfaceFormat>,
+    planar: Option<Conversion420>,
+}
+
 enum PendingPicture<'a> {
     Planar(Pending420<'a>),
     Mapped(Pending420<'a, effectcraft_render::SurfaceLease>),
@@ -726,7 +763,7 @@ pub(crate) struct Cx<'a> {
     hevc_rows: std::sync::OnceLock<bool>,
     packed_row_frames: std::sync::atomic::AtomicUsize,
     gpu_fused_resize: bool,
-    gpu_planar_resize: bool,
+    gpu_planar_resize: PlanarResize,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -973,7 +1010,7 @@ impl<'a> Cx<'a> {
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
             keyed_holds: crate::switch::Exact::Holds.allowed(),
-            gpu_planar_resize: gpu_packing_enabled("EFFECTCRAFT_GPU_PLANAR_RESIZE"),
+            gpu_planar_resize: PlanarResize::setting(std::env::var_os("EFFECTCRAFT_GPU_PLANAR_RESIZE").as_deref()),
             gpu_fused_resize: gpu_packing_enabled("EFFECTCRAFT_GPU_FUSED_RESIZE"),
             cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
             main10_geometry,
@@ -2452,27 +2489,42 @@ impl<'a> Cx<'a> {
 
     /// A resized picture must match the visible frame exactly. A codec-rounded
     /// size is padding, not an instruction to stretch the image.
-    fn packed_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<SurfaceResize> {
+    fn packed_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<ResizePacking> {
         let om = self.job.output;
-        if !om.resize.enabled || self.deferred() || self.job.settings.field_render != FieldRender::Off || om.channels != Channels::Rgb {
+        // Persisted frame keys do not identify the device filter.
+        if !om.resize.enabled
+            || self.deferred()
+            || self.job.settings.field_render != FieldRender::Off
+            || om.channels != Channels::Rgb
+            || self.job.accel.is_none()
+            || self.kept.get().is_some()
+        {
             return None;
-        }
-        match source {
-            PlaneSource::Surface(format) => {
-                let alignment = if format == SurfaceFormat::P010Le { 2 } else { 4 };
-                if !self.gpu_fused_resize || !size.1.is_multiple_of(2) || !size.0.is_multiple_of(alignment) {
-                    return None;
-                }
-            }
-            // Separate chroma planes pad the final word independently.
-            // A persisted frame key does not record the GPU filter.
-            _ if !self.gpu_planar_resize || self.job.accel.is_none() || self.kept.get().is_some() => return None,
-            _ => {}
         }
         let scale = self.job.settings.effective_scale(comp);
         let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
+        let surface = match source {
+            PlaneSource::Surface(format) if self.gpu_fused_resize => {
+                let alignment = if format == SurfaceFormat::P010Le { 2 } else { 4 };
+                (size.1.is_multiple_of(2) && size.0.is_multiple_of(alignment)).then_some(format)
+            }
+            _ => None,
+        };
+        // Each planar row can pad its last word independently. In particular
+        // an even NV12 width can end halfway through a storage word.
+        let planar = self.gpu_planar_resize.allows((w, h), size).then(|| match source.planar() {
+            PlaneSource::Rgb8(to) => Conversion420::Rgb8(Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to }),
+            _ => Conversion420::Main10,
+        });
+        if surface.is_none() && planar.is_none() {
+            return None;
+        }
         let resize = SurfaceResize { size, quality: om.resize.quality };
-        (resize.supported((w, h)) && om.crop.edges(w, h, scale) == (0, 0, 0, 0) && om.frame_size(w, h, scale) == size).then_some(resize)
+        (resize.supported((w, h)) && om.crop.edges(w, h, scale) == (0, 0, 0, 0) && om.frame_size(w, h, scale) == size).then_some(ResizePacking {
+            resize,
+            surface,
+            planar,
+        })
     }
 
     fn takes_picture(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> bool {
@@ -2505,24 +2557,20 @@ impl<'a> Cx<'a> {
         if !self.takes_planes(comp, size) {
             // Retry only at the requested output size. A transient slot can
             // keep the filter on the device even when both leases are pinned.
-            let resize = self.packed_resize(comp, size, source)?;
+            let ResizePacking { resize, surface, planar } = self.packed_resize(comp, size, source)?;
             let r = self.renderer_on(on);
             let accel = r.active_accel()?;
-            let format = match source {
-                PlaneSource::Surface(format) => format,
-                planar => {
-                    let conversion = if let PlaneSource::Rgb8(to) = planar {
-                        Conversion420::Rgb8(Yuv420 { dither: self.project.settings.bit_depth != BitDepth::Bpc8, ..to })
-                    } else {
-                        Conversion420::Main10
-                    };
-                    return accel.comp_frame_resized_yuv420(&r, self.job.comp, t, comp.background, conversion, resize).map(PendingPicture::Planar);
+            if let Some(format) = surface {
+                if let Some(lease) = accel.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize) {
+                    return Some(PendingPicture::Mapped(lease));
                 }
-            };
-            if let Some(surface) = accel.comp_frame_resized_surface(&r, self.job.comp, t, comp.background, format, resize) {
-                return Some(PendingPicture::Mapped(surface));
+                if let Some(copy) = accel.comp_frame_resized_surface_copy(&r, self.job.comp, t, comp.background, format, resize) {
+                    return Some(PendingPicture::SurfaceCopy(copy));
+                }
             }
-            return accel.comp_frame_resized_surface_copy(&r, self.job.comp, t, comp.background, format, resize).map(PendingPicture::SurfaceCopy);
+            // A declined lease or copy can still use the separately probed
+            // planar pipeline. Do not retry a submitted but malformed map.
+            return accel.comp_frame_resized_yuv420(&r, self.job.comp, t, comp.background, planar?, resize).map(PendingPicture::Planar);
         }
         let r = self.renderer_on(on);
         let accel = r.active_accel()?;
@@ -3552,9 +3600,11 @@ impl<'a> Cx<'a> {
         let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
         let logged = self.kept.get().is_some();
         let deep = self.project.settings.bit_depth != BitDepth::Bpc8 && self.output.codec.profile == effectcraft_project::render_queue::CodecProfile::Main10;
+        // Test both rungs. Only the second one may be an exact half.
+        let device_resize = |output: &OutputModule| self.gpu_planar_resize.allows((w, h), output.frame_size(w, h, scale));
         self.output.crop.edges(w, h, scale) != (0, 0, 0, 0)
             || (deep && logged)
-            || (self.output.resize.enabled && other.resize.enabled && (!self.gpu_planar_resize || logged))
+            || (self.output.resize.enabled && other.resize.enabled && (logged || (!device_resize(self.output) && !device_resize(other))))
     }
 
     /// Software ladders need the woven, cropped image before any output
@@ -5337,7 +5387,7 @@ mod tests {
         let format = SurfaceFormat::Nv12 { dither: false };
         let input = Input::Surface { format, lease: true };
         let source = cx.plane_source(input).unwrap();
-        cx.gpu_planar_resize = false;
+        cx.gpu_planar_resize = PlanarResize::Off;
         cx.gpu_fused_resize = false;
         assert!(!cx.takes_picture(cx.comp().unwrap(), (8, 4), source));
         cx.gpu_fused_resize = true;
@@ -5368,7 +5418,7 @@ mod tests {
         .unwrap();
 
         cx.gpu_fused_resize = false;
-        cx.gpu_planar_resize = true;
+        cx.gpu_planar_resize = PlanarResize::Explicit;
         let comp = cx.comp().unwrap();
         let input = Input::Yuv420(Codes420::EightMean.into());
         let source = cx.plane_source(input).unwrap();
@@ -5389,6 +5439,136 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, [6, 7, 8]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn half_resize_uses_probed_planes_for_partial_words_or_refused_surface_slots() {
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_raster::yuv::Planes;
+        struct Device(AtomicUsize);
+        impl effectcraft_render::Accelerator for Device {
+            fn name(&self) -> String {
+                "resized planes".into()
+            }
+            fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick) -> Option<Image> {
+                panic!("unexpected float readback");
+            }
+            fn comp_frame_resized_surface(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                _: Tick,
+                _: [f32; 3],
+                _: SurfaceFormat,
+                _: SurfaceResize,
+            ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            fn comp_frame_resized_surface_copy(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                _: Tick,
+                _: [f32; 3],
+                _: SurfaceFormat,
+                _: SurfaceResize,
+            ) -> Option<Pending420<'_, Vec<u8>>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            fn comp_frame_resized_yuv420(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                _: Tick,
+                _: [f32; 3],
+                mode: Conversion420,
+                resize: SurfaceResize,
+            ) -> Option<Pending420<'_>> {
+                let n = (resize.size.0 * resize.size.1) as usize;
+                Some(Pending420::new(move || {
+                    Some(match mode {
+                        Conversion420::Rgb8(to) => {
+                            assert!(to.dither);
+                            assert_eq!(to.codes, Codes420::Eight);
+                            Frame420::Bits8(Planes { y: vec![93; n], u: vec![120; n / 4], v: vec![144; n / 4] })
+                        }
+                        Conversion420::Main10 => Frame420::Bits10(Planes { y: vec![501; n], u: vec![510; n / 4], v: vec![530; n / 4] }),
+                    })
+                }))
+            }
+            fn supports_effect(&self, _: &str) -> bool {
+                false
+            }
+            fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+                None
+            }
+        }
+
+        for (width, format, attempts) in
+            [(22, SurfaceFormat::Nv12 { dither: true }, 0), (24, SurfaceFormat::Nv12 { dither: true }, 2), (22, SurfaceFormat::P010Le, 2)]
+        {
+            let mut p = Project::default();
+            p.settings.gpu_acceleration = true;
+            p.settings.bit_depth = BitDepth::Bpc32;
+            let comp = Comp::new(width * 2, 20, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+            let id = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+            let mut output = OutputModule::for_format(OutputFormat::Hevc);
+            output.resize.enabled = true;
+            output.resize.width = width;
+            let device = Device(AtomicUsize::new(0));
+            let shared = Mutex::new(Some(Backend::Gpu));
+            let job = Job {
+                project: &p,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: Some(&device),
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &output,
+                path: "half.mp4",
+                sink: None,
+                nested_switches: true,
+                options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
+            };
+            let mut cx = Cx::new(&job);
+            cx.gpu_planar_resize = PlanarResize::setting(None);
+            cx.gpu_fused_resize = true;
+            let comp = cx.comp().unwrap();
+            let input = Input::Surface { format, lease: true };
+            let size = (width, 10);
+            let mut seen = Vec::new();
+            cx.send_planes(comp, &[0], &Held::new(), size, input, |i, px| {
+                let Pixels::Yuv420(_, planes) = px.as_ref() else { panic!("expected resized planes") };
+                assert!(planes.fits(width, 10));
+                match planes {
+                    Frame420::Bits8(p) => assert!(format != SurfaceFormat::P010Le && p.y[0] == 93),
+                    Frame420::Bits10(p) => assert!(format == SurfaceFormat::P010Le && p.y[0] == 501),
+                }
+                seen.push(i);
+                true
+            })
+            .unwrap();
+            assert_eq!(seen, [0]);
+            assert_eq!(device.0.load(Ordering::Relaxed), attempts);
+            let source = cx.plane_source(input).unwrap();
+            assert!(!cx.takes_picture(comp, (width, 12), source));
+            let mut other = output.clone();
+            other.resize.lock_aspect = false;
+            other.resize.height = 12;
+            drop(cx);
+            let other_job = Job { output: &other, ..job };
+            let mut other_cx = Cx::new(&other_job);
+            other_cx.gpu_fused_resize = false;
+            other_cx.gpu_planar_resize = PlanarResize::setting(None);
+            let other_comp = other_cx.comp().unwrap();
+            assert!(!other_cx.takes_picture(other_comp, (width, 12), source.planar()));
+            assert!(!other_cx.ladder_resize_compatible(&output), "the second rung uses GPU resize");
+            other_cx.gpu_planar_resize = PlanarResize::setting(Some("0".as_ref()));
+            assert!(other_cx.ladder_resize_compatible(&output));
+        }
     }
 
     /// An accelerator whose planes come back converted to 4:2:0 after a short wait (the GPU).
