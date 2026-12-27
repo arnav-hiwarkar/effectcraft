@@ -275,6 +275,6 @@ impl Renderer<'_> {
         let [x0, y0, x1, y1] = area;
         let (w, h) = ((x1 - x0 + 2.0 * around).ceil(), (y1 - y0 + 2.0 * around).ceil());
         let known = [x0, y0, w, h].iter().all(|v| v.is_finite()) && w.max(h) < f64::from(u32::MAX);
-        known.then(|| SourceWindow { size: [w as u32, h as u32], offset: [around - x0, around - y0], scale: 1.0 })
+        known.then_some(SourceWindow { size: [w as u32, h as u32], offset: [around - x0, around - y0], scale: 1.0 })
     }
 }

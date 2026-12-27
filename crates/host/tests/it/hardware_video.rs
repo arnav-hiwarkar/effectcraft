@@ -38,12 +38,8 @@ const FRAMES: u64 = 70;
 // Original solid sequence. All four colours round to RGB8 (128,128,128).
 // Their limited BT.709 codes change by one in Y, Cb or Cr. Check them in
 // the other process before a lossy encoder can hide a missing low bit.
-const DEEP: [([f32; 3], [u16; 3]); 4] = [
-    ([0.5002; 3], [502, 512, 512]),
-    ([0.5014; 3], [503, 512, 512]),
-    ([0.5002, 0.5002, 0.5026], [502, 513, 512]),
-    ([0.5033, 0.5002, 0.5002], [503, 512, 513]),
-];
+const DEEP: [([f32; 3], [u16; 3]); 4] =
+    [([0.5002; 3], [502, 512, 512]), ([0.5014; 3], [503, 512, 512]), ([0.5002, 0.5002, 0.5026], [502, 513, 512]), ([0.5033, 0.5002, 0.5002], [503, 512, 513])];
 
 // --- the stand-in helper --------------------------------------------------------------------
 
