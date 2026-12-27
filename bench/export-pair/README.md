@@ -279,6 +279,8 @@ Leave room for one NV12 copy, decoded I420 and five movies in TMPDIR.
 The first trial uses peak VBR without PA and an original synthetic
 P010 signal. A one-code contrast reverses after six frames. It must
 survive native ten-bit AV1 decode within half a code on every frame.
+More than half of each bright patch must decode to code 513. This rejects
+eight-bit dithering that preserves the mean using only codes 512 and 516.
 This conservative test can reject a lossy encoder. Passing it cannot
 establish HDR fidelity or exclude every dithered eight-bit intermediate.
 AMD's [AV1 API](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/master/amf/doc/AMF_Video_Encode_AV1_API.md)

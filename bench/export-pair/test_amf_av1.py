@@ -19,6 +19,14 @@ class Depth(unittest.TestCase):
         for bad in (y >> 2 << 2, y[::-1], y[:-1]):
             with self.assertRaises(ValueError):
                 trial.verify_depth(info, bad.tobytes())
+        # Dither just one frame onto the 8-bit grid while preserving its
+        # exact half-frame means. Every fourth bright pixel gains four codes.
+        dithered = y.copy()
+        bright = dithered[-1, :trial.H, :trial.W//2]
+        bright[:] = 512
+        bright[:, ::4] = 516
+        with self.assertRaisesRegex(ValueError, "bright"):
+            trial.verify_depth(info, dithered.tobytes())
         stream["pix_fmt"] = "yuv420p"
         with self.assertRaisesRegex(ValueError, "native"):
             trial.verify_depth(info, y.tobytes())
