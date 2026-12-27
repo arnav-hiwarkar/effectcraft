@@ -233,8 +233,9 @@ impl FileExporter {
                 let (leader, _) = effectcraft_export::export_av1_superres_ladder(&j, &[], &mut report).await.map_err(export_error)?;
                 return Ok(export_result(leader));
             }
-            // The hardware hook still negotiates first. Only its explicit
-            // fallback permission can enable the software cache on refusal.
+            // Direct software and permitted open refusals share one complete
+            // rate history. Only Unix can reserve space for a private spill.
+            // The provider still negotiates first and owns fallback permission.
             #[cfg(not(target_arch = "wasm32"))]
             if !even
                 && j.options.strict_footage
@@ -242,7 +243,7 @@ impl FileExporter {
                 && !j.options.staged_timeline
                 && j.sink.is_none()
                 && matches!(j.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
-                && std::env::var_os("EFFECTCRAFT_CONTINUOUS_SPILL").map_or(cfg!(unix) && hardware.is_some(), |v| v == "1")
+                && std::env::var_os("EFFECTCRAFT_CONTINUOUS_SPILL").map_or(cfg!(unix), |v| v == "1")
             {
                 return effectcraft_export::export_continuous_spill_async(&j, &mut report).await.map(export_result).map_err(export_error);
             }
