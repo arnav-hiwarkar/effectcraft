@@ -1722,6 +1722,9 @@ pub struct EncoderProbe {
     /// Absent for a prepared settings probe without a checked packet count.
     pub checked_packets: Option<u32>,
     pub delay_bound_frames: u32,
+    /// Local calibration generation, absent outside operator trials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_key: Option<u64>,
 }
 
 /// Frozen before the final frame. All durations use the exporter's active clock.
