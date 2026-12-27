@@ -597,3 +597,25 @@ requires.
 - Zero-copy transfer from GPU textures and codecs other than H.264 and HEVC.
 
 [rfc-0031]: https://github.com/storytold/craft-contrib/blob/main/rfcs/0031-hardware-video-helper.md
+
+### VideoToolbox property observations
+
+The Mac helper supplies `vt_settings_v1` at open and flush. The two observations
+come from the live session at those respective boundaries. Setting any required
+property unsuccessfully refuses open with the property names and setter status
+codes. Consequently a row containing `requested` on an opened session implies
+that its setter returned zero. The row's `status` is the separate property read
+status. The existing `vt_rate_v1` still describes the requested configuration.
+
+Each entry in `properties` has a state. A requested value is `confirmed`,
+`differs` or `unreadable`. The latter two names also appear in `unconfirmed`.
+A driver choice without a request is `not_set` if observed and `unavailable`
+otherwise. A missing observation, an unsupported representation or a failed
+read cannot confirm a setting. Scalar observations preserve the returned value.
+For the one-second byte limit the helper compares the entire array, reporting
+the requested pair only on equality. It never traverses unknown driver arrays.
+
+Retain both receipts with calibration material. Reject a point with an
+unconfirmed required control or a changed control at drain. This observation
+does not establish decoded quality, per-picture QP, byte usage or a faster
+export. No new default, reordering mode or calibration point is enabled here.

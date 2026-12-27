@@ -14,13 +14,14 @@ use crate::picture::{Input, Picture};
 use crate::pressure::{Pressure, Wait};
 use crate::queue::{Queue, acquire, ticks as frame_ticks, validate_batch};
 use crate::rate::{MAX_SIDE, Target, VtCodec, VtConfig, confirmed};
+use crate::settings::{OBSERVED, Settings, number};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, Type as _};
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMVideoCodecType_H264,
@@ -89,6 +90,79 @@ fn analysis_properties(config: VtConfig) -> impl Iterator<Item = (&'static str, 
     [("MaxFrameDelayCount", n), ("SuggestedLookAheadFrameCount", n), ("SpatialAdaptiveQPLevel", qp)]
         .into_iter()
         .filter_map(|(name, value)| Some((name, value?)))
+}
+
+/// One property to set, and later to read back under the same key.
+struct Request {
+    name: &'static str,
+    key: CFRetained<CFString>,
+    value: CFRetained<CFType>,
+}
+
+impl Request {
+    fn new(name: &'static str, key: &CFString, value: &CFType) -> Self {
+        Self { name, key: key.retain(), value: value.retain() }
+    }
+
+    fn named(name: &'static str, value: &CFType) -> Self {
+        Self::new(name, &CFString::from_str(name), value)
+    }
+}
+
+/// Everything a session is asked for, in the order it is set.
+fn requests(c: &VtConfig) -> Result<Vec<Request>, String> {
+    let interval = i32::try_from(c.keyframe_interval).map_err(|_| "keyframe interval is too large")?;
+    // SAFETY: reading immutable framework constants.
+    let (profile_key, realtime, reorder, open_gop, keyint, fps, average, limits) = unsafe {
+        (
+            kVTCompressionPropertyKey_ProfileLevel,
+            kVTCompressionPropertyKey_RealTime,
+            kVTCompressionPropertyKey_AllowFrameReordering,
+            kVTCompressionPropertyKey_AllowOpenGOP,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            kVTCompressionPropertyKey_ExpectedFrameRate,
+            kVTCompressionPropertyKey_AverageBitRate,
+            kVTCompressionPropertyKey_DataRateLimits,
+        )
+    };
+    let off = CFBoolean::new(false);
+    let mut all = vec![Request::new("ProfileLevel", profile_key, profile(c.codec)), Request::new("RealTime", realtime, off)];
+    if c.prefer_quality() {
+        all.push(Request::new("PrioritizeEncodingSpeedOverQuality", &speed_key(), off));
+    }
+    // The host negotiated zero reorder lead-in. Do not change the timing contract
+    // to seek better quality.
+    all.push(Request::new("AllowFrameReordering", reorder, off));
+    // closed GOPs: every keyframe is an IDR picture, so every MP4 sync sample is a clean seek point
+    all.push(Request::new("AllowOpenGOP", open_gop, off));
+    all.push(Request::new("MaxKeyFrameInterval", keyint, &CFNumber::new_i32(interval)));
+    all.push(Request::new("ExpectedFrameRate", fps, &CFNumber::new_f64(c.fps())));
+    all.push(match c.target {
+        Target::QualityPermille(q) => Request::new("Quality", &quality_key(), &CFNumber::new_f64(f64::from(q) / 1000.0)),
+        Target::AverageBps(bps) => Request::new("AverageBitRate", average, &CFNumber::new_i32(bps)),
+    });
+    if let Some(bytes) = c.max_bytes {
+        all.push(Request::new("DataRateLimits", limits, &data_rate_limits(bytes)));
+    }
+    all.extend(analysis_properties(*c).map(|(name, value)| Request::named(name, &CFNumber::new_i32(value))));
+    if let Some(qp) = c.max_frame_qp {
+        all.push(Request::new("MaxAllowedFrameQP", &maximum_qp_key(), &CFNumber::new_i32(i32::from(qp))));
+    }
+    for ((key, value, _), name) in VtEncoder::colour_properties().into_iter().zip(["ColorPrimaries", "TransferFunction", "YCbCrMatrix"]) {
+        all.push(Request::new(name, key, value));
+    }
+    Ok(all)
+}
+
+/// Null for anything but a flag, number or string.
+fn plain(value: &CFType) -> serde_json::Value {
+    if let Some(flag) = value.downcast_ref::<CFBoolean>() {
+        return flag.as_bool().into();
+    }
+    if let Some(n) = value.downcast_ref::<CFNumber>().and_then(CFNumber::as_f64) {
+        return number(n);
+    }
+    value.downcast_ref::<CFString>().map(ToString::to_string).into()
 }
 
 fn data_rate_limits(bytes: i32) -> CFRetained<CFArray<CFType>> {
@@ -459,10 +533,6 @@ pub struct VtEncoder {
 // (`&mut self`), so moving it to another thread (the export job's) is sound.
 unsafe impl Send for VtEncoder {}
 
-fn set_bool(session: &VTCompressionSession, key: &CFString, on: bool) -> i32 {
-    set_value(session, key, CFBoolean::new(on).as_ref())
-}
-
 fn set_value(session: &VTCompressionSession, key: &CFString, value: &CFType) -> i32 {
     // SAFETY: the session is valid, and both the key string and value live through this call.
     unsafe { VTSessionSetProperty(session.as_ref(), key, Some(value)) }
@@ -557,6 +627,43 @@ impl VtEncoder {
     /// Recheck after trial output too, in case the encoder settled on a
     /// different format or rate once pictures actually reached the hardware.
     pub fn confirm(&self) -> Result<(), String> {
+        self.check().map_err(|why| match self.settings().ok().and_then(|all| all.describe()) {
+            Some(settings) => format!("{why} [{settings}]"),
+            None => why,
+        })
+    }
+
+    /// Read back every requested property, and a few the driver chose alone.
+    /// A difference is reported here and only refused by `confirm`.
+    pub fn settings(&self) -> Result<Settings, String> {
+        let mut all = Settings::default();
+        for request in requests(&self.config)? {
+            let (status, actual) = self.copy_property(&request.key);
+            let wanted = match (request.name, self.config.max_bytes) {
+                ("DataRateLimits", Some(bytes)) => serde_json::json!([bytes, 1]),
+                _ => plain(&request.value),
+            };
+            // Only the entire rate-window array needs CF equality. Preserve
+            // the actual scalar type and precision in every other readback.
+            let actual = actual.map(|v| {
+                if request.name == "DataRateLimits" && *v == *request.value {
+                    wanted.clone()
+                } else {
+                    plain(&v)
+                }
+            });
+            all.add(request.name, Some(wanted), status, actual);
+        }
+        for name in OBSERVED {
+            if !all.has(name) {
+                let (status, actual) = self.copy_property(&CFString::from_str(name));
+                all.add(name, None, status, actual.map(|v| plain(&v)));
+            }
+        }
+        Ok(all)
+    }
+
+    fn check(&self) -> Result<(), String> {
         if !self.uses_hardware() {
             return Err("VideoToolbox did not give a hardware encoder".into());
         }
@@ -613,62 +720,17 @@ impl VtEncoder {
         self.confirm_rate()
     }
 
+    // Try every property before failing. One run on a machine then names
+    // everything its driver refuses, and the session is discarded anyway.
     fn configure(session: &VTCompressionSession, c: &VtConfig) -> Result<(), String> {
-        // SAFETY: reading immutable framework constants.
-        let profile_key = unsafe { kVTCompressionPropertyKey_ProfileLevel };
-        require(set_value(session, profile_key, profile(c.codec).as_ref()), "the profile")?;
-        // SAFETY: reading immutable framework constants.
-        let (realtime, reorder, open_gop) =
-            unsafe { (kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AllowOpenGOP) };
-        require(set_bool(session, realtime, false), "offline encoding")?;
-        if c.prefer_quality() {
-            require(set_bool(session, &speed_key(), false), "PrioritizeEncodingSpeedOverQuality=false")?;
-        }
-        // The host negotiated zero reorder lead-in. Do not change the timing contract
-        // to seek better quality.
-        require(set_bool(session, reorder, false), "frame reordering")?;
-        // closed GOPs: every keyframe is an IDR picture, so every MP4 sync sample is a clean seek point
-        require(set_bool(session, open_gop, false), "closed groups of pictures")?;
-
-        let keyint = i32::try_from(c.keyframe_interval).map_err(|_| "keyframe interval is too large")?;
-        // SAFETY: reading an immutable framework constant.
-        let keyint_key = unsafe { kVTCompressionPropertyKey_MaxKeyFrameInterval };
-        require(set_value(session, keyint_key, CFNumber::new_i32(keyint).as_ref()), "the keyframe interval")?;
-        // SAFETY: reading an immutable framework constant.
-        let fps_key = unsafe { kVTCompressionPropertyKey_ExpectedFrameRate };
-        require(set_value(session, fps_key, CFNumber::new_f64(c.fps()).as_ref()), "the expected frame rate")?;
-
-        Self::configure_rate(session, c)?;
-        for (name, value) in analysis_properties(*c) {
-            require(set_value(session, &CFString::from_str(name), CFNumber::new_i32(value).as_ref()), name)?;
-        }
-        if let Some(qp) = c.max_frame_qp {
-            require(set_value(session, &maximum_qp_key(), CFNumber::new_i32(i32::from(qp)).as_ref()), "maximum frame QP")?;
-        }
-        for (key, value, name) in Self::colour_properties() {
-            require(set_value(session, key, value.as_ref()), name)?;
-        }
-        Ok(())
-    }
-
-    fn configure_rate(session: &VTCompressionSession, c: &VtConfig) -> Result<(), String> {
-        match c.target {
-            Target::QualityPermille(q) => {
-                let value = CFNumber::new_f64(f64::from(q) / 1000.0);
-                require(set_value(session, &quality_key(), value.as_ref()), "quality control")?;
-            }
-            Target::AverageBps(bps) => {
-                // SAFETY: reading an immutable framework constant.
-                let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
-                require(set_value(session, key, CFNumber::new_i32(bps).as_ref()), "the average bitrate")?;
+        let mut refused = Vec::new();
+        for request in requests(c)? {
+            let status = set_value(session, &request.key, &request.value);
+            if status != 0 {
+                refused.push(format!("{} ({status})", request.name));
             }
         }
-        if let Some(bytes) = c.max_bytes {
-            // SAFETY: reading an immutable framework constant.
-            let key = unsafe { kVTCompressionPropertyKey_DataRateLimits };
-            require(set_value(session, key, data_rate_limits(bytes).as_ref()), "the one-second data rate limit")?;
-        }
-        Ok(())
+        if refused.is_empty() { Ok(()) } else { Err(format!("VideoToolbox refused {}", refused.join(", "))) }
     }
 
     // Setters may succeed and preparation may still change or supersede an earlier
@@ -742,14 +804,17 @@ impl VtEncoder {
     }
 
     fn property(&self, key: &CFString) -> Option<CFRetained<CFType>> {
+        self.copy_property(key).1
+    }
+
+    fn copy_property(&self, key: &CFString) -> (i32, Option<CFRetained<CFType>>) {
         let mut value: *mut CFType = std::ptr::null_mut();
         // SAFETY: the session is valid and `value` is a valid out-pointer for the CFTypeRef the
         // property is copied to (returned retained, +1); it stays null when the call fails.
         let status = unsafe { VTSessionCopyProperty(self.session.session.as_ref(), key, None, (&raw mut value).cast()) };
-        let value = NonNull::new(value).filter(|_| status == 0)?;
         // SAFETY: a copied property is returned retained (+1); `CFRetained` takes that reference over.
-        let value = unsafe { CFRetained::from_raw(value) };
-        Some(value)
+        let value = NonNull::new(value).filter(|_| status == 0).map(|v| unsafe { CFRetained::from_raw(v) });
+        (status, value)
     }
 
     /// The stream's parameter sets, known once the first compressed frame came out.

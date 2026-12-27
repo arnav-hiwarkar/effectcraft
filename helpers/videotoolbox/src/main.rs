@@ -25,6 +25,8 @@ mod probe;
 mod queue;
 #[cfg(any(target_os = "macos", test))]
 mod rate;
+#[cfg(any(target_os = "macos", test))]
+mod settings;
 #[cfg(target_os = "macos")]
 mod vt;
 
@@ -92,6 +94,12 @@ mod helper {
     }
 
     impl Job {
+        // `vt_rate_v1` repeats the plan. This is what the driver answered.
+        fn report_settings(&self, reply: &mut Value) -> Result<(), String> {
+            reply["vt_settings_v1"] = self.encoder.settings()?.receipt();
+            Ok(())
+        }
+
         // Build each receipt from the live session. Never cache the open
         // readback for flush, even if the delivered byte count matches.
         fn report(&self, mode: Launch, reply: &mut Value) -> Result<(), String> {
@@ -181,7 +189,7 @@ mod helper {
                                 "op": "encode.opened", "job": id, "codec_config": base64(&new.record),
                                 "delay": new.encoder.delay(), "reorder": 0, "hardware": hardware,
                             });
-                            if let Err(message) = new.report(mode, &mut reply) {
+                            if let Err(message) = new.report(mode, &mut reply).and_then(|()| new.report_settings(&mut reply)) {
                                 say(&json!({"op":"error", "job":id, "code":"unsupported", "message":message}))?;
                                 continue;
                             }
@@ -465,6 +473,7 @@ mod helper {
             job.encoder.confirm().map_err(encoder_error)?;
             job.report(mode, &mut reply).map_err(encoder_error)?;
         }
+        job.report_settings(&mut reply).map_err(encoder_error)?;
         if let Some(receipt) = job.encoder.queue_receipt(tail, drain) {
             reply["vt_queue_v1"] = receipt;
         }
