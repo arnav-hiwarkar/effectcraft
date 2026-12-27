@@ -23,8 +23,8 @@ use objc2_core_media::{
 };
 use objc2_core_video::{
     CVImageBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use objc2_video_toolbox::{
@@ -133,7 +133,8 @@ impl<'a> Session<'a> {
         // SAFETY: reading an immutable framework constant.
         let key: &CFString = unsafe { kCVPixelBufferPixelFormatTypeKey };
         let attrs = CFDictionary::<CFString, CFType>::from_slices(&[key], &[pixels.as_ref()]);
-        let shared = Box::new(Shared { job, slots: Mutex::new(job.samples.iter().map(|_| None).collect()), ready: Condvar::new(), unexpected: AtomicBool::new(false) });
+        let shared =
+            Box::new(Shared { job, slots: Mutex::new(job.samples.iter().map(|_| None).collect()), ready: Condvar::new(), unexpected: AtomicBool::new(false) });
         let record = VTDecompressionOutputCallbackRecord {
             decompressionOutputCallback: Some(output_callback),
             decompressionOutputRefCon: (&raw const *shared).cast_mut().cast::<c_void>(),

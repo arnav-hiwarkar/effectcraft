@@ -110,9 +110,9 @@ impl Picture {
                 file.read_exact_at(raw, offset)?;
                 let same = if plan.bit_depth == 10 {
                     let at = component * 2;
-                    raw.chunks_exact(2).zip(part.chunks_exact(2 * lanes)).all(|(src, dst)| {
-                        u16::from_le_bytes([src[0], src[1]]) == u16::from_le_bytes([dst[at], dst[at + 1]]) >> 6
-                    })
+                    raw.chunks_exact(2)
+                        .zip(part.chunks_exact(2 * lanes))
+                        .all(|(src, dst)| u16::from_le_bytes([src[0], src[1]]) == u16::from_le_bytes([dst[at], dst[at + 1]]) >> 6)
                 } else if lanes == 1 {
                     raw == part
                 } else {

@@ -89,9 +89,11 @@ fn maximum_qp_key() -> CFRetained<CFString> {
 // are property values only. The driver chooses the actual analysis.
 fn analysis_properties(config: VtConfig) -> impl Iterator<Item = (&'static str, i32)> {
     let n = config.lookahead_frames.map(i32::from);
-    let qp = config.spatial_qp.map(|allow| {
-        if allow { objc2_video_toolbox::kVTQPModulationLevel_Default } else { objc2_video_toolbox::kVTQPModulationLevel_Disable }
-    });
+    let qp = config.spatial_qp.map(
+        |allow| {
+            if allow { objc2_video_toolbox::kVTQPModulationLevel_Default } else { objc2_video_toolbox::kVTQPModulationLevel_Disable }
+        },
+    );
     [("MaxFrameDelayCount", n), ("SuggestedLookAheadFrameCount", n), ("SpatialAdaptiveQPLevel", qp)]
         .into_iter()
         .filter_map(|(name, value)| Some((name, value?)))
@@ -655,22 +657,12 @@ impl VtEncoder {
             };
             // Only the entire rate-window array needs CF equality. Preserve
             // the actual scalar type and precision in every other readback.
-            let actual = actual.map(|v| {
-                if request.name == "DataRateLimits" && *v == *request.value {
-                    wanted.clone()
-                } else {
-                    plain(&v)
-                }
-            });
+            let actual = actual.map(|v| if request.name == "DataRateLimits" && *v == *request.value { wanted.clone() } else { plain(&v) });
             all.add(request.name, Some(wanted), status, actual);
         }
         for name in OBSERVED {
             if !all.has(name) {
-                let (status, actual) = if name == "AverageBitRate" {
-                    self.copy_property(average_key())
-                } else {
-                    self.copy_property(&CFString::from_str(name))
-                };
+                let (status, actual) = if name == "AverageBitRate" { self.copy_property(average_key()) } else { self.copy_property(&CFString::from_str(name)) };
                 all.add(name, None, status, actual.map(|v| plain(&v)));
             }
         }
