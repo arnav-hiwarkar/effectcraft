@@ -21,6 +21,18 @@ def digest(value):
 
 
 class GateTest(unittest.TestCase):
+    def test_elimination_preserves_overlapping_stages_and_process_overhead(self):
+        timing = dict(wall_seconds=9, render_seconds=6, encode_seconds=8, audio_seconds=2, write_seconds=1)
+        row = {"plain": dict(ns=10_000_000_000, timing=timing)}
+        model = ci_gate.elimination_model([row])
+        self.assertAlmostEqual(model["remove_render"], 10 / 9)
+        self.assertAlmostEqual(model["remove_encode"], 10 / 7)
+        self.assertAlmostEqual(model["remove_both"], 10 / 3)
+        for change in (dict(encode_seconds=None), dict(render_seconds=10), dict(wall_seconds=11),
+                       dict(encode_write_seconds=2), dict(encode_seconds=float("nan"))):
+            invalid = {"plain": dict(row["plain"], timing=timing | change)}
+            self.assertIsNone(ci_gate.elimination_model([row, invalid, row]))
+
     def test_rejects_swapped_or_uncompiled_encoder_measurement(self):
         from build_patched_cli import DIGEST, PIN
         stock, patched = digest("stock"), digest("patched")

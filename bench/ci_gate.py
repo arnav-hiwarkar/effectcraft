@@ -1,5 +1,6 @@
 """Cold process regression screen using the fork's pinned census and verifier."""
 import argparse
+import math
 import os
 import statistics
 import sys
@@ -83,6 +84,34 @@ def with_switches(export, environment):
     return measure
 
 
+def elimination_model(rows):
+    """Conditional limits for future work on the candidate, never a pass criterion.
+
+    Keep the time outside the job and the other stage durations fixed. They can
+    overlap completely inside the job. Reject missing or non-wall-clock timers
+    instead of dropping a slow pair or interpreting an untimed stage as free.
+    """
+    trials = {"remove_render": [], "remove_encode": [], "remove_both": []}
+    for pair in rows:
+        row = pair["plain"]
+        timing = row["timing"]
+        elapsed = row["ns"] / 1e9
+        job, render, encode = (timing.get(k) for k in ("wall_seconds", "render_seconds", "encode_seconds"))
+        audio, write = (timing.get(k, 0) for k in ("audio_seconds", "write_seconds"))
+        if (timing.get("encode_write_seconds") is not None or
+                any(type(v) not in (float, int) or not math.isfinite(v) or v < 0
+                    for v in (elapsed, job, render, encode, audio, write)) or
+                not 0 < max(render, encode, audio, write) <= job <= elapsed):
+            return None
+        outside = elapsed - job
+        for key, retained in (("remove_render", encode), ("remove_encode", render), ("remove_both", 0)):
+            floor = outside + max(retained, audio, write)
+            if floor <= 0:
+                return None
+            trials[key].append(elapsed / floor)
+    return {k: statistics.median(values) for k, values in trials.items()} if rows else None
+
+
 def evaluate(scene, data, holds_profile=False):
     issues = []
     # Reuse the offline validator for source, decode, plan, order, per-arm
@@ -129,7 +158,7 @@ def compare(data, regime, holds, environment):
     decoded = {receipt["decoded"] for receipt in data["checks"].values()}
     output = ("identical bytes" if len(data["checks"]) == 1 else
               "identical decode" if len(decoded) == 1 else "different decode")
-    return dict(regime=regime, output=output, **scores), holds
+    return dict(regime=regime, output=output, elimination=elimination_model(rows), **scores), holds
 
 
 def subset_summary(scenes, metric, names):
@@ -250,6 +279,18 @@ def summary(report):
             for side, cost in adjustment.items():
                 lines.append(f"| {side} | {cost['small_over_sharp']:.3f}× | {cost['masked_over_sharp']:.3f}× | "
                              f"{cost['union_over_sharp']:.3f}× | {cost['masked_over_union']:.3f}× |")
+        limits = [(name, data.get("elimination")) for name, data in report["scenes"].items()]
+        if any(model for _, model in limits):
+            lines += ["", "### Conditional speed limits on the candidate",
+                      "Model only, including held rows. Each trial keeps process overhead and remaining "
+                      "stage durations fixed, allows perfect overlap within the job, and removes the named "
+                      "work entirely. Values are medians. Missing or inconsistent stage timing gives a dash.",
+                      "", "| Scene | Remove render | Remove encode | Remove both |",
+                      "|---|---:|---:|---:|"]
+            for name, model in limits:
+                cells = [f"{model[key]:.2f}×" if model else "—"
+                         for key in ("remove_render", "remove_encode", "remove_both")]
+                lines.append(f"| {name} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
 
