@@ -7,6 +7,7 @@ use std::cell::RefCell;
 
 use effectcraft_raster::Stored;
 use effectcraft_raster::warp::{Known, Planned, Warp, WarpSource};
+use rayon::iter::IntoParallelIterator;
 
 use super::canvas::{Canvas, PointPixels, Source};
 use super::frames::adaptive_samples;
