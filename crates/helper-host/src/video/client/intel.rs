@@ -39,7 +39,7 @@ mod tests {
 
     fn receipt(api: &str) -> Value {
         json!({
-            "provider":api, "profile":"main10", "bit_depth":10, "probe_frames":11,
+            "job":1, "provider":api, "profile":"main10", "bit_depth":10, "probe_frames":11,
             "requested_intel":"lp4",
             "requested_rate":{"mode":"vbr","average_kbps":12000,"peak_kbps":24000,"buffer_kbits":24000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"hevc","width":3840,"height":2160,"rate":[30000,1001],"keyint":60,"checked_packets":3}
