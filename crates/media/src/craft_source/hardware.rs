@@ -474,6 +474,11 @@ impl Route {
             Ok(pictures) => {
                 stats::miss();
                 let hit = self.publish(batch, track, target, pictures);
+                // A forward prediction entered one picture late has a hole
+                // in its used prefix. A hold must not earn more speculation.
+                if prefetched && target != batch.target {
+                    self.forward = false;
+                }
                 log::debug!(
                     "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
                     batch.end - batch.start,

@@ -352,6 +352,62 @@ mod tests {
     use super::{Batch, Codec, Permit, extra_surfaces};
     use crate::craft_source::hardware::Format;
 
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn adjacent_render_requests_share_one_verified_download_without_rereading_source() {
+        use std::sync::Arc;
+
+        use crate::craft_source::hardware::{Route, isobmff, output, prefetch::Pending};
+        use crate::craft_source::tests::generated_h264_movie;
+        use craft_frame::PixelData;
+        use effectcraft_time::Tick;
+
+        let movie = generated_h264_movie(8, 8, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, ten: false, codec: Codec::Avc };
+        let batch = Batch { format, start: 0, download: 4, target: 4, end: 7, step: 1 };
+        // Six equal NV12 bytes per ordinal. The two Adler accumulators
+        // are the sum of six codes and the sum of their six prefix sums.
+        let raw: Vec<_> = batch.downloads().flat_map(|i| [i as u8; 6]).collect();
+        let mut receipt = String::from("#tb 0: 1/25\n#codec_id 0: rawvideo\n#dimensions 0: 2x2\n#sar 0: 1/1\n");
+        for i in batch.downloads() {
+            use std::fmt::Write;
+            writeln!(receipt, "0,{i},{i},1,6,0x{:04x}{:04x}", 21 * i, 6 * i).unwrap();
+        }
+        let pictures = output::read(batch, &raw[..]).unwrap().verify(format, receipt.as_bytes()).unwrap();
+        let PixelData::Yuv8 { planes, .. } = &pictures[0].data else { panic!("expected NV12") };
+        let first = Arc::downgrade(&planes[0]);
+        let pending = Pending::start(batch, false, move |_| Ok(pictures)).unwrap();
+        // Neither a compressed source nor a decoder is available for a retry.
+        let source = Vec::<u8>::new();
+        let install = super::Install {
+            executable: tempfile::tempfile().unwrap(),
+            api: if cfg!(windows) { "d3d11va" } else { "vaapi" },
+            pool: true,
+            trim_preroll: false,
+            sequential_gop: false,
+            native: false,
+            #[cfg(target_os = "linux")]
+            device: String::new(),
+            #[cfg(windows)]
+            path: Default::default(),
+        };
+        let mut route = Route { tried: true, ready: Some((format, Arc::new(install))), pending: Some(pending), ..Route::default() };
+        for target in [5, 5, 4, 6] {
+            let frame = route.frame(&file, &source, 0, target, 3 * format.bytes(), 3).unwrap().unwrap();
+            assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
+            let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
+            assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+            if target == batch.target {
+                assert!(Arc::ptr_eq(&planes[0], &first.upgrade().unwrap()));
+            }
+            assert!(!route.forward && route.pending.is_none());
+        }
+        route.clear();
+        assert!(first.upgrade().is_none());
+    }
+
     #[test]
     fn surface_slack_tracks_kept_frames_and_precision_instead_of_seek_distance() {
         let format = Format { width: 3840, height: 2160, ten: false, codec: Codec::Hevc };
