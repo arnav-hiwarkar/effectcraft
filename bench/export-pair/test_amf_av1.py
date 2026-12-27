@@ -59,3 +59,25 @@ class Sweep(unittest.TestCase):
                         patch.object(trial, "score", return_value=dict(video_bytes=1, quality=[30]*5)):
                     with self.assertRaisesRegex(ValueError, message):
                         trial.sweep(job, None, trial.Path(d), lambda **row: None)
+
+    def test_scored_movie_must_match_timed_repeats(self):
+        from unittest.mock import patch
+
+        def encode(source, movie, *args):
+            movie.write_bytes(movie.stem.encode())
+
+        def score(movie, *args):
+            if movie.stem == "b2_caq":
+                movie.write_bytes(b"replacement")
+            return dict(video_bytes=1, quality=[30] * 5)
+
+        good = {key: dict(bd_pct=-1, mean_speed=6)
+                for key in ("Y", "U", "V", "VMAF", "VMAF-worst-5pct")}
+        with trial.tempfile.TemporaryDirectory() as td, patch.object(trial, "encode", encode), \
+                patch.object(trial, "score", score), patch.object(trial, "compare", return_value=good):
+            root = trial.Path(td)
+            src = root / "source"
+            src.write_bytes(bytes(12))
+            job = trial.argparse.Namespace(size=(4, 2), frames=1, kbps=[100, 200, 300, 400], reference=src)
+            with self.assertRaisesRegex(ValueError, "b2_caq movie changed"):
+                trial.sweep(job, None, root, lambda **row: None)
