@@ -144,6 +144,19 @@ pub(super) fn conversion(format: Format) -> Conversion {
 }
 
 impl crate::Gpu {
+    pub(crate) fn admit_half_surface(&self, format: Format, resize: SurfaceResize) -> Option<()> {
+        let g = &self.ctx;
+        if g.software || !g.can_readback() || g.deferred.is_some() {
+            return None;
+        }
+        g.check_health().ok()?;
+        let (w, h) = resize.size;
+        let mode = conversion(format);
+        Layout::new(w, h, mode.output(), &g.device.limits())?.movie().surface_bytes()?;
+        g.yuv_pipe()?.admitted(g, Some(resize), mode, Some(format))?;
+        g.check_health().ok()
+    }
+
     pub(crate) fn start_resized_planes(
         &self,
         r: &Renderer,

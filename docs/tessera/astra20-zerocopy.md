@@ -1,6 +1,6 @@
 # Mapped GPU input for hardware export
 
-**Status** — mapped leases are opt-in. Half-size planar resize is automatic on eligible native exports. Hardware throughput and
+**Status** — eligible native exports can borrow mapped half-size output automatically. Hardware throughput and
 rate-distortion parity remain unmeasured. This route still transfers host
 bytes to the helper.
 
@@ -8,7 +8,12 @@ bytes to the helper.
 
 Use a native CLI render with `--gpu` and a trusted `--video-helper`.
 Confirm the selected renderer and hardware API in the job report.
-Set `EFFECTCRAFT_GPU_SURFACE_LEASE=1` to enable borrowing.
+Automatic borrowing requires a hardware API session accepting surfaces,
+GPU rendering, an exact 2× reduction on both axes, output width divisible
+by eight and even height. The device must pass the requested packing probe
+at encoder open. Eight-bit projects retain byte-derived P010 conversion.
+Set `EFFECTCRAFT_GPU_SURFACE_LEASE=0` to disable borrowing or `1` to
+request it outside this geometry, including unscaled output.
 Before the first picture in a new mode, a synthetic 24×10 surface or
 22×10 planar output must match CPU packing for every active byte.
 The planar probe includes the padded end of each chroma row. The probe uses the selected filter,
@@ -42,7 +47,8 @@ ordinary packed GPU route at unchanged dimensions. A bad map or invalid
 completed input takes the existing render retry before submission.
 After dispatch, preserve the hardware job’s error and drain policy.
 
-With `EFFECTCRAFT_GPU_FUSED_RESIZE=1`, an output resize can run in
+Set `EFFECTCRAFT_GPU_FUSED_RESIZE=0` to disable mapped resize. With both
+borrowing and `EFFECTCRAFT_GPU_FUSED_RESIZE=1` requested, other sizes can run in
 the packing shader when each reduction is at most 2× and the requested
 size matches the visible output exactly. If both leases are pinned or
 a lease exceeds its budget, a temporary slot can run the same filter,
@@ -64,7 +70,7 @@ recycling without revoking an already completed picture. The common
 including parameters and any staging allocation. Two staged UHD P010
 pictures each need 49,766,400 bytes plus parameters. Keep room for
 planar input under backpressure.
-The opt-in queue caps lookahead at two. Record any lost overlap.
+The mapped queue caps lookahead at two. Record any lost overlap.
 
 The v1 host borrows the map for a synchronous exchange-file write. The
 helper reads its own slot and may retain its encoder input independently.

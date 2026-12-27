@@ -260,6 +260,13 @@ pub trait Accelerator: Send + Sync {
         None
     }
 
+    /// Check the selected device's mapped packing against a CPU reference
+    /// before an encoder elects to borrow half-size output automatically.
+    /// Accelerators without a parity probe stay on the ordinary input path.
+    fn probe_half_surface(&self, _format: effectcraft_raster::yuv::surface::Format, _resize: SurfaceResize) -> bool {
+        false
+    }
+
     /// Like [`Self::comp_frame_surface`], with the output module's resize before
     /// compositing over the background. Decline if the requested filter is unavailable.
     fn comp_frame_resized_surface(

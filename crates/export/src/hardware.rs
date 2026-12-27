@@ -726,7 +726,10 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         let suffix = std::cell::OnceCell::new();
         let tail = |budget| *suffix.get_or_init(|| cx.movie_tail(request.frames, budget));
         let job = hook.open_with_scene_hints(&request, cx.job.options.stop, &one_picture, &tail, &|| *screen_graphics)?;
-        let hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
+        let mut hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
+        hardware.lease_surface = hardware.job.accepts_surface()
+            && hardware.job.uses_hardware_api()
+            && cx.surface_lease((request.width, request.height), request.bit_depth, std::env::var_os("EFFECTCRAFT_GPU_SURFACE_LEASE").as_deref());
         #[cfg(not(target_arch = "wasm32"))]
         let hardware = Hardware { _grant: grant, ..hardware };
         Ok(hardware)
@@ -749,6 +752,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
 }
 
 pub(crate) struct Hardware<'a> {
+    lease_surface: bool,
     job: Box<dyn HardwareJob + 'a>,
     // Weak identity prevents address reuse without pinning the GPU slot.
     previous: Option<Weak<Pixels>>,
@@ -876,6 +880,7 @@ impl<'a> Hardware<'a> {
             ..InputTraffic::new(r, job.accepts_surface(), render)
         };
         Ok(Hardware {
+            lease_surface: false,
             b1: job.b1_vbr().then(b1::Output::default),
             previous: (surfaces && (compare || enabled || job.replayed_surfaces().is_some())).then(Weak::new),
             compare: compare.then(PackedComparison::default),
@@ -1061,7 +1066,7 @@ impl VideoEncoder for Hardware<'_> {
     }
     fn input(&self, depth: BitDepth) -> Input {
         if self.job.accepts_surface() {
-            let lease = self.job.uses_hardware_api() && crate::pipeline::gpu_packing_enabled("EFFECTCRAFT_GPU_SURFACE_LEASE");
+            let lease = self.lease_surface;
             match (self.bit_depth, depth) {
                 (8, BitDepth::Bpc8) if !lease => return Input::ByteSurface(ByteSurface::Nv12),
                 (10, BitDepth::Bpc8) => return Input::ByteSurface(ByteSurface::P010Le),
