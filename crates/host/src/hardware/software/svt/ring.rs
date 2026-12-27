@@ -26,6 +26,18 @@ fn write_planes(file: &mut impl Write, planes: [&[u8]; 3]) -> io::Result<()> {
     Ok(())
 }
 
+// A moving grey title can change every luma row but keep both chroma
+// planes constant. Check both together so a nonuniform plane stops the
+// scan even when its partner is uniform. Input lengths are validated.
+fn flat_chroma(u: &[u8], v: &[u8]) -> Option<[u8; 2]> {
+    let (&cb, &cr) = (u.first()?, v.first()?);
+    let (us, ut) = u.as_chunks::<64>();
+    let (vs, vt) = v.as_chunks::<64>();
+    let same = us.iter().zip(vs).all(|(a, b)| a == &[cb; 64] && b == &[cr; 64])
+        && ut.iter().zip(vt).all(|(&a, &b)| a == cb && b == cr);
+    same.then_some([cb, cr])
+}
+
 pub(super) struct Ring {
     pub file: File,
     pixels: usize,
@@ -33,6 +45,8 @@ pub(super) struct Ring {
     sent: u32,
     consumed: u32,
     packets: u32,
+    // Proof about the physical slots, independent of packet delivery.
+    chroma: [Option<[u8; 2]>; SLOTS as usize],
 }
 
 impl Ring {
@@ -41,7 +55,7 @@ impl Ring {
         let pixels = (width * height) as usize;
         let file = tempfile::tempfile_in("/dev/shm")?;
         file.set_len((pixels * 3) as u64)?;
-        Ok(Self { file, pixels, frames, sent: 0, consumed: 0, packets: 0 })
+        Ok(Self { file, pixels, frames, sent: 0, consumed: 0, packets: 0, chroma: [None; SLOTS as usize] })
     }
 
     pub fn full(&self) -> bool {
@@ -80,13 +94,26 @@ impl Ring {
         }
         let index = self.sent;
         let mut offset = u64::from(index % SLOTS) * (n + n / 2) as u64;
+        let slot = (index % SLOTS) as usize;
         if changes.map(|(_, bytes)| bytes.len()) == sizes {
-            // Bounds validation above implies three zero starts. The host is
-            // the only cursor user (the helper reopens the descriptor).
-            // Reposition even after an empty patch or retained ordinal.
-            self.file.seek(SeekFrom::Start(offset))?;
-            write_planes(&mut self.file, changes.map(|(_, bytes)| bytes))?;
+            // Bounds validation above implies three zero starts. Drop the
+            // previous proof before any write that could fail part way.
+            let [y, u, v] = changes.map(|(_, bytes)| bytes);
+            let previous = self.chroma[slot].take();
+            let flat = if previous.is_some() || self.frames - index > SLOTS { flat_chroma(u, v) } else { None };
+            if flat.is_some() && flat == previous {
+                self.file.write_all_at(y, offset)?;
+            } else {
+                // The host is the only cursor user (the helper reopens the
+                // descriptor). Reposition even after a retained ordinal.
+                self.file.seek(SeekFrom::Start(offset))?;
+                write_planes(&mut self.file, [y, u, v])?;
+            }
+            self.chroma[slot] = flat;
         } else {
+            if !changes[1].1.is_empty() || !changes[2].1.is_empty() {
+                self.chroma[slot] = None;
+            }
             for ((start, bytes), len) in changes.into_iter().zip(sizes) {
                 if !bytes.is_empty() {
                     self.file.write_all_at(bytes, offset + start as u64)?;
@@ -206,6 +233,43 @@ mod tests {
         assert!(slots[4096..5120].iter().all(|&byte| byte == 32));
         assert!(slots[5120..6144].iter().all(|&byte| byte == 33));
         assert_eq!(ring.file.metadata()?.len(), slots.len() as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn flat_chroma_survives_luma_changes_but_never_hides_a_chroma_edit() -> io::Result<()> {
+        // Deliberately leave a tail after the last whole comparison block.
+        let mut ring = Ring::new(66, 66, 8)?;
+        let n = 66 * 66;
+        let slot = n + n / 2;
+        let mut expected = vec![0; 2 * slot];
+        let mut actual = expected.clone();
+        for i in 0u32..8 {
+            if i >= 2 {
+                ring.release(i - 2)?;
+            }
+            let base = (i % 2) as usize * slot;
+            let chroma = base + n;
+            if i == 3 {
+                ring.patch(1, [(0, &[]), (13, &[17]), (0, &[])])?;
+                expected[chroma + 13] = 17;
+            } else {
+                let y = vec![40 + i as u8; n];
+                let u = vec![if i % 2 == 0 { 128 } else { 96 }; n / 4];
+                let mut v = vec![145; n / 4];
+                if i == 4 {
+                    v[n / 4 - 1] = 23;
+                } else if i == 7 {
+                    v[65] = 24;
+                }
+                ring.write(&y, &u, &v)?;
+                expected[base..chroma].copy_from_slice(&y);
+                expected[chroma..chroma + n / 4].copy_from_slice(&u);
+                expected[chroma + n / 4..base + slot].copy_from_slice(&v);
+            }
+            ring.file.read_exact_at(&mut actual, 0)?;
+            assert_eq!(actual, expected, "slot contents after picture {i}");
+        }
         Ok(())
     }
 
