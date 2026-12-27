@@ -24,6 +24,7 @@ pub(crate) struct Matte {
     size: (u32, u32),
     pixels: usize,
     png8: Option<Png>,
+    clock: Option<crate::Instant>,
     claimed: AtomicBool,
     seed: OnceLock<(Coverage, Vec<u8>)>,
     _reservation: Arc<dyn MemoryHolder>,
@@ -42,7 +43,9 @@ impl Matte {
             return None;
         }
         let png8 = (cx.output.format == OutputFormat::PngSequence && cx.output.output_bits() == 8).then_some(png);
-        Self::admit(size, png8, cx.options.cache_budget, cx.free_memory())
+        let mut matte = Self::admit(size, png8, cx.options.cache_budget, cx.free_memory())?;
+        matte.clock = cx.png_census;
+        Some(matte)
     }
 
     fn admit(size: (u32, u32), png8: Option<Png>, budget: Option<usize>, free: Option<u64>) -> Option<Self> {
@@ -54,7 +57,7 @@ impl Matte {
             return None;
         }
         let reservation = Reservation::admit(limit, budget)?;
-        Some(Self { size, pixels, png8, claimed: AtomicBool::new(false), seed: OnceLock::new(), _reservation: reservation })
+        Some(Self { size, pixels, png8, clock: None, claimed: AtomicBool::new(false), seed: OnceLock::new(), _reservation: reservation })
     }
 
     // Only the claimant publishes. OnceLock synchronizes readers. A file
@@ -87,9 +90,13 @@ impl Matte {
             hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Cow::Borrowed(file));
         }
+        let conversion = crate::sequence_census::span(self.clock, "convert");
         let alpha: Vec<u8> = rows().map(&sample).collect();
         let mut data = Vec::new();
+        drop(conversion);
+        let encoding = crate::sequence_census::span(self.clock, "encode");
         png.write(&mut data, &alpha, self.size.0, self.size.1, image::ExtendedColorType::L8)?;
+        drop(encoding);
         if alpha.capacity() <= self.pixels && self.seed.get().is_none() && !self.claimed.swap(true, Ordering::Relaxed) {
             return Ok(self.publish(Coverage::Gray(alpha), data));
         }

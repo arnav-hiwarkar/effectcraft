@@ -82,6 +82,39 @@ def cover(lines):
     return dict(counts) or None
 
 
+def stage_times(spans, done, encodes):
+    """Union per stage, then partition wall by the set of active stages."""
+    clock = done.get("clock_ns")
+    if clock is None and not spans:
+        return None  # Legacy capture.
+    wall = done["ns"]
+    require(type(clock) is int and 0 <= clock <= wall, "invalid job clock")
+    stages = ("render", "render_convert", "convert", "encode", "write")
+    edges = []
+    for span in spans:
+        stage, start, end = span["stage"], span["start"], span["end"]
+        require(stage in stages and type(start) is int and type(end) is int
+                and 0 <= start <= end <= clock, "invalid stage interval")
+        edges.extend(((start, stage, 1), (end, stage, -1)))
+    require(sum(s["stage"] == "encode" for s in spans) == encodes, "missing or extra encode span")
+    active = Counter()
+    union = dict.fromkeys(stages, 0)
+    split = dict.fromkeys((*stages, "overlap", "other"), 0)
+    previous = 0
+    for now, stage, delta in sorted(edges):
+        elapsed = now - previous
+        if elapsed:
+            busy = [key for key in stages if active[key]]
+            for key in busy:
+                union[key] += elapsed
+            bucket = "overlap" if len(busy) > 1 else busy[0] if busy else "other"
+            split[bucket] += elapsed
+        active[stage] += delta
+        previous = now
+    split["other"] += wall - previous
+    return dict(wall_ns=split, union_ns=union, wall_share={k: v / wall for k, v in split.items()})
+
+
 def analyze(trace, hashes):
     require(trace and trace[-1][0] == "done", "unfinished sequence")
     done = trace[-1][1]
@@ -102,7 +135,11 @@ def analyze(trace, hashes):
     modes = Counter()
     next_frame = charged = traced = 0
     draw = None
+    spans = []
     for kind, b in trace[:-1]:
+        if kind == "span":
+            spans.append(b)
+            continue
         if kind == "draw":
             require(draw is None, "extra damage record")
             draw = b
@@ -172,9 +209,13 @@ def analyze(trace, hashes):
     counts["avoided_request_px"] = total * area - counts["requested_px"]
     verdict = ("kill_principal" if 4 * charged < wall else
                "insufficient_alone" if 169 * charged < 69 * wall else "needs_ablation")
+    stages = stage_times(spans, done, counts["png_encodes"])
+    if stages is not None:
+        encode_upper_ns = stages["union_ns"]["encode"]
+        require(encode_upper_ns <= traced, "encode exceeds batch time")
     png_encode = dict(lower_ns=0, upper_ns=encode_upper_ns, upper_share=encode_upper_ns / wall,
                       screen="below_15_percent" if 20 * encode_upper_ns < 3 * wall else "unresolved")
-    return dict(export=done, png_encode=png_encode, recurring=len(recurring), unlimited_history_batch_share=history_ns / wall,
+    return dict(export=done, stages=stages, png_encode=png_encode, recurring=len(recurring), unlimited_history_batch_share=history_ns / wall,
                 adjacent_equal=len(identical), counts=dict(counts), modes=dict(modes),
                 candidate_batch_ns=charged, candidate_batch_share=charged / wall, verdict=verdict)
 

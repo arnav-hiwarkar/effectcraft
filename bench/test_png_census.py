@@ -19,6 +19,35 @@ def score(frames, *lines):
 
 
 class Census(unittest.TestCase):
+    def test_overlapping_workers_do_not_inflate_encode_or_wall(self):
+        # End events arrive out of order. Two encoders overlap each other
+        # and one draw. Charging their durations separately would pass 15%.
+        lines = ["png_census span stage=encode start=12 end=24",
+                 "png_census span stage=render start=0 end=18",
+                 "png_census span stage=encode start=10 end=22",
+                 "png_census span stage=write start=24 end=40",
+                 batch(0, 2, [0, 1], 80),
+                 "png_census done clock_ns=90 total=2 ns=100 width=4 height=4"]
+        report = analyze(list(events(lines)), "ab")
+        split = report["stages"]["wall_ns"]
+        self.assertEqual(sum(split.values()), 100)
+        self.assertEqual(split["overlap"], 8)
+        self.assertEqual(split["encode"], 6)
+        self.assertEqual(report["png_encode"]["upper_ns"], 14)
+        self.assertEqual(report["png_encode"]["screen"], "below_15_percent")
+        with self.assertRaisesRegex(ValueError, "encode span"):
+            analyze(list(events(lines[1:])), "ab")
+        with self.assertRaisesRegex(ValueError, "interval"):
+            analyze(list(events([lines[0].replace("end=24", "end=95"), *lines[1:]])), "ab")
+
+    def test_legacy_and_all_cached_are_distinct(self):
+        cached = batch(0, 2, [], 20, disk=2)
+        self.assertIsNone(score("ab", cached)["stages"])
+        done = "png_census done clock_ns=90 total=2 ns=100 width=4 height=4"
+        report = analyze(list(events([cached, done])), "ab")
+        self.assertEqual(report["stages"]["union_ns"]["encode"], 0)
+
+
     def test_dense_and_held_have_no_residual_even_at_opposite_repeat_rates(self):
         for frames, reps in [("abcd", [0, 1, 2, 3]), ("aaaa", [0])]:
             report = score(frames, batch(0, 4, reps, 90))

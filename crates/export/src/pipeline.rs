@@ -830,7 +830,7 @@ pub(crate) struct Cx<'a> {
     split_damage: bool,
     covered_holds: bool,
     window_grades: bool,
-    pub(crate) png_census: bool,
+    pub(crate) png_census: Option<Instant>,
     damage_census: bool,
     clip_crop: bool,
     damage_bands: bool,
@@ -1093,9 +1093,10 @@ impl<'a> Cx<'a> {
             split_damage: crate::switch::Exact::SplitDamage.on(),
             covered_holds: crate::switch::Exact::CoveredHolds.on(),
             window_grades: crate::switch::Exact::WindowGrades.on(),
-            png_census: job.output.format == OutputFormat::PngSequence
+            png_census: (job.output.format == OutputFormat::PngSequence
                 && job.output.output_bits() == 8
-                && std::env::var_os("EFFECTCRAFT_PNG_CENSUS").is_some_and(|v| v == "1"),
+                && std::env::var_os("EFFECTCRAFT_PNG_CENSUS").is_some_and(|v| v == "1"))
+            .then(Instant::now),
             damage_census: std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1"),
             damage_bands: crate::switch::Exact::DamageBands.on(),
             clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.allowed(),
@@ -1617,6 +1618,7 @@ impl<'a> Cx<'a> {
         rows: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>,
         image: impl FnOnce(&Image, [f32; 3]) -> Option<T>,
     ) -> Result<T, Vec<u8>> {
+        let _span = crate::sequence_census::span(self.png_census, "render_convert");
         let bg = match to {
             Pack::Over(bg) if r.opts.backend == Backend::Cpu && self.project.settings.bit_depth == BitDepth::Bpc8 => Some(bg),
             _ => None,
@@ -1629,6 +1631,7 @@ impl<'a> Cx<'a> {
     }
 
     fn packed_region(&self, r: &Renderer, t: Tick, rect: PxRect, to: Pack) -> Vec<u8> {
+        let _span = crate::sequence_census::span(self.png_census, "render_convert");
         self.preview(r, t).and_then(|hit| hit.packed_region(rect, to)).unwrap_or_else(|| r.comp_region_packed(self.job.comp, t, rect, to))
     }
 
@@ -1996,7 +1999,7 @@ impl<'a> Cx<'a> {
             && let Some(r) = &plain
             && let Some(last) = self.certified_picture(comp, &ks, before.as_ref(), r, input)
         {
-            if self.png_census {
+            if self.png_census.is_some() {
                 crate::sequence_census::emit(format_args!("draw mode=certified frames={} pixels=[]", ks.len()));
             }
             let out = vec![Arc::clone(&last.picture); ks.len()];
@@ -2164,7 +2167,7 @@ impl<'a> Cx<'a> {
             self.phases.add(Stage::Render, t);
             render(ks_new).await.into_iter().map(|picture| Some(Drawn::Whole(picture))).collect()
         };
-        if self.png_census {
+        if self.png_census.is_some() {
             let mode = if renderer.is_some() {
                 "checked"
             } else if plain.is_some() {
@@ -2622,6 +2625,7 @@ impl<'a> Cx<'a> {
     }
 
     async fn frame_async_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
+        let _span = crate::sequence_census::span(self.png_census, "render");
         let t0 = Instant::now();
         let img = self.render_sample(comp, i, on).await.finish(self);
         if let Some(ft) = &self.frame_times {
@@ -3965,6 +3969,7 @@ impl<'a> Cx<'a> {
     /// rendered at 16 or 32 bpc don't band (#2022). An 8 bpc render has no finer values to
     /// dither, so its output stays byte for byte what it was.
     pub fn pixels(&self, img: &Image, comp: &Comp, channels: Channels, w: u32, h: u32) -> Vec<u8> {
+        let _span = crate::sequence_census::span(self.png_census, "convert");
         let dither = self.project.settings.bit_depth != BitDepth::Bpc8;
         self.pixels_with(img, comp, channels, w, h, dither)
     }
@@ -4065,6 +4070,7 @@ impl<'a> Cx<'a> {
     }
 
     pub fn write_frame(&self, path: &str, data: &[u8]) -> crate::Result<u64> {
+        let _span = crate::sequence_census::span(self.png_census, "write");
         use std::io::Write;
         // Placement can call the storage provider. Recheck Stop after it
         // returns, before a shared sequence file can become visible.
