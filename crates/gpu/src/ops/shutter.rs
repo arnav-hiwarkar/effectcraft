@@ -1,10 +1,10 @@
 //! Keep each weighted warp local to the union of the samples' support.
-//! The last blend still visits every pixel, including transparent stencil
-//! misses and canvas pixels needing quantization.
+//! The last blend can update a private backdrop locally. Stencil misses
+//! and canvas pixels needing quantization still get a full pass.
 
 use effectcraft_render::{MAX_ADAPTIVE_SAMPLES, Placement};
 
-use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, matte, warp_plan};
+use super::{BlendMode, Enc, GpuImage, MatteKind, WarpOptions, WarpPlan, blend_at, blend_full, blend_local, matte, warp_plan};
 
 mod tiles;
 
@@ -72,7 +72,7 @@ fn plan_warps(dst: (u32, u32), src: (u32, u32), placement: &Placement, opacity: 
 
 pub(crate) fn blend(
     e: &mut Enc,
-    dst: &GpuImage,
+    dst: &mut GpuImage,
     src: &GpuImage,
     placement: &Placement,
     mode: BlendMode,
@@ -100,7 +100,7 @@ pub(crate) fn blend(
         let clear = e.image(w, h);
         rectangular_warps(e, src, plans, origin, clear)
     };
-    Some(blend_at(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
+    Some(blend_local(e, dst, (&acc, origin), mode, opacity, placement.seed, levels))
 }
 
 fn local_warps(e: &mut Enc, src: &GpuImage, mut plans: Vec<WarpPlan>, origin: [u32; 2], acc: GpuImage) -> GpuImage {
@@ -172,7 +172,7 @@ impl<'a> Isolation<'a> {
     pub(crate) fn composite(
         self,
         e: &mut Enc,
-        dst: &GpuImage,
+        dst: &mut GpuImage,
         (mask, kind): (Isolation<'_>, MatteKind),
         mode: BlendMode,
         opacity: f32,
@@ -192,7 +192,7 @@ impl<'a> Isolation<'a> {
         let body = self.draw(e, &clear, origin, split);
         let mask = mask.draw(e, &clear, origin, split);
         let iso = matte(e, &body, &mask, kind);
-        Some(blend_at(e, dst, (&iso, origin), mode, opacity, seed, levels))
+        Some(blend_local(e, dst, (&iso, origin), mode, opacity, seed, levels))
     }
 }
 
@@ -343,7 +343,7 @@ mod tests {
                 let dense = ops::blend_full(&mut e, &dst, &iso, mode, 0.83, at.seed, levels);
                 let a = Isolation::new(size, &src, at, 1.0).unwrap();
                 let b = Isolation::new(size, &mask, pos, 0.71).unwrap();
-                let local = a.composite(&mut e, &dst, (b, kind), mode, 0.83, levels).unwrap();
+                let local = a.composite(&mut e, &mut dst.clone(), (b, kind), mode, 0.83, levels).unwrap();
                 let want = e.download(&dense).unwrap();
                 let got = e.download(&local).unwrap();
                 assert_eq!(want.data.len(), got.data.len());
@@ -351,6 +351,78 @@ mod tests {
                     assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "pixel {i}, {mode:?}, {kind:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn private_shutter_updates_match_full_blends_and_protect_snapshots() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let size = (259, 133);
+        let backdrop = g.upload_image(&crate::tests::pattern(7, size.0, size.1)).unwrap();
+        let src = g.upload_image(&crate::tests::pattern(3, 23, 19)).unwrap();
+        let mut motion = Placement {
+            matrices: vec![Mat3::translate(vec2(234.25, 116.5)), Mat3::translate(vec2(239.75, 109.375))],
+            sampling: Sampling::Bilinear,
+            seed: 17,
+        };
+        let mask = Placement { matrices: vec![Mat3::translate(vec2(232.25, 112.0))], ..motion };
+        for levels in [None, Some(255.0), Some(32768.0)] {
+            let mut canvas = e.crop(&backdrop, 0, 0, size.0, size.1);
+            if let Some(q) = levels {
+                canvas = ops::quantize(&mut e, &canvas, q);
+            }
+            let mut reference = canvas.clone();
+            // The held copy forces the first output onto a new texture.
+            let snapshot = canvas.clone();
+            let before = e.download(&snapshot).unwrap();
+            for (i, mode) in [BlendMode::Screen, BlendMode::Normal, BlendMode::Screen, BlendMode::StencilAlpha].into_iter().enumerate() {
+                motion.matrices[0] = Mat3::translate(vec2(234.25 - i as f64 * 3.5, 116.5));
+                let clear = e.zeros(size.0, size.1);
+                let sum = ops::accumulate_warps(&mut e, clear.clone(), &src, &motion.matrices, motion.sampling);
+                let old = canvas.texture.clone();
+                if i == 2 {
+                    let body = ops::blend_full(&mut e, &clear, &sum, BlendMode::Normal, 1.0, motion.seed, None);
+                    let track = walk::place_uploaded(&mut e, &clear, &src, &mask, BlendMode::Normal, 0.57, None);
+                    let iso = matte(&mut e, &body, &track, MatteKind::LumaInverted);
+                    reference = blend_full(&mut e, &reference, &iso, mode, 0.73, motion.seed, levels);
+                    let a = Isolation::new(size, &src, &motion, 1.0).unwrap();
+                    let b = Isolation::new(size, &src, &mask, 0.57).unwrap();
+                    canvas = a.composite(&mut e, &mut canvas, (b, MatteKind::LumaInverted), mode, 0.73, levels).unwrap();
+                } else {
+                    reference = blend_full(&mut e, &reference, &sum, mode, 0.73, motion.seed, levels);
+                    canvas = blend(&mut e, &mut canvas, &src, &motion, mode, 0.73, levels).unwrap();
+                }
+                assert_eq!(canvas.texture == old, matches!(i, 1 | 2), "unexpected canvas reuse at step {i}");
+                let want = e.download(&reference).unwrap();
+                let got = e.download(&canvas).unwrap();
+                for (j, (a, b)) in want.data.iter().zip(&got.data).enumerate() {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {j}, step {i}, levels {levels:?}");
+                }
+            }
+            assert_eq!(before.data, e.download(&snapshot).unwrap().data);
+        }
+    }
+
+    #[test]
+    fn local_blend_never_rewrites_foreign_escaped_or_unrounded_backdrops() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let mut other = Enc::new(g);
+        let src = g.upload_image(&crate::tests::pattern(5, 17, 13)).unwrap();
+        let mut foreign = other.image(121, 83);
+        other.submit();
+        let mut escaped = e.image(121, 83);
+        other.uses(&escaped);
+        let mut unrounded = e.image(121, 83);
+        let mut clear = e.zeros(121, 83);
+        for (dst, levels) in [(&mut foreign, None), (&mut escaped, None), (&mut clear, None), (&mut unrounded, Some(255.0))] {
+            let output = blend_local(&mut e, dst, (&src, [53, 29]), BlendMode::Normal, 0.75, 0, levels);
+            assert_ne!(dst.texture, output.texture);
+            assert!(e.download(dst).unwrap().data.iter().all(|p| *p == [0.0; 4]));
+            assert!(e.download(&output).unwrap().data.iter().any(|p| p[3] > 0.0));
         }
     }
 
