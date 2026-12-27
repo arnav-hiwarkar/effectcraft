@@ -27,6 +27,31 @@ fn bad(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
+// A temporal delimiter is on the wire only. Reject an impossible length
+// immediately. If the difference could be the delimiter, inspect just its
+// two bytes before allocating any of the group's remaining payload budget.
+fn check_wire_len(len: usize, room: usize) -> io::Result<()> {
+    if room == 0 || !(2..=MAX_PACKET).contains(&len) || len > room.saturating_add(2) {
+        return Err(bad("invalid or over-budget SVT packet length"));
+    }
+    Ok(())
+}
+
+fn start_packet(len: usize, first: [u8; 2], room: usize) -> io::Result<(Vec<u8>, usize)> {
+    if first == [0x12, 0] {
+        if len == 2 {
+            return Err(bad("empty SVT packet"));
+        }
+        return Ok((vec![0; len - 2], 0));
+    }
+    if len > room {
+        return Err(bad("SVT packet exceeds remaining seed budget"));
+    }
+    let mut bytes = vec![0; len];
+    bytes[..2].copy_from_slice(&first);
+    Ok((bytes, 2))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Preset {
     P4 = 4,
@@ -182,6 +207,16 @@ impl<'a> Peer<'a> {
         Ok(bytes)
     }
 
+    fn seed_payload(&mut self, room: usize, by: Instant) -> io::Result<Vec<u8>> {
+        let len = self.word(by)? as usize;
+        check_wire_len(len, room)?;
+        let mut first = [0; 2];
+        self.exact(&mut first, by)?;
+        let (mut data, used) = start_packet(len, first, room)?;
+        self.exact(&mut data[used..], by)?;
+        Ok(data)
+    }
+
     // Whole events already in read-ahead need no change to the socket
     // mode. A split SVT1 event is continued separately, without waiting.
     fn buffered_event(&self) -> bool {
@@ -289,6 +324,7 @@ pub(super) fn open<'a>(
         den: i64::from(request.fps_den),
         ready: Vec::new(),
         fragment: None,
+        seed_room: None,
         dispatched: false,
         ended: false,
     };
@@ -307,11 +343,21 @@ struct Job<'a> {
     den: i64,
     ready: Vec<HardwarePacket>,
     fragment: Option<fragment::Fragment>,
+    // Budget at the start of this receive batch, before Hold::capture.
+    seed_room: Option<usize>,
     dispatched: bool,
     ended: bool,
 }
 
 impl Job<'_> {
+    fn packet_room(&self) -> Option<usize> {
+        if self.ffmpeg {
+            return None;
+        }
+        // At most WINDOW earlier packets await the authoritative group debit.
+        self.seed_room.map(|room| room.saturating_sub(self.ready.iter().map(|p| p.data.len()).sum::<usize>()))
+    }
+
     fn event(&mut self, draining: bool) -> io::Result<()> {
         let mut split = self.fragment.take();
         let (by, kind, index) = if let Some(reply) = &mut split {
@@ -329,9 +375,10 @@ impl Job<'_> {
                     return Err(bad("AV1 packets were not collected"));
                 }
                 self.ring.packet(index)?;
-                let data = match split {
-                    Some(reply) => reply.payload(),
-                    None => self.peer.payload(MAX_PACKET, by)?,
+                let data = match (split, self.packet_room()) {
+                    (Some(reply), _) => reply.payload(),
+                    (None, Some(room)) => self.peer.seed_payload(room, by)?,
+                    (None, None) => self.peer.payload(MAX_PACKET, by)?,
                 };
                 let key = av1_sample_is_key(&data).map_err(io::Error::other)?;
                 let pts = i64::from(index) * self.den;
@@ -357,7 +404,8 @@ impl Job<'_> {
                 if self.fragment.is_none() && (self.peer.wire.buffer().is_empty() || self.ring.awaiting_end()) {
                     break;
                 }
-                let reply = self.fragment.get_or_insert_with(|| fragment::Fragment::new(&self.ring));
+                let room = self.packet_room().unwrap_or(MAX_PACKET);
+                let reply = self.fragment.get_or_insert_with(|| fragment::Fragment::new(&self.ring, room));
                 if !reply.poll(&mut self.peer, &self.ring, &mut budget)? {
                     break;
                 }
@@ -489,6 +537,7 @@ mod tests {
                 den: 1001,
                 ready: Vec::new(),
                 fragment: None,
+                seed_room: None,
                 dispatched: false,
                 ended: false,
             },

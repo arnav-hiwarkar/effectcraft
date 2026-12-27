@@ -44,7 +44,10 @@ impl Plan {
         Ok(Self { request: r, remaining, _grant: grant })
     }
 
-    pub(super) fn start<'a>(self, job: Job<'a>) -> Hold<'a> {
+    pub(super) fn start<'a>(self, mut job: Job<'a>) -> Hold<'a> {
+        if !job.ffmpeg {
+            job.seed_room = Some(self.remaining);
+        }
         Hold { plan: self, job, submitted: 0, seed: Vec::new(), ready: Vec::new(), ended: false }
     }
 }
@@ -111,6 +114,10 @@ impl Hold<'_> {
             }
             self.plan.remaining = self.plan.remaining.checked_sub(packet.data.len()).ok_or_else(|| invalid("group exceeds payload budget"))?;
             self.seed.push(packet.clone());
+        }
+        // The next receive batch is limited to the newly debited balance.
+        if !self.job.ffmpeg {
+            self.job.seed_room = Some(self.plan.remaining);
         }
         // Keep the original batch allocation. Only a same-submit drain
         // following an earlier nonempty batch needs to append packets.

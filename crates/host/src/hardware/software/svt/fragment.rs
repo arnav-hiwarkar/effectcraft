@@ -4,7 +4,7 @@
 use std::io::{self, Read};
 use std::time::Instant;
 
-use super::{MAX_PACKET, Peer, Ring, STALL, SVT_READ_AHEAD, bad};
+use super::{Peer, Ring, STALL, SVT_READ_AHEAD, bad, check_wire_len, start_packet};
 
 // Opportunistic work per collection. A credit wait or drain can always
 // complete the remainder, with the same absolute deadline.
@@ -13,15 +13,16 @@ pub(super) const POLL_BYTES: usize = 4 * SVT_READ_AHEAD;
 pub(super) struct Fragment {
     pub by: Instant,
     may_release: bool,
-    header: [u8; 12],
+    room: usize,
+    header: [u8; 14],
     have: usize,
     data: Vec<u8>,
     received: usize,
 }
 
 impl Fragment {
-    pub fn new(ring: &Ring) -> Self {
-        Self { by: Instant::now() + STALL, may_release: ring.awaiting_release(), header: [0; 12], have: 0, data: Vec::new(), received: 0 }
+    pub fn new(ring: &Ring, room: usize) -> Self {
+        Self { by: Instant::now() + STALL, may_release: ring.awaiting_release(), room, header: [0; 14], have: 0, data: Vec::new(), received: 0 }
     }
 
     fn word(&self, i: usize) -> u32 {
@@ -33,10 +34,7 @@ impl Fragment {
         (self.word(0), self.word(1))
     }
 
-    pub fn payload(mut self) -> Vec<u8> {
-        if self.data.starts_with(&[0x12, 0]) {
-            self.data.drain(..2);
-        }
+    pub fn payload(self) -> Vec<u8> {
         self.data
     }
 
@@ -53,16 +51,6 @@ impl Fragment {
         self.advance(peer, ring, None).map(drop)
     }
 
-    fn allocate(&mut self, ring: &Ring) -> io::Result<()> {
-        ring.check_packet(self.word(1))?;
-        let len = self.word(2) as usize;
-        if !(1..=MAX_PACKET).contains(&len) {
-            return Err(bad("invalid SVT packet size"));
-        }
-        self.data = vec![0; len];
-        Ok(())
-    }
-
     fn advance(&mut self, peer: &mut Peer<'_>, ring: &Ring, mut budget: Option<&mut usize>) -> io::Result<bool> {
         loop {
             peer.check(self.by)?;
@@ -76,10 +64,14 @@ impl Fragment {
                 }
                 return Ok(true);
             } else if self.have < 12 {
+                (&mut self.header[self.have..12], &mut self.have)
+            } else if self.have < 14 {
+                ring.check_packet(self.word(1))?;
+                check_wire_len(self.word(2) as usize, self.room)?;
                 (&mut self.header[self.have..], &mut self.have)
             } else {
                 if self.data.is_empty() {
-                    self.allocate(ring)?;
+                    (self.data, self.received) = start_packet(self.word(2) as usize, [self.header[12], self.header[13]], self.room)?;
                 }
                 if self.received == self.data.len() {
                     return Ok(true);

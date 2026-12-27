@@ -157,7 +157,7 @@ fn budget_exhaustion_preserves_payload_and_deadline_for_a_credit_wait() -> io::R
     let sample = key();
     let bytes = packet(&sample);
     wire.write_all(&bytes)?;
-    let mut reply = super::Fragment::new(&job.ring);
+    let mut reply = super::Fragment::new(&job.ring, super::super::MAX_PACKET);
     let by = reply.by;
     let mut budget = 13;
     assert!(!reply.poll(&mut job.peer, &job.ring, &mut budget)?);
@@ -172,5 +172,90 @@ fn budget_exhaustion_preserves_payload_and_deadline_for_a_credit_wait() -> io::R
     let packets = job.take_packets().unwrap();
     assert_eq!(packets.len(), 1);
     assert_eq!(packets[0].data, sample);
+    Ok(())
+}
+
+#[test]
+fn seed_limit_counts_pending_packets_and_allows_only_a_real_wire_delimiter() -> io::Result<()> {
+    let sample = key();
+    let wrapped = packet(&sample);
+    for split in [false, true] {
+        let (mut job, mut wire) = session(2)?;
+        pair(&mut job, &mut wire)?;
+        job.seed_room = Some(sample.len() + 3);
+        for i in 0u32..2 {
+            let mut release = [0; 8];
+            release[4..].copy_from_slice(&i.to_le_bytes());
+            prefix(&mut job, &mut wire, &release)?;
+        }
+        // Only three payload bytes remain after this first packet. Its
+        // delimiter must not be debited. Keep the packet queued in Job.
+        if split {
+            prefix(&mut job, &mut wire, &wrapped[..13])?;
+            wire.write_all(&wrapped[13..])?;
+        } else {
+            wire.write_all(&wrapped)?;
+        }
+        job.event(false)?;
+        assert_eq!(job.packet_room(), Some(3));
+        assert_eq!(job.ready[0].data, sample);
+
+        // A claimed fifth byte is possible only with the two-byte
+        // delimiter. Fail after the real prefix, before waiting for a body.
+        let mut excess: Vec<_> = [1u32, 1, 5].into_iter().flat_map(u32::to_le_bytes).collect();
+        excess.extend([0x32, 0x01]);
+        if split {
+            wire.write_all(&excess[..13])?;
+            assert!(!job.peer.wire.fill_buf()?.is_empty());
+            job.collect_svt()?;
+            wire.write_all(&excess[13..])?;
+        } else {
+            wire.write_all(&excess)?;
+        }
+        wire.write_all(&[77, 78, 79])?;
+        drop(wire);
+        assert_eq!(job.event(false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut unread = [0; 3];
+        job.peer.exact(&mut unread, Instant::now() + STALL)?;
+        assert_eq!(unread, [77, 78, 79]);
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_fragment_is_refused_from_its_length_without_waiting_for_the_body() -> io::Result<()> {
+    let (mut job, mut wire) = session(2)?;
+    pair(&mut job, &mut wire)?;
+    job.seed_room = Some(4);
+    prefix(&mut job, &mut wire, &[0; 8])?;
+    let header: Vec<_> = [1u32, 0, 7].into_iter().flat_map(u32::to_le_bytes).collect();
+    wire.write_all(&header)?;
+    assert!(!job.peer.wire.fill_buf()?.is_empty());
+    assert!(job.take_packets().is_err());
+    assert!(job.finish().is_err());
+    Ok(())
+}
+
+#[test]
+fn exact_seed_fit_handles_raw_and_split_delimited_packets_in_the_same_batch() -> io::Result<()> {
+    let sample = key();
+    let wrapped = packet(&sample);
+    let (mut job, mut wire) = session(2)?;
+    pair(&mut job, &mut wire)?;
+    job.seed_room = Some(2 * sample.len());
+    for i in 0u32..2 {
+        let mut release = [0; 8];
+        release[4..].copy_from_slice(&i.to_le_bytes());
+        prefix(&mut job, &mut wire, &release)?;
+    }
+    prefix(&mut job, &mut wire, &wrapped[..13])?;
+    wire.write_all(&wrapped[13..])?;
+    job.event(false)?;
+    let header: Vec<_> = [1, 1, sample.len() as u32].into_iter().flat_map(u32::to_le_bytes).collect();
+    wire.write_all(&header)?;
+    wire.write_all(&sample)?;
+    job.event(false)?;
+    assert_eq!(job.packet_room(), Some(0));
+    assert_eq!(job.ready[0].data, job.ready[1].data);
     Ok(())
 }
