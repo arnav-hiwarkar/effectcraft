@@ -113,6 +113,26 @@ against first Auto, second against second). This is a local regression
 screen. It cannot certify corpus quality, change installation policy or
 establish a speedup over a released version.
 
+### Screen an installed two-lane batch
+
+Append `--measure --fleet NEW_DIRECTORY` to the installed replay command.
+Capture and install with the same fleet-capable executable. Only a passing
+ABBA comparison and verified stale fallback start the [fleet experiment](../../docs/tessera/hardware.md#screen-a-heterogeneous-batch).
+Allow room for 120 retained movies. A failed run can leave partial files.
+
+The two lanes are forced software and installed Auto. Per round, compare
+eight independent movies pulled by both lanes to the faster of two serial
+eight-movie batches. Batch wall includes launch, project open, drain, exit
+and Auto’s installation reads. Movie hashing happens afterward. Inspect
+the raw `fleet` rows and require a final `installed_fleet` summary with
+an empty `hold`. Every movie must match the scored bytes for its lane,
+including under contention. Any Auto fallback aborts. A median below
+1.20× over five rounds leaves a timing hold and exits nonzero.
+
+This is cold-process batch throughput. It cannot establish single-movie
+latency, physical engine independence, quality parity or a safe default.
+Check concurrent peak memory and hardware telemetry separately.
+
 ### Windows native control against D3D12VA
 
 For an 8-bit cold/HW trial use the same hardware_export.exe for both

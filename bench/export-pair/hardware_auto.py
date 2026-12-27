@@ -66,6 +66,32 @@ def decision_table(capture, replay):
     return dict(regime="cold/HW", captured_hardware=hardware, installed=installed, hold=hold)
 
 
+def fleet_screen(command, env, verify, emit, project_hash):
+    # The pinned example owns scheduling, overlap checks and timing. Keep
+    # batch results separate from render-call timings, even on a speed hold.
+    result = subprocess.run(command, env=env, stdout=subprocess.PIPE, check=False)
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    for row in rows:
+        emit(fleet=row)
+    result.check_returncode()
+    if not rows or rows[-1].get("project_sha256") != project_hash:
+        raise ValueError("missing or mismatched fleet summary")
+    summary = rows.pop()
+    jobs = summary["jobs_per_batch"]
+    if jobs != 8 or len(rows) != 5 * (3 * jobs + 1):
+        raise ValueError("incomplete installed fleet trial")
+    for round_id in range(5):
+        start = round_id * (3 * jobs + 1)
+        if rows[start + 3 * jobs].get("round") != round_id:
+            raise ValueError("missing fleet round")
+        for row in rows[start:start + 3 * jobs]:
+            lane = row["lane"]
+            if lane not in (0, 1):
+                raise ValueError("unexpected fleet lane")
+            verify("auto" if lane else "software", row, row["file_sha256"])
+    return summary
+
+
 def audit(args):
     root = args.root.resolve()
     index = root / "cohort.json"
@@ -102,6 +128,12 @@ def audit(args):
         def emit(**data):
             print(json.dumps(data, allow_nan=False), file=receipt, flush=True)
 
+        def verify(arm, row, actual):
+            if arm != "software" and (row.get("installed_helper_sha256") != identity["binaries"]["helper"]
+                                      or row.get("installed_table_sha256") != candidate_hash):
+                raise ValueError("installed helper or calibration differs from the measured candidate")
+            confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual, identity["api"])
+
         emit(cohort_sha256=args.sha256, candidate_sha256=candidate_hash, scene=args.scene,
              kbps=args.kbps, key=key, project_sha256=job.sha256["project"], executable_sha256=job.sha256["hardware"])
         arms = {"base": "software", "head": "auto"}
@@ -121,16 +153,21 @@ def audit(args):
             actual = digest(movie)
             movie.unlink()
             emit(arm=arm, run=row, movie_sha256=actual)
-            if arm != "software" and (row.get("installed_helper_sha256") != identity["binaries"]["helper"]
-                                      or row.get("installed_table_sha256") != candidate_hash):
-                raise ValueError("installed helper or calibration differs from the measured candidate")
-            confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual, identity["api"])
+            verify(arm, row, actual)
             replay[arm].append(row)
+        result = decision_table(captured, replay) if args.measure else {}
+        if args.fleet and not result["hold"]:
+            pinned(exe, job.sha256["hardware"])
+            pinned(project, job.sha256["project"])
+            command = [exe, "--fleet", project, job.comp, job.codec, str(args.kbps), args.fleet.resolve(), "auto"]
+            summary = fleet_screen(command, env, verify, emit, job.sha256["project"])
+            result["installed_fleet"] = summary
+            if not summary["throughput_gate_passed"]:
+                result["hold"].append("installed fleet below 1.2x best serial batch")
         pinned(exe, job.sha256["hardware"])
         pinned(project, job.sha256["project"])
         pinned(candidate, candidate_hash)
         pinned(index, args.sha256)
-        result = decision_table(captured, replay) if args.measure else {}
         emit(complete=True, route_verified=True, **result)
         if result.get("hold"):
             raise SystemExit(", ".join(result["hold"]))
@@ -141,7 +178,12 @@ def main():
     for name in ("root", "sha256", "executable", "project", "scene", "kbps", "receipt"):
         parser.add_argument(name, type=int if name == "kbps" else str if name in ("sha256", "scene") else Path)
     parser.add_argument("--measure", action="store_true", help="run five software/Auto ABBA blocks before stale fallback")
-    audit(parser.parse_args())
+    parser.add_argument("--fleet", type=Path, metavar="NEW_DIRECTORY",
+                        help="after a passing measurement, retain five rounds of software/installed Auto batches")
+    args = parser.parse_args()
+    if args.fleet and not args.measure:
+        parser.error("--fleet requires --measure")
+    audit(args)
 
 
 if __name__ == "__main__":
