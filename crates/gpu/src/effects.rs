@@ -7,7 +7,7 @@ use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_raster::Sampling;
 use effectcraft_render::FxStep;
 
-use crate::context::{Enc, GpuImage, Params};
+use crate::context::{Enc, GpuImage, KernelImages, Params};
 use crate::ops;
 
 /// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::is_gpu_effect`,
@@ -508,7 +508,8 @@ fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let radius = (ctx.params.f("radius") * b.scale).max(0.0);
     // Fractional radii blend two integer radii on the CPU (#1939).
-    if radius - radius.floor() >= 1e-4 {
+    // The shader also needs its signed diameter 2*r+1 to fit in i32.
+    if radius.floor() > f64::from(i32::MAX / 2) || radius - radius.floor() >= 1e-4 {
         return None;
     }
     let r = radius.floor() as usize;
@@ -519,7 +520,7 @@ fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let (kx, ky) = dims_xy(ctx.params.e("dimensions"));
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
-        b.pad(e, (r * it) as u32 + 1)?;
+        b.pad(e, effectcraft_effects::blur_pad(r, it))?;
     } else if repeat && !ctx.adjustment {
         // The edge it repeats is the layer's, not the painted content's (#1205).
         b.cover(e, ctx.layer_size)?;
@@ -528,21 +529,63 @@ fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
+// A tap travels at most half the length along the axis. Bound the projection
+// using the actual shader parameters, allowing for rounded division and
+// products, then leave a bilinear neighbour and a pixel for coordinate rounding.
+fn directional_inset(pad: u32, axis: f32, length: f32) -> u32 {
+    let travel = 0.5 * f64::from(length) * f64::from(axis.abs());
+    let reach = (travel * (1.0 + 16.0 * f64::from(f32::EPSILON))).ceil() as u32;
+    pad.saturating_sub(reach.saturating_add(2))
+}
+
 fn directional(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let len = ctx.params.f("length") * b.scale;
-    if len < 0.5 {
+    let angle = ctx.params.f("direction");
+    if !len.is_finite() || len < 0.5 || !angle.is_finite() {
         return Some(b);
     }
-    if !ctx.adjustment {
-        b.pad(e, len.ceil() as u32 + 1)?;
+    // Leave room in the shader's signed texel addresses for the image
+    // coordinate, half-length displacement and origin subtraction.
+    if len > f64::from(i32::MAX) {
+        return None;
     }
-    let a = ctx.params.f("direction").to_radians();
-    let n = (len.ceil() as usize * 2 + 1).clamp(3, 257);
+    let (w, h) = (b.img.width, b.img.height);
+    let pad = if ctx.adjustment {
+        0
+    } else {
+        let want = (len.ceil() as u32).saturating_add(1);
+        let limit = effectcraft_raster::MAX_PADDED_SIDE.saturating_sub(w.max(h)) / 2;
+        effectcraft_effects::pad_within_budget(w, h, want).min(limit)
+    };
+    let (w, h) = (w.checked_add(2 * pad)?, h.checked_add(2 * pad)?);
+    if !e.g.fits(w, h) {
+        return None;
+    }
+    let a = angle.to_radians();
+    let n = (len.ceil() as u32).min(128) * 2 + 1;
+    let (dx, dy, length) = (a.sin() as f32, -a.cos() as f32, len as f32);
+    let [x, y] = [dx, dy].map(|axis| directional_inset(pad, axis, length));
+    let (width, height) = (w - 2 * x, h - 2 * y);
     let mut p = Params::default();
-    p.f[0] = [a.sin() as f32, -a.cos() as f32, len as f32, n as f32];
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("directional", &p, &b.img, None, &out, None);
+    p.f[0] = [dx, dy, length, n as f32];
+    p.u[0] = [x, y, pad, 0];
+    // Only invert long sweeps across a smaller source. Dense layers and
+    // adjustments keep the uniform loop. A zero inverse disables that axis.
+    if pad != 0 {
+        let inverse = |axis: f32, side: u32| {
+            let sweep = axis * length;
+            if sweep.abs() > side.max(32) as f32 { (n - 1) as f32 / sweep } else { 0.0 }
+        };
+        p.f[1] = [inverse(dx, b.img.width), inverse(dy, b.img.height), 0.0, 0.0];
+    }
+    // The output still owns the full effect extent. Unwritten margins must
+    // be clear even if the allocator hands back a previously used texture.
+    let out = if x == 0 && y == 0 { e.scratch(w, h) } else { e.image(w, h) };
+    let groups = (width.div_ceil(16), height.div_ceil(16));
+    e.dispatch("directional", &p, KernelImages { src: &b.img, aux: None, out: &out }, None, groups);
     b.img = out;
+    b.offset[0] += f64::from(pad);
+    b.offset[1] += f64::from(pad);
     Some(b)
 }
 
@@ -559,7 +602,7 @@ fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let cb = ctx.params.color("colorB");
     let (kx, ky) = dims_xy(ctx.params.e("glowDimensions"));
     if !ctx.adjustment {
-        b.pad(e, (radius * 1.5).ceil() as u32 + 2)?;
+        b.pad(e, ((radius * 1.5).ceil() as u32).saturating_add(2))?;
     }
     let mut p = Params::default();
     p.u[0] = [use_colors as u32, (ctx.params.e("based") == 0) as u32, ctx.params.e("colorLooping"), 0];
