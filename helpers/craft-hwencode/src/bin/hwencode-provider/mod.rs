@@ -136,6 +136,14 @@ struct Open {
     rate: [u32; 2],
     bitrate_kbps: u32,
     hevc_cqp: Option<u8>,
+    // Recognize presence solely to refuse the job. Never treat null, false
+    // or an empty map as permission to drop a requested picture control.
+    #[serde(default, deserialize_with = "requested")]
+    roi: bool,
+    #[serde(default, deserialize_with = "requested")]
+    qp_map: bool,
+    #[serde(default, deserialize_with = "requested")]
+    picture_qp: bool,
     #[serde(default, deserialize_with = "nvenc_cq::target_object")]
     nvenc_cq: Option<nvenc_cq::Target>,
     keyint: u32,
@@ -144,6 +152,11 @@ struct Open {
     // Chosen locally after validation, never accepted from the wire.
     #[serde(skip)]
     vaapi_queue: Option<vaapi::Queue>,
+}
+
+fn requested<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d)?;
+    Ok(true)
 }
 
 fn eight() -> u8 {
@@ -166,6 +179,9 @@ impl Open {
     }
 
     fn validate(&self, api: &str, len: u64) -> Result<u64> {
+        if self.roi || self.qp_map || self.picture_qp {
+            return Err(invalid("the raw video pipe cannot apply or verify per-picture ROI or QP controls"));
+        }
         let [n, d] = self.rate;
         match (self.hevc_cqp, self.nvenc_cq, self.bitrate_kbps) {
             (None, None, 1..=500_000) => {}
@@ -890,6 +906,37 @@ mod tests {
         let mut quality = raw;
         quality["vt_quality_permille"] = json!(800);
         assert!(serde_json::from_value::<Request>(quality).is_err());
+    }
+
+    #[test]
+    fn picture_controls_refuse_the_job_without_falling_back_to_scalar_qp_or_bitrate() {
+        for api in ["nvenc", "qsv", "amf", "vaapi"] {
+            let mut raw = json!({
+                "op":"encode.open","job":7,"device":api,"codec":"hevc","profile":"main",
+                "width":128,"height":128,"rate":[30,1],"bitrate_kbps":1000,"keyint":30,
+                "colour":{"primaries":1,"transfer":1,"matrix":1,"range":"limited"},
+                "slots":[{"in":{"offset":0,"len":24576},"out":{"offset":24576,"len":4096}}]
+            });
+            for fixed in [false, true] {
+                if fixed {
+                    raw["bitrate_kbps"] = json!(0);
+                    raw["hevc_cqp"] = json!(24);
+                }
+                let parse = |request| match serde_json::from_value::<Request>(request).unwrap() {
+                    Request::Open(plan) => plan,
+                    _ => panic!("expected open"),
+                };
+                assert!(parse(raw.clone()).validate(api, 28672).is_ok());
+                for (field, value) in [("roi", json!([{"delta":-3}])), ("qp_map", json!([])), ("picture_qp", json!(22)), ("roi", Value::Null)] {
+                    let mut request = raw.clone();
+                    request[field] = value;
+                    let plan = parse(request);
+                    let reply = open_error(plan.job, plan.validate(api, 28672).unwrap_err()).unwrap();
+                    assert_eq!(reply["job"], raw["job"]);
+                    assert_eq!(reply["code"], "unsupported");
+                }
+            }
+        }
     }
 
     #[test]
