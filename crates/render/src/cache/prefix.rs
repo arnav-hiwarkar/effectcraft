@@ -190,8 +190,8 @@ fn properties(g: &PropGroup, depth: usize, left: &mut usize) -> Option<bool> {
     Some(animated)
 }
 
-// Unknown operators decline. Known cheap operators can participate without
-// justifying a speculative draw on their own.
+// Unknown operators decline. A cheap operator alone never justifies a
+// speculative draw. It can share work with a static mask or other grades.
 fn cost_driver(effect: &str) -> Option<Option<&'static str>> {
     Some(match effect {
         "ec.blur.gaussian" => Some("blurriness"),
@@ -234,14 +234,18 @@ fn split(layer: &Layer) -> Option<usize> {
         return None;
     }
     let mut left = 512;
+    let mut moving = false;
     for node in &layer.props.children {
         let Node::Group(group) = node else { return None };
         if std::ptr::eq(group, fx) {
             continue;
         }
         let placed_later = group.match_id == "transform" && matches!(layer.source, LayerSource::Solid { .. });
-        if properties(group, 0, &mut left)? && !placed_later {
-            return None;
+        if properties(group, 0, &mut left)? {
+            if !placed_later {
+                return None;
+            }
+            moving = true;
         }
     }
     if time_dependent(layer, false) {
@@ -250,7 +254,7 @@ fn split(layer: &Layer) -> Option<usize> {
     // A solid's placement is evaluated after its mask and local blurs.
     // The property walk above rejects any animated mask, including an
     // excursion between two identical frame samples.
-    let mut masked_blur = matches!(layer.source, LayerSource::Solid { .. })
+    let masked_solid = matches!(layer.source, LayerSource::Solid { .. })
         && layer.layer_styles().is_none()
         && layer.masks().is_some_and(|masks| {
             masks.groups().any(|g| {
@@ -259,6 +263,10 @@ fn split(layer: &Layer) -> Option<usize> {
                     && g.get("path").is_some_and(|p| matches!(&p.value, Value::Path(path) if path.closed))
             })
         });
+    let mut masked_blur = masked_solid;
+    // A held mask plus grades saves both rasterization and the static
+    // colour passes. Leave unmasked solids to the uniform-pixel path.
+    let mut masked_grades = masked_solid && !moving && !layer.switches.motion_blur && layer.track_matte.is_none();
     let mut first = None;
     let mut costly = false;
     for (i, g) in fx.groups().enumerate() {
@@ -271,17 +279,18 @@ fn split(layer: &Layer) -> Option<usize> {
         if properties(g, 0, &mut left)? || effectcraft_effects::is_time_dependent(effect) {
             first.get_or_insert(i);
         }
-        if first.is_none()
-            && let Some(driver) = cost_driver
-        {
-            costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
+        if first.is_none() {
+            masked_grades &= super::pointwise_effect(effect);
+            if let Some(driver) = cost_driver {
+                costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
+            }
         }
     }
     if layer.switches.motion_blur && !masked_blur {
         return None;
     }
     // A static mask alone is worth sharing when the first radius animates.
-    first.filter(|&i| costly || (i == 0 && masked_blur))
+    first.filter(|&i| costly || (i == 0 && masked_blur) || (i > 0 && masked_grades))
 }
 
 impl Renderer<'_> {

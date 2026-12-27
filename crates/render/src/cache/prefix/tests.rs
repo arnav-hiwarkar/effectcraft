@@ -216,6 +216,72 @@ fn planned_blur_is_shared_but_wipe_and_clock_noise_still_move() {
     }
 }
 
+fn replace_blur(p: &mut Project, id: ItemId, index: usize, effect: &str) {
+    let spec = effectcraft_effects::find(effect).unwrap();
+    let replacement = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [63.0, 41.0]);
+    p.comp_mut(id).unwrap().layers[index].props.sub_mut("effects").unwrap().children[0] = replacement.into();
+}
+
+#[test]
+fn held_mask_and_tint_stop_before_the_first_animated_grade() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, id) = scene("ec.color.brightnesscontrast");
+        replace_blur(&mut p, id, 0, "ec.color.tint");
+        p.settings.bit_depth = depth;
+        let t = p.comp(id).unwrap().frame_duration();
+        p.comp_mut(id).unwrap().layers[0].props.prop_mut("effects/#2/brightness").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Scalar(-35.0)), Keyframe::new(t + t, Value::Scalar(25.0))];
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        MASKED_SOURCE_BUILDS.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let prepared = MASKED_SOURCE_BUILDS.get();
+        let ctx = r.eval_ctx(id, t + t).unwrap();
+        let (input, first) = r.planned_input(&ctx, &ctx.comp.layers[0]).unwrap();
+        assert_eq!(first, 1);
+        let times = [t + t, Tick::ZERO, t];
+        let frames = times.map(|at| r.comp_frame(id, at));
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), prepared);
+        assert_ne!(frames[0], frames[1]);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        assert_eq!(input.img, reference.layer_input(&ctx, &ctx.comp.layers[0], first).unwrap().img);
+        for (frame, at) in frames.iter().zip(times) {
+            assert_eq!(frame, &reference.comp_frame(id, at));
+        }
+    }
+}
+
+#[test]
+fn graded_card_rejects_late_motion_expressions_and_global_filters_before_drawing() {
+    for case in ["mask", "placement", "shutter", "expression", "global"] {
+        let (mut p, id) = scene("ec.transition.linearwipe");
+        replace_blur(&mut p, id, 0, if case == "global" { "ec.color.autolevels" } else { "ec.color.brightnesscontrast" });
+        let t = p.comp(id).unwrap().frame_duration();
+        let layer = &mut p.comp_mut(id).unwrap().layers[0];
+        match case {
+            "mask" | "placement" => {
+                let (path, moved) = if case == "mask" {
+                    ("masks/#1/path", Value::Path(ShapePath::rect([20.0, 10.0], 15.0, 9.0)))
+                } else {
+                    ("transform/position", Value::Vec3([13.0, 17.0, 0.0]))
+                };
+                let prop = layer.props.prop_mut(path).unwrap();
+                prop.keys = vec![Keyframe::new(t, prop.value.clone()), Keyframe::new(t + t, moved)];
+            }
+            "shutter" => layer.switches.motion_blur = true,
+            "expression" => {
+                layer.props.prop_mut("effects/#1/brightness").unwrap().expr = Some(effectcraft_project::Expression { text: "time".into(), enabled: true });
+            }
+            _ => {}
+        }
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        MASKED_SOURCE_BUILDS.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        assert_eq!(MASKED_SOURCE_BUILDS.get(), 0, "{case}");
+    }
+}
+
 fn sparse_blur() -> (Project, ItemId) {
     let (mut p, id) = scene("ec.blur.fastbox");
     let item = p.comp(id).unwrap().layers[0].source.item().unwrap();
