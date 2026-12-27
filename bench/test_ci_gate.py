@@ -487,6 +487,8 @@ class ReplayTest(unittest.TestCase):
             if side == "plain":
                 label += f", in-movie replay planned {replayed} frames, muxed {replayed}"
             timing = dict(frames=replay.FRAMES, encoder=label, renderer="Software Rendering")
+            if side == "plain":
+                timing["packet_replay"] = dict(planned_frames=replayed, muxed_frames=replayed)
             return dict(timing=timing, switches=replay.switches(side), cache=0,
                         ns=(1000 + i) * (12 if side == "base" else 1), kib=1000,
                         bytes=500, digest=digest("output"))
@@ -500,6 +502,12 @@ class ReplayTest(unittest.TestCase):
         self.assertGreater(score["ns"]["ratio"], 10)
         self.assertTrue(replay.evaluate("unique", data)[1])
         timing = rows[-1]["plain"]["timing"]
+        receipt = timing["packet_replay"]
+        for invalid in (None, receipt | dict(muxed_frames=0), receipt | dict(first_miss="Capture")):
+            with self.subTest(receipt=invalid), patch.dict(timing, packet_replay=invalid):
+                self.assertTrue(replay.evaluate("alternate", data)[1])
+        with patch.dict(rows[0]["base"]["timing"], packet_replay=receipt):
+            self.assertTrue(replay.evaluate("alternate", data)[1])
         timing["encoder"] = timing["encoder"].replace(f"muxed {count}", "muxed 0")
         self.assertTrue(replay.evaluate("alternate", data)[1])
 

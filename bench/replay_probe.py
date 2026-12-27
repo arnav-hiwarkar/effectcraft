@@ -119,7 +119,15 @@ def evaluate(scene, data):
             require(signature not in seen, "duplicate measurement")
             seen.add(signature)
             outputs.add((row["digest"], row["bytes"]))
-            counts = replay_counts(timing["encoder"])
+            receipt = timing.get("packet_replay")
+            counts = (0, 0)
+            if receipt is not None:
+                counts = (integer(receipt["planned_frames"], "planned frames", 0, FRAMES),
+                          integer(receipt["muxed_frames"], "muxed frames", 0, FRAMES))
+                if receipt.get("first_miss") is not None:
+                    issues.append(f"pair {i+1} {side} replay miss: {receipt['first_miss']}")
+            if counts != replay_counts(timing["encoder"]):
+                issues.append(f"pair {i+1} {side} replay receipt disagrees with encoder description")
             target = expected if side == "plain" else 0
             if counts != (target, target):
                 issues.append(f"pair {i+1} {side} planned/muxed {counts}, expected {target}")
