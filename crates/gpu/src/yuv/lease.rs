@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use effectcraft_project::ItemId;
-use effectcraft_raster::yuv::Yuv420;
+use effectcraft_raster::yuv::{Yuv420, surface::Format};
 use effectcraft_render::Renderer;
 use effectcraft_time::Tick;
 
-use super::{Buffers, Layout, Slot, Target, YuvPipe};
+use super::{Buffers, Conversion, Layout, MovieInput, Slot, Target, YuvPipe, surface};
 use crate::context::{Enc, init_resource};
 use crate::{FrameError, Gpu, GpuContext, walk};
 
@@ -45,7 +45,9 @@ pub struct PackedConsumer<'g> {
     context: &'g GpuContext,
     generation: u64,
     layout: Layout,
-    conversion: Yuv420,
+    conversion: Conversion,
+    surface: bool,
+    input_bytes: u64,
     pipeline: wgpu::ComputePipeline,
     bindings: wgpu::BindGroupLayout,
     result_bytes: u64,
@@ -79,19 +81,48 @@ impl Gpu {
     /// The consumer cannot retain a binding to reusable input. Only use shaders
     /// supplied by the application that implement this exact layout.
     pub fn packed_consumer(&self, format: PackedFormat, shader: &str, result_bytes: u64) -> Result<PackedConsumer<'_>, PackedError> {
+        self.compile_packed((format.width, format.height), Conversion::Rgb8(format.conversion), false, shader, result_bytes)
+    }
+
+    /// Compile a same-queue consumer for use with [Self::submit_packed].
+    /// Uses [Self::packed_consumer]'s dispatch and bindings, but binding 1
+    /// holds tight Y then interleaved UV. P010LE uses the high ten bits of
+    /// each 16-bit lane and sets flag bit 3. The input stays private and
+    /// can be reused after [PackedSubmission::try_finish] delivers the result.
+    pub fn surface_consumer(&self, size: (u32, u32), format: Format, shader: &str, result_bytes: u64) -> Result<PackedConsumer<'_>, PackedError> {
+        self.compile_packed(size, surface::conversion(format), true, shader, result_bytes)
+    }
+
+    fn compile_packed(
+        &self,
+        size: (u32, u32),
+        conversion: Conversion,
+        surface: bool,
+        shader: &str,
+        result_bytes: u64,
+    ) -> Result<PackedConsumer<'_>, PackedError> {
         let g = self.context();
         g.check_health().map_err(PackedError::Device)?;
         let limits = g.device.limits();
         if !g.can_wait()
-            || !g.fits(format.width, format.height)
+            || !g.fits(size.0, size.1)
             || result_bytes == 0
             || !result_bytes.is_multiple_of(4)
             || result_bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
         {
             return Err(PackedError::Unsupported);
         }
-        let layout = Layout::new(format.width, format.height, format.conversion, &limits).ok_or(PackedError::Unsupported)?;
-        if layout.size().saturating_add(32).saturating_add(result_bytes) > super::POOL_BYTES {
+        let layout = Layout::new(size.0, size.1, conversion.output(), &limits).ok_or(PackedError::Unsupported)?;
+        let (layout, input_bytes) = if surface {
+            let tight = layout.movie();
+            if tight.composite_groups(true).0 > limits.max_compute_workgroups_per_dimension {
+                return Err(PackedError::Unsupported);
+            }
+            (tight, tight.surface_bytes().ok_or(PackedError::Unsupported)?)
+        } else {
+            (layout, layout.size())
+        };
+        if input_bytes.saturating_add(32).saturating_add(result_bytes) > super::POOL_BYTES {
             return Err(PackedError::Unsupported);
         }
         let pipe = g.yuv_pipe().ok_or(PackedError::Unsupported)?;
@@ -107,7 +138,7 @@ impl Gpu {
                 label: Some("packed consumer"),
                 entries: &[
                     binding(0, wgpu::BufferBindingType::Uniform, 32),
-                    binding(1, wgpu::BufferBindingType::Storage { read_only: true }, layout.size()),
+                    binding(1, wgpu::BufferBindingType::Storage { read_only: true }, input_bytes),
                     binding(2, wgpu::BufferBindingType::Storage { read_only: false }, result_bytes),
                 ],
             });
@@ -129,7 +160,7 @@ impl Gpu {
         if generation(pipe)? != epoch {
             return Err(PackedError::StaleGeneration);
         }
-        Ok(PackedConsumer { context: g, generation: epoch, layout, conversion: format.conversion, pipeline, bindings, result_bytes })
+        Ok(PackedConsumer { context: g, generation: epoch, layout, conversion, surface, input_bytes, pipeline, bindings, result_bytes })
     }
 
     /// Count active Y, U and V codes in three consecutive arrays of 1024 u32
@@ -167,15 +198,26 @@ impl Gpu {
         }
         let pipe = g.yuv_pipe().ok_or(PackedError::Unsupported)?;
         consumer.validate(pipe, cancel)?;
+        let packer = if consumer.surface { pipe.surface_pipeline(&g.device, None).ok_or(PackedError::Unsupported)? } else { &pipe.pipe };
         // Deliver callbacks for abandoned work even when every slot is busy.
         g.poll_readbacks(wgpu::PollType::Poll).map_err(PackedError::Device)?;
         let target = Target::Compute(consumer.result_bytes);
-        let (slot, cached) = Slot::reserve_for(&pipe.pool, layout.size(), target, false).ok_or(PackedError::Busy)?;
+        let (slot, cached) = Slot::reserve_for(&pipe.pool, consumer.input_bytes, target, false).ok_or(PackedError::Busy)?;
         let flight = self
             .within_memory(|| {
                 consumer.validate(pipe, cancel)?;
                 let mut e = Enc::new(g);
-                let img = e.without_downloads(|e| walk::render(e, renderer, comp, time)).ok_or(PackedError::Unsupported)?;
+                let size = (layout.w, layout.h);
+                let input = e
+                    .without_downloads(|e| {
+                        if consumer.surface {
+                            surface::composite::render(e, pipe, renderer, comp, time, size, surface::composite::Output::Surface)
+                        } else {
+                            walk::render(e, renderer, comp, time).map(MovieInput::from)
+                        }
+                    })
+                    .ok_or(PackedError::Unsupported)?;
+                let img = &input.canvas;
                 if e.take_missing()
                     || (img.width, img.height) != (layout.w, layout.h)
                     || renderer.vector_failure.is_some_and(|failure| failure.get().is_some())
@@ -184,10 +226,12 @@ impl Gpu {
                     return Err(PackedError::Unsupported);
                 }
                 consumer.validate(pipe, cancel)?;
-                let params = super::parameters(layout, bg, super::Conversion::Rgb8(consumer.conversion));
-                let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, target).map_err(PackedError::Device)?;
+                let params = super::parameters(layout, bg, consumer.conversion);
+                let buffers = Buffers::prepare(&g.device, consumer.input_bytes, params, cached, target).map_err(PackedError::Device)?;
                 let dispatch = super::Dispatch { extent: layout, readers: 1, bgra: None };
-                let enc = super::record(&mut e, pipe, &img, dispatch, &buffers.output, &pipe.pipe, None);
+                let extra = input.composite.as_ref();
+                let pipeline = extra.map_or(packer, |c| &c.pipeline);
+                let enc = super::record(&mut e, pipe, img, dispatch, &buffers.output, pipeline, extra);
                 let result = consumer.record(enc, &buffers);
                 let done = Arc::new(AtomicBool::new(false));
                 let signal = Arc::clone(&done);
@@ -198,6 +242,9 @@ impl Gpu {
                 });
                 consumer.validate(pipe, cancel)?;
                 e.submit();
+                if consumer.surface {
+                    pipe.device_packed(layout, consumer.input_bytes, extra);
+                }
                 g.check_health().map_err(PackedError::Device)?;
                 Ok(Flight { buffers, slot, result, done })
             })

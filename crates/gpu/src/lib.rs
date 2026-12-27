@@ -612,6 +612,7 @@ impl Accelerator for Gpu {
                     ("resized planar", packed.resized_planar),
                     ("surface", packed.surface),
                     ("temporary surface", packed.temporary_surface),
+                    ("device surface", packed.device_surface),
                     ("RGBA", packed.rgba),
                     ("VP9 alpha", packed.vp9_alpha),
                     ("master 4:2:2", packed.master_422),

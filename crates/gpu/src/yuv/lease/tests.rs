@@ -239,13 +239,16 @@ fn device_surface_matches_cpu_words_without_mapping_the_frame() {
             .write_over(&rgba, bg)
             .unwrap();
         let before = g.ctx.transfer_stats();
-        let maps = g.ctx.packed_movie_traffic().map_requests;
+        let traffic = g.ctx.packed_movie_traffic();
         let ticket = g.submit_device_surface(&r, s.cid, Tick::ZERO, bg, format, &cancel).unwrap();
         assert!(ticket.fused());
         let result = ticket.consume(g, (width, height), format, |device, enc, src| compare_surface(device, enc, src, &expected)).unwrap();
         g.wait();
         assert_eq!(before.readbacks, g.ctx.transfer_stats().readbacks);
-        assert_eq!(maps, g.ctx.packed_movie_traffic().map_requests);
+        let after = g.ctx.packed_movie_traffic();
+        assert_eq!(traffic.map_requests, after.map_requests);
+        assert_eq!(after.device_surface.storage_writes - traffic.device_surface.storage_writes, expected.len() as u64);
+        assert_eq!(after.device_surface.copy_bytes(), traffic.device_surface.copy_bytes());
         assert_eq!(read_result(g, &result), ((expected.len() / 4) as u32).to_le_bytes(), "{format:?}");
     }
 }
@@ -264,7 +267,9 @@ fn device_surface_declines_invalid_consumers_before_recording() {
     let cancel = AtomicBool::new(false);
     let format = Format::Nv12 { dither: false };
     let submit = || g.submit_device_surface(&r, s.cid, Tick::ZERO, [0.0; 3], format, &cancel).unwrap();
-    let reject = |_: &wgpu::Device, _: &mut wgpu::CommandEncoder, _: &wgpu::Buffer| panic!("invalid consumer ran");
+    fn reject(_: &wgpu::Device, _: &mut wgpu::CommandEncoder, _: &wgpu::Buffer) {
+        panic!("invalid consumer ran");
+    }
     assert_eq!(submit().consume(other, size, format, reject), Err(PackedError::WrongContext));
     assert_eq!(submit().consume(&g, (34, 68), format, reject), Err(PackedError::Unsupported));
     assert_eq!(submit().consume(&g, size, Format::Nv12 { dither: true }, reject), Err(PackedError::Unsupported));
@@ -276,4 +281,53 @@ fn device_surface_declines_invalid_consumers_before_recording() {
     let cancelled = submit();
     cancel.store(true, Ordering::Release);
     assert_eq!(cancelled.consume(&g, size, format, reject), Err(PackedError::Cancelled));
+}
+
+#[test]
+fn compiled_surface_consumer_recycles_only_after_delivery() {
+    use effectcraft_raster::yuv::surface::Format;
+    let Some(g) = gpu() else { return };
+    let shader = r#"
+        @group(0) @binding(1) var<storage, read> src: array<u32>;
+        @group(0) @binding(2) var<storage, read_write> edges: array<u32>;
+        @compute @workgroup_size(1)
+        fn consume(@builtin(global_invocation_id) id: vec3u) {
+            if all(id == vec3u(0u)) {
+                edges[0] = src[0];
+                edges[1] = src[arrayLength(&src) - 1u];
+            }
+        }
+    "#;
+    let cancel = AtomicBool::new(false);
+    for (width, format) in [(68, Format::Nv12 { dither: false }), (66, Format::P010Le)] {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        s.comp.width = width;
+        s.comp.height = 34;
+        *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+        let r = Renderer::new(&s.p, &Pattern, opts());
+        let reader = g.surface_consumer((width, 34), format, shader, 8).unwrap();
+        let submit = |bg| g.submit_packed(&r, s.cid, Tick::ZERO, bg, &reader, &cancel).unwrap();
+        let storage = |ticket: &PackedSubmission<'_>| ticket.flight.as_ref().unwrap().buffers.output.storage.clone();
+        let before = g.ctx.packed_movie_traffic();
+        let mut first = submit([0.0; 3]);
+        let input = storage(&first);
+        g.wait();
+        let mut second = submit([1.0; 3]);
+        assert_ne!(input, storage(&second));
+        let black = finish(g, &mut first);
+        let mut third = submit([1.0, 0.0, 0.0]);
+        assert_eq!(input, storage(&third));
+        let white = finish(g, &mut second);
+        let red = finish(g, &mut third);
+        let after = g.ctx.packed_movie_traffic();
+        assert_eq!(after.device_surface.frames - before.device_surface.frames, 3);
+        assert_eq!(after.map_requests, before.map_requests);
+        assert_eq!(after.copy_bytes(), before.copy_bytes());
+        let black = read_result(g, &black);
+        let white = read_result(g, &white);
+        let red = read_result(g, &red);
+        assert_ne!(black[..4], white[..4]);
+        assert_eq!(black[4..], white[4..]);
+        assert_ne!(black[4..], red[4..]);
+    }
 }

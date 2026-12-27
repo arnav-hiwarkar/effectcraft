@@ -649,6 +649,12 @@ struct Composite {
     bytes_per_load: u64,
 }
 
+impl Composite {
+    fn read_bytes(&self) -> u64 {
+        (self.loads - self.float_inputs) * self.bytes_per_load + self.float_inputs * 16
+    }
+}
+
 impl From<GpuImage> for MovieInput {
     fn from(canvas: GpuImage) -> Self {
         Self { canvas, composite: None }
@@ -698,7 +704,7 @@ fn submit<'a, I: Into<MovieInput>>(
     }
     let reused = cached.is_some();
     let (pipe, extra, read_bytes) = match &composite {
-        Some(c) => (&c.pipeline, Some(c), (c.loads - c.float_inputs) * c.bytes_per_load + c.float_inputs * 16),
+        Some(c) => (&c.pipeline, Some(c), c.read_bytes()),
         None => (pipe, None, loads * 16),
     };
     // Only the native, unresized, byte NV12 path already rounds to RGB8.

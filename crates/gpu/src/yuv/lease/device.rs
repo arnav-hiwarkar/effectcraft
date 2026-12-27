@@ -74,6 +74,7 @@ impl Gpu {
                 let ticket = DeviceSurfaceSubmission { context: g, cancel, size, format, fused: extra.is_some(), slot, buffer: buffers.output.storage };
                 ticket.validate()?;
                 e.submit();
+                pipe.device_packed(layout, bytes, extra);
                 Ok::<_, PackedError>(ticket)
             })
             .map_err(PackedError::Frame)??;
