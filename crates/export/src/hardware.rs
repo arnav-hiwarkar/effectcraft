@@ -696,10 +696,8 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         Err(HardwareRefusal::Declined(why)) => {
             // No provider survived open and no source was drawn. Never arm
             // this on a later submit failure, even before its first send.
-            let _ = cx.hardware_open_refused.set(());
-            if hook.fallback_history() {
-                crate::kept::enable_fallback_history(cx);
-            }
+            let reuse = hook.fallback_history() && crate::kept::enable_fallback_history(cx);
+            let _ = cx.hardware_open_refused.set(reuse);
             cx.note_hardware(Err(why));
             Ok(None)
         }

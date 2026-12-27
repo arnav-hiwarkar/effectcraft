@@ -1357,6 +1357,30 @@ fn gpu_box_radii_for_a_huge_sigma_match_cpu() {
 }
 
 #[test]
+fn directional_blur_keeps_odd_layer_edges_and_clear_margins() {
+    // A nonzero texel on each extreme makes a clipped first/last tap visible.
+    // Rotate through the same pooled extent to exercise clearing on reuse.
+    for angle in [0.0, 90.0, -37.25, 179.99] {
+        effect_direct_on("ec.blur.directional", &[("direction", n(angle)), ("length", n(71.5))], false, |_, _| {
+            let mut img = pattern(7, 31, 19);
+            for x in [0, 30] {
+                for y in [0, 18] {
+                    img.set(x, y, [1.5, 0.25, 0.0, 0.75]);
+                }
+            }
+            img
+        });
+    }
+}
+
+#[test]
+fn long_oblique_blur_preserves_sparse_taps_and_adjustment_normalization() {
+    // Both projections cross the source, with opposite signs and a capped
+    // tap count at full scale. Also cover rotation and depth conversion.
+    effect_case("ec.blur.directional", &[("direction", n(41.125)), ("length", n(157.75))]);
+}
+
+#[test]
 fn gpu_effects_match_cpu() {
     // Sigma 3 px and up and even radii, so the half-scale pass stays on the GPU too (#1939).
     effect_case("ec.blur.gaussian", &[("blurriness", n(14.0))]);
