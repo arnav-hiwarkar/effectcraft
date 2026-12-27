@@ -14,7 +14,10 @@ impl Probes {
     // and device are fixed at process startup.
     pub fn verified(&mut self, config: VtConfig, queue: Queue, record: Vec<u8>) {
         self.codecs.push(config.codec);
-        if queue.threshold().is_some() {
+        // Both offline sweep modes bind the actual size, cadence, depth
+        // and rate controls at launch. Even the default queue can skip
+        // repeating that same disposable IDR on the first exact open.
+        if config.prefer_quality() || queue.threshold().is_some() {
             self.records.push((config, record));
         }
     }
@@ -57,6 +60,37 @@ mod tests {
             assert_eq!(probes.open_record(config, trial).unwrap(), vec![0]);
             assert_eq!(trials, if depth.is_some() { 1 } else { 2 });
             assert!(probes.offered(config.codec));
+        }
+    }
+
+    #[test]
+    fn offline_trials_skip_only_the_identical_disposable_encode_on_the_default_queue() {
+        let queue = Queue::parse(None).unwrap();
+        for codec in VtCodec::ALL {
+            let base = Launch::Legacy(None).probe(codec).unwrap();
+            let average = VtConfig { max_frame_qp: Some(26), timescale: 30000, frame_duration: 1001, ..base };
+            let scalar = VtConfig { target: Target::QualityPermille(825), max_frame_qp: None, quality_first: true, ..average };
+            for config in [average, scalar] {
+                let mut probes = Probes::default();
+                probes.verified(config, queue, vec![codec.depth()]);
+                assert_eq!(probes.open_record(config, || Err("duplicate trial".into())), Ok(vec![codec.depth()]));
+                assert!(probes.open_record(config, || Err("new session".into())).is_err());
+            }
+            // A higher resolution at the same average, an equivalent
+            // rational with a different timebase, and a different ceiling
+            // all require their own probe.
+            for other in [
+                VtConfig { width: 3840, height: 2160, ..average },
+                VtConfig { timescale: 60000, frame_duration: 2002, ..average },
+                VtConfig { max_frame_qp: Some(22), ..average },
+                VtConfig { codec: if codec == VtCodec::Hevc { VtCodec::HevcMain10 } else { VtCodec::Hevc }, ..average },
+                scalar,
+            ] {
+                let mut probes = Probes::default();
+                probes.verified(average, queue, vec![1]);
+                assert!(probes.open_record(other, || Err("new trial".into())).is_err());
+                assert!(probes.open_record(average, || Err("no stale record".into())).is_err());
+            }
         }
     }
 
