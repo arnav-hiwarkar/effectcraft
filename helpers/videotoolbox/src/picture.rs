@@ -202,13 +202,13 @@ impl Picture {
         }
         for band in main10_bands(dst, stride, row) {
             copied.slot += read_rows(*reader, band, stride, 0..row).map_err(failed)?;
-            for line in band.chunks_exact(stride) {
-                // A single bit outside the ten-bit field survives OR. Keep
-                // the validity branch outside the inner loop on valid rows.
-                let low = line[..row].as_chunks::<2>().0.iter().fold(0_u8, |bits, word| bits | word[0]);
-                if low & 0x3f != 0 {
-                    return Err(format!("expected high-aligned P010LE samples in plane {index}"));
-                }
+            let valid = if stride == row {
+                p010_aligned(band)
+            } else {
+                band.chunks_exact(stride).all(|line| p010_aligned(&line[..row]))
+            };
+            if !valid {
+                return Err(format!("expected high-aligned P010LE samples in plane {index}"));
             }
         }
         Ok(copied)
@@ -311,6 +311,14 @@ impl Picture {
 }
 
 const PITCHED_ROWS: usize = 64;
+
+// The active span contains whole little-endian words. A forbidden bit
+// survives OR in its lane. Byte arrays need no alignment from CoreVideo.
+fn p010_aligned(active: &[u8]) -> bool {
+    let (groups, tail) = active.as_chunks::<8>();
+    let bits = groups.iter().fold(0_u64, |bits, &group| bits | u64::from_le_bytes(group));
+    bits & 0x003f_003f_003f_003f == 0 && tail.iter().step_by(2).all(|byte| byte & 0x3f == 0)
+}
 
 // Keep validation (or the planar luma shift) close to the write into
 // CoreVideo. For padded planes use the existing vectored I/O boundary.
@@ -620,6 +628,35 @@ mod tests {
                 }
             }
             assert!(TEN.fill_plane(index, 8, &mut dst, &mut Input::Surface(&mut &data[1..])).is_err());
+        }
+    }
+
+    #[test]
+    fn p010_validates_each_lane_and_the_last_pair_without_reading_pitch_padding() {
+        let picture = Picture { width: 66, height: 6, ten_bit: true };
+        let row = picture.row_bytes();
+        for index in 0..2 {
+            let len = picture.plane_bytes(index, row).unwrap();
+            // Every legitimate bit is set. The last UV row ends with
+            // two words outside the last complete group of four.
+            let mut wire = [0xc0, 0xff].repeat(len / 2);
+            for stride in [row, row + 2] {
+                let mut dst = vec![0xff; picture.plane_bytes(index, stride).unwrap()];
+                let import = picture.fill_plane(index, stride, &mut dst, &mut Input::Surface(&mut wire.as_slice())).unwrap();
+                assert_eq!(import.slot, len as u64);
+                assert_eq!((import.scratch, import.repacked), (0, 0));
+                for line in dst.chunks_exact(stride) {
+                    assert_eq!(&line[..row], &wire[..row]);
+                    assert!(line[row..].iter().all(|&byte| byte == 0xff));
+                }
+                for at in [0, 2, 4, 6, row - 2, row, len - 4, len - 2] {
+                    for bit in 0..6 {
+                        wire[at] ^= 1 << bit;
+                        assert!(picture.fill_plane(index, stride, &mut dst, &mut Input::Surface(&mut wire.as_slice())).is_err());
+                        wire[at] ^= 1 << bit;
+                    }
+                }
+            }
         }
     }
 
