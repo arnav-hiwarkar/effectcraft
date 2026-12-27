@@ -32,3 +32,11 @@ python3 -B bench/export-pair/compare.py "$OUT/results.jsonl" base stock
 Use Python 3.11 or newer and FFmpeg with ffprobe. The default run alternates order across three repetitions, four Rayon threads, 21 cases. Add `--full` to both commands for 1920×1080 in the first twelve cases. Matte runs span 24 frames to include full coverage and then edge motion. The nine other scenes in this group run four frames by default and twelve with `--full`. Use `--codecs-only` on both for the compressed subset. Keep any patched codec binary separate and verify its actual craft-video compiler-artifact manifest path before including it. Keep the machine free of builds during timing.
 
 The comparison reports median paired job wall ratios and maximum RSS per side. It requires all repeats, stable binary identity, matching geometry and native pixel format, matching decoded hashes for every frame, and motion except in the covered control. Changed compressed outputs require separate quality analysis. The comparison withholds speedups for those cases. One repetition is a screening result only. File equality is stricter than decoded pixel equality. Neither establishes correct presentation timestamps or colour metadata.
+
+The final rows give equal weight to each requested case. For job wall time,
+process wall time and peak RSS, divide baseline by candidate inside each pair,
+take the median per case, then report the geometric mean and the smallest
+ratio with its case. Values above one favour the candidate. The two MiB
+columns separately show maximum peaks. A missing or rejected case withholds
+all aggregates. Runs below five pairs are screens. Keep compressed-only and
+full-corpus summaries separate.
