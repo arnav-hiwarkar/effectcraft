@@ -112,7 +112,7 @@ impl Fake {
         let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
             "vt_capped" => vec![EncodeCaps { min_size: [WIDTH, HEIGHT], max_size: [WIDTH, HEIGHT], rate_control: vec!["vt_quality_permille".into()], ..caps }],
-            "nv12" | "vt_sparse" | "patch" | "planar_repeat" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
+            "nv12" | "vt_sparse" | "vt_resident" | "patch" | "planar_repeat" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
                 vec![EncodeCaps {
@@ -152,7 +152,7 @@ impl Fake {
         let driver = if self.is("new_driver") { "2.0" } else { "1.0" };
         let (id, api) = if self.is("vt_single") || self.is("vt_capped") {
             ("vt:0", "VideoToolbox")
-        } else if self.is("vt_sparse") {
+        } else if self.is("vt_sparse") || self.is("vt_resident") {
             ("videotoolbox:0", "VideoToolbox")
         } else if self.is("patch") || self.is("planar_repeat") {
             ("qsv", "qsv")
@@ -237,7 +237,7 @@ impl Fake {
         }
         let valid = matches!(
             (self.scenario.as_str(), layout),
-            ("nv12" | "vt_sparse" | "patch" | "planar_repeat", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le)
+            ("nv12" | "vt_sparse" | "vt_resident" | "patch" | "planar_repeat", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le)
         );
         let input = self.slots.get(slot as usize).map(|s| s.input);
         let Some(bytes) = input.filter(|_| valid).and_then(|region| self.read_input(region)) else {
@@ -245,6 +245,16 @@ impl Fake {
         };
         if layout == SurfaceLayout::P010le && bytes.iter().step_by(2).any(|low| low & 63 != 0) {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad P010 padding".into() });
+        }
+        if self.is("vt_resident") {
+            let mut expected = vec![128; SPARSE_PIXELS * 3 / 2];
+            expected[..SPARSE_PIXELS].fill(16);
+            if frame == 3 {
+                *expected.last_mut().unwrap() = 129;
+            }
+            assert_eq!(bytes.len(), expected.len());
+            assert!(bytes == expected);
+            return self.answer(job, frame, slot, vec![frame as u8]);
         }
         if self.is("vt_sparse") {
             // The whole input exceeds one output slot. Compare it here and
@@ -316,7 +326,7 @@ impl Fake {
             let _ = out.flush();
         } else if self.is("vt_capped") {
             capped_receipt(job, true);
-        } else if self.is("vt_sparse") {
+        } else if self.is("vt_sparse") || self.is("vt_resident") {
             let reply = serde_json::json!({
                 "op":"encode.flushed", "job":job, "vt_frames":frames,
                 "vt_queue_v1":{
@@ -412,7 +422,7 @@ impl Fake {
             VideoRequest::EncodeOpen(open) if self.paired() && (open.slots.len() != 2 || !self.slots.is_empty()) => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "wrong slot count or previous job still open".into() });
             }
-            VideoRequest::EncodeOpen(open) if self.is("vt_single") && (open.slots.len() != 1 || !self.slots.is_empty()) => {
+            VideoRequest::EncodeOpen(open) if (self.is("vt_single") || self.is("vt_resident")) && (open.slots.len() != 1 || !self.slots.is_empty()) => {
                 say(&VideoReply::Error { job: open.job, frame: None, code: ErrorCode::Encoder, message: "expected one fresh VT slot".into() });
             }
             VideoRequest::EncodeOpen(open) if self.is("vt_capped") => {
@@ -447,7 +457,7 @@ impl Fake {
                     codec_config: "AQID".into(),
                     delay: 1,
                     reorder: Some(0),
-                    hardware: self.is("vt_quality") || self.is("vt_single") || self.is("vt_sparse"),
+                    hardware: self.is("vt_quality") || self.is("vt_single") || self.is("vt_sparse") || self.is("vt_resident"),
                     vt_quality_permille: open.vt_quality_permille,
                 });
             }
@@ -685,10 +695,46 @@ const SPARSE_PIXELS: usize = 1024 * 768;
 
 fn sparse_frame(frame: usize) -> Vec<u8> {
     let mut picture = vec![128; SPARSE_PIXELS * 3 / 2];
+    if matches!(frame, 8 | 9) {
+        // The fake withholds frame 8's acknowledgement until it sees
+        // frame 9. Identical content alone cannot authorize a repeat.
+        picture[..SPARSE_PIXELS].fill(16);
+        return picture;
+    }
     picture[..SPARSE_PIXELS].fill(16 + (frame % 2) as u8);
     picture[frame * 47_127] = 210;
     picture[SPARSE_PIXELS + frame * 24_037] = 72;
     picture
+}
+
+// A one-slot budget forces the normal transport to await an acknowledgement
+// before the next surface. A repeated request returns the previous marker.
+fn resident_vt(exe: &Path) -> Result<bool, VideoError> {
+    blocklist::clear();
+    let mut cmd = command(exe, "vt_resident");
+    cmd.env("EFFECTCRAFT_VT_SPARSE_INPUT", "1");
+    let mut h = VideoHelper::start_with(cmd, options(5_000)).map_err(VideoError::Helper)?;
+    let p = EncodeParams { device: "videotoolbox:0".into(), width: 1024, height: 768, ..params() };
+    let len = SPARSE_PIXELS * 3 / 2;
+    let job = h.open_encoder_bounded(&p, len as u64 + (3 << 20))?.job;
+    let mut flat = vec![128; len];
+    flat[..SPARSE_PIXELS].fill(16);
+    for _ in 0..3 {
+        h.submit_surface(job, &flat.clone())?;
+    }
+    let mut pulse = flat.clone();
+    pulse[len - 1] = 129;
+    h.submit_surface(job, &pulse)?;
+    let data = vec![93; SPARSE_PIXELS];
+    let chroma = &data[..SPARSE_PIXELS / 4];
+    h.submit(job, &Picture { y: &data, u: chroma, v: chroma })?;
+    h.submit_surface(job, &flat)?;
+    h.submit_surface(job, &flat)?;
+    let packets = h.finish(job)?;
+    let markers = [0, 0, 0, 3, 93, 5, 5];
+    Ok(h.backpressure(job).is_some_and(|line| line.contains("3 proven VT repeats"))
+        && packets.len() == markers.len()
+        && packets.iter().zip(markers).enumerate().all(|(i, (p, marker))| p.pts == i as i64 && p.dts == p.pts && p.data.last() == Some(&marker)))
 }
 
 fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
@@ -698,7 +744,7 @@ fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
     let mut h = VideoHelper::start_with(cmd, options(5_000)).map_err(VideoError::Helper)?;
     let p = EncodeParams { device: "videotoolbox:0".into(), width: 1024, height: 768, ..params() };
     let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
-    for frame in 0..8 {
+    for frame in 0..10 {
         match frame {
             3 => {
                 if !h.repeat_surface(job)? {
@@ -716,7 +762,7 @@ fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
     let packets = h.finish(job)?;
     let written = h.backpressure(job).and_then(|line| line.split_once("host input ")?.1.split_whitespace().next()?.parse::<usize>().ok());
     Ok(written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
-        && packets.len() == 8
+        && packets.len() == 10
         && packets.iter().enumerate().all(|(i, p)| {
             let marker = match i {
                 3 => 2,
@@ -1171,6 +1217,8 @@ pub fn run_checks(exe: &Path) -> bool {
     all &= check("video: opened gives the codec config and the delay", matches!(opened, Some(Ok((c, 1))) if c == [1, 2, 3]), "");
     drop(h);
 
+    let resident = resident_vt(exe);
+    all &= check("video: VT reuses acknowledged exact surfaces and replaces changed or planar input", matches!(resident, Ok(true)), &resident);
     let sparse = sparse_vt(exe);
     all &= check("video: VT writes fewer bytes and preserves paired slots across repeat, planar and drain", matches!(sparse, Ok(true)), &sparse);
 

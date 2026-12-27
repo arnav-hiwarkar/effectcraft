@@ -19,6 +19,16 @@ fn pattern(block: &[u8]) -> Option<[u8; 4]> {
 }
 
 impl Slot {
+    /// Unknown blocks are never equality evidence, even against other
+    /// unknown blocks. Reject those before scanning a fresh mapping.
+    pub(super) fn proves(&self, bytes: &[u8]) -> bool {
+        self.len != 0
+            && self.len == bytes.len()
+            && self.patterns.len() == bytes.len().div_ceil(BLOCK)
+            && self.patterns.iter().all(Option::is_some)
+            && self.patterns.iter().zip(bytes.chunks(BLOCK)).all(|(old, block)| *old == pattern(block))
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.patterns.clear();
         self.len = 0;
@@ -123,6 +133,27 @@ mod tests {
     }
 
     #[test]
+    fn proof_requires_every_luma_and_chroma_byte_even_in_a_partial_block() {
+        let mut slot = Slot::default();
+        let mut surface = [0, 16, 0, 16].repeat(BLOCK / 2);
+        surface.extend([64, 128, 192, 126].repeat(37));
+        let mut file = vec![0; surface.len()];
+        upload(&mut slot, &mut file, &surface);
+        assert!(slot.proves(&surface.clone()));
+        assert!(!slot.proves(&surface[..surface.len() - 4]));
+        for i in [0, BLOCK - 1, BLOCK, 2 * BLOCK, surface.len() - 1] {
+            surface[i] ^= 64;
+            assert!(!slot.proves(&surface));
+            surface[i] ^= 64;
+        }
+        surface[BLOCK + 7] ^= 64;
+        upload(&mut slot, &mut file, &surface);
+        assert!(!slot.proves(&surface));
+        slot.invalidate();
+        assert!(!slot.proves(&surface));
+    }
+
+    #[test]
     fn a_partial_second_write_cannot_leave_a_false_proof_on_retry() {
         let mut slot = Slot::default();
         let old = vec![16; BLOCK * 10];
@@ -141,6 +172,8 @@ mod tests {
         });
         assert!(result.is_err());
         assert_ne!(file, next);
+        assert!(!slot.proves(&next));
+        assert!(!slot.proves(&old));
         upload(&mut slot, &mut file, &next);
     }
 

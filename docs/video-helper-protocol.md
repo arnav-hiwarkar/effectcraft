@@ -471,11 +471,19 @@ of the picture saved sends a single full write. A planar overwrite or
 write failure clears that slot's record. A retained repeat leaves it
 alone. Records last one job and rely on v1's output-only helper writes.
 
-With a queue receipt, the trial adds host bytes written, bytes reused in
+When the same hardware session negotiated repeats and acknowledged its
+previous picture, a new allocation matching every recorded byte of that
+picture can use `encode.repeat_surface`. The host never waits for an
+acknowledgement just to take this path. An unknown block, unacknowledged
+picture, planar overwrite or failed input write prevents this shortcut.
+The helper keeps its own CoreVideo buffer. No GPU handle crosses processes.
+A failed repeat after dispatch remains terminal.
+
+With a queue receipt, the trial adds proven repeat count, host bytes written, bytes reused in
 slots and input time including pattern comparisons. The two byte counts
 sum to the size of submitted uploads including planar frames. Retained
 repeats contribute to neither. The host debug log also carries the counts.
-The file reservation, full helper reads and CoreVideo allocation remain.
+The file reservation remains. Uploads still require full helper reads and CoreVideo buffers.
 
 For an A/B comparison, hold the encoder, input, depth and retained-repeat
 setting fixed. Compare reconstructed input bytes and timestamps first.
