@@ -91,6 +91,7 @@ impl HardwareRequest {
 #[derive(Default)]
 struct Order {
     avc: AvcPoc,
+    avc_ref_num: u32,
     hevc: HevcPoc,
     last: Option<i32>,
     future: Option<i32>,
@@ -104,12 +105,35 @@ impl Order {
                 if slice.has_mmco5() {
                     return Err("unsupported AVC picture order reset within a B1 group".into());
                 }
+                // A gap makes a decoder infer missing references before
+                // computing POC. B1 requires a complete reference sequence,
+                // including when the SPS permits gap concealment.
+                if slice.idr {
+                    if slice.frame_num != 0 {
+                        return Err("AVC B1 IDR did not reset frame_num".into());
+                    }
+                } else {
+                    let next = (self.avc_ref_num + 1) % sps.max_frame_num();
+                    if slice.frame_num != next && (slice.nal_ref_idc != 0 || slice.frame_num != self.avc_ref_num) {
+                        return Err("AVC B1 coded picture order has a discontinuous reference frame_num".into());
+                    }
+                }
                 let poc = self.avc.compute(slice, sps);
                 self.avc.update(slice, &poc);
+                if slice.nal_ref_idc != 0 {
+                    self.avc_ref_num = slice.frame_num;
+                }
                 Ok(poc.frame())
             }
             Headers::Hevc { sps, .. } => {
                 let slice = slices.hevc.as_ref().ok_or("missing HEVC B1 slice")?;
+                // Only a temporal-layer-zero IDR replaces prevTid0Pic.
+                // Otherwise decoding from the cut and decoding through it
+                // can use different high bits after a POC wrap.
+                let tid = slice.nal.temporal_id;
+                if u32::from(tid) > sps.max_sub_layers_minus1 || (slice.nal.is_idr() && tid != 0) {
+                    return Err("invalid HEVC B1 temporal layer for picture order".into());
+                }
                 let modulus = sps.max_poc_lsb();
                 if self.hevc.prev_tid0_poc > i32::MAX - modulus && !slice.nal.is_irap() {
                     return Err("HEVC B1 picture order overflow".into());
@@ -214,7 +238,7 @@ impl RateWindow {
 #[cfg(test)]
 mod tests {
     use super::super::{HardwarePacket, Samples};
-    use super::{HardwareCodec, HardwareRequest, Kind, Output, Packet, RateWindow, Readback, avc_prediction};
+    use super::{HardwareCodec, HardwareRequest, Headers, Kind, Order, Output, Packet, RateWindow, Readback, avc_prediction};
 
     #[test]
     fn reordered_movie_requires_the_b_slice_on_the_early_display_tick() {
@@ -258,48 +282,133 @@ mod tests {
         out.drained().unwrap();
     }
 
-    #[test]
-    fn fresh_timestamps_cannot_hide_a_repeated_coded_picture() {
+    fn pictures(codec: HardwareCodec) -> (HardwareRequest, Headers, Vec<Vec<u8>>) {
         use craft_video::{h264, hevc};
 
+        let r = HardwareRequest {
+            codec,
+            bit_depth: 8,
+            quality: None,
+            frames: 3,
+            width: 64,
+            height: 64,
+            rate: [30000, 1001],
+            bitrate_kbps: 1000,
+            keyint: 8,
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+        };
+        let (config, data) = if codec == HardwareCodec::H264 {
+            let mut cfg = h264::EncoderConfig::new(64, 64, 30000, 1001);
+            cfg.format = h264::PacketFormat::LengthPrefixed;
+            cfg.color = h264::ColorConfig { primaries: 1, transfer: 1, matrix: 1, full_range: false };
+            cfg.bframes = 0;
+            cfg.slices = 1;
+            cfg.scenecut = false;
+            let mut enc = h264::Encoder::new(cfg).unwrap();
+            let frame = h264::YuvFrame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
+            let mut packets = enc.try_encode(&frame, 0).unwrap();
+            packets.extend(enc.try_encode(&frame, 1001).unwrap());
+            packets.extend(enc.flush());
+            (enc.avcc(), packets.into_iter().map(|p| p.data).collect::<Vec<_>>())
+        } else {
+            let mut cfg = hevc::EncoderConfig::new(64, 64, 30000, 1001);
+            (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (1, 1, 1);
+            let mut enc = hevc::Encoder::new(cfg).unwrap();
+            let frame = hevc::Frame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
+            (enc.hvcc(), vec![enc.encode(&frame).unwrap().data, enc.encode(&frame).unwrap().data])
+        };
+        let (_, headers) = r.configuration(&config, 1, false).unwrap();
+        (r, headers, data)
+    }
+
+    #[test]
+    fn recovery_idr_resets_wrapped_hevc_order_without_restarting_movie_time() {
+        let (mut r, mut headers, data) = pictures(HardwareCodec::Hevc);
+        let mut readback = Readback::default();
+        let mut key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap();
+        let mut inter = headers.parse_slices(&data[1], &mut readback, None, true).unwrap();
+        // Exercise many wraps and a legal higher layer in a short test.
+        let Headers::Hevc { sps, .. } = &mut headers else { unreachable!() };
+        let sps = std::sync::Arc::make_mut(sps);
+        sps.log2_max_poc_lsb = 4;
+        sps.max_sub_layers_minus1 = 1;
+        let mut order = Order::default();
+        r.keyint = 100_000;
+        r.frames = 1026;
+        let mut samples = Samples::new(&r, 1);
+        samples.submitted = r.frames;
+        samples.b1 = Some(Output::default());
+        let packet = |index: i64, key: bool| HardwarePacket {
+            data: data[usize::from(!key)].clone(),
+            key,
+            pts: index * 1001,
+            dts: (index - 1) * 1001,
+        };
+        for n in 0..1025 {
+            let idr = n == 0 || n == 1024;
+            let local = n % 1024;
+            if n == 1024 {
+                key.hevc.as_mut().unwrap().nal.temporal_id = 1;
+                assert!(order.decode(&headers, &key).is_err());
+                key.hevc.as_mut().unwrap().nal.temporal_id = 0;
+            }
+            inter.hevc.as_mut().unwrap().poc_lsb = local % 16;
+            let poc = order.decode(&headers, if idr { &key } else { &inter }).unwrap();
+            assert_eq!(poc, local as i32);
+            let p = samples.one(packet(i64::from(n), idr)).unwrap();
+            order.accept(if idr { Kind::Idr } else { Kind::P }, i64::from(p.cto), 1001, poc).unwrap();
+        }
+        inter.hevc.as_mut().unwrap().poc_lsb = 1;
+        inter.hevc.as_mut().unwrap().nal.temporal_id = 2;
+        assert!(order.decode(&headers, &inter).is_err());
+        inter.hevc.as_mut().unwrap().nal.temporal_id = 1;
+        assert_eq!(order.decode(&headers, &inter).unwrap(), 1);
+        assert!(samples.one(packet(1, false)).is_err());
+        let mut replay = packet(1025, false);
+        replay.pts = 1001;
+        assert!(samples.one(replay).is_err());
+        samples.one(packet(1025, false)).unwrap();
+        samples.complete().unwrap();
+    }
+
+    #[test]
+    fn avc_reference_numbers_wrap_only_on_references_and_restart_at_the_cut() {
+        let (_, mut headers, data) = pictures(HardwareCodec::H264);
+        let mut readback = Readback::default();
+        let mut key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap();
+        let mut inter = headers.parse_slices(&data[1], &mut readback, None, true).unwrap();
+        let Headers::Avc { sps, .. } = &mut headers else { unreachable!() };
+        sps.log2_max_frame_num = 4;
+        let mut order = Order::default();
+        order.decode(&headers, &key).unwrap();
+        for n in 1..=33 {
+            for num in [(n - 1) % 16, n % 16] {
+                let slice = inter.avc.as_mut().unwrap();
+                slice.frame_num = num;
+                slice.nal_ref_idc = 0;
+                order.decode(&headers, &inter).unwrap();
+            }
+            inter.avc.as_mut().unwrap().nal_ref_idc = 1;
+            order.decode(&headers, &inter).unwrap();
+        }
+        inter.avc.as_mut().unwrap().frame_num = 3;
+        assert!(order.decode(&headers, &inter).is_err());
+        key.avc.as_mut().unwrap().frame_num = 2;
+        assert!(order.decode(&headers, &key).is_err());
+        key.avc.as_mut().unwrap().frame_num = 0;
+        order.decode(&headers, &key).unwrap();
+        inter.avc.as_mut().unwrap().frame_num = 1;
+        order.decode(&headers, &inter).unwrap();
+    }
+
+    #[test]
+    fn fresh_timestamps_cannot_hide_a_repeated_coded_picture() {
         // Use ordinary I/P tails. The third packet repeats the second
         // picture under a new, otherwise valid PTS and DTS.
         for codec in [HardwareCodec::H264, HardwareCodec::Hevc] {
-            let r = HardwareRequest {
-                codec,
-                bit_depth: 8,
-                quality: None,
-                frames: 3,
-                width: 64,
-                height: 64,
-                rate: [30000, 1001],
-                bitrate_kbps: 1000,
-                keyint: 8,
-                primaries: 1,
-                transfer: 1,
-                matrix: 1,
-            };
-            let (config, data) = if codec == HardwareCodec::H264 {
-                let mut cfg = h264::EncoderConfig::new(64, 64, 30000, 1001);
-                cfg.format = h264::PacketFormat::LengthPrefixed;
-                cfg.color = h264::ColorConfig { primaries: 1, transfer: 1, matrix: 1, full_range: false };
-                cfg.bframes = 0;
-                cfg.slices = 1;
-                cfg.scenecut = false;
-                let mut enc = h264::Encoder::new(cfg).unwrap();
-                let frame = h264::YuvFrame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
-                let mut packets = enc.try_encode(&frame, 0).unwrap();
-                packets.extend(enc.try_encode(&frame, 1001).unwrap());
-                packets.extend(enc.flush());
-                (enc.avcc(), packets.into_iter().map(|p| p.data).collect::<Vec<_>>())
-            } else {
-                let mut cfg = hevc::EncoderConfig::new(64, 64, 30000, 1001);
-                (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (1, 1, 1);
-                let mut enc = hevc::Encoder::new(cfg).unwrap();
-                let frame = hevc::Frame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
-                (enc.hvcc(), vec![enc.encode(&frame).unwrap().data, enc.encode(&frame).unwrap().data])
-            };
-            let (_, headers) = r.configuration(&config, 1, false).unwrap();
+            let (r, headers, data) = pictures(codec);
             let mut readback = Readback::default();
             let mut samples = Samples::new(&r, 1);
             samples.submitted = r.frames;
