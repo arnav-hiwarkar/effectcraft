@@ -266,8 +266,14 @@ impl EffectcraftApp {
     /// The frame series the viewer of `comp` shows now (its scale, view and options, for the
     /// comp's current content): what the cache bars count.
     pub fn shown_series(&self, comp: ItemId) -> FrameKey {
-        let scale = self.viewer_shown.as_ref().filter(|(_, k)| k.comp == comp.0).map_or(1000, |(_, k)| k.scale);
-        self.frame_series(comp, scale as f64 / 1000.0)
+        self.frame_series(comp, self.shown_scale(comp))
+    }
+
+    pub(crate) fn shown_scale(&self, comp: ItemId) -> f64 {
+        let Some((_, key)) = self.viewer_shown.as_ref().filter(|(_, k)| k.comp == comp.0) else { return 1.0 };
+        let preview = self.playback.res.filter(|_| self.playback.playing && self.session.active_comp_id() == Some(comp));
+        let factor = preview.and_then(|n| state::Resolution::from_factor(n.into()).factor()).or_else(|| self.session.project.comp(comp)?.resolution.factor());
+        frames::render_scale(key.scale, factor)
     }
 
     /// The frame series a preview with options `o` plays: at its Resolution, or the one the
