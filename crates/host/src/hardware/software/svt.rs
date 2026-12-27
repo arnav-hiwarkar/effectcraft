@@ -349,9 +349,9 @@ impl HardwareJob for Job<'_> {
         false
     }
     fn no_input_dispatched(&self) -> bool {
-        // FAV1 cannot import a staged slot until it receives a command.
-        // A single accepted byte rules out fallback, even without a reply.
-        self.ffmpeg && !self.dispatched
+        // Both SVT1 and FAV1 require an ordinal before importing a
+        // live slot. Even one written command byte closes fallback.
+        !self.dispatched
     }
     fn codec_config(&self) -> &[u8] {
         &self.config
@@ -433,36 +433,39 @@ mod tests {
         assert_eq!(received, command);
         assert!(started);
 
-        for accepted in [0, 1, command.len() - 1] {
-            let (mut job, _peer) = session(1)?;
-            job.ffmpeg = true;
-            let mut checks = 0;
-            let result = write_message(
-                &command,
-                || {
-                    checks += 1;
-                    if checks > 2 { Err(TimedOut.into()) } else { Ok(()) }
-                },
-                |part| {
-                    if accepted > 0 && part.len() == command.len() { Ok(accepted) } else { Err(WouldBlock.into()) }
-                },
-                &mut job.dispatched,
-            );
-            assert_eq!(result.unwrap_err().kind(), TimedOut);
-            assert_eq!(job.no_input_dispatched(), accepted == 0);
-            // A subsequent write error cannot undo previously accepted bytes.
-            let result = write_message(&command, || Ok(()), |_| Err(BrokenPipe.into()), &mut job.dispatched);
-            assert!(result.is_err());
-            assert_eq!(job.no_input_dispatched(), accepted == 0);
+        for ffmpeg in [false, true] {
+            let command = if ffmpeg { &command[..] } else { &command[..4] };
+            for accepted in [0, 1, command.len() - 1] {
+                let (mut job, _peer) = session(1)?;
+                job.ffmpeg = ffmpeg;
+                let mut checks = 0;
+                let result = write_message(
+                    command,
+                    || {
+                        checks += 1;
+                        if checks > 2 { Err(TimedOut.into()) } else { Ok(()) }
+                    },
+                    |part| {
+                        if accepted > 0 && part.len() == command.len() { Ok(accepted) } else { Err(WouldBlock.into()) }
+                    },
+                    &mut job.dispatched,
+                );
+                assert_eq!(result.unwrap_err().kind(), TimedOut);
+                assert_eq!(job.no_input_dispatched(), accepted == 0);
+                // A subsequent write error cannot undo previously accepted bytes.
+                let result = write_message(command, || Ok(()), |_| Err(BrokenPipe.into()), &mut job.dispatched);
+                assert!(result.is_err());
+                assert_eq!(job.no_input_dispatched(), accepted == 0);
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn ffmpeg_first_slot_failure_or_closed_socket_allows_only_a_fresh_encoder() -> io::Result<()> {
-        for fail_upload in [true, false] {
+    fn shared_first_slot_failure_or_closed_socket_allows_only_a_fresh_encoder() -> io::Result<()> {
+        for (ffmpeg, fail_upload) in [(false, true), (false, false), (true, true), (true, false)] {
             let (mut job, wire) = session(1)?;
-            job.ffmpeg = true;
+            job.ffmpeg = ffmpeg;
             if fail_upload {
                 job.ring.file = File::open(format!("/proc/self/fd/{}", job.ring.file.as_raw_fd()))?;
             } else {

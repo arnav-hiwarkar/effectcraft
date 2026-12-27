@@ -171,7 +171,7 @@ locks still apply. Two VT sessions cannot qualify. MF stays exclusive.
    Its two hex `keys` follow the command order. Each of five `seconds` rows
    contains solo A, solo B, concurrent A, concurrent B and enclosing wall.
    Keys also depend on helper installation, settings, advertised device,
-   wire request and movie frame count. Null or equal keys cannot qualify.
+   wire request and movie frame count. Missing or equal keys produce a null `pair_trial` while retaining raw timing.
 2. On the same machine confirm simultaneous work on distinct physical
    engines with device telemetry. Add `physical_engines` to `pair_trial` as
    an ordered array of two distinct local identifiers. Two API names alone
@@ -179,6 +179,10 @@ locks still apply. Two VT sessions cannot qualify. MF stays exclusive.
    VAAPI session when both render nodes resolve to the same sysfs device,
    even with distinct labels and a passing throughput trial. This local
    check cannot prove that different devices have independent engines.
+   Where the host lacks a DRM identity it reserves the provider API as
+   a whole. Different settings or helper paths for the same API cannot
+   demonstrate separate devices. This also excludes same-API multi-GPU
+   pairs without device evidence.
    It does not coordinate separate processes. Reject thermal, memory or
    worst-frame regressions.
 3. Add a `quality` array in the same order. Each object needs its matching

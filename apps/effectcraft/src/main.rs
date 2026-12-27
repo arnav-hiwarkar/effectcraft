@@ -44,6 +44,11 @@ mod window;
 use effectcraft_ui_egui::EffectcraftApp;
 use serde_json::json;
 
+// The experiment may retain pages between exports. Keep it opt-in.
+#[cfg(all(feature = "mimalloc-native", not(target_arch = "wasm32")))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // On Unix, a subprocess briefly inherits every non-CLOFORK descriptor between fork and exec.
 // The app's guard-lock tests hold an advisory lock while crash-reporter tests spawn child
 // processes; coordinate just those intervals so an unrelated test child cannot extend a lock.

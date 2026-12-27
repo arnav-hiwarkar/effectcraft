@@ -107,15 +107,25 @@ Use fresh reference sweeps.
 A missing or mismatched executable, failed trial, incompatible configuration
 or failed shared handshake declines before picture one. Follow the ordered
 adapter chain, then the built-in Craft encoder when allowed. An invalid operator
-specification fails parsing. Cancellation stops the job. If a first FAV1 slot
+specification fails parsing. Cancellation stops the job. If a first FAV1 or SVT1 slot
 upload fails or the peer disconnects before accepting any command byte, the
 host can discard the failed session and retry with the built-in encoder.
 An AV1 or HEVC pipe failure before queueing its first picture also permits
-a fresh encoder. After dispatch, failure aborts staged output. This port has no
+a fresh encoder. The producer receives its first slot only after the
+worker has verified the executable, spawned the child and set up both
+pipes. A queue acceptance closes fallback even if the child exits before
+reading that picture. A partial shared command also closes fallback.
+After dispatch, failure aborts staged output. This port has no
 independent segment checkpoint from which to restart safely.
 Never splice another encoder into the stream. Inspect the actual encoder
 receipt, including prior declines, before counting a run. Use an explicit
 pipe recipe after the shared recipe only if both installations are approved.
+
+A clean pipe exit must also reconcile expected and written plane bytes,
+picture and packet counts, first output credit, peak in-flight count and
+any reusable slot counts. The transport receipt reports elementary
+payload bytes before conversion to MP4 samples. Unavailable effective
+settings stay explicitly unknown. These counts do not prove quality.
 
 ## Independent helper joins
 

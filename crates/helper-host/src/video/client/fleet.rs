@@ -110,15 +110,29 @@ struct Lane {
     bit: u8,
 }
 
+// Settings keys change with bitrate, frame count and helper installation.
+// Without device evidence, reserve the whole API across those variations.
+#[derive(Clone, PartialEq, Eq)]
+enum Endpoint {
+    Drm(u64),
+    Api(String),
+}
+
+impl Endpoint {
+    fn new(api: &str, physical: Option<u64>) -> Self {
+        physical.map_or_else(|| Self::Api(api.trim().to_ascii_lowercase()), Self::Drm)
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     keys: Option<[u64; 2]>,
     busy: u8,
-    physical: [Option<u64>; 2],
+    endpoints: [Option<Endpoint>; 2],
 }
 
 impl Pool {
-    fn claim(&mut self, lane: Option<Lane>, physical: Option<u64>) -> Result<u8, VideoError> {
+    fn claim(&mut self, lane: Option<Lane>, endpoint: Endpoint) -> Result<u8, VideoError> {
         let keys = lane.map(|l| l.keys);
         let mask = lane.map_or(3, |l| l.bit);
         if self.busy != 0 && (keys != self.keys || self.busy & mask != 0) {
@@ -126,12 +140,12 @@ impl Pool {
         }
         // Independent provider keys and different operator labels cannot
         // override local evidence that both APIs address one DRM device.
-        if physical.is_some() && self.physical.contains(&physical) {
+        if self.endpoints.iter().flatten().any(|held| held == &endpoint) {
             return Err(VideoError::EngineBusy);
         }
         self.keys = keys;
         self.busy |= mask;
-        self.set_device(mask, physical);
+        self.set_device(mask, Some(endpoint));
         Ok(mask)
     }
 
@@ -140,26 +154,26 @@ impl Pool {
         self.set_device(mask, None);
     }
 
-    fn set_device(&mut self, mask: u8, physical: Option<u64>) {
-        for (index, slot) in self.physical.iter_mut().enumerate() {
+    fn set_device(&mut self, mask: u8, endpoint: Option<Endpoint>) {
+        for (index, slot) in self.endpoints.iter_mut().enumerate() {
             if mask & (1 << index) != 0 {
-                *slot = physical;
+                slot.clone_from(&endpoint);
             }
         }
     }
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { keys: None, busy: 0, physical: [None; 2] });
+static POOL: Mutex<Pool> = Mutex::new(Pool { keys: None, busy: 0, endpoints: [None, None] });
 
 pub(super) struct BridgePermit(u8);
 
 impl BridgePermit {
-    pub(super) fn acquire(key: Option<u64>, physical: Option<u64>) -> Result<Arc<Self>, VideoError> {
+    pub(super) fn acquire(key: Option<u64>, api: &str, physical: Option<u64>) -> Result<Arc<Self>, VideoError> {
         let lane = key.and_then(|key| {
             let raw = std::env::var("EFFECTCRAFT_HW_PAIR_V1").ok()?;
             serde_json::from_str::<Profile>(&raw).ok()?.lane(key)
         });
-        let mask = POOL.lock().map_err(|_| VideoError::EngineBusy)?.claim(lane, physical)?;
+        let mask = POOL.lock().map_err(|_| VideoError::EngineBusy)?.claim(lane, Endpoint::new(api, physical))?;
         Ok(Arc::new(Self(mask)))
     }
 }
@@ -210,15 +224,16 @@ mod tests {
     fn only_the_measured_peer_can_overlap() {
         let p = profile();
         let mut pool = Pool::default();
-        let first = pool.claim(p.lane(10), None).unwrap();
-        assert!(pool.claim(p.lane(10), None).is_err());
-        assert!(pool.claim(p.lane(12), None).is_err());
-        let second = pool.claim(p.lane(11), None).unwrap();
+        let first = pool.claim(p.lane(10), Endpoint::new("nvenc", None)).unwrap();
+        assert!(pool.claim(p.lane(10), Endpoint::new("nvenc", None)).is_err());
+        assert!(pool.claim(p.lane(12), Endpoint::new("amf", None)).is_err());
+        assert!(matches!(pool.claim(p.lane(11), Endpoint::new("NVENC", None)), Err(VideoError::EngineBusy)));
+        let second = pool.claim(p.lane(11), Endpoint::new("qsv", None)).unwrap();
         pool.release(first);
-        assert!(pool.claim(None, None).is_err());
+        assert!(pool.claim(None, Endpoint::new("amf", None)).is_err());
         pool.release(second);
-        assert!(pool.claim(None, None).is_ok());
-        assert!(pool.claim(p.lane(11), None).is_err());
+        assert!(pool.claim(None, Endpoint::new("amf", None)).is_ok());
+        assert!(pool.claim(p.lane(11), Endpoint::new("qsv", None)).is_err());
     }
 
     #[test]
@@ -226,17 +241,17 @@ mod tests {
         let p = profile();
         for (a, b) in [(10, 11), (11, 10)] {
             let mut pool = Pool::default();
-            let first = pool.claim(p.lane(a), Some(42)).unwrap();
-            assert!(matches!(pool.claim(p.lane(b), Some(42)), Err(VideoError::EngineBusy)));
-            let second = pool.claim(p.lane(b), Some(53)).unwrap();
+            let first = pool.claim(p.lane(a), Endpoint::Drm(42)).unwrap();
+            assert!(matches!(pool.claim(p.lane(b), Endpoint::Drm(42)), Err(VideoError::EngineBusy)));
+            let second = pool.claim(p.lane(b), Endpoint::Drm(53)).unwrap();
             pool.release(first);
-            assert!(pool.claim(p.lane(a), Some(53)).is_err());
-            let replacement = pool.claim(p.lane(a), Some(42)).unwrap();
+            assert!(pool.claim(p.lane(a), Endpoint::Drm(53)).is_err());
+            let replacement = pool.claim(p.lane(a), Endpoint::Drm(42)).unwrap();
             pool.release(second);
             pool.release(replacement);
-            let exclusive = pool.claim(None, Some(53)).unwrap();
+            let exclusive = pool.claim(None, Endpoint::Drm(53)).unwrap();
             pool.release(exclusive);
-            assert!(pool.claim(p.lane(a), Some(53)).is_ok());
+            assert!(pool.claim(p.lane(a), Endpoint::Drm(53)).is_ok());
         }
     }
 

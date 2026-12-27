@@ -750,25 +750,33 @@ struct Stream {
     cancel: Arc<AtomicBool>,
 }
 
+// Only the live source callback may issue credits. It runs after pin
+// verification, spawn and pipe setup. Never let a producer race ahead
+// of those failures, including on a one-picture job.
+fn issue_credits(idle: &SyncSender<I420>, index: u32, frames: u32, previous: Upload) -> io::Result<()> {
+    let offer = |frame| idle.try_send(frame).map_err(|_| io::Error::other("could not return software encoder input buffer"));
+    if index == 0 {
+        offer(I420::default())?;
+    }
+    if index + 1 < frames {
+        offer(previous.recycle())?;
+    }
+    Ok(())
+}
+
 impl Stream {
     fn start(request: Request, program: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
-        // One producer slot plus the adapter's single writer slot. Both
-        // can be queued during startup. No extra storage for a blocked submit.
+        // One producer slot plus the adapter's single writer slot.
+        // Start empty until the child requests input.
         let (frames, next) = sync_channel::<Upload>(2);
         let (recycle, idle) = sync_channel(2);
-        recycle.try_send(I420::default()).map_err(|_| io::Error::other("could not seed input buffer"))?;
         let (done, packets) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let worker = std::thread::Builder::new().name("software-encoder".into()).spawn(move || {
             let install = Install { executable: &program, expected_sha256: sha256 };
             let source = |index: u32, previous: Upload| {
-                let previous = previous.recycle();
-                // The producer already has one credit. Return another
-                // only if there is a subsequent picture to prepare.
-                if index + 1 < request.frames {
-                    recycle.try_send(previous).map_err(|_| io::Error::other("could not return software encoder input buffer"))?;
-                }
+                issue_credits(&recycle, index, request.frames, previous)?;
                 loop {
                     match next.recv_timeout(POLL) {
                         Ok(frame) => return Ok(frame.at(u64::from(index) * u64::from(request.fps_den))),
@@ -780,12 +788,11 @@ impl Stream {
             };
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
             let drain = effectcraft_software::encode_pictures(request, install, digest, &cancelled, source, stage)?;
-            Ok(drain.reported_settings.map(|settings| {
-                format!(
-                    "{settings}, peak {} outstanding pipe pictures, first packet after {} writer starts",
-                    drain.peak_outstanding, drain.starts_at_first_packet
-                )
-            }))
+            let settings = drain.reported_settings.as_deref().unwrap_or("effective codec settings unavailable");
+            Ok(Some(format!(
+                "{settings}, pipe {} pictures, {} input bytes, {} elementary payload bytes, peak {} outstanding, first packet after {} writer starts",
+                drain.frames_written, drain.input_bytes, drain.payload_bytes, drain.peak_outstanding, drain.starts_at_first_packet
+            )))
         })?;
         Ok(Self {
             pixels: (request.width * request.height) as usize,
@@ -965,10 +972,10 @@ impl HardwareJob for Job<'_> {
         Some((crf, self.offline.take()?))
     }
     fn no_input_dispatched(&self) -> bool {
-        let ffmpeg = self.samples.provider == Provider::FfmpegAomRealtime8 || self.accepts_surface();
+        // A queued input may already have reached the writer. Even if
+        // it disconnects, only the original empty pipe can permit retry.
         matches!(self.stream, Session::AwaitingScene { .. })
-            || ((ffmpeg || matches!(self.samples.provider, Provider::SvtAv1Offline(_)))
-                && matches!(&self.stream, Session::Running(holds::Session::Pipe { stream, .. }) if !stream.queued))
+            || matches!(&self.stream, Session::Running(holds::Session::Pipe { stream, first: 0, .. }) if !stream.queued)
     }
     fn bit_depth(&self) -> u8 {
         self.samples.provider.surface_depth().unwrap_or(8)
@@ -1095,8 +1102,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_binary_never_requests_a_picture_even_for_a_single_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("ffmpeg");
+        let api = format!("ffmpeg-aom-rt8@sha256:{}", "a5".repeat(32));
+        let enc = Software::parse(&api, missing.to_str().unwrap()).unwrap().unwrap();
+        let movie = HardwareRequest { frames: 1, ..request(HardwareCodec::Av1) };
+        let mut stream = Stream::start(enc.request(&movie).unwrap(), missing, [0xa5; 32]).unwrap();
+        let limits = Limits { stop: None, by: Some(Instant::now() + Duration::from_secs(5)) };
+        assert!(matches!(stream.submit(limits, |_| panic!("unverified worker requested input")), Err(Failure::Io(_))));
+        assert!(!stream.queued);
+    }
+
+    #[test]
+    fn source_credits_allow_one_lookahead_without_stranding_the_last_frame() {
+        for frames in [1, 2, 3, 65] {
+            let (idle, credits) = sync_channel(2);
+            let mut available = 0;
+            for index in 0..frames {
+                issue_credits(&idle, index, frames, Upload::default()).unwrap();
+                available += credits.try_iter().count();
+                assert_eq!(available, (frames - index).min(2) as usize);
+                available -= 1;
+            }
+            assert_eq!(available, 0);
+        }
+    }
+
+    #[test]
     fn a_failed_first_pipe_submission_can_retry_but_a_queued_picture_cannot() {
-        for recipe in [Provider::FfmpegAomRealtime8, Provider::FfmpegX265Nv12, Provider::FfmpegX265P010] {
+        for recipe in [
+            Provider::FfmpegAomRealtime8,
+            Provider::FfmpegX265Nv12,
+            Provider::FfmpegX265P010,
+            Provider::AomAv1Good6,
+            Provider::SvtAv1P10,
+            Provider::SvtAv1Offline(19),
+            Provider::KvazaarHevcFast,
+        ] {
             for accepted in [false, true] {
                 let (frames, next) = sync_channel(2);
                 let (recycle, idle) = sync_channel(2);

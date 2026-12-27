@@ -687,7 +687,7 @@ THE SOFTWARE.
 
 Memory allocator
 ----------------
-mimalloc (https://github.com/microsoft/mimalloc), MIT, is optional for Linux export through the mimalloc 0.1.52 and
+mimalloc (https://github.com/microsoft/mimalloc), MIT, is optional for native allocator experiments through the mimalloc 0.1.52 and
 libmimalloc-sys 0.1.49 crates (https://github.com/purpleprotocol/mimalloc_rust), MIT.
 
 mimalloc: Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen

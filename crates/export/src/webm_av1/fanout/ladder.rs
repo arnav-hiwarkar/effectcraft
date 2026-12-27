@@ -120,12 +120,13 @@ struct Scale {
 struct Rung {
     writer: Writer,
     share_opus: bool,
+    audio_owner: usize,
     // None borrows the leader's actual video track and accepted blocks.
     video: Option<usize>,
 }
 
 impl Rung {
-    // Only a suffix can disappear. The first track in an adjacent run
+    // Only a suffix can disappear. The first track with a given recipe
     // therefore keeps its codec history as long as any copy needs it.
     fn same_sound(&self, other: &Self) -> bool {
         self.share_opus == other.share_opus && self.writer.soundtrack == other.writer.soundtrack
@@ -142,7 +143,7 @@ impl Rung {
             && output.audio_channels == job.output.audio_channels
             && output.opus_application == job.output.opus_application
             && output.opus_bitrate_kbps == job.output.opus_bitrate_kbps;
-        Ok(Self { writer, share_opus, video })
+        Ok(Self { writer, share_opus, audio_owner: 0, video })
     }
 }
 
@@ -234,7 +235,7 @@ struct EncodedAudio {
 impl EncodedAudio {
     fn prepare(job: &Cx, rungs: &mut [Rung], until: Tick, last: bool, mix: &mut OpusMix) -> Option<Self> {
         let independent = |r: &Rung| !r.share_opus && r.writer.audio.enabled();
-        let count = rungs.chunk_by(Rung::same_sound).filter(|run| run.first().is_some_and(independent)).count();
+        let count = rungs.iter().enumerate().filter(|(i, r)| *i == r.audio_owner && independent(r)).count();
         if count < 2 || stopped(job) {
             return None;
         }
@@ -252,23 +253,27 @@ impl EncodedAudio {
             return None;
         }
         let mix = &*mix;
-        // Keep one result slot per audio run, including the leader's
-        // soundtrack and silent runs, so drain can use the same indices.
-        let tracks: Vec<_> =
-            rungs.chunk_by_mut(Rung::same_sound).filter_map(|run| run.first_mut()).map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
-        let packets = job.timed(Phase::Audio, || {
+        // Keep the original file indices even for silent and borrowed tracks.
+        let mut packets: Vec<_> = (0..rungs.len()).map(|_| None).collect();
+        let tracks: Vec<_> = rungs
+            .iter_mut()
+            .zip(&mut packets)
+            .enumerate()
+            .filter(|(i, (r, _))| *i == r.audio_owner && independent(r))
+            .map(|(_, (r, slot))| (&mut r.writer.audio, slot))
+            .collect();
+        job.timed(Phase::Audio, || {
             tracks
                 .into_par_iter()
                 // Reserving a width does not constrain Rayon's shared pool.
                 // Complete one indexed block before starting the next.
                 .by_uniform_blocks(width)
-                .map(|track| {
+                .for_each(|(track, slot)| {
                     let mut sound = Vec::new();
                     let push = |ms, data, discard_ns| sound.push(Block { ms, track: 2, key: true, data, discard_ns });
-                    let result = track?.encode_shared(mix, until, last, push)?;
-                    Some(result.map(|()| sound))
-                })
-                .collect()
+                    let result = track.encode_shared(mix, until, last, push);
+                    *slot = result.map(|result| result.map(|()| sound));
+                });
         });
         Some(Self { packets, _grant: grant, _mux: mux })
     }
@@ -390,7 +395,10 @@ impl Renditions for Ladder<'_> {
                 break;
             }
             match self.open_rung(job, video_track, index, &mut room) {
-                Ok(rung) => self.active.push(rung),
+                Ok(mut rung) => {
+                    rung.audio_owner = self.active.iter().position(|r| r.same_sound(&rung)).unwrap_or(index);
+                    self.active.push(rung);
+                }
                 Err(error) => {
                     self.truncate(index);
                     log::info!("AV1 ladder stopped admitting outputs: {error}");
@@ -514,12 +522,22 @@ impl Renditions for Ladder<'_> {
         self.drained = end;
         let last = end == self.total;
         let mut prepared = EncodedAudio::prepare(job, &mut self.active, until, last, mix);
-        let mut keep = 0;
-        'runs: for (index, run) in self.active.chunk_by_mut(Rung::same_sound).enumerate() {
-            if stopped(job) {
+        // Drain one recipe at a time so serial fallback retains only one
+        // packet group. Private files can be filled out of order. A failure
+        // shortens the prefix but intervening recipes still need their turn.
+        let mut keep = self.active.len();
+        for index in 0..self.active.len() {
+            if index >= keep {
                 break;
             }
-            let Some(first) = run.first_mut() else { break };
+            let first = &mut self.active[index];
+            if first.audio_owner != index {
+                continue;
+            }
+            if stopped(job) {
+                keep = index;
+                break;
+            }
             let sound = if first.share_opus {
                 None
             } else {
@@ -528,17 +546,22 @@ impl Renditions for Ladder<'_> {
                     Ok(sound) => Some(sound),
                     Err(error) => {
                         log::info!("AV1 ladder audio refused: {error}");
+                        keep = index;
                         break;
                     }
                 }
             };
-            for (copy, rung) in run.iter_mut().enumerate() {
+            for (slot, rung) in self.active[..keep].iter_mut().enumerate().skip(index) {
+                if rung.audio_owner != index {
+                    continue;
+                }
                 let video = match rung.video {
                     Some(slot) => &self.videos[slot].group[..],
                     None => leader,
                 };
                 if stopped(job) || !video.iter().any(|b| b.track == 1) {
-                    break 'runs;
+                    keep = slot;
+                    break;
                 }
                 let result = job.timed(Phase::Write, || match &sound {
                     Some(track) => rung.writer.write_group(video, track),
@@ -546,12 +569,12 @@ impl Renditions for Ladder<'_> {
                 });
                 if let Err(error) = result {
                     log::info!("AV1 ladder group refused: {error}");
-                    break 'runs;
+                    keep = slot;
+                    break;
                 }
-                if copy > 0 && sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
+                if slot != index && sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
                     self.reused_audio_groups += 1;
                 }
-                keep += 1;
             }
         }
         self.truncate(keep);

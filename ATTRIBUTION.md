@@ -23,7 +23,7 @@ is used under the MIT licence for directory-relative export cleanup. See [`NOTIC
 
 [`mimalloc`](https://github.com/microsoft/mimalloc) by Microsoft Corporation and Daan Leijen, through the
 [`mimalloc` 0.1.52](https://crates.io/crates/mimalloc/0.1.52) and `libmimalloc-sys` crates by Octavian Oncescu,
-is optional for the Linux export experiment under the MIT licence. See [`NOTICE`](NOTICE).
+is optional for native allocator experiments under the MIT licence. See [`NOTICE`](NOTICE).
 
 ## JPEG encoder
 

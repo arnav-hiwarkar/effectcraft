@@ -1,8 +1,8 @@
-//! Backend format policy, independent of what the v1 transport can carry.
+//! Backend format policy, independent of what the MP4 session can carry.
 
 use std::io;
 
-use super::{Av1Config, Message, invalid};
+use super::{Message, Mp4Request, invalid};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -95,13 +95,27 @@ impl Plan {
     }
 
     /// A wider-format backend plan must wait for a transport that represents that format.
-    pub fn open_v1(&self, config: Av1Config) -> io::Result<Message> {
+    pub(super) fn open_mp4(&self, request: Mp4Request, slots: u8) -> io::Result<Message> {
+        if self.receipt.chosen != request.backend {
+            return Err(invalid("plan does not match the requested software backend"));
+        }
+        let config = request.config;
         config.validate()?;
         let format = Request { codec: Codec::Av1, chroma: Chroma::Yuv420, bit_depth: config.bit_depth, alpha: false };
         if self.request != format {
-            return Err(invalid("v1 Open requires matching 8/10-bit 4:2:0 AV1 without alpha"));
+            return Err(invalid("MP4 Open requires matching 8-bit 4:2:0 AV1 without alpha"));
         }
-        Ok(Message::Open { backend: self.receipt.wire_name.into(), config })
+        Ok(Message::Open { backend: self.receipt.wire_name.into(), config, slots })
+    }
+}
+
+impl Mp4Request {
+    /// Exclude other advertised backends before applying the usual preference order.
+    pub(super) fn plan(self, advertised: &[String]) -> io::Result<Plan> {
+        let cap = CAPABILITIES.iter().find(|cap| cap.backend == self.backend && cap.codec == Codec::Av1).ok_or_else(|| invalid("expected AV1 backend"))?;
+        let format = Request { codec: Codec::Av1, chroma: Chroma::Yuv420, bit_depth: self.config.bit_depth, alpha: false };
+        let name = advertised.iter().find(|name| *name == cap.name).ok_or_else(|| invalid("requested software AV1 backend was not advertised"))?;
+        negotiate(format, std::slice::from_ref(name)).map_err(|_| invalid("unsupported software AV1 format"))
     }
 }
 
