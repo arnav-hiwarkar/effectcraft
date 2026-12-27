@@ -14,7 +14,7 @@ use super::{Scene, digest, median, positive};
 const HD: [&str; 6] = ["demo", "title", "cards", "moving", "footage", "heavy"];
 const UHD: [&str; 3] = ["cards4k", "moving4k", "footage4k"];
 const APIS: [&str; 5] = ["VideoToolbox", "nvenc", "amf", "qsv", "vaapi"];
-const PLANES: [&str; 3] = ["Y", "U", "V"];
+const METRICS: [&str; 4] = ["Y", "U", "V", "VMAF"];
 // The same limits the host applies to an installed table.
 const MAX_RATE_PCT: f64 = 2.0;
 const MIN_SPEED: f64 = 1.5;
@@ -134,7 +134,7 @@ impl<'a> Evidence<'a> {
             let mut eligible: BTreeSet<u32> = group.keys.keys().copied().collect();
             let mut cases = BTreeSet::new();
             let mut points = usize::MAX;
-            let mut worst = [f64::NEG_INFINITY; 3];
+            let mut worst = [f64::NEG_INFINITY; METRICS.len()];
             let mut speed = f64::INFINITY;
             for &scene in required {
                 let pair = group.scenes.get_mut(scene).ok_or_else(|| format!("{label}: {scene} missing"))?;
@@ -144,7 +144,7 @@ impl<'a> Evidence<'a> {
                 pair.base.sort_unstable_by_key(|p| p.target);
                 pair.candidate.sort_unstable_by_key(|p| p.target);
                 for (plane, bd) in worst.iter_mut().enumerate() {
-                    let why = |reason: &str| format!("{label}: {scene} {} {reason}", PLANES[plane]);
+                    let why = |reason: &str| format!("{label}: {scene} {} {reason}", METRICS[plane]);
                     let delta = pair.compare(plane, true).map_err(why)?;
                     // A key admits one exact bitrate, so an average gain must
                     // not hide a loss there. The peak also bounds the mean.
@@ -168,15 +168,15 @@ impl<'a> Evidence<'a> {
             if eligible.is_empty() {
                 return Err(format!("{label}: no bitrate lies inside every compared quality range"));
             }
-            let [y, u, v] = worst;
+            let [y, u, v, vmaf] = worst;
             for target in eligible {
                 let key = group.keys[&target];
                 if !seen.insert(key) {
                     return Err(format!("{label}: {target} kbps repeats another request's key"));
                 }
-                eprintln!("{label} {target} kbps admitted, worst BD-rate Y {y:+.3}% U {u:+.3}% V {v:+.3}%, slowest {speed:.3}x");
+                eprintln!("{label} {target} kbps admitted, worst BD-rate Y {y:+.3}% U {u:+.3}% V {v:+.3}% VMAF {vmaf:+.3}%, slowest {speed:.3}x");
                 rows.push(format!(
-                    r#"{{"key":"{key:016x}","points":{points},"worst_scene_bd_pct_yuv":[{y:.6},{u:.6},{v:.6}],"median_speed_vs_patched_sw":{speed:.6},"independent_decode_and_metadata_passed":true}}"#
+                    r#"{{"key":"{key:016x}","points":{points},"worst_scene_bd_pct_yuv":[{y:.6},{u:.6},{v:.6}],"worst_scene_bd_pct_vmaf":{vmaf:.6},"median_speed_vs_patched_sw":{speed:.6},"independent_decode_and_metadata_passed":true}}"#
                 ));
             }
         }
@@ -191,8 +191,14 @@ impl<'a> Evidence<'a> {
 
 fn run(args: &[String]) -> Result<String, String> {
     let mut evidence = Evidence::new(Request::parse(args)?);
+    let ffmpeg = std::env::var_os("EFFECTCRAFT_VMAF_FFMPEG")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .ok_or("set EFFECTCRAFT_VMAF_FFMPEG to an absolute trusted FFmpeg executable with libvmaf")?;
     for (i, line) in io::stdin().lock().lines().enumerate() {
-        evidence.add(&line.map_err(|e| e.to_string())?, measure::planes).map_err(|why| format!("row {} {why}", i + 1))?;
+        evidence
+            .add(&line.map_err(|e| e.to_string())?, |source, path| measure::hardware(source, path, &ffmpeg))
+            .map_err(|why| format!("row {} {why}", i + 1))?;
     }
     evidence.table()
 }
@@ -233,11 +239,11 @@ mod tests {
                     let mut row =
                         vec![args[2].clone(), args[3].clone(), "hevc-main".into(), scene.into(), format!("{i:064x}"), route.into(), "verified".into()];
                     row.extend([100 << level, bytes, 1920, 1080, 180].map(|n: u32| n.to_string()));
-                    row.extend(["original".into(), format!("{scene}.yuv"), format!("{q}/{q}/{q}/{scene}/{route}")]);
+                    row.extend(["original".into(), format!("{scene}.yuv"), format!("{q}/{q}/{q}/{q}/{scene}/{route}")]);
                     row.push(if hardware { key(level) } else { "-".into() });
                     row.extend([us; 5].map(String::from));
                     edit(scene, hardware, level, &mut row);
-                    evidence.add(&row.join("\t"), |_, decoded| Ok(decoded.split('/').take(3).map(|s| s.parse().unwrap()).collect()))?;
+                    evidence.add(&row.join("\t"), |_, decoded| Ok(decoded.split('/').take(4).map(|s| s.parse().unwrap()).collect()))?;
                 }
             }
         }
@@ -252,7 +258,7 @@ mod tests {
         let chroma = table(|scene, hardware, level, row| {
             if scene == "footage" && hardware {
                 let q = 30 + level;
-                row[14] = format!("{q}/{q}/{}.5/{scene}/hw", q - 1);
+                row[14] = format!("{q}/{q}/{}.5/{q}/{scene}/hw", q - 1);
             }
         });
         assert!(chroma.unwrap_err().contains("footage V"));
@@ -265,12 +271,23 @@ mod tests {
     }
 
     #[test]
+    fn plane_gains_do_not_mask_a_perceptual_regression() {
+        let result = table(|scene, hardware, level, row| {
+            if scene == "title" && hardware {
+                let q = 30 + level;
+                row[14] = format!("{q}/{q}/{q}/{}.5/{scene}/hw", q - 1);
+            }
+        });
+        assert!(result.unwrap_err().contains("title VMAF"));
+    }
+
+    #[test]
     fn a_rate_outside_the_compared_quality_gets_no_key() {
         // Software never reached the best hardware picture in one scene.
         let clipped = table(|scene, hardware, level, row| {
             if scene == "cards" && hardware {
                 let q = 31 + level;
-                row[14] = format!("{q}/{q}/{q}/{scene}/hw");
+                row[14] = format!("{q}/{q}/{q}/{q}/{scene}/hw");
             }
         })
         .unwrap();

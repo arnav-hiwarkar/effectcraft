@@ -9,6 +9,10 @@ previously typed by hand. A quality change against a lossy proxy, a comparison
 with an unpatched software encoder or a single good scene could all be written
 as if they qualified. `software-bd --hw-table` reads the decoded pictures, does
 the arithmetic and prints the file only when every rule below passes.
+Set `EFFECTCRAFT_VMAF_FFMPEG` to the absolute path of a trusted FFmpeg
+build with libvmaf. Record its build and model in the experiment manifest.
+The offline tool runs that executable on every paired input outside the
+export timers. The app does not run this scorer during export.
 
 ```text
 software-bd --hw-table API GENERATION HEAD MANIFEST_SHA256 [RENDER_NODE] < rows.tsv > effectcraft-hardware-v1.json
@@ -47,7 +51,10 @@ device. It trusts the operator for provenance and nothing for arithmetic.
 2. The same key in every scene at one bitrate. This catches a changed driver,
    device, depth, cadence or key interval partway through a sweep.
 3. At least four points from each encoder inside the shared quality range, for
-   each of Y, U and V, covering at least half of each encoder's range.
+   each of Y, U, V and VMAF, covering at least half of each encoder's range.
+   The VMAF v0.6.1 model sees full-resolution decoded and reference I420
+   frames in that order. The mean includes every frame, including holds.
+   Missing, repeated, out-of-order or invalid scores refuse the table.
 4. At most 2% more bytes at equal quality at the **worst** place on the fitted
    curve. The host checks the average. A key admits one bitrate, so an average
    gain must not hide a loss at that bitrate.
@@ -58,7 +65,11 @@ device. It trusts the operator for provenance and nothing for arithmetic.
 The printed speed is the slowest fitted ratio of the five-run medians, which is
 stricter than the median the host field asks for.
 
-Pooled PSNR can hide a short dip. Check worst frames, text edges and gradients
+The generated `worst_scene_bd_pct_vmaf` is a BD-rate percentage at matched
+VMAF, not a change in VMAF points. Regenerate older tables and pair profiles.
+Without this field, both automatic and paired admission decline.
+
+Pooled PSNR and mean VMAF can hide a short dip. Check worst frames, text edges and gradients
 separately. A plane that decodes without any error has infinite PSNR and is
 refused, so a fully grey test clip cannot be used.
 

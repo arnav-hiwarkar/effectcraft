@@ -38,7 +38,7 @@ one to five objects in preference order, with each API listed once.
   [pair quality evidence](#admit-a-measured-pair-for-independent-exports).
   Use the key for the requested bitrate, depth, geometry, timing and frame
   count. Require a matching four-point curve against patched software,
-  all three worst-scene plane losses at most +2%, at least 1.5× median
+  worst-scene BD-rate at most +2% on each plane and VMAF, at least 1.5× median
   throughput and successful independent decode and metadata checks.
   Never infer these results from a provider name or a packet probe.
   Use [`software-bd --hw-table`](hw-table.md) to produce the file from decoded
@@ -179,7 +179,8 @@ locks still apply. Two VT sessions cannot qualify. MF stays exclusive.
 3. Add a `quality` array in the same order. Each object needs its matching
    `key`, minimum measured RD `points` per scene (at least four),
    `worst_scene_bd_pct_yuv` (three numbers, one worst BD-rate percentage
-   per plane, each at most +2), `median_speed_vs_patched_sw` (at least 1.5)
+   per plane, each at most +2), `worst_scene_bd_pct_vmaf` (worst scene
+   BD-rate at matched VMAF, at most +2%), `median_speed_vs_patched_sw` (at least 1.5)
    and `independent_decode_and_metadata_passed` (true only after checking
    decoded pictures, colour, timestamps, seek and drain). Compare both
    providers to patched software on the same pre-encode source frames.
