@@ -34,3 +34,9 @@ Passing this bound proves no speedup. Reject payload growth against the LZ4
 proxy separately. Recheck with actual render timings, input frames and the
 real cache before considering integration. This does not measure full export,
 delivery packet reuse, HW acceleration, cuts-only workflows or PNG.
+
+Add `--batch` to share one encode and decode launch across the five images
+of each size, in sequence. Each entry contains a concatenated stream, one
+alpha block and, for comparison, one packed LZ4 block. Bytes are per entry.
+Times and model budgets are per frame assuming all five are always needed.
+This optimistic sequential test cannot establish single-frame seek cost.
