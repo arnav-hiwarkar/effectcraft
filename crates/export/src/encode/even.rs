@@ -30,6 +30,7 @@ pub(super) struct EvenGroups<'a> {
     make: Make<'a>,
     now: Box<dyn VideoEncoder + 'a>,
     interval: u64,
+    cuts: Option<crate::cuts::Cuts>,
     /// The end of the run in the movie. The group it cuts short is whole there.
     end: u64,
     /// `now` has given up all its pictures. It still describes the track.
@@ -37,8 +38,8 @@ pub(super) struct EvenGroups<'a> {
 }
 
 impl<'a> EvenGroups<'a> {
-    pub(super) fn new(make: Make<'a>, interval: u32, end: u64) -> Result<Self> {
-        Ok(Self { now: make()?, make, interval: u64::from(interval).max(1), end, spent: false })
+    pub(super) fn new(make: Make<'a>, interval: u32, end: u64, cuts: Option<crate::cuts::Cuts>) -> Result<Self> {
+        Ok(Self { now: make()?, make, cuts, interval: u64::from(interval).max(1), end, spent: false })
     }
 
     /// Drain at the last picture of a group, not at the first of the next: a run that stops
@@ -50,7 +51,7 @@ impl<'a> EvenGroups<'a> {
         }
         let mut packets = encode(self.now.as_mut())?;
         let next = index + 1;
-        if next.is_multiple_of(self.interval) || next == self.end {
+        if crate::cuts::Cuts::finished(self.cuts.as_ref(), next, self.end, self.interval) {
             packets.extend(self.now.flush()?);
             self.spent = true;
         }

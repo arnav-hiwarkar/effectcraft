@@ -607,6 +607,7 @@ fn estimated_plane_window(memory: FrameMemory, caps: Inflight, slots: impl Fn(u6
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
+    pub(crate) cut_groups: Option<crate::cuts::Cuts>,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
     master: master::Master,
     pub(crate) passed_through: std::sync::OnceLock<&'static str>,
@@ -948,6 +949,7 @@ impl<'a> Cx<'a> {
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
+            cut_groups: None,
             intermediate: None,
             master: Default::default(),
             passed_through: Default::default(),

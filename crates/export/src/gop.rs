@@ -37,13 +37,17 @@ fn lanes(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: us
     if keyint == 0 || total <= keyint {
         return 1;
     }
+    lane_limit(om, w, h, total.div_ceil(keyint), threads)
+}
+
+fn lane_limit(om: &OutputModule, w: u32, h: u32, groups: u64, threads: usize) -> usize {
     // Estimate the encoder working sets (RGBA, planes, references and motion
     // search scratch). Allow for padding on thin frames and the second VP9
     // encoder for alpha. `threads` comes already held to the CPU frame cap.
     let alpha = om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Vp9 && om.channels == Channels::Rgba;
     let pixels = u64::from(w.max(128)) * u64::from(h.max(128));
     let fit = (320 << 20) / if alpha { 80 } else { 40 } / pixels;
-    (threads as u64).min(16).min(fit).min(total.div_ceil(keyint)).max(1) as usize
+    (threads as u64).min(16).min(fit).min(groups).max(1) as usize
 }
 
 pub(crate) struct Gops<E, P> {
@@ -89,6 +93,8 @@ pub(crate) struct Opening<E> {
     keyint: u64,
     #[cfg(not(target_arch = "wasm32"))]
     size: (u32, u32),
+    #[cfg(not(target_arch = "wasm32"))]
+    cuts: Option<crate::cuts::Cuts>,
 }
 
 impl<E: Send> Opening<E> {
@@ -106,6 +112,8 @@ impl<E: Send> Opening<E> {
         let threads = rayon::current_num_threads().min(job.cpu_cap().unwrap_or(usize::MAX));
         let n = if job.deferred() || job.draws_movies() || keyint == 0 || !frames.start.is_multiple_of(keyint) {
             1
+        } else if independent_avc && let Some(cuts) = &job.cut_groups {
+            lane_limit(job.output, w, h, cuts.groups() as u64, threads)
         } else {
             let count = if independent_avc || (job.even_groups && job.output.format == OutputFormat::Av1) { lanes } else { workers };
             count(job.output, w, h, keyint, frames.end.saturating_sub(frames.start), threads)
@@ -119,6 +127,8 @@ impl<E: Send> Opening<E> {
             keyint,
             #[cfg(not(target_arch = "wasm32"))]
             size: (w, h),
+            #[cfg(not(target_arch = "wasm32"))]
+            cuts: job.cut_groups.clone(),
         })
     }
 
@@ -131,6 +141,8 @@ impl<E: Send> Opening<E> {
             keyint: 0,
             #[cfg(not(target_arch = "wasm32"))]
             size: (0, 0),
+            #[cfg(not(target_arch = "wasm32"))]
+            cuts: None,
         }
     }
 
@@ -158,7 +170,7 @@ impl<E: Send> Opening<E> {
             return Ok(Gops::serial(self.encoders));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let (w, h) = self.size;
+        let ((w, h), cuts) = (self.size, self.cuts);
         let Self { mut encoders, lanes: n, keyint, frames, .. } = self;
         while encoders.len() < n {
             encoders.push(make()?);
@@ -172,7 +184,9 @@ impl<E: Send> Opening<E> {
             buffered: budget::Queued::new(true),
             closed: true,
             #[cfg(not(target_arch = "wasm32"))]
-            shards: std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1").then(|| shards::Shards::new(frames, keyint, n, w, h)),
+            // Only the lease scheduler can dispatch unequal shot lengths.
+            shards: (cuts.is_some() || std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1"))
+                .then(|| shards::Shards::new(frames, keyint, n, w, h, cuts)),
         })
     }
 }
