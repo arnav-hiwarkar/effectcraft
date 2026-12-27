@@ -175,6 +175,52 @@ class GateTest(unittest.TestCase):
             code = ci_gate.run(holds_profile)
             return code, read(Path(tmp) / "gate.json")
 
+    def test_rejected_adjustment_stops_before_timing_and_leaves_no_inputs(self):
+        def reject(binary, *args):
+            raise RuntimeError("unsupported dimensions")
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp)
+            projects = root / "projects"
+            projects.mkdir()
+            stack.enter_context(patch.multiple(census, REPORT=root, PROJ=projects, invoke=reject))
+            stack.enter_context(patch.object(expression_scenes, "SCENES", {"rigsmall": None}))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            timed = stack.enter_context(patch.object(ci_gate, "run"))
+            self.assertEqual(ci_gate.run_corpus(), 2)
+            timed.assert_not_called()
+            self.assertFalse(list(projects.iterdir()))
+            self.assertFalse((root / "gate.json").exists())
+            failure = read(root / "preflight.json")
+            self.assertEqual(failure["scene"], "rigsmall")
+            self.assertIn("unsupported dimensions", failure["error"])
+
+    def test_preflight_projects_are_discarded_before_paired_generation(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            projects = Path(tmp)
+            staged = []
+
+            def generate(producer, scene):
+                path = producer.PROJ / (scene + ".ecproj")
+                path.write_text("fresh" if producer is census else "scratch")
+                if producer is not census:
+                    staged.append(path)
+                return path
+
+            def measure(holds, codec, *, comparison_label):
+                self.assertEqual(comparison_label, "combined")
+                self.assertEqual({p.stem for p in staged}, set(expression_scenes.SCENES))
+                self.assertFalse(any(p.exists() for p in staged))
+                self.assertFalse(list(projects.iterdir()))
+                self.assertEqual(census.plan_for("rigsmall").read_text(), "fresh")
+                return 1  # A valid preflight must still propagate a timing HOLD.
+
+            stack.enter_context(patch.multiple(census, PROJ=projects, plan_for=census.plan_for,
+                                               check_output=census.check_output))
+            stack.enter_context(patch.object(expression_scenes, "generate", generate))
+            stack.enter_context(patch.object(ci_gate, "run", measure))
+            self.assertEqual(ci_gate.run_corpus(comparison_label="combined"), 1)
+
     def test_hold_profile_remains_sensitive_to_card_slowdown(self):
         def seed(scene, side, i, row):
             if scene == "cards4k" and os.environ["EFFECTCRAFT_TESSERA_CARD_HOLDS"] == "1":

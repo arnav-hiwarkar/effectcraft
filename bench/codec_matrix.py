@@ -65,8 +65,7 @@ def main():
     gate.census.save("manifest", dict(run=run, base=arms[left], head=arms[right], arms=arms,
                                       gate=Path("bench/gate.rev").read_text().strip(),
                                       generator=os.environ["GENERATOR"], census=os.environ["CENSUS"]))
-    gate.expression_scenes.install(gate.census)
-    return gate.run(comparison_label=f"{left} vs {right}")
+    return gate.run_corpus(comparison_label=f"{left} vs {right}")
 
 
 if __name__ == "__main__":

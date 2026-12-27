@@ -4,8 +4,10 @@ import math
 import os
 import statistics
 import sys
+import tempfile
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 import expression_scenes
 from corpus import FRAMES, aggregate, comparison
@@ -439,6 +441,26 @@ def prepare_run(profile=None, environment=None):
     census.save("manifest", manifest)
 
 
+def run_corpus(holds_profile=False, codec_profile=False, *, comparison_label=None):
+    # Validate custom commands against the actual generator binary before the
+    # first timed pair. Never seed the measured project directory or reuse a
+    # preflight project in place of the pinned producer's own generation.
+    with tempfile.TemporaryDirectory() as tmp:
+        scratch = SimpleNamespace(PROJ=Path(tmp), BASE=census.BASE, invoke=census.invoke)
+        for scene in expression_scenes.SCENES:
+            try:
+                expression_scenes.generate(scratch, scene)
+            except Exception as exc:
+                traceback.print_exc()
+                census.save("preflight", dict(status="INCOMPLETE", scene=scene, error=str(exc)))
+                message = f"INCOMPLETE — project generation failed for {scene} before timing."
+                (census.REPORT / "summary.md").write_text(message + "\n", encoding="utf-8")
+                print(message, flush=True)
+                return 2
+    expression_scenes.install(census)
+    return run(holds_profile, codec_profile, comparison_label=comparison_label)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -451,8 +473,7 @@ def main():
         prepare_run("holds", hold_environment)
     else:
         prepare_run()
-    expression_scenes.install(census)
-    return run(args.holds, args.codec)
+    return run_corpus(args.holds, args.codec)
 
 
 if __name__ == "__main__":
