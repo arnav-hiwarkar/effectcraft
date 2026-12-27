@@ -141,6 +141,12 @@ It requires a complete packet before closing stdin with at most 32 raw frames
 at 120 fps. Default probing can otherwise stall at the input credit limit even
 when a short trial succeeds. It also forces short pipe writes, delays the first
 read, drains in seven-byte chunks and checks incomplete input and output.
+For the 30000/1001 fps clips, ffprobe must report one tick per decoded
+picture from PTS zero on a 1001/30000 time base. The negative controls
+alter the clock, shift the origin or duplicate a timestamp while preserving
+the compressed pictures. Decode uses passthrough timing. FAV1 wraps
+ordinals in a synthetic IVF grid here, so check the exported container
+separately before scoring.
 The pictures use a fractional grid, alternating poses, cross-row edits,
 chroma changes and exact repeats. The optional peer check splits commands
 and reads replies in fragments, then compares full and sparse uploads by

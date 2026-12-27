@@ -140,6 +140,7 @@ def check_fragmented(exe, probe):
         proc.stdout.close()
     validate_ivf(data, w, h, count)
     print(f"fragmented pipe short_writes={short} decoded", decode(exe, probe, data, w, h, count))
+    check_bad_timing(exe, probe, data, w, h, count)
 
     def truncated(cut):
         result = subprocess.run(cmd, input=raw[:-cut], capture_output=True,
@@ -266,21 +267,57 @@ def shared(exe, w, h, count, sparse):
             proc.wait()
 
 
+class TimingError(ValueError):
+    """The decoder did not report the requested presentation grid."""
+
+
+def check_bad_timing(ffmpeg, ffprobe, data, w, h, count):
+    # Keep every compressed byte. Pixel hashes alone cannot prove the clock.
+    wrong_rate = bytearray(data)
+    struct.pack_into("<II", wrong_rate, 16, 24, 1)
+    shifted = bytearray(data)
+    duplicate = bytearray(data)
+    pos = 32
+    for i in range(count):
+        size, pts = struct.unpack_from("<IQ", data, pos)
+        struct.pack_into("<Q", shifted, pos + 4, pts + 4)
+        if i == 3:
+            struct.pack_into("<Q", duplicate, pos + 4, pts - 1)
+        pos += 12 + size
+    for label, broken in (("wrong rate", wrong_rate), ("shifted origin", shifted), ("duplicate PTS", duplicate)):
+        try:
+            decode(ffmpeg, ffprobe, broken, w, h, count)
+        except TimingError:
+            continue
+        raise AssertionError(f"decoded timing check accepted {label}")
+    print("decoded timing rejected wrong rate, shifted origin and duplicate PTS")
+
+
 def decode(ffmpeg, ffprobe, data, w, h, count):
-    fields = "stream=width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries:frame=key_frame"
+    fields = ("stream=width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries,time_base"
+              ":frame=key_frame,pts,duration,pkt_duration")
     report = json.loads(subprocess.run([ffprobe, "-v", "error", "-f", "ivf", "-show_entries",
                                        fields, "-of", "json", "pipe:0"], input=data,
                                       capture_output=True, timeout=60, check=True).stdout)
     stream, = report["streams"]
     assert (stream["width"], stream["height"], stream["pix_fmt"], stream["color_range"]) == (w, h, "yuv420p", "tv")
     assert all(stream[k] == "bt709" for k in ("color_space", "color_transfer", "color_primaries"))
-    keys = [i for i, f in enumerate(report["frames"]) if f["key_frame"]]
+    # Use the presented frame timestamps, never synthesized best-effort PTS
+    # or IVF's unknown-length sentinel in the stream duration.
+    frames = report["frames"]
+    if stream.get("time_base") != "1001/30000" or len(frames) != count:
+        raise TimingError("wrong decoded time base or picture count")
+    for i, frame in enumerate(frames):
+        if frame.get("pts") != i or frame.get("duration", frame.get("pkt_duration")) != 1:
+            raise TimingError(f"wrong decoded timestamp or duration at frame {i}")
+    keys = [i for i, f in enumerate(frames) if f["key_frame"]]
     assert keys[0] == 0 and all(b - a <= 8 for a, b in zip(keys, keys[1:] + [count]))
     raw = subprocess.run([ffmpeg, "-v", "error", "-xerror", "-threads", "2", "-c:v", "libdav1d",
-                          "-f", "ivf", "-i", "pipe:0", "-threads", "1", "-f", "rawvideo", "pipe:1"],
+                          "-f", "ivf", "-i", "pipe:0", "-fps_mode", "passthrough", "-threads", "1",
+                          "-f", "rawvideo", "pipe:1"],
                          input=data, stdout=subprocess.PIPE, timeout=60, check=True).stdout
     stride = w * h * 3 // 2
-    assert len(report["frames"]) == count and len(raw) == count * stride
+    assert len(raw) == count * stride
     # Slot identity is a property of the flat regions. Use a grid of
     # interior samples outside the edits. Report corner error separately,
     # since a lossy encoder can quantize the boundary differently.
