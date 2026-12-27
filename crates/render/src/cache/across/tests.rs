@@ -40,7 +40,10 @@ fn repeat_export_invalidates_static_spans_after_edits() {
     let mut comp = Comp::new(13, 9, rate, rate.tick_of(16));
     let item = p.add_item("Card", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 5, height: 3, pixel_aspect: 1.0 }));
     let card = build::layer(&mut p, &comp, "Card", LayerSource::Solid { item }, (5, 3), None);
-    comp.layers.push(card);
+    // Outside-span hits must replay a real background, not just empty frames.
+    let blue = p.add_item("Blue", Label::Red, None, ItemKind::Solid(Solid { color: [0.0, 0.0, 1.0], width: 13, height: 9, pixel_aspect: 1.0 }));
+    let background = build::layer(&mut p, &comp, "Background", LayerSource::Solid { item: blue }, (13, 9), None);
+    comp.layers.extend([card, background]);
     let id = p.add_item("Cards", Label::Red, None, ItemKind::Comp(comp.into()));
     let mut history = HashMap::new();
     let mut outside = 0usize;
