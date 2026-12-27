@@ -134,6 +134,12 @@ pub(crate) const STAGING_BUDGET: u64 = 256 << 20;
 /// and each takes one.
 const STAGING_PER_SIZE: usize = 2;
 
+#[derive(Default)]
+struct ReadbackStaging {
+    generation: u64,
+    free: HashMap<u64, Vec<wgpu::Buffer>>,
+}
+
 /// Keep up to [`STAGING_PER_SIZE`] buffers of one size, even when together they pass
 /// [`STAGING_BUDGET`] (a 4096×2160 f32 frame is 142 MB, so two are 283 MB): a single one must
 /// fit. Dropping the second buffer would allocate and free a mapped buffer of that size on
@@ -900,7 +906,7 @@ pub struct GpuContext {
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
-    staging: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
+    staging: Mutex<ReadbackStaging>,
     /// Transparent read-only images by size (see [`Enc::zeros`]).
     zeros: Mutex<HashMap<(u32, u32), GpuImage>>,
     /// Advanced 3D render pipelines (built on first use).
@@ -1433,10 +1439,9 @@ impl GpuContext {
     }
 
     fn auxiliary_bytes(&self) -> u64 {
-        let staging: u64 = self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0);
         let zeros: u64 = self.zeros.lock().map(|z| z.keys().map(|&(w, h)| w as u64 * h as u64 * 16).sum()).unwrap_or(0);
         let luts = self.lut_tables.lock().map(|t| t.bytes()).unwrap_or_default();
-        staging + self.packed_bytes() + self.upload_staging.bytes() + zeros + luts
+        self.staging_bytes() + self.packed_bytes() + self.upload_staging.bytes() + zeros + luts
     }
 
     #[cfg(test)]
@@ -1863,10 +1868,9 @@ impl GpuContext {
         }
     }
 
-    /// Bytes of readback staging buffers kept for reuse (tests).
-    #[cfg(test)]
+    /// Bytes of readback staging buffers kept for reuse.
     pub(crate) fn staging_bytes(&self) -> u64 {
-        self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0)
+        self.staging.lock().map(|s| s.free.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0)
     }
 
     pub fn can_readback(&self) -> bool {
@@ -2258,7 +2262,11 @@ impl GpuContext {
             p.clear();
         }
         if let Ok(mut s) = self.staging.lock() {
-            s.clear();
+            // A mapped reader may still be decoding an earlier frame.
+            s.generation = s.generation.wrapping_add(1);
+            let idle = std::mem::take(&mut s.free);
+            drop(s);
+            drop(idle);
         }
     }
 
@@ -2758,7 +2766,8 @@ impl<'g> Enc<'g> {
             return None;
         }
         self.g.transfers.count(false, payload);
-        let buf = self.g.staging.lock().ok().and_then(|mut s| s.get_mut(&size).and_then(Vec::pop)).unwrap_or_else(|| {
+        let (generation, cached) = self.g.staging.lock().map(|mut s| (s.generation, s.free.get_mut(&size).and_then(Vec::pop))).unwrap_or_default();
+        let buf = cached.unwrap_or_else(|| {
             self.g.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback"),
                 size,
@@ -2773,7 +2782,10 @@ impl<'g> Enc<'g> {
         // Layers whose bounds change every frame read back at a new size each time: drop the
         // other sizes once over budget, or mapped host memory grows for the whole render (#2081).
         if let Ok(mut s) = self.g.staging.lock() {
-            keep_staging(&mut s, size, buf);
+            self.g.check_health().ok()?;
+            if s.generation == generation {
+                keep_staging(&mut s.free, size, buf);
+            }
         }
         Some(out)
     }
@@ -2988,6 +3000,37 @@ fn float_storage_preserves_bits_and_only_pads_short_tables() {
             assert_eq!(bytes.as_ptr(), values.as_ptr().cast());
         }
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn clear_during_a_pitched_read_preserves_pixels_but_loss_rejects_them() {
+    let Some(_) = crate::tests::gpu() else { return };
+    let gpu = crate::Gpu::try_headless().unwrap();
+    let g = gpu.context();
+    let mut src = Image::new(37, 5);
+    for (i, p) in src.data.iter_mut().enumerate() {
+        *p = [i as f32, 0.5, 0.0, 1.0];
+    }
+    let up = g.upload_image(&src).unwrap();
+    let mut enc = Enc::new(g);
+    let mut read = |during_map: &dyn Fn()| {
+        enc.read_texture_with(&up.texture, [3, 1, 5, 2], 16, |view, row, pitch, height| {
+            during_map();
+            crate::readback::rows::<[f32; 4]>(view, row, pitch, height)
+        })
+    };
+    let expected = [&src.data[40..45], &src.data[77..82]].concat();
+    assert_eq!(read(&|| {}).unwrap(), expected);
+    assert!(g.staging_bytes() > 0);
+    assert_eq!(read(&|| g.clear_uploads()).unwrap(), expected);
+    assert_eq!(g.staging_bytes(), 0);
+    assert_eq!(read(&|| {}).unwrap(), expected);
+    assert!(g.staging_bytes() > 0);
+    let retire = g.device_failure_notifier();
+    assert!(read(&|| retire("loss during a mapped read".into())).is_none());
+    assert_eq!(g.staging_bytes(), 0);
+    assert!(g.check_health().is_err());
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
