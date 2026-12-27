@@ -129,13 +129,21 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     args = parser.parse_args()
     arms = dict(a.split("=", 1) for a in args.arm)
+    builds = {arm: hashlib.sha256(Path(exe).read_bytes()).hexdigest() for arm, exe in arms.items()}
+    # An interrupted run continues where it stopped, but never with another build.
+    old = [json.loads(line) for line in args.results.read_text().splitlines()] if args.results.exists() else []
+    if any(row["build"] != builds.get(row["arm"], row["build"]) or row["frames"] != args.frames for row in old):
+        parser.error("the results are of other builds or another length")
+    done = {(row["clip"], row["qp"], row["arm"], row["rep"]) for row in old}
     if args.clips:
         with args.results.open("a") as out, tempfile.TemporaryDirectory(dir=args.results.parent) as tmp:
             for clip in args.clips:
                 for qp in args.qp:
                     for rep in range(args.repeat):
                         for arm in list(arms)[:: -1 if rep % 2 else 1]:
-                            row = dict(clip=clip["name"], qp=qp, arm=arm, rep=rep, frames=args.frames)
+                            if (clip["name"], qp, arm, rep) in done:
+                                continue
+                            row = dict(clip=clip["name"], qp=qp, arm=arm, rep=rep, frames=args.frames, build=builds[arm])
                             row.update(encode(arms[arm], clip, args.frames, qp, Path(tmp), check=rep == 0))
                             print(json.dumps(row), file=out, flush=True)
     rows = [json.loads(line) for line in args.results.read_text().splitlines()]
