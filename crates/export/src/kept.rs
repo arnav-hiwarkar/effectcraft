@@ -48,7 +48,7 @@ mod sequence;
 pub(crate) use sequence::RepeatFile;
 
 /// Changes with how pieces are cut and put together.
-const VERSION: &str = "export-2";
+const VERSION: &str = "export-3";
 /// The most frames looked up before an export starts.
 const MAX_FRAMES: u64 = 1 << 20;
 /// The largest piece kept.
@@ -69,15 +69,64 @@ fn hash(write: impl FnOnce(&mut Hash128)) -> u128 {
 fn build() -> Option<u128> {
     static BUILD: OnceLock<Option<u128>> = OnceLock::new();
     *BUILD.get_or_init(|| {
-        let file = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
-        let made = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some(hash(|h| {
-            h.write(VERSION.as_bytes());
-            h.write(env!("CARGO_PKG_VERSION").as_bytes());
-            h.write(&made.as_nanos().to_le_bytes());
-            h.write_u64(file.len());
-        }))
+        // An updater can replace the path while this process keeps running.
+        #[cfg(target_os = "linux")]
+        let path = std::path::Path::new("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let path = &std::env::current_exe().ok()?;
+        build_at(path)
     })
+}
+
+/// Package versions, sizes and modification times can all survive a
+/// rebuild. Require the native change identity used for packet sources
+/// or read the complete image once on platforms without that identity.
+fn build_at(path: &std::path::Path) -> Option<u128> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let made = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let mut h = Hash128::default();
+    h.write(VERSION.as_bytes());
+    h.write(env!("CARGO_PKG_VERSION").as_bytes());
+    h.write(&made.as_nanos().to_le_bytes());
+    h.write_u64(meta.len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        h.write(b"native");
+        h.write_u64(meta.dev());
+        h.write_u64(meta.ino());
+        h.write(&meta.ctime().to_le_bytes());
+        h.write(&meta.ctime_nsec().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read;
+
+        h.write(b"content");
+        let mut buf = [0; 8192];
+        let mut read = 0u64;
+        let mut input = &file;
+        loop {
+            let n = input.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            read = read.checked_add(n as u64)?;
+            if read > meta.len() {
+                return None;
+            }
+            h.write(&buf[..n]);
+        }
+        if read != meta.len() || file.metadata().ok()?.modified().ok()? != meta.modified().ok()? {
+            return None;
+        }
+    }
+    Some(h.finish())
 }
 
 fn eligible_history(cx: &Cx<'_>) -> bool {

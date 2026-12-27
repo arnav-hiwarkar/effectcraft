@@ -167,6 +167,27 @@ impl Case {
 }
 
 #[test]
+fn identity_fuzz_repackaged_builtins_cannot_inherit_the_previous_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image");
+    std::fs::write(&path, b"effect-1").unwrap();
+    let original = std::fs::metadata(&path).unwrap();
+    let before = super::build_at(&path).unwrap();
+    // Keep the original file alive so the filesystem cannot recycle its
+    // identity even if both writes occur in a single timestamp tick.
+    std::fs::rename(&path, dir.path().join("old-image")).unwrap();
+    assert!(super::build_at(&path).is_none());
+    std::fs::write(&path, b"effect-2").unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(original.modified().unwrap()).unwrap();
+    let replacement = std::fs::metadata(&path).unwrap();
+    assert_eq!(original.len(), replacement.len());
+    assert_eq!(original.modified().unwrap(), replacement.modified().unwrap());
+    let after = super::build_at(&path).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(Some(after), super::build_at(&path));
+}
+
+#[test]
 fn identity_fuzz_anchored_packets_reject_every_mutation_and_replaced_source() {
     let dir = tempfile::tempdir().unwrap();
     let cache = DiskCache::open(dir.path().join("cache"), 1 << 28).unwrap();
