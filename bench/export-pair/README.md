@@ -362,3 +362,25 @@ Compare only against the same segmented rebuild.
 Encoder restarts, short clips and process overhead
 can inflate savings relative to a continuous export. This does not measure
 the app's disk-cache eligibility, a persistent key, or in-movie replay.
+
+### Cold one-frame startup screen
+
+Run `python3 startup.py /path/to/export-pair --pairs 5 > startup.jsonl`
+on a quiet host with FFmpeg, ffprobe and libx265. Use `--native-only` for
+just the built-in HEVC control. Each native wall clock ends at process exit
+with a complete one-frame movie. This includes flush and close. It bounds
+time to first encoded frame from above and excludes application startup.
+
+The separate external experiment starts a three-picture FFmpeg trial
+before or alongside a one-frame raw export, alternating order each pair.
+`ready_s` ends when both have exited successfully. Only then does a new
+FFmpeg process encode the raw MOV. `wall_s` includes this delivery.
+`spawn_s` measures Popen return, including scheduling, and is part of
+`process_s`. Overlapping stage times cannot be added. Compare paired
+reductions within a scene. Reject incomplete runs, changed movie bytes
+within either path, and any failure to decode exactly one picture.
+
+This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
+without the installed adapter's binary verification or packet admission.
+The native control has no external trial. Its output and codec settings
+need not match the proxy. Neither path measures sustained movie throughput.
