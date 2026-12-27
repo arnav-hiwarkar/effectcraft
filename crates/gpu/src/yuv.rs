@@ -205,7 +205,7 @@ pub(crate) fn movie_slots(device: &wgpu::Device, w: u32, h: u32, to: Yuv420, bud
 }
 
 // Cover Auto's three frames. Count storage, optional staging, padding and the uniform.
-// One extra movie picture can use the same byte budget without being cached.
+// One extra movie picture shares the byte budget but adds no cache slot.
 // Blocking here could wait for a frame that only this producer can finish.
 const SLOTS: usize = 3;
 const POOL_BYTES: u64 = 256 << 20;
@@ -410,18 +410,27 @@ impl Slot {
     }
 
     fn recycle(self, buffers: Buffers) -> bool {
-        if self.overflow {
+        let Ok(mut pool) = self.pool.lock() else { return false };
+        let mine = Arc::downgrade(&self.pin);
+        if !self.overflow {
+            pool.busy.retain(|(pin, _)| !pin.ptr_eq(&mine));
+        }
+        if pool.retired || pool.generation != self.generation {
             return false;
         }
-        if let Ok(mut pool) = self.pool.lock() {
-            let mine = Arc::downgrade(&self.pin);
-            pool.busy.retain(|(pin, _)| !pin.ptr_eq(&mine));
-            if !pool.retired && pool.generation == self.generation {
-                pool.free.push(buffers);
-                return true;
+        if self.overflow {
+            // A cancellation can leave a vacancy between admission and
+            // successful unmap. A queue-only pin still occupies its slot.
+            pool.busy.retain(|(pin, _)| pin.strong_count() != 0);
+            if pool.busy.len() + pool.free.len() >= SLOTS || !pool.overflow.as_ref().is_some_and(|(pin, _)| pin.ptr_eq(&mine)) {
+                return false;
             }
+            // Transfer this picture's charge to the regular cache once,
+            // even if its own completion callback hasn't run yet.
+            pool.overflow = None;
         }
-        false
+        pool.free.push(buffers);
+        true
     }
 }
 
@@ -1088,6 +1097,68 @@ pub(crate) mod tests {
             assert_parity(g, &p.finish().unwrap(), &want, 0.0005, "earlier");
         }
         assert!(yp.pool.lock().unwrap().free.is_empty(), "trim invalidates outstanding returns");
+    }
+
+    #[test]
+    fn completed_overflow_can_fill_only_a_released_regular_slot() {
+        use super::{POOL_BYTES, SLOTS, Slot, Target};
+        let Some(g) = crate::tests::gpu() else { return };
+        let src = g.ctx.upload_image(&noise(97, 61, 7)).unwrap();
+        let to = Conversion::Main10;
+        let size = Layout::new(97, 61, to.output(), &g.ctx.device.limits()).unwrap().movie().size();
+        let charge = Target::movie(&g.ctx.device).charge(size).unwrap();
+        // Model large regular readers without allocating their backing stores.
+        let regular = (POOL_BYTES - charge) / SLOTS as u64;
+        for (queue_holds, trim) in [(true, false), (false, true), (false, false)] {
+            let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+            let reserve = || Slot::reserve_for(&yp.pool, regular - 32, Target::Direct, false).unwrap().0;
+            let mut live: Vec<_> = (0..SLOTS).map(|_| reserve()).collect();
+            let submit = || super::start_image(&mut Enc::new(&g.ctx), &yp, &src, [0.0; 3], to).unwrap();
+            let extra = submit();
+            assert!(extra.slot.overflow);
+            let mapped = extra.buffers.mapped_buffer().clone();
+            let callback = extra.slot.pin.clone();
+            let cancelled = live.pop().unwrap();
+            let queue = queue_holds.then(|| cancelled.pin.clone());
+            drop(cancelled);
+            if trim {
+                yp.trim();
+            }
+            let expected = extra.finish().unwrap();
+            if queue.is_some() || trim {
+                assert!(yp.pool.lock().unwrap().free.is_empty());
+                let occupied = live.len() + usize::from(queue.is_some());
+                assert_eq!(yp.bytes(), occupied as u64 * regular + charge, "outstanding callbacks retain their charges");
+                continue;
+            }
+            let retained = live.len() as u64 * regular + charge;
+            assert_eq!(yp.bytes(), retained);
+            let retry = submit();
+            assert!(!retry.slot.overflow);
+            assert_eq!(retry.buffers.mapped_buffer(), &mapped);
+            drop(callback);
+            assert_eq!(yp.bytes(), retained);
+            assert_eq!(retry.finish().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn finishing_regular_readers_before_overflow_cannot_create_a_fourth_spare() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let src = g.ctx.upload_image(&noise(97, 61, 7)).unwrap();
+        let submit = || super::start_image(&mut Enc::new(&g.ctx), &yp, &src, [0.0; 3], Conversion::Rgb8(Yuv420::default())).unwrap();
+        let regular: Vec<_> = (0..super::SLOTS).map(|_| submit()).collect();
+        let extra = submit();
+        assert!(extra.slot.overflow);
+        for frame in regular {
+            frame.finish().unwrap();
+        }
+        let discarded = extra.buffers.mapped_buffer().clone();
+        extra.finish().unwrap();
+        let pool = yp.pool.lock().unwrap();
+        assert_eq!(pool.free.len(), super::SLOTS);
+        assert!(pool.free.iter().all(|b| b.mapped_buffer() != &discarded));
     }
 
     #[test]
