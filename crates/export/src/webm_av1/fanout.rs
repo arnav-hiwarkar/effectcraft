@@ -2,6 +2,8 @@
 //! Only a successful leader can hand stages to the queue.
 
 mod copies;
+#[cfg(test)]
+mod identity;
 mod ladder;
 pub use copies::{export_av1_copies, export_mp4_copies};
 pub use ladder::{export_av1_ladder, export_av1_superres_ladder};
