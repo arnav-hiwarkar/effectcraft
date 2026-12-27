@@ -753,7 +753,7 @@ impl<'a> VideoHelper<'a> {
             return Err(VideoError::Uncalibrated);
         }
         let gated = process_bridge || (paired_vt && std::env::var_os("EFFECTCRAFT_HW_PAIR_V1").is_some());
-        let engine = gated.then(|| fleet::BridgePermit::acquire(key, probe.as_ref().and_then(|p| p.physical))).transpose()?;
+        let engine = gated.then(|| fleet::BridgePermit::acquire(key, &device.api, probe.as_ref().and_then(|p| p.physical))).transpose()?;
         self.pair_key = key;
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;

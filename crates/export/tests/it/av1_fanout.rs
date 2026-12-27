@@ -290,23 +290,29 @@ fn silent_leader_reuses_adjacent_opus_packets_through_an_off_grid_tail() {
     let low = OutputModule { audio: AudioOutput::Auto, bitrate_kbps: 100, audio_sample_rate: 44_100, ..mono.clone() };
     let stereo = OutputModule { audio_channels: 2, opus_bitrate_kbps: 64, ..mono.clone() };
     let music = OutputModule { opus_application: OpusApplication::Audio, ..mono.clone() };
-    let outputs = [&mono, &low, &silent, &stereo, &stereo, &music, &mono, &mono];
-    for workers in [1, 3] {
-        rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
-            let path = dir.path().join(format!("master-{workers}.webm"));
-            let paths: Vec<_> = (0..outputs.len()).map(|i| dir.path().join(format!("sound-{workers}-{i}.webm"))).collect();
-            let targets: Vec<_> = outputs.into_iter().zip(&paths).map(|(o, p)| (o, p.to_str().unwrap())).collect();
-            let leader = job((&source, id), &media, &settings, &silent, &path);
-            let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
-            assert_eq!(stages.len(), targets.len());
-            assert!(report.timing.encoder.contains("follower Opus groups reused"));
-            for (stage, (output, path)) in stages.into_iter().zip(targets) {
-                stage.publish(None).unwrap();
-                let solo = Path::new(path).with_extension("reference.webm");
-                export(&job((&source, id), &media, &settings, output, &solo), &mut |_| true).unwrap();
-                assert!(fs::read(path).unwrap() == fs::read(solo).unwrap(), "soundtrack drift at {path}");
-            }
-        });
+    // The second ordering has no adjacent matches. Every repeat crosses
+    // another recipe, including the lower-rate picture with mono audio.
+    for (order, outputs) in [[&mono, &low, &silent, &stereo, &stereo, &music, &mono, &mono], [&mono, &stereo, &low, &silent, &mono, &stereo, &music, &silent]]
+        .into_iter()
+        .enumerate()
+    {
+        for workers in [1, 3] {
+            rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap().install(|| {
+                let path = dir.path().join(format!("master-{order}-{workers}.webm"));
+                let paths: Vec<_> = (0..outputs.len()).map(|i| dir.path().join(format!("sound-{order}-{workers}-{i}.webm"))).collect();
+                let targets: Vec<_> = outputs.into_iter().zip(&paths).map(|(o, p)| (o, p.to_str().unwrap())).collect();
+                let leader = job((&source, id), &media, &settings, &silent, &path);
+                let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
+                assert_eq!(stages.len(), targets.len());
+                assert!(report.timing.encoder.contains("follower Opus groups reused"));
+                for (stage, (output, path)) in stages.into_iter().zip(targets) {
+                    stage.publish(None).unwrap();
+                    let solo = Path::new(path).with_extension("reference.webm");
+                    export(&job((&source, id), &media, &settings, output, &solo), &mut |_| true).unwrap();
+                    assert!(fs::read(path).unwrap() == fs::read(solo).unwrap(), "soundtrack drift at {path}");
+                }
+            });
+        }
     }
 }
 
