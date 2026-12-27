@@ -220,6 +220,10 @@ impl AvcIntermediate {
             }
             Some(())
         })?;
+        let limit = job.output.keyint(source.rate.as_f64());
+        if limit < 2 {
+            return None;
+        }
         let mut groups = Vec::new();
         let mut at = 0u64;
         for (item, range) in ranges {
@@ -227,8 +231,20 @@ impl AvcIntermediate {
                 return None;
             }
             let Some(item) = item else {
-                at = at.checked_add(range.len() as u64)?;
-                groups.push(Group { end: at, copy: None });
+                // Only fresh pictures can acquire new internal IDRs. Balance
+                // the pieces so a gap of limit + 1 does not strand a lone
+                // picture against the next closed source group. At limit 2
+                // an odd tail still needs stitch's normal singleton rules.
+                let len = range.len();
+                let count = len.div_ceil(limit as usize);
+                if count > 65_536 - groups.len() {
+                    return None;
+                }
+                for i in 0..count {
+                    let frames = len / count + usize::from(i < len % count);
+                    at = at.checked_add(frames as u64)?;
+                    groups.push(Group { end: at, copy: None });
+                }
                 continue;
             };
             let index = &clips.get(&item)?.index;
@@ -248,7 +264,7 @@ impl AvcIntermediate {
                 group += 1;
             }
         }
-        let (cuts, copies) = stitch(groups, total, job.output.keyint(source.rate.as_f64()))?;
+        let (cuts, copies) = stitch(groups, total, limit)?;
         Some((cuts, Link { clips, copies }))
     }
 }

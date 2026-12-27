@@ -652,6 +652,30 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
             assert_eq!(result.read_sample(partial_bytes.as_slice(), 0, i).unwrap(), output_movie.read_sample(bytes.as_slice(), 0, i).unwrap());
         }
     }
+    // The fresh insert is one picture longer than the key interval.
+    // Retain both complete flanks without forcing a one-picture interior GOP.
+    let mut insert = Comp::new(crate::support::W, crate::support::H, rate, rate.tick_of(21));
+    for (item, start, end) in [(b, 0, 6), (a, 6, 15), (b, 15, 21)] {
+        let mut layer = build::layer(&mut edit, &insert, "shot", LayerSource::Footage { item }, (insert.width, insert.height), None);
+        layer.start_time = rate.tick_of(start);
+        layer.in_point = rate.tick_of(start);
+        layer.out_point = rate.tick_of(end);
+        insert.layers.push(layer);
+    }
+    let insert_id = edit.add_item("Insert", Label::Sandstone, None, ItemKind::Comp(insert.into()));
+    let partial = BTreeMap::from([(b, sources[&b].clone())]);
+    let insert_job = job(&edit, insert_id, &pool, &settings, &output, path.to_str().unwrap());
+    let report = block_on(AvcIntermediate::export_assembly(&insert_job, &partial, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("12 samples copied, 9 re-encoded"));
+    let assembled = std::fs::read(&path).unwrap();
+    let result = open(assembled.as_slice()).unwrap();
+    let input = sources[&b].bytes();
+    let original = open(input.as_ref()).unwrap();
+    assert_eq!(result.tracks[0].samples.len(), 21);
+    for (src, dst) in (0..6).chain(0..6).zip((0..6).chain(15..21)) {
+        assert_eq!(result.read_sample(assembled.as_slice(), 0, dst).unwrap(), original.read_sample(input.as_ref(), 0, src).unwrap());
+    }
+
     // Preserve both the duration and the number of complete groups while
     // swapping the two halves. Copying the original file would undo the edit.
     let original = sources[&a].bytes();
