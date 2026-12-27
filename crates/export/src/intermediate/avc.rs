@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use craft_media::isobmff::{self, CodecConfig, SampleEntry, TrackKind, WriteSample};
-use effectcraft_project::{FootageKind, ItemId, ItemKind, LayerSource};
+use effectcraft_project::{FootageKind, ItemId, ItemKind, Layer, LayerSource};
 use effectcraft_time::Tick;
 
 use super::{Movie, stopped};
@@ -115,7 +115,8 @@ impl AvcIntermediate {
     }
 
     /// Preserve complete source groups through straight cuts. Trimmed
-    /// fragments render anew. A failed identity proof uses ordinary Export.
+    /// fragments and groups touched by simple 2D titles, shapes or solids
+    /// render anew. A failed identity proof uses ordinary Export.
     /// The current composition supplies one continuous audio mix.
     /// Requires strict footage, identical video settings and a single source.
     /// An interior one-frame fragment renders with a neighbor when possible
@@ -155,9 +156,16 @@ impl AvcIntermediate {
         }
         let comp = job.project.comp(job.comp)?;
         let mut picture = comp.clone();
+        let mut overlays = Vec::new();
         // Keep separate sound layers in the original job for the mixer. A
         // solo switch or a proxy can change the picture, so neither is exempt.
         picture.layers.retain(|layer| {
+            // Only remove these from the source proof. Actual rendering
+            // uses the original composition, including the whole stack.
+            if local_overlay(job, layer) {
+                overlays.push(layer.in_point..layer.out_point);
+                return false;
+            }
             let LayerSource::Footage { item } = layer.source else { return true };
             layer.switches.video
                 || layer.switches.solo
@@ -264,8 +272,61 @@ impl AvcIntermediate {
                 group += 1;
             }
         }
+        if !overlays.is_empty() {
+            if at != total {
+                return None;
+            }
+            mark_overlays(&mut groups, overlays, total, |i| job.settings.frame_time(comp, i));
+        }
         let (cuts, copies) = stitch(groups, total, limit)?;
         Some((cuts, Link { clips, copies }))
+    }
+}
+
+// Solo can change the picture even outside the layer span. Motion blur
+// can sample outside it. Require ordinary switches and no dependencies.
+// The remaining footage stack must still pass the exact plain-layer proof.
+fn local_overlay(job: &Job<'_>, layer: &Layer) -> bool {
+    match layer.source {
+        LayerSource::Text | LayerSource::Shape => {}
+        LayerSource::Solid { item } if job.project.item(item).is_some_and(|i| i.proxy.is_none() && matches!(i.kind, ItemKind::Solid(_))) => {}
+        _ => return false,
+    }
+    layer.switches == Default::default()
+        && !layer.environment
+        && !layer.environment_background
+        && layer.effects().is_none_or(|fx| fx.children.is_empty())
+        && !layer.props.any_prop(&mut |p| p.has_expression())
+        && layer.referenced_layers().is_empty()
+}
+
+// Map both ends through the actual output clock. A subframe span with no
+// sampled picture has no effect. Sweep in display order before stitching
+// so even overlapping titles only invalidate each closed group once.
+fn mark_overlays(groups: &mut [Group], overlays: Vec<Range<Tick>>, total: u64, time: impl Fn(u64) -> Tick) {
+    let lower_bound = |t| {
+        let (mut lo, mut hi) = (0, total);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if time(mid) < t {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let mut spans: Vec<_> = overlays.into_iter().map(|r| lower_bound(r.start)..lower_bound(r.end)).filter(|r| !r.is_empty()).collect();
+    spans.sort_unstable_by_key(|r| r.start);
+    let mut spans = spans.into_iter().peekable();
+    let mut start = 0;
+    for group in groups {
+        while spans.next_if(|r| r.end <= start).is_some() {}
+        let Some(span) = spans.peek() else { break };
+        if span.start < group.end {
+            group.copy = None;
+        }
+        start = group.end;
     }
 }
 
@@ -443,6 +504,14 @@ mod tests {
                 Group { end: at, copy }
             })
             .collect()
+    }
+
+    #[test]
+    fn overlapping_titles_follow_sample_times_even_in_a_trim() {
+        let mut plan = groups(&[3, 4, 2, 3]);
+        let time = |i: u64| Tick(100 + 10 * i as i64);
+        mark_overlays(&mut plan, vec![Tick(180)..Tick(190), Tick(151)..Tick(171), Tick(130)..Tick(160), Tick(101)..Tick(109)], 12, time);
+        assert!(plan.iter().filter_map(|g| g.copy.as_ref().map(|c| c.at)).eq([0, 9]));
     }
 
     #[test]
