@@ -95,15 +95,11 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let mut ratios = Vec::new();
     for i in 0..5 {
         let [first, second] = if i % 2 == 0 { [a, b] } else { [b, a] };
-        let controls = || -> Result<_, String> {
-            Ok([trial.export(first, &format!("{i}-solo-1"))?, trial.export(second, &format!("{i}-solo-2"))?])
-        };
+        let controls = || -> Result<_, String> { Ok([trial.export(first, &format!("{i}-solo-1"))?, trial.export(second, &format!("{i}-solo-2"))?]) };
         let concurrent = || -> Result<_, String> {
             let start = Instant::now();
             let rows = std::thread::scope(|scope| {
-                let left = std::thread::Builder::new()
-                    .spawn_scoped(scope, || trial.export(first, &format!("{i}-pair-1")))
-                    .map_err(|e| e.to_string())?;
+                let left = std::thread::Builder::new().spawn_scoped(scope, || trial.export(first, &format!("{i}-pair-1"))).map_err(|e| e.to_string())?;
                 let right = trial.export(second, &format!("{i}-pair-2"));
                 Ok::<_, String>([left.join().map_err(|_| "export worker panicked")??, right?])
             })?;
