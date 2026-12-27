@@ -43,8 +43,8 @@ impl Variant {
     fn words(self) -> usize {
         match self {
             Self::Single => 8,
-            Self::Translated => 12 + 4 * MAX_SHIFTS + BIN_WORDS,
-            Self::Affine => 12 + 12 * MAX_SHIFTS + BIN_WORDS,
+            Self::Translated => 12 + 4 * MAX_SHIFTS + MATTE_WORDS + BIN_WORDS,
+            Self::Affine => 12 + 12 * MAX_SHIFTS + MATTE_WORDS + BIN_WORDS,
         }
     }
 }
@@ -184,8 +184,14 @@ struct Draw {
     src: GpuImage,
     opacity: f32,
     bounded: bool,
-    matte: Option<(GpuImage, MatteKind)>,
+    matte: Option<Track>,
     preserve: bool,
+}
+
+struct Track {
+    img: GpuImage,
+    origin: [u32; 2],
+    kind: MatteKind,
 }
 
 // A zero interpolation weight does not cancel a NaN, or an infinity
@@ -259,8 +265,8 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
     };
     let matte = match r.track_matte(ctx, layer) {
         Some((m, kind)) => {
-            let Some(img) = walk::placed_matte(e, r, ctx, m, size) else { return Some(Prepared::Failed) };
-            Some((img, kind))
+            let Some((img, origin)) = walk::placed_matte(e, r, ctx, m, size, true) else { return Some(Prepared::Failed) };
+            Some(Track { img, origin, kind })
         }
         None => None,
     };
@@ -289,6 +295,7 @@ fn origin(m: &Mat3, sampling: Sampling, src: &GpuImage, size: (u32, u32)) -> Opt
 // Uniform layout in movie_shutter.wgsl. Keep the original eight-word
 // binding for ordinary single draws, even on drivers without the loop.
 const MAX_SHIFTS: usize = 32;
+const MATTE_WORDS: usize = 4;
 const BINS: usize = 32;
 const BIN_WORDS: usize = 4 + 2 * BINS;
 
@@ -322,7 +329,7 @@ fn shutter_bins(bounds: [u32; 4], poses: &[[u32; 4]], bounded: bool) -> [u32; BI
 
 struct Plan {
     variant: Variant,
-    words: [u32; 12 + 12 * MAX_SHIFTS + BIN_WORDS],
+    words: [u32; 12 + 12 * MAX_SHIFTS + MATTE_WORDS + BIN_WORDS],
     loads: u64,
 }
 
@@ -375,8 +382,17 @@ impl Draw {
         }
         let blank = e.zeros(canvas.width, canvas.height);
         let mut iso = walk::place_uploaded(e, &blank, &self.src, &self.at, BlendMode::Normal, 1.0, None);
-        if let Some((img, kind)) = &self.matte {
-            iso = ops::matte(e, &iso, img, *kind);
+        if let Some(Track { img, origin: [x, y], kind }) = &self.matte {
+            // A later refusal (e.g. a foreground mip) must not re-read
+            // the matte. Restore transparent black before inversion.
+            let full;
+            let mask = if (img.width, img.height) == (canvas.width, canvas.height) {
+                img
+            } else {
+                full = e.crop(img, -i64::from(*x), -i64::from(*y), canvas.width, canvas.height);
+                &full
+            };
+            iso = ops::matte(e, &iso, mask, *kind);
         }
         if self.preserve {
             iso = ops::preserve(e, &iso, canvas);
@@ -397,13 +413,20 @@ impl Draw {
         let samples = |len: u32| u64::from(len) + u64::from(repeat && !len.is_multiple_of(2));
         let canvas = samples(size.0) * samples(size.1);
         let mut loads = if clear { 0 } else { canvas };
+        let mut matte_bounds = [0; MATTE_WORDS];
         let matte = match &self.matte {
             None => 0,
-            Some((img, kind)) => {
-                if (img.width, img.height) != size {
+            Some(Track { img, origin: [x, y], kind }) => {
+                let right = x.checked_add(img.width)?;
+                let bottom = y.checked_add(img.height)?;
+                if right > size.0 || bottom > size.1 {
                     return None;
                 }
-                loads += canvas;
+                matte_bounds = [*x, *y, right, bottom];
+                // Only the logical last column/row receives a VP9 repeat.
+                let cols = if right == size.0 { samples(right) } else { u64::from(right) };
+                let rows = if bottom == size.1 { samples(bottom) } else { u64::from(bottom) };
+                loads += (cols - u64::from(*x)) * (rows - u64::from(*y));
                 match kind {
                     MatteKind::Alpha => 1,
                     MatteKind::AlphaInverted => 2,
@@ -413,7 +436,7 @@ impl Draw {
             }
         };
         let variant = self.variant();
-        let mut words = [0; 12 + 12 * MAX_SHIFTS + BIN_WORDS];
+        let mut words = [0; 12 + 12 * MAX_SHIFTS + MATTE_WORDS + BIN_WORDS];
         let q = levels.unwrap_or(0.0).to_bits();
         let inv = levels.map_or(0.0, |l| 1.0 / l).to_bits();
         let full = matches!(self.at.sampling, Sampling::Bilinear) && !self.bounded;
@@ -479,6 +502,7 @@ impl Draw {
         words[4..8].copy_from_slice(&[flags, n as u32, u32::from(self.preserve), matte]);
         words[8..12].copy_from_slice(&bounds);
         let end = variant.words();
+        words[end - BIN_WORDS - MATTE_WORDS..end - BIN_WORDS].copy_from_slice(&matte_bounds);
         words[end - BIN_WORDS..end].copy_from_slice(&shutter_bins(bounds, &poses[..n], self.bounded));
         words[end - BIN_WORDS + 3] = u32::from(bytes);
         Some(Plan { variant, words, loads })
@@ -491,7 +515,7 @@ impl CompositePipe {
         let uniform = e.g.buffer_init(Some("surface layer"), bytemuck::cast_slice(params), wgpu::BufferUsages::UNIFORM);
         e.uses(&draw.src);
         let view = draw.src.texture.create_view(&Default::default());
-        let matte = draw.matte.as_ref().map(|(img, _)| {
+        let matte = draw.matte.as_ref().map(|Track { img, .. }| {
             e.uses(img);
             img.clone()
         });
@@ -648,6 +672,70 @@ mod tests {
     }
 
     #[test]
+    fn moving_movie_matte_keeps_its_offset_through_packing_and_mip_fallback() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let size = (257, 133);
+        let t = Tick::from_seconds_f64(0.25);
+        for (kind, scale, mode) in [
+            (MatteKind::Alpha, 100.0, Conversion::Rgb8(Codes420::EightMean.into())),
+            (MatteKind::LumaInverted, 100.0, Conversion::Main10),
+            (MatteKind::AlphaInverted, 25.0, Conversion::Main10),
+        ] {
+            let mut s = Scene::new(BitDepth::Bpc32);
+            s.comp.width = size.0;
+            s.comp.height = size.1;
+            s.comp.enable_motion_blur = true;
+            s.comp.motion_blur_samples = 7;
+            *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+            let mut mask = s.footage(37, 29);
+            mask.switches.video = false;
+            mask.switches.motion_blur = true;
+            set(&mut mask, "transform/rotation", Value::Scalar(23.0));
+            set(&mut mask, "transform/opacity", Value::Scalar(67.0));
+            mask.props.prop_mut("transform/position").unwrap().keys = vec![
+                Keyframe::new(Tick::ZERO, v3(185.5, 92.25)),
+                Keyframe::new(Tick::from_seconds_f64(0.5), v3(300.0, 152.0)),
+            ];
+            let mut top = s.solid([0.87, 0.22, 0.47], size.0, size.1);
+            top.switches.sampling = effectcraft_project::Sampling::Bilinear;
+            top.track_matte = Some(TrackMatte { layer: s.push(mask), kind });
+            if scale < 100.0 {
+                set(&mut top, "transform/scale", v3(scale, scale));
+                set(&mut top, "transform/position", v3(235.0, 118.5));
+            }
+            s.push(top);
+            let source = Counted::default();
+            let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            let pack = |fuse: bool| {
+                let pending = crate::yuv::start(&mut Enc::new(g), pipe, size, [0.13; 3], mode, |e| {
+                    if !fuse {
+                        return walk::render(e, &r, s.cid, t).map(MovieInput::from);
+                    }
+                    let input = planar(e, pipe, &r, s.cid, t, size, mode)?;
+                    if scale < 100.0 {
+                        assert!(input.composite.is_none(), "foreground mip must decline after matte preparation");
+                    } else {
+                        let track = input.composite.as_ref()?._matte.as_ref()?;
+                        assert!(track.width < size.0 && track.height < size.1, "movie matte stayed full size");
+                    }
+                    Some(input)
+                })
+                .unwrap();
+                let bytes = pending.finish_with(|view, _| Ok(view.to_vec())).unwrap();
+                (bytes, source.0.swap(0, Ordering::Relaxed))
+            };
+            let (want, reads) = pack(false);
+            let (got, requests) = pack(true);
+            assert_eq!(got, want, "{kind:?}, scale {scale}");
+            assert!(reads > 0);
+            assert_eq!(requests, reads, "a declined tail cannot read the mask again");
+        }
+    }
+
+    #[test]
     fn movie_tail_uses_the_padded_blur_before_rotating_a_moving_layer() {
         let Some(gpu) = gpu() else { return };
         let g = gpu.context();
@@ -757,7 +845,7 @@ mod tests {
                 src: src.clone(),
                 opacity: 0.77,
                 bounded,
-                matte: Some((matte, MatteKind::LumaInverted)),
+                matte: Some(Track { img: matte, origin: [0; 2], kind: MatteKind::LumaInverted }),
                 preserve: true,
             };
             let pack = |fuse: bool| {

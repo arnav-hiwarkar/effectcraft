@@ -136,9 +136,18 @@ pub(crate) struct Isolation<'a> {
 }
 
 impl<'a> Isolation<'a> {
-    pub(crate) fn new(dst: &GpuImage, src: &'a GpuImage, at: &'a Placement, opacity: f32) -> Option<Self> {
-        let crop = plan((dst.width, dst.height), (src.width, src.height), at, opacity)?;
+    pub(crate) fn new(size: (u32, u32), src: &'a GpuImage, at: &'a Placement, opacity: f32) -> Option<Self> {
+        let crop = plan(size, (src.width, src.height), at, opacity)?;
         Some(Self { src, at, opacity, crop })
+    }
+
+    /// A movie packer can apply a matte directly at its own origin, even
+    /// when the picture it masks covers the entire frame.
+    pub(crate) fn into_crop(self, e: &mut Enc) -> (GpuImage, [u32; 2]) {
+        let origin = self.crop.origin;
+        let (w, h) = self.crop.size;
+        let clear = e.image(w, h);
+        (self.draw(e, &clear, origin, false), origin)
     }
 
     fn draw(self, e: &mut Enc, clear: &GpuImage, origin: [u32; 2], split: bool) -> GpuImage {
@@ -332,8 +341,8 @@ mod tests {
             for kind in MatteKind::ALL {
                 let iso = ops::matte(&mut e, &body, &track, kind);
                 let dense = ops::blend_full(&mut e, &dst, &iso, mode, 0.83, at.seed, levels);
-                let a = Isolation::new(&dst, &src, at, 1.0).unwrap();
-                let b = Isolation::new(&dst, &mask, pos, 0.71).unwrap();
+                let a = Isolation::new(size, &src, at, 1.0).unwrap();
+                let b = Isolation::new(size, &mask, pos, 0.71).unwrap();
                 let local = a.composite(&mut e, &dst, (b, kind), mode, 0.83, levels).unwrap();
                 let want = e.download(&dense).unwrap();
                 let got = e.download(&local).unwrap();
