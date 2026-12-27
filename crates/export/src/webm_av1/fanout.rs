@@ -263,6 +263,22 @@ impl Writer {
         Ok(failed)
     }
 
+    // The mux has consumed its last group. Leave no codec or split-group
+    // backlog attached to a file waiting for the primary to succeed.
+    fn into_trailer(self) -> Trailer {
+        Trailer { file: self.file, stage: self.stage, size_pos: self.size_pos, len: self.len }
+    }
+}
+
+struct Trailer {
+    // Field order matters on abandonment too. Join before unlinking.
+    file: Out<'static>,
+    stage: StagedWebm,
+    size_pos: u64,
+    len: u64,
+}
+
+impl Trailer {
     fn finish(mut self, encoder: String, renderer: &str) -> Result<StagedWebm> {
         let bytes = patch_segment(self.file, self.size_pos, self.len)?;
         let report = self.stage.report.as_mut().ok_or_else(|| io("missing WebM stage"))?;
@@ -274,7 +290,23 @@ impl Writer {
     }
 }
 
+fn charge_trailers(report: &mut Report, start: web_time::Instant) {
+    // The primary's own log has closed. Charge the remaining file work
+    // to its returned batch report, including cleanup of a refused suffix.
+    let elapsed = start.elapsed().as_secs_f64();
+    report.seconds += elapsed;
+    let timing = &mut report.timing;
+    timing.wall_seconds += elapsed;
+    *timing.write_seconds.get_or_insert(0.0) += elapsed;
+    if timing.wall_seconds > 0.0 {
+        timing.frames_per_second = timing.frames as f64 / timing.wall_seconds;
+    }
+}
+
 struct Batch<'a> {
+    // On late primary failure close MP4 handles before their guards in
+    // copies. WebM handles and guards travel together in Trailer.
+    closed: Option<(Vec<Out<'static>>, u64)>,
     copies: copies::Copies<'a>,
     rate: FrameRate,
     total: u64,
@@ -283,6 +315,7 @@ struct Batch<'a> {
     group: Vec<Block>,
     permits: Vec<Permit>,
     active: Vec<Writer>,
+    trailers: Vec<Trailer>,
     metered: bool,
     splits: u64,
 }
@@ -290,6 +323,7 @@ struct Batch<'a> {
 impl<'a> Batch<'a> {
     fn new(targets: &'a [(&'a OutputModule, &'a str)], stop: Option<&'a AtomicBool>, rate: FrameRate, total: u64) -> Self {
         Self {
+            closed: None,
             copies: copies::Copies::new(targets, stop),
             rate,
             total,
@@ -298,9 +332,41 @@ impl<'a> Batch<'a> {
             group: vec![],
             permits: vec![],
             active: vec![],
+            trailers: Vec::with_capacity(targets.len()),
             metered: credits::enabled(),
             splits: 0,
         }
+    }
+
+    fn release_group(&mut self) {
+        self.bytes = 0;
+        self.group.clear();
+        self.permits.clear();
+    }
+
+    fn retire_from(&mut self, first: usize) {
+        // Strip every retired codec and pending soundtrack before dropping
+        // the first file, which can wait for outstanding worker writes.
+        self.trailers.extend(self.active.drain(first..).map(Writer::into_trailer));
+    }
+
+    fn abandon(&mut self) {
+        self.release_group();
+        self.retire_from(0);
+        self.trailers.clear();
+    }
+
+    fn completed(&mut self, report: &mut Report) -> Vec<StagedMovie> {
+        let Some((files, bytes)) = self.closed.take() else { return vec![] };
+        let start = web_time::Instant::now();
+        {
+            let mut trailers = self.trailers.drain(..);
+            self.copies.finish_with(files, bytes, || {
+                trailers.next().map(|trailer| trailer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4"))
+            });
+        }
+        charge_trailers(report, start);
+        self.copies.completed(report)
     }
 
     fn reserve(&mut self, bytes: usize) -> bool {
@@ -309,6 +375,14 @@ impl<'a> Batch<'a> {
             self.permits.push(permit);
         }
         true
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        // Early return from the primary can bypass finish_copies entirely.
+        self.release_group();
+        self.retire_from(0);
     }
 }
 
@@ -329,20 +403,17 @@ impl Av1Muxes for Batch<'_> {
     }
 
     fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
-        // Keep the existing bounded writers private until MP4 closes. A
-        // short sample stream cannot supply even the first WebM slot.
+        // MP4 closed, but strict source validation and publication can
+        // still fail. A short sample stream cannot supply any WebM slot.
         if self.seen != self.total {
-            self.active.clear();
+            self.abandon();
         }
-        let mut writers = self.active.drain(..);
-        self.copies.finish_with(copies, bytes, || {
-            writers.next().map(|writer| writer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4"))
-        });
+        self.closed = Some((copies, bytes));
     }
 
     fn sample(&mut self, job: &Cx, packet: WriteSample<'_>, window: &Window<'_>) {
         if self.seen >= self.total {
-            self.active.clear();
+            self.abandon();
             return;
         }
         if self.active.is_empty() {
@@ -354,9 +425,7 @@ impl Av1Muxes for Batch<'_> {
             || !job.sound()
             || job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
-            self.active.clear();
-            self.group.clear();
-            self.permits.clear();
+            self.abandon();
             return;
         }
         let ms = frame_ms(self.rate, self.seen);
@@ -371,7 +440,7 @@ impl Av1Muxes for Batch<'_> {
             return;
         }
         let Some(comp) = job.comp() else {
-            self.active.clear();
+            self.abandon();
             return;
         };
         let last = end == self.total;
@@ -394,6 +463,11 @@ impl Av1Muxes for Batch<'_> {
             if prior.iter().any(|w| w.soundtrack == writer.soundtrack) {
                 continue;
             }
+            // A previous soundtrack broadcast may have blocked on storage.
+            if job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                keep = 0;
+                break;
+            }
             let video = self.group.iter().map(Block::packet).chain([tail]);
             match writer.write_slice(later, job, video, until, last, next_ms) {
                 Ok(Some(offset)) => keep = i + 1 + offset,
@@ -405,10 +479,16 @@ impl Av1Muxes for Batch<'_> {
                 }
             }
         }
-        self.active.truncate(keep);
-        self.bytes = 0;
-        self.group.clear();
-        self.permits.clear();
+        self.release_group();
+        // A pressure split can be inside the final admission group. Keep
+        // Opus history until the actual last video sample of the movie.
+        if self.seen == self.total {
+            self.retire_from(0);
+            self.trailers.truncate(keep);
+        } else if keep < self.active.len() {
+            self.retire_from(keep);
+            self.trailers.clear();
+        }
     }
 }
 
@@ -484,9 +564,10 @@ pub async fn export_av1_fanout(
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
     let rate = job.settings.rate(comp);
+    let _foreground = crate::qos::foreground();
     let mut batch = Batch::new(&targets, job.options.stop, rate, total);
     let mut report = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
-    let ready = batch.copies.completed(&report);
+    let ready = batch.completed(&mut report);
     let mirrored = ready.iter().filter(|stage| stage.recipe.format == OutputFormat::Av1).count();
     if mirrored > 0 {
         report.timing.encoder.push_str(&format!(", staged {mirrored} identical MP4 outputs"));
@@ -563,15 +644,86 @@ mod tests {
                 batch.sample(cx, sample, window);
                 if inner.format == OutputFormat::WebM {
                     // A length outside EBML's range fails at the final patch.
-                    batch.active[0].len = u64::MAX;
+                    batch.trailers[0].len = u64::MAX;
                 }
                 batch.finish_copies(mirrors, 1);
-                let ready = batch.copies.completed(&Report { frames: 1, bytes: 1, ..Default::default() });
+                let ready = batch.completed(&mut Report { frames: 1, bytes: 1, ..Default::default() });
                 assert_eq!(ready.len(), 1);
                 assert_eq!(ready[0].report.as_ref().unwrap().path, targets[0].1);
                 drop(ready);
                 assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
             }
+        });
+    }
+
+    #[test]
+    fn primary_failure_after_mp4_close_never_finishes_either_container() {
+        with_job(|cx, window, mp4, webm, stop| {
+            for (first, second) in [(mp4, webm), (webm, mp4)] {
+                let dir = tempfile::tempdir().unwrap();
+                let paths = ["first", "second"].map(|name| dir.path().join(name));
+                let targets = [(first, paths[0].to_str().unwrap()), (second, paths[1].to_str().unwrap())];
+                let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 1);
+                let mut mirrors = batch.start(cx, Some(&[1]));
+                batch.active[0].file = crate::out::create(&unreachable_finish, None, "WebM");
+                mirrors[0] = crate::out::create(&unreachable_finish, None, "MP4");
+                batch.sample(cx, WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true }, window);
+                assert!(batch.active.is_empty());
+                batch.finish_copies(mirrors, 1);
+                // Source validation or publication failed. The caller returns
+                // without handing the batch a successful primary report.
+                drop(batch);
+                assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn pressure_split_inside_the_last_group_keeps_the_soundtrack_until_the_last_sample() {
+        with_job(|cx, _, _, webm, stop| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("split.webm");
+            let targets = [(webm, path.to_str().unwrap())];
+            let window = crate::admission::admit_remux(cx, cx.comp().unwrap(), 2);
+            let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 2);
+            let mirrors = batch.start(cx, Some(&[1]));
+            // Force the borrowed-packet path without allocating a full group.
+            batch.bytes = MAX_GROUP_BYTES;
+            let sample = WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true };
+            batch.sample(cx, sample, &window);
+            assert!(batch.active[0].pending.is_some());
+            batch.sample(cx, sample, &window);
+            assert!(batch.active.is_empty());
+            batch.finish_copies(mirrors, 1);
+            let ready = batch.completed(&mut Report::default());
+            assert_eq!(ready.len(), targets.len());
+            drop(ready);
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        });
+    }
+
+    #[test]
+    fn truncated_stream_returns_queued_mux_bytes_before_primary_publication() {
+        static POOL: credits::Pool = credits::Pool::new(64);
+        with_job(|cx, _, _, webm, stop| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("short.webm");
+            let targets = [(webm, path.to_str().unwrap())];
+            let window = crate::admission::admit_remux(cx, cx.comp().unwrap(), 2);
+            let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 2);
+            let mirrors = batch.start(cx, Some(&[1]));
+            // Account against a private pool, independent of simultaneous
+            // exports or the process-wide credits switch.
+            batch.metered = false;
+            let data = [1; 16];
+            batch.permits.push(POOL.acquire(&[(Stage::Mux, data.len())], 64).unwrap());
+            batch.sample(cx, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: true }, &window);
+            assert!(!batch.group.is_empty() && POOL.receipt().live > 0);
+            batch.finish_copies(mirrors, 1);
+            assert!(batch.group.is_empty());
+            assert_eq!(POOL.receipt().live, 0);
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+            assert!(batch.completed(&mut Report::default()).is_empty());
         });
     }
 
@@ -594,7 +746,7 @@ mod tests {
                 // before the leader asks for any companion trailers.
                 stop.store(samples == 1, Ordering::Relaxed);
                 batch.finish_copies(mirrors, 1);
-                assert!(batch.copies.completed(&Report::default()).is_empty());
+                assert!(batch.completed(&mut Report::default()).is_empty());
                 assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
             }
         });

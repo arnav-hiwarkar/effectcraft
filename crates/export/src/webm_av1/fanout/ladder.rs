@@ -12,7 +12,7 @@ use effectcraft_raster::Image;
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
 
-use super::{Block, MAX_GROUP_BYTES, StagedWebm, Writer, file_targets, frame_ms, same_picture, video_track};
+use super::{Block, MAX_GROUP_BYTES, StagedWebm, Trailer, Writer, file_targets, frame_ms, same_picture, video_track};
 use crate::credits::{self, Permit, Stage};
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
@@ -297,12 +297,37 @@ struct Ladder<'a> {
     workers: Option<crate::resources::Grant>,
     videos: Vec<Video>,
     active: Vec<Rung>,
-    ready: Vec<StagedWebm>,
+    trailers: Vec<(Trailer, bool)>,
     remaining: usize,
     pool: Option<&'static credits::Pool>,
 }
 
-impl Ladder<'_> {
+impl<'a> Ladder<'a> {
+    fn new(job: &Job, comp: &Comp, targets: Vec<(&'a OutputModule, &'a str)>, pool: Option<&'static credits::Pool>, holds: bool) -> Self {
+        Self {
+            targets,
+            rate: job.settings.rate(comp),
+            total: job.settings.frame_count(comp),
+            seen: 0,
+            drained: 0,
+            reused_audio_groups: 0,
+            scales: vec![],
+            poses: poses::Poses::new(holds, job.options.cache_budget),
+            draws: 0,
+            packs: 0,
+            parallel_pictures: 0,
+            superres: false,
+            reconstruct_leader: false,
+            reconstructions: 0,
+            workers: None,
+            videos: vec![],
+            active: vec![],
+            trailers: vec![],
+            remaining: MAX_GROUP_BYTES,
+            pool,
+        }
+    }
+
     fn truncate(&mut self, keep: usize) {
         let videos = self.videos.partition_point(|v| v.first < keep);
         let slots = self.videos[..videos].iter().filter_map(|v| v.scale).max().map_or(0, |i| i + 1);
@@ -577,42 +602,74 @@ impl Renditions for Ladder<'_> {
                 }
             }
         }
-        self.truncate(keep);
-        // Keep each borrowed payload and its permit through the last writer.
+        // All borrows have ended. Return packet storage and reservations
+        // before even a failed suffix can block on a worker join.
+        drop(prepared);
         for video in &mut self.videos {
             video.group.clear();
             video.mux.clear();
         }
         self.remaining = MAX_GROUP_BYTES;
-        if last && job.sound() {
-            self.poses.clear();
-            self.scales.clear();
-            if let Some(failed) = self.videos.iter_mut().position(|v| stopped(job) || !v.encoder.flush().is_ok_and(|tail| tail.is_empty())) {
-                self.keep_videos(failed);
-            }
-            for (index, rung) in self.active.drain(..).enumerate() {
-                if stopped(job) {
-                    break;
-                }
-                let shared = rung.video.is_none_or(|slot| self.videos[slot].first != index);
-                let kind = if shared { "shared" } else { "independent" };
-                let label = match job.output.codec.rate_control {
-                    RateControlMode::Quality => format!("AV1 ladder, {kind} constant quality"),
-                    RateControlMode::Bitrate => format!("AV1 ladder, {kind} {} kbps target", self.targets[index].0.bitrate_kbps),
-                };
-                match job.timed(Phase::Write, || rung.writer.finish(label, "shared WebM source")) {
-                    Ok(stage) => self.ready.push(stage),
-                    Err(error) => {
-                        log::info!("AV1 ladder trailer refused: {error}");
-                        break;
-                    }
-                }
+        if !last {
+            self.truncate(keep);
+            return;
+        }
+
+        self.poses.clear();
+        self.scales.clear();
+        // A delayed packet invalidates this encoder and everything after
+        // its first output. Never flush encoders already outside the prefix.
+        for video in &mut self.videos {
+            if video.first >= keep || stopped(job) || !video.encoder.flush().is_ok_and(|tail| tail.is_empty()) {
+                keep = keep.min(video.first);
+                break;
             }
         }
+        // Strip even rejected writers before dropping any file. The leader
+        // still has progress, trailer, source validation and publication to go.
+        for (index, rung) in self.active.drain(..).enumerate() {
+            let shared = rung.video.is_none_or(|slot| self.videos[slot].first != index);
+            self.trailers.push((rung.writer.into_trailer(), shared));
+        }
+        self.videos.clear();
+        self.trailers.truncate(if job.sound() && !stopped(job) { keep } else { 0 });
     }
 }
 
-fn stopped(job: &Cx) -> bool {
+impl Ladder<'_> {
+    fn finish(&mut self, job: &Job, report: &mut Report) -> (Vec<StagedWebm>, usize) {
+        let mut ready = Vec::new();
+        let mut shared = 0;
+        if self.trailers.is_empty() {
+            return (ready, shared);
+        }
+        let start = web_time::Instant::now();
+        for (index, (trailer, reused)) in self.trailers.drain(..).enumerate() {
+            if stopped(job) {
+                break;
+            }
+            let kind = if reused { "shared" } else { "independent" };
+            let label = match job.output.codec.rate_control {
+                RateControlMode::Quality => format!("AV1 ladder, {kind} constant quality"),
+                RateControlMode::Bitrate => format!("AV1 ladder, {kind} {} kbps target", self.targets[index].0.bitrate_kbps),
+            };
+            match trailer.finish(label, "shared WebM source") {
+                Ok(stage) => {
+                    ready.push(stage);
+                    shared += usize::from(reused);
+                }
+                Err(error) => {
+                    log::info!("AV1 ladder trailer refused: {error}");
+                    break;
+                }
+            }
+        }
+        super::charge_trailers(report, start);
+        (ready, shared)
+    }
+}
+
+fn stopped(job: &Job) -> bool {
     job.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -678,31 +735,15 @@ async fn run(
     if targets.is_empty() && !reconstruct_leader {
         return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
     }
-    let mut ladder = Ladder {
-        targets,
-        rate: job.settings.rate(comp),
-        total,
-        seen: 0,
-        drained: 0,
-        reused_audio_groups: 0,
-        scales: vec![],
-        poses: poses::Poses::new(holds, job.options.cache_budget),
-        draws: 0,
-        packs: 0,
-        parallel_pictures: 0,
-        superres,
-        reconstruct_leader,
-        reconstructions: 0,
-        workers: None,
-        videos: vec![],
-        active: vec![],
-        ready: vec![],
-        remaining: MAX_GROUP_BYTES,
-        pool,
-    };
+    // Keep the foreground registration through deferred trailers and any
+    // worker joins on the error path, after export_with_setup returns.
+    let _foreground = crate::qos::foreground();
+    let mut ladder = Ladder::new(job, comp, targets, pool, holds);
+    ladder.superres = superres;
+    ladder.reconstruct_leader = reconstruct_leader;
     let outputs = Fanout { ladder: Some(&mut ladder), ..Default::default() };
     let mut report = crate::export_with_setup(job, progress, crate::kept::RateReuse::Whole, false, outputs, |_| {}, |_| {}).await?;
-    let shared = ladder.ready.len().saturating_sub(ladder.videos.iter().take_while(|v| v.first < ladder.ready.len()).count());
+    let (ready, shared) = ladder.finish(job, &mut report);
     if shared > 0 {
         report.timing.encoder.push_str(&format!(", {shared} WebM outputs reused AV1 packets"));
     }
@@ -717,12 +758,12 @@ async fn run(
     }
     report.timing.encoder.push_str(&format!(
         ", staged {} of {} AV1 ladder outputs, {} pictures dispatched in parallel, {} scaled pictures packed",
-        ladder.ready.len(),
+        ready.len(),
         ladder.targets.len(),
         ladder.parallel_pictures,
         ladder.packs
     ));
-    Ok((report, ladder.ready))
+    Ok((report, ready))
 }
 
 #[cfg(test)]
@@ -752,6 +793,56 @@ mod tests {
         assert!(!complete_group(rate, 1, 3, &group[1..]));
         group[3].data.clear();
         assert!(!complete_group(rate, 2, 3, &group[3..]));
+    }
+
+    #[test]
+    fn final_progress_rejection_and_post_publication_stop_abandon_pending_trailers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let rate = FrameRate::FPS_30;
+        let mut project = Project::default();
+        let comp = Comp::new(32, 32, rate, rate.tick_of(1));
+        let id = project.add_item("Comp", Default::default(), None, ItemKind::Comp(comp.into()));
+        let mut master = OutputModule { webm_codec: WebmVideoCodec::Av1, audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::WebM) };
+        master.codec.rate_control = RateControlMode::Bitrate;
+        master.bitrate_kbps = 500;
+        for accept in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["master.webm", "first.webm", "second.webm"].map(|name| dir.path().join(name));
+            let stop = AtomicBool::new(false);
+            let job = Job {
+                project: &project,
+                comp: id,
+                settings: &RenderSettings::default(),
+                output: &master,
+                path: paths[0].to_str().unwrap(),
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: None,
+                sink: None,
+                nested_switches: true,
+                options: crate::JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
+            };
+            let targets = vec![(&master, paths[1].to_str().unwrap()), (&master, paths[2].to_str().unwrap())];
+            let mut ladder = Ladder::new(&job, project.comp(id).unwrap(), targets, None, false);
+            let outputs = Fanout { ladder: Some(&mut ladder), ..Default::default() };
+            let mut progress = |p: &Progress| p.done < p.total || accept;
+            let result = block_on(crate::export_with_setup(&job, &mut progress, crate::kept::RateReuse::Whole, false, outputs, |_| {}, |_| {}));
+            // Both writers consumed the last group before final progress.
+            // Even on primary failure neither trailer should have run.
+            assert_eq!(ladder.trailers.len(), ladder.targets.len());
+            if accept {
+                let mut report = result.unwrap();
+                assert!(paths[0].is_file());
+                stop.store(true, Ordering::Relaxed);
+                let (stages, _) = ladder.finish(&job, &mut report);
+                assert!(stages.is_empty());
+            } else {
+                assert!(matches!(result, Err(ExportError::Cancelled)));
+            }
+            drop(ladder);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), usize::from(accept));
+        }
     }
 
     #[test]
