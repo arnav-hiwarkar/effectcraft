@@ -30,7 +30,7 @@ def pictures(w, h, count):
 
 def recipe(exe, w, h, fps):
     columns = int(w >= 1280) + int(w >= 2560)
-    args = f"""-nostdin -v error -f rawvideo -pixel_format yuv420p -video_size {w}x{h}
+    args = f"""-nostdin -xerror -v error -f rawvideo -pixel_format yuv420p -video_size {w}x{h}
         -framerate {fps} -threads 1 -probesize 32 -analyzeduration 1 -fpsprobesize 0
         -filter_threads 1 -i pipe:0 -map 0:v:0 -fps_mode passthrough
         -c:v libaom-av1 -usage realtime -cpu-used 8 -lag-in-frames 0 -row-mt 1
@@ -83,13 +83,7 @@ def check_credit(exe, w, h):
         proc.stdout.close()
 
 
-def pipe(exe, w, h, count):
-    raw = b"".join(b"".join(frame) for frame in pictures(w, h, count))
-    cmd = recipe(exe, w, h, "30000/1001")
-    start = time.monotonic()
-    data = subprocess.run(cmd, input=raw, stdout=subprocess.PIPE, check=True,
-                          env={"LC_ALL": "C"}, cwd="/", timeout=60).stdout
-    elapsed = time.monotonic() - start
+def validate_ivf(data, w, h, count):
     header = struct.unpack_from("<4sHH4sHHIIII", data)
     assert header[:8] == (b"DKIF", 0, 32, b"AV01", w, h, 30000, 1001)
     assert header[8] in (0, count, 0xffffffff)
@@ -99,6 +93,82 @@ def pipe(exe, w, h, count):
         assert 0 < size <= 16 << 20 and pts == i
         pos += 12 + size
     assert pos == len(data)
+
+
+def check_fragmented(exe, probe):
+    # Force short nonblocking writes. Delay the first read, then split even
+    # the IVF lengths and timestamps. Keep draining after closing stdin.
+    w, h, count = 320, 180, 12
+    raw = b"".join(b"".join(frame) for frame in pictures(w, h, count))
+    cmd = recipe(exe, w, h, "30000/1001")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env={"LC_ALL": "C"}, cwd="/", bufsize=0, pipesize=4096)
+    pending = memoryview(raw)
+    data = bytearray()
+    short = 0
+    deadline = time.monotonic() + 30
+    try:
+        with selectors.DefaultSelector() as poll:
+            os.set_blocking(proc.stdin.fileno(), False)
+            poll.register(proc.stdin, selectors.EVENT_WRITE)
+            poll.register(proc.stdout, selectors.EVENT_READ)
+            while poll.get_map():
+                ready = poll.select(max(0, deadline - time.monotonic()))
+                if not ready or time.monotonic() >= deadline:
+                    raise TimeoutError("fragmented pipe stalled")
+                for key, _ in ready:
+                    if key.fileobj is proc.stdin:
+                        n = os.write(proc.stdin.fileno(), pending)
+                        assert n > 0
+                        short += n < len(pending)
+                        pending = pending[n:]
+                        if not pending:
+                            poll.unregister(proc.stdin)
+                            proc.stdin.close()
+                    else:
+                        if not data:
+                            time.sleep(0.06)
+                        chunk = os.read(proc.stdout.fileno(), 7)
+                        if not chunk:
+                            poll.unregister(proc.stdout)
+                        data.extend(chunk)
+        assert short and not pending and proc.wait(timeout=5) == 0
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
+    validate_ivf(data, w, h, count)
+    print(f"fragmented pipe short_writes={short} decoded", decode(exe, probe, data, w, h, count))
+
+    def truncated(cut):
+        result = subprocess.run(cmd, input=raw[:-cut], capture_output=True,
+                                env={"LC_ALL": "C"}, cwd="/", timeout=30)
+        print(f"missing input bytes={cut} exit={result.returncode}")
+        return result
+
+    assert truncated(1).returncode != 0, "FFmpeg silently dropped a partial raw picture"
+    # A whole missing picture is indistinguishable from normal EOF to the
+    # encoder. Only the host knows the promised count.
+    short_movie = truncated(w * h * 3 // 2)
+    assert short_movie.returncode == 0
+    validate_ivf(short_movie.stdout, w, h, count - 1)
+    for broken in (data[:-1], data + b"\x00", short_movie.stdout):
+        try:
+            validate_ivf(broken, w, h, count)
+        except (AssertionError, struct.error):
+            continue
+        raise AssertionError("incomplete or trailing IVF output accepted")
+
+
+def pipe(exe, w, h, count):
+    raw = b"".join(b"".join(frame) for frame in pictures(w, h, count))
+    cmd = recipe(exe, w, h, "30000/1001")
+    start = time.monotonic()
+    data = subprocess.run(cmd, input=raw, stdout=subprocess.PIPE, check=True,
+                          env={"LC_ALL": "C"}, cwd="/", timeout=60).stdout
+    elapsed = time.monotonic() - start
+    validate_ivf(data, w, h, count)
     print(f"pipe only {w}x{h} frames={count} bytes={len(data)} wall={elapsed:.4f}s")
     return data
 
@@ -126,13 +196,26 @@ def shared(exe, w, h, count, sparse):
         host.settimeout(30)
 
         def exact(n):
-            data = host.recv(n, socket.MSG_WAITALL)
-            while len(data) < n:
-                more = host.recv(n - len(data))
-                if not more:
+            # Read short fragments even when the whole reply is ready.
+            data = bytearray(n)
+            tail = memoryview(data)
+            deadline = time.monotonic() + 30
+            while tail:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("FAV1 reply stalled")
+                host.settimeout(remaining)
+                taken = host.recv_into(tail[:4093 if n > 4096 else 7])
+                if not taken:
                     raise EOFError("short FAV1 message")
-                data += more
-            return data
+                tail = tail[taken:]
+            host.settimeout(30)
+            return bytes(data)
+
+        def command(data):
+            # Split within the ordinal and within the final range word.
+            for part in (data[:1], data[1:-1], data[-1:]):
+                host.sendall(part)
 
         def payload(limit):
             size, = struct.unpack("<I", exact(4))
@@ -143,7 +226,7 @@ def shared(exe, w, h, count, sparse):
         previous = [None, None]
         frames = iter(pictures(w, h, count))
         try:
-            host.sendall(hello)
+            command(hello)
             assert exact(40) == hello
             probe = payload(65536)
             assert probe.removeprefix(b"\x12\0").startswith(b"\x0a")
@@ -162,7 +245,7 @@ def shared(exe, w, h, count, sparse):
                         offsets.extend([offset, len(part)])
                         base += len(buf)
                     previous[slot] = frame
-                    host.sendall(struct.pack("<7I", sent, *offsets))
+                    command(struct.pack("<7I", sent, *offsets))
                     sent += 1
                 kind, index = struct.unpack("<II", exact(8))
                 if kind == 0:
@@ -227,6 +310,7 @@ if __name__ == "__main__":
             parser.error("use absolute operator-approved paths")
         with open(path, "rb") as file:
             print(path, hashlib.file_digest(file, "sha256").hexdigest())
+    check_fragmented(args.ffmpeg, args.ffprobe)
     for dims in [(64, 64), (320, 180)]:
         check_credit(args.ffmpeg, *dims)
     for case in [(320, 180, 42), (1280, 720, 12), (3840, 2160, 3)]:

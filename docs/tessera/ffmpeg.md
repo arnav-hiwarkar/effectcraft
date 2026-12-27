@@ -59,7 +59,9 @@ prove effective controls or a quality win.
   for colour. A short disposable trial checks key spacing and configuration.
   The live process receives tight Y, U, V through stdin. Separate pipe workers
   bound outstanding pictures to 32, close stdin at the declared count and drain
-  stdout. Require AV01 IVF v0, matching grid, sequential timestamps, one
+  stdout. Use `-xerror` to fail on a partial raw picture. A whole missing
+  picture can still produce a successful exit and a short stream.
+  Require AV01 IVF v0, matching grid, sequential timestamps, one
   displayed picture per packet, stable sequence, exact count, EOF and clean exit.
 * **Shared** uses FAV1 below. The host keeps the existing two-slot AV1 ring
   and packet validator. The child imports changed spans into two aligned,
@@ -70,11 +72,13 @@ prove effective controls or a quality win.
 A missing or mismatched executable, failed trial, incompatible configuration
 or failed shared handshake declines before picture one. Follow the ordered
 adapter chain, then the built-in Craft encoder when allowed. An invalid operator
-specification fails parsing. Cancellation stops the job. Once live encoding has
-started a failure aborts the staged output. Never splice another encoder into
-the stream. Inspect the actual encoder receipt, including prior declines,
-before counting a run. Use an explicit pipe recipe after the shared recipe
-only if both installations are approved.
+specification fails parsing. Cancellation stops the job. If a first FAV1 slot
+upload fails or the peer disconnects before accepting any command byte, the
+host can discard the failed session and retry with the built-in encoder.
+Once any command byte has been accepted, failure aborts the staged output.
+Never splice another encoder into the stream. Inspect the actual encoder
+receipt, including prior declines, before counting a run. Use an explicit
+pipe recipe after the shared recipe only if both installations are approved.
 
 ## FAV1 wire
 
@@ -104,7 +108,9 @@ cross it. This dialect differs from SVT1, which keeps four-byte input commands.
 5. At count, [drain libavcodec](https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html)
    with a null frame. Require EOF without extra packets, then (2, count),
    socket EOF and successful process exit. A malformed reply, stale generation,
-   stall or partial write invalidates the session. The host kills and reaps
+   stall or failed write invalidates the session. Short writes resume at
+   the unsent suffix. Poll timeouts and interruptions check cancellation and
+   the original message deadline before retrying. The host kills and reaps
    the child on abandoned work.
 
 ## Licence and delivery review
@@ -133,9 +139,12 @@ A 10× whole-export result from encoding alone requires other serial work below
 Run the transport oracle with trusted absolute tool paths and Python 3.11+.
 It requires a complete packet before closing stdin with at most 32 raw frames
 at 120 fps. Default probing can otherwise stall at the input credit limit even
-when a short trial succeeds. It uses generated YUV, a fractional grid, alternating poses, cross-row
-edits, chroma changes and exact repeats. The optional peer check compares full
-and sparse uploads by hashing the entire independent dav1d reconstruction.
+when a short trial succeeds. It also forces short pipe writes, delays the first
+read, drains in seven-byte chunks and checks incomplete input and output.
+The pictures use a fractional grid, alternating poses, cross-row edits,
+chroma changes and exact repeats. The optional peer check splits commands
+and reads replies in fragments, then compares full and sparse uploads by
+hashing the entire independent dav1d reconstruction.
 It exercises the binaries directly, outside the Rust host.
 
 ```sh
