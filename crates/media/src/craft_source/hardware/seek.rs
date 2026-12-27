@@ -432,6 +432,32 @@ mod tests {
     }
 
     #[test]
+    fn native_seek_keeps_long_preroll_off_the_pipe_and_restores_reverse_pts() {
+        let movie = generated_h264_movie(132, 128, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        assert!(Batch::plan(format, track, 120, WINDOW_LIMIT, 16, Transfer::Surface).is_none());
+        assert!(route.native_long_seek(format, track, 120, format.bytes() - 1, 16).is_none());
+        assert!(route.native_long_seek(format, track, 120, WINDOW_LIMIT, 0).is_none());
+        let first = route.native_long_seek(format, track, 120, format.bytes(), 16).unwrap();
+        assert_eq!(first.downloads().collect::<Vec<_>>(), [120]);
+        check(track, 120, &publish(&mut route, track, first, 120));
+
+        let end = route.native_long_seek(format, track, 125, WINDOW_LIMIT, 16).unwrap();
+        assert_eq!(end.start, 0);
+        assert_eq!(end.downloads().collect::<Vec<_>>(), [125, 126, 127]);
+        check(track, 125, &publish(&mut route, track, end, 125));
+        let back = route.native_long_seek(format, track, 124, WINDOW_LIMIT, 3).unwrap();
+        assert_eq!(back.downloads().collect::<Vec<_>>(), [122, 123, 124]);
+        check(track, 124, &publish(&mut route, track, back, 124));
+        check(track, 122, &route.lookup(122, false).unwrap().0);
+        assert!(route.lookup(121, false).is_none());
+        assert!(route.native_long_seek(format, track, 128, WINDOW_LIMIT, 16).is_none());
+    }
+
+    #[test]
     fn sequential_windows_reduce_repeated_prefixes_without_crossing_idrs_or_changing_pts() {
         let movie = generated_h264_movie(64, 60, 0);
         let file = isobmff::open(movie.bytes.as_ref()).unwrap();
