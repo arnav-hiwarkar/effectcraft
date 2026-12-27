@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::time::{Duration, Instant};
 
 mod fleet;
-pub use fleet::InstalledCalibration;
+pub use fleet::{InstalledCalibration, MIN_PAIR_SPEEDUP, pair_speedup};
 mod isolation;
 mod patch;
 mod pressure;
