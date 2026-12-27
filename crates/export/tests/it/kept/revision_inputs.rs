@@ -95,4 +95,33 @@ fn edited_avc_reuses_only_unchanged_inputs_and_encodes_one_fresh_history() {
     std::fs::write(path, b"old movie").unwrap();
     assert!(render(&third, true).unwrap_err().to_string().contains("source changed while replaying"));
     assert_eq!(std::fs::read(path).unwrap(), b"old movie");
+
+    // A short, odd canvas is cropped to the coded size. Re-seal the
+    // original planes with the same total length but a false chroma split.
+    // The reader must render every miss even though each checksum passes.
+    let mut short = original.clone();
+    let scene = short.comp_mut(comp).unwrap();
+    scene.duration = at(10);
+    scene.width -= 1;
+    scene.height -= 1;
+    cache.set_read_us_per_mb(0);
+    let (before, _) = render(&short, false).unwrap();
+    let mut damaged = 0;
+    for key in cache.keys(effectcraft_render::disk_cache::Kind::Encoded) {
+        let mut unit = cache.get_encoded(key).unwrap();
+        let [_, u, v] = unit.packets.as_mut_slice() else { continue };
+        u.data.push(v.data.pop().unwrap());
+        let files = effectcraft_render::reads::ReadFiles::default();
+        assert!(cache.put_encoded(key, unit, &files, cache.drop_generation(), std::time::SystemTime::now()));
+        damaged += 1;
+    }
+    assert!(damaged > 0);
+    cache.flush();
+    let next = edited(&short, comp);
+    let (recovered, timing) = render(&next, false).unwrap();
+    assert_ne!(before, recovered);
+    assert_eq!(timing.reused_frames, 0);
+    assert!(!timing.encoder.contains("cached inputs"));
+    let _ = cache.clear();
+    assert_eq!(recovered, render(&next, false).unwrap().0);
 }
