@@ -18,10 +18,8 @@ pub(super) fn card(project: &mut Project, comp: &mut Comp, index: usize, start: 
     layer.start_time = RATE.tick_of(start);
     layer.in_point = layer.start_time;
     layer.out_point = RATE.tick_of(end);
-    layer.props.prop_mut("transform/position").unwrap().keys = [(0, 8.0), (end - start, 55.0)]
-        .into_iter()
-        .map(|(k, x)| Keyframe::new(RATE.tick_of(k), Value::Vec3([x, 24.0, 0.0])))
-        .collect();
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        [(0, 8.0), (end - start, 55.0)].into_iter().map(|(k, x)| Keyframe::new(RATE.tick_of(k), Value::Vec3([x, 24.0, 0.0]))).collect();
     comp.layers.push(layer);
 }
 
@@ -61,6 +59,16 @@ fn keys(project: &Project, id: ItemId) -> Vec<u128> {
     (0..total).map(|k| r.frame_key(id, settings.frame_time(comp, k), &memo).expect("generated pose has an exact key")).collect()
 }
 
+// Counterfactual only. This fixture has one visible layer at every tick,
+// so each source in point is a real hard cut. Never infer that in a movie
+// with compositing, crossfades or a soundtrack.
+fn anchored<'a>(comp: &Comp, frames: &'a [u128], interval: usize) -> Vec<&'a [u128]> {
+    let mut cuts: Vec<_> = comp.layers.iter().map(|l| RATE.frame_at(l.in_point) as usize).collect();
+    cuts.sort_unstable();
+    cuts.push(frames.len());
+    cuts.windows(2).flat_map(|w| frames[w[0]..w[1]].chunks(interval)).collect()
+}
+
 #[test]
 fn ripple_key_census() {
     let (before, id) = timeline();
@@ -80,6 +88,14 @@ fn ripple_key_census() {
     let group = output.keyint(RATE.as_f64()) as usize;
     let groups: HashSet<_> = original.chunks(group).collect();
     let grouped: usize = edited.chunks(group).filter(|g| groups.contains(*g)).map(<[u128]>::len).sum();
-    eprintln!("K1 HEVC quality 12 cuts, insert 1s at 15s: {hits}/{} keys, {aligned}/{} retained poses, {grouped} frames in matching {group}-frame groups",
-        edited.len(), original.len());
+    let prior: HashSet<_> = anchored(before.comp(id).unwrap(), &original, group).into_iter().collect();
+    let cuts = anchored(after.comp(id).unwrap(), &edited, group);
+    assert_eq!(cuts.iter().map(|g| g.len()).sum::<usize>(), edited.len());
+    let at_cuts: usize = cuts.into_iter().filter(|g| prior.contains(*g)).map(<[u128]>::len).sum();
+    assert!(at_cuts <= aligned && grouped <= aligned);
+    eprintln!(
+        "K1 HEVC quality 12 cuts, insert 1s at 15s: {hits}/{} keys, {aligned}/{} retained poses, group capacity fixed={grouped} cuts={at_cuts} max={group}",
+        edited.len(),
+        original.len()
+    );
 }
