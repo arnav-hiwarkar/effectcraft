@@ -275,7 +275,8 @@ impl Fake {
         if let Some((pts, bytes)) = self.held.replace((frame, mine)) {
             let offset = if self.is("oob_packet") { out.len + 1 } else { 0 };
             self.write(out.offset, &bytes);
-            packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
+            let key = pts == 0 || (self.is("patch") && pts.is_multiple_of(2));
+            packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key });
         }
         if self.is("roi_delayed") && frame == 1 {
             // The first packet belongs to frame zero, not this ack.
@@ -316,7 +317,8 @@ impl Fake {
                 _ => 0,
             };
             self.write(out.offset + offset, &bytes);
-            packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key: pts == 0 });
+            let key = pts == 0 || (self.is("patch") && pts.is_multiple_of(2));
+            packets.push(PacketRef { offset, len: bytes.len() as u64, pts: pts as i64, dts: pts as i64, key });
         }
         let frames = packets.first().map(|p| p.pts + 1).unwrap_or_default();
         if self.is("roi_drain") {
@@ -341,7 +343,7 @@ impl Fake {
         if self.is("patch") {
             let reply = serde_json::json!({
                 "op":"encode.flushed","job":job,"frames":frames,
-                "amf_qsv_overlap_v1":{"ready":0,"ahead":1,"dependent":4,"fallback":0,"wait_ns":200}
+                "amf_qsv_overlap_v1":{"ready":0,"ahead":2,"dependent":7,"fallback":0,"wait_ns":200}
             });
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{MAGIC}{reply}");
@@ -480,12 +482,19 @@ impl Fake {
                 let mut reply = serde_json::json!({
                     "op":"encode.opened","job":open.job,"codec_config":"AQID","delay":1,"reorder":0,"hardware":true,
                     "provider":"qsv","profile":"high","bit_depth":8,"probe_frames":4,"requested_mode":"lp7-vbr","surface_patch_v1":true,
-                    "live_probe":{"kind":"forced_idr","codec":"h264","width":open.width,"height":open.height,"rate":open.rate,"keyint":30,"checked_packets":3},
+                    "live_probe":{"kind":"forced_idr","codec":"h264","width":open.width,"height":open.height,"rate":open.rate,"keyint":open.keyint,"checked_packets":3},
                     "requested_rate":{"mode":"vbr","average_kbps":5000,"peak_kbps":10000,"buffer_kbits":10000,"driver_readback":false}
                 });
                 if self.is("planar_repeat") {
                     reply.as_object_mut().unwrap().remove("requested_mode");
                     reply["planar_repeat_v1"] = serde_json::json!(true);
+                } else {
+                    let refused = serde_json::json!({"status":"refused","reason":"no_regional_readback"});
+                    reply["picture_capabilities_v1"] = serde_json::json!({
+                        "repeat_surface":{"status":"supported"}, "surface_patch":{"status":"supported"},
+                        "planar_repeat":{"status":"refused","reason":"transport_unavailable"},
+                        "roi":refused, "qp_map":refused, "picture_qp":refused
+                    });
                 }
                 let mut out = std::io::stdout().lock();
                 let _ = writeln!(out, "{MAGIC}{reply}");
@@ -821,7 +830,7 @@ fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
 // The fake withholds each even reply until the odd request arrives.
 // Neither alternating slot contains a trustworthy complete predecessor.
 fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
-    let p = EncodeParams { device: "qsv".into(), width: 256, height: 128, ..params() };
+    let p = EncodeParams { device: "qsv".into(), width: 256, height: 128, keyint: 2, ..params() };
     let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
     let y = (p.width * p.height) as usize;
     let base = vec![16; y * 3 / 2];
@@ -848,12 +857,23 @@ fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
     if h.submit_surface_changes(job, 4, &dense, &tail)?.is_none() {
         return Ok(false);
     }
-    let expected = [&base, &pulse, &pulse, &base, &dense, &tail];
+    // Independent mappings can outlive the producer's previous owner.
+    // Frame 7 arrives before the ack for 6, frame 8 is a key picture and
+    // the next patch must name 8 even though neither repeat wrote a slot.
+    for _ in 6..=8 {
+        h.submit_surface(job, &pulse.clone())?;
+    }
+    if h.submit_surface_changes(job, 8, &pulse, &base)?.is_none() {
+        return Ok(false);
+    }
+    let expected = [&base, &pulse, &pulse, &base, &dense, &tail, &pulse, &pulse, &pulse, &base];
     let output = h.finish(job)?;
-    Ok(h.backpressure(job).is_some()
+    Ok(h.backpressure(job).is_some_and(|line| line.contains("2 proven pipe repeats"))
         && h.backpressure(job + 1).is_none()
         && output.len() == expected.len()
-        && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && &p.data == data))
+        && output.iter().zip(expected).enumerate().all(|(i, (p, data))| {
+            p.pts == i as i64 && p.dts == p.pts && p.key == i.is_multiple_of(2) && &p.data == data
+        }))
 }
 
 fn planar_repeats(h: &mut VideoHelper) -> Result<bool, VideoError> {
