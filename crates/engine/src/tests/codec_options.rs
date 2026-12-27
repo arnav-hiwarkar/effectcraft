@@ -13,6 +13,20 @@ fn session() -> Session {
 }
 
 #[test]
+fn ambiguous_render_quality_does_not_unqueue_saved_jobs() {
+    use effectcraft_project::render_queue::RenderQuality;
+
+    let mut s = session();
+    s.execute("renderQueue.add", json!({"quality":"draft"})).unwrap();
+    let saved = s.project.render_queue.clone();
+    assert_eq!(saved.last().unwrap().settings.quality, RenderQuality::Draft);
+    for invalid in [json!({"unqueueExisting":true,"quality":"best","renderQuality":"draft"}), json!({"unqueueExisting":true,"renderQuality":83})] {
+        assert!(s.execute("renderQueue.add", invalid).is_err());
+        assert_eq!(s.project.render_queue, saved);
+    }
+}
+
+#[test]
 fn explicit_profiles_and_alpha_follow_the_final_writer() {
     let mut s = session();
     let add = "renderQueue.add";
