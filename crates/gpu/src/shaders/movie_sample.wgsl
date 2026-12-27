@@ -4,7 +4,14 @@ fn layer_tap(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
     if (any(p < vec2<i32>(0)) || any(p >= dims)) {
         return vec4<f32>(0.0);
     }
-    return textureLoad(foreground, p, 0);
+    let value = textureLoad(foreground, p, 0);
+    // Reproduce quantize_px at each UNORM neighbour before the lerp,
+    // including the premultiplied colour ceiling and host reciprocal.
+    let inv = tap_reciprocal();
+    if (inv > 0.0) {
+        return finish_canvas(value, 255.0, inv);
+    }
+    return value;
 }
 
 fn layer_row(p: vec2<i32>, dims: vec2<i32>, tx: f32, use_second: bool) -> vec4<f32> {
