@@ -746,6 +746,13 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             let mut rest = Vec::new();
             for (k, taken) in ks.iter().zip(taken) {
                 match taken {
+                    // Another exporter can win after the initial Skip Existing scan.
+                    // The destination is complete, but none of our cached bytes landed.
+                    Some(Ok(0)) => {
+                        if let Some(c) = &mut census {
+                            c.skipped += 1;
+                        }
+                    }
                     Some(written) => {
                         bytes += written?;
                         if recent.contains_key(k) {
@@ -772,7 +779,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         // without a self-contained final draw. Inspect before put_file
         // consumes the log. File-backed hits have their own validated path.
         let carry = std::sync::atomic::AtomicBool::new(stream.is_none());
-        let write_run = |run: &[u64], data: &[u8], stop: Option<&std::sync::atomic::AtomicBool>| -> Result<u64> {
+        let write_all = |run: &[u64], data: &[u8]| -> Result<u64> {
             if let Some(stream) = &stream {
                 if run.last().is_some_and(|k| k.checked_add(1) == Some(end))
                     && let Some(&first) = run.first()
@@ -785,9 +792,8 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 }
                 stream.put_file(run, data);
             }
-            sequence_encode::write_run(run, stop, |k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + k as i64), data.len() as u64), data))
+            sequence_encode::write_run(run, cx.options.stop, |k| cx.write_frame(&cx.place(&sequence_path(cx.path, f0 + k as i64), data.len() as u64), data))
         };
-        let write_all = |run: &[u64], data: &[u8]| write_run(run, data, None);
         let first = runs.first().and_then(|(key, _)| *key);
         // A known key already requires strict footage, a settled renderer and no per-frame
         // log. A skipped singleton has no first key. Leave disk-cache read provenance alone.
@@ -811,7 +817,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             if let Some(c) = &mut census {
                 c.carried = run.len();
             }
-            bytes += cx.timed(pipeline::Stage::Render, || write_run(run, &file.data, cx.options.stop))?;
+            bytes += cx.timed(pipeline::Stage::Render, || write_all(run, &file.data))?;
         }
         let runs = &runs[usize::from(going_on.is_some())..];
         // A distinct run ends the hold. Drop its file before admitting more pixels.
@@ -919,7 +925,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                         return Err(ExportError::Cancelled);
                     }
                     let data = file?;
-                    bytes += write_run(run_of(k), &data, cx.options.stop)?;
+                    bytes += write_all(run_of(k), &data)?;
                     keep(k, data);
                     Ok(())
                 })
