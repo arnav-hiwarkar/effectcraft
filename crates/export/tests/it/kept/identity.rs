@@ -311,6 +311,25 @@ fn ripple_trim_slip_and_lengthen_match_fresh_pictures_and_quality_movies() {
     }
 }
 
+fn assert_cut_clock(bytes: &[u8], frames: u64, rate: FrameRate) {
+    use craft_media::isobmff::{TrackKind, open};
+
+    let movie = open(bytes).unwrap();
+    let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
+    assert_eq!(video.samples.len() as u64, frames);
+    for (k, sample) in video.samples.iter().enumerate() {
+        assert_eq!((sample.pts + video.edit_offset) * rate.num, k as i64 * rate.den * i64::from(video.timescale));
+        assert_eq!(i64::from(sample.duration) * rate.num, rate.den * i64::from(video.timescale));
+        // Three shots of nine frames each, maximum interval six.
+        assert_eq!(sample.is_sync, matches!(k % 9, 0 | 6), "sync at {k}");
+    }
+    let audio = movie.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap();
+    assert_eq!(audio.edits.len(), 1, "one AAC edit across all video cuts");
+    let edit = audio.edits[0];
+    assert_eq!(edit.media_time, i64::from(audio.samples[0].duration));
+    assert_eq!(edit.segment_duration * rate.num as u64, frames * rate.den as u64 * u64::from(movie.timescale));
+}
+
 #[test]
 fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
     if std::env::var("EFFECTCRAFT_CUT_CACHE").as_deref() != Ok("1") {
@@ -331,6 +350,13 @@ fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
     for i in 0..3 {
         ripple::card(&mut project, &mut scene, i, i as i64 * 9, i as i64 * 9 + 9);
     }
+    let media = tempfile::tempdir().unwrap();
+    let tone = media.path().join("stereo.wav");
+    write_tone(&tone, 1.0);
+    let source = effectcraft_media::probe(&tone).unwrap();
+    let item = project.add_item("Tone", Label::SeaFoam, None, ItemKind::Footage(source));
+    let track = build::layer(&mut project, &scene, "Tone", LayerSource::Footage { item }, (0, 0), None);
+    scene.layers.push(track);
     let comp = project.add_item("Cuts", Label::Sandstone, None, ItemKind::Comp(scene.into()));
     for format in [OutputFormat::Hevc, OutputFormat::Av1] {
         let dir = tempfile::tempdir().unwrap();
@@ -341,6 +367,7 @@ fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
         output.codec.rate_control = RateControlMode::Quality;
         output.keyframe_interval = 6;
         output.audio = AudioOutput::On;
+        output.audio_channels = 2;
         let original = Case {
             project: project.clone(),
             comp,
@@ -362,15 +389,34 @@ fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
         let warm = edit.run(root, Some(&cache));
         assert_eq!(warm.hits, fresh.frames);
         assert!(warm.bytes == fresh.bytes);
+        assert_cut_clock(&joined.bytes[0], joined.frames, rate);
+
+        // Keep the video closure unchanged. A stale whole-movie hit would
+        // deliver the stereo mix again instead of rebuilding mono AAC.
+        let mut mono = edit.clone();
+        mono.output.audio_channels = 1;
+        let remixed = mono.run(root, Some(&cache));
+        let mono_cache = DiskCache::open(root.join("mono"), 64 << 20).unwrap();
+        let reference = mono.run(root, Some(&mono_cache));
+        assert_eq!(reference.hits, 0);
+        assert_eq!(remixed.hits, fresh.frames);
+        assert!(remixed.bytes != joined.bytes && remixed.bytes == reference.bytes);
+        assert_cut_clock(&remixed.bytes[0], remixed.frames, rate);
         let movie = root.join("joined.mp4");
         std::fs::write(&movie, &joined.bytes[0]).unwrap();
         let decoded = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-xerror", "-i"])
             .arg(movie)
-            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "framemd5", "-"])
             .output();
         match decoded {
-            Ok(out) => assert!(out.status.success() && out.stderr.is_empty(), "{format:?}: {}", String::from_utf8_lossy(&out.stderr)),
+            Ok(out) => {
+                assert!(out.status.success() && out.stderr.is_empty(), "{format:?}: {}", String::from_utf8_lossy(&out.stderr));
+                let hashes = String::from_utf8(out.stdout).unwrap();
+                let rows = |stream: &str| hashes.lines().filter(|line| line.split_once(',').is_some_and(|(id, _)| id.trim() == stream)).count();
+                assert_eq!(rows("0") as u64, joined.frames);
+                assert!(rows("1") > 0);
+            }
             Err(_) => crate::ffmpeg_skip("ffmpeg not found: skipping the independent join decode"),
         }
     }
