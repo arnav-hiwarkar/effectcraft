@@ -10,6 +10,7 @@
 //! Frame reordering is off: compressed frames come out in presentation order. VideoToolbox encodes
 //! asynchronously; its output callback runs on its own thread, under `catch_unwind`.
 
+use crate::lifecycle::Callbacks;
 use crate::picture::{Import, Input, Picture};
 use crate::pressure::{Pressure, Wait};
 use crate::queue::{Queue, acquire, ticks as frame_ticks, validate_batch};
@@ -197,25 +198,13 @@ pub struct ParamSets {
     pub hvcc: Option<Vec<u8>>,
 }
 
-/// One output-callback result.
-enum Output {
-    Packet(VtPacket),
-    Failed(String),
-}
-
 /// State shared with the output callback (its `outputCallbackRefCon`). Owned by the session and
 /// kept alive until the session is invalidated.
 struct Shared {
     codec: VtCodec,
     timescale: i64,
-    out: Mutex<Vec<Output>>,
+    out: Callbacks<VtPacket>,
     params: Mutex<Option<ParamSets>>,
-}
-
-impl Shared {
-    fn push(&self, o: Output) {
-        self.out.lock().unwrap_or_else(PoisonError::into_inner).push(o);
-    }
 }
 
 /// A compression session with its callback state. Dropping it completes the pending frames and
@@ -234,6 +223,11 @@ unsafe impl Send for Session {}
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Keep the callback lifetime barrier, but release queued output and
+        // stop copying samples that cancellation or failure will discard.
+        if !self.drained {
+            self.shared.out.discard();
+        }
         // SAFETY: the session is valid until released. Completing the frames lets any callback in
         // flight finish; invalidating guarantees none runs afterwards, so `shared` can be freed
         // when this function returns.
@@ -404,25 +398,22 @@ unsafe extern "C-unwind" fn output_callback(
     // SAFETY: `refcon` is the `Shared` the session was created with; it lives in an `Arc` owned by
     // the `Session`, which invalidates the session (no more callbacks) before freeing it.
     let shared = unsafe { &*(refcon as *const Shared) };
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        if status != 0 {
-            return Output::Failed(format!("VideoToolbox encode error {status}"));
-        }
-        if flags.contains(VTEncodeInfoFlags::FrameDropped) {
-            return Output::Failed("VideoToolbox dropped a frame".into());
-        }
-        let Some(sample) = NonNull::new(sample) else {
-            return Output::Failed("VideoToolbox returned no data for a frame".into());
-        };
-        // SAFETY: VideoToolbox passes a valid sample buffer that stays alive for the duration of
-        // the callback; we only borrow it here.
-        let sample = unsafe { sample.as_ref() };
-        match read_packet(sample, shared) {
-            Ok(p) => Output::Packet(p),
-            Err(e) => Output::Failed(e),
-        }
-    }));
-    shared.push(result.unwrap_or_else(|_| Output::Failed("panic while reading a compressed frame".into())));
+    shared.out.record(|| {
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if status != 0 {
+                return Err(format!("VideoToolbox encode error {status}"));
+            }
+            if flags.contains(VTEncodeInfoFlags::FrameDropped) {
+                return Err("VideoToolbox dropped a frame".into());
+            }
+            let sample = NonNull::new(sample).ok_or("VideoToolbox returned no data for a frame")?;
+            // SAFETY: VideoToolbox passes a valid sample buffer that stays alive for the duration of
+            // the callback; we only borrow it here.
+            let sample = unsafe { sample.as_ref() };
+            read_packet(sample, shared)
+        }))
+        .unwrap_or_else(|_| Err("panic while reading a compressed frame".into()))
+    });
 }
 
 /// Unlocks a pixel buffer's base address when dropped.
@@ -520,6 +511,9 @@ unsafe fn created_buffer(status: i32, raw: *mut CVImageBuffer) -> Result<CFRetai
 /// A hardware H.264 or HEVC encoder: feed pictures, collect compressed frames (in presentation
 /// order, which is decoding order since nothing is reordered).
 pub struct VtEncoder {
+    // Immutable while retained. Drop before session teardown on abort,
+    // just as we release before the next pool acquisition or normal flush.
+    previous: Option<CFRetained<CVImageBuffer>>,
     session: Session,
     config: VtConfig,
     pool: Option<CFRetained<CVPixelBufferPool>>,
@@ -530,8 +524,6 @@ pub struct VtEncoder {
     fill_time: Duration,
     last_reply: Option<Instant>,
     limit: Option<CFRetained<CFDictionary<CFString, CFType>>>,
-    // Immutable while retained. Release before the next pool acquisition.
-    previous: Option<CFRetained<CVImageBuffer>>,
     submitted: u64,
     returned: u64,
 }
@@ -574,7 +566,7 @@ impl VtEncoder {
             return Err("VT lookahead requires a fixed async depth at least as large as the requested window".into());
         }
         let codec = config.codec;
-        let shared = Arc::new(Shared { codec, timescale: i64::from(config.timescale), out: Mutex::new(Vec::new()), params: Mutex::new(None) });
+        let shared = Arc::new(Shared { codec, timescale: i64::from(config.timescale), out: Callbacks::new(queue), params: Mutex::new(None) });
 
         // SAFETY: reading immutable framework constants.
         let require_key: &CFString = unsafe { kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder };
@@ -842,9 +834,13 @@ impl VtEncoder {
         if let Some(pool) = &self.pool {
             return acquire(
                 self.returned..self.submitted,
-                || pooled_buffer(pool, self.limit.as_deref()),
-                || self.ready(),
+                || {
+                    self.session.shared.out.check()?;
+                    pooled_buffer(pool, self.limit.as_deref())
+                },
+                || self.session.shared.out.ready(),
                 |index| {
+                    self.session.shared.out.check()?;
                     let until = index.map(|i| self.timestamp(i)).transpose()?.unwrap_or_else(invalid_time);
                     let start = Instant::now();
                     // SAFETY: this is the live session. No callback lock or source reference is held.
@@ -871,10 +867,6 @@ impl VtEncoder {
         };
         // SAFETY: raw and status come from the same CVPixelBufferCreate call above.
         unsafe { created_buffer(status, raw) }
-    }
-
-    fn ready(&self) -> u64 {
-        self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner).len() as u64
     }
 
     fn timestamp(&self, index: u64) -> Result<CMTime, String> {
@@ -907,6 +899,9 @@ impl VtEncoder {
                 buffer
             }
         };
+        // A delayed callback can fail during a pool retry or source fill.
+        // Do not submit another picture once the failure is known.
+        self.session.shared.out.check()?;
         let pts = self.timestamp(index)?;
         let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
         let mut flags = VTEncodeInfoFlags(0);
@@ -927,11 +922,11 @@ impl VtEncoder {
         // again unless CoreVideo hands it out on a fresh pool acquisition.
         self.previous = retain.then_some(buffer);
         self.submitted += 1;
-        // Count callbacks before deciding to block. A failure in the queue
-        // will be reported by drain. Never hold this mutex across a VT call.
+        // Never hold the callback mutex across a VT call.
         let target = self.pressure.target();
-        let ready = if self.limit.is_some() && target.required(self.submitted).is_some() { self.ready() } else { 0 };
+        let ready = if self.limit.is_some() && target.required(self.submitted).is_some() { self.session.shared.out.ready() } else { 0 };
         if let Some(i) = target.force_through(self.submitted, self.returned + ready) {
+            self.session.shared.out.check()?;
             let until = self.timestamp(i)?;
             let start = self.last_reply.map(|_| Instant::now());
             // SAFETY: the session is valid.
@@ -959,6 +954,7 @@ impl VtEncoder {
             return Err("VideoToolbox session already drained".into());
         }
         self.previous = None;
+        self.session.shared.out.check()?;
         // SAFETY: the session is valid; an invalid time means "all pending frames".
         require(unsafe { self.session.session.complete_frames(invalid_time()) }, "to finish the pending frames")?;
         self.session.drained = true;
@@ -966,14 +962,7 @@ impl VtEncoder {
     }
 
     fn drain(&mut self) -> Result<Vec<VtPacket>, String> {
-        let outputs = std::mem::take(&mut *self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut packets = Vec::with_capacity(outputs.len());
-        for o in outputs {
-            match o {
-                Output::Packet(p) => packets.push(p),
-                Output::Failed(why) => return Err(why),
-            }
-        }
+        let packets = self.session.shared.out.take()?;
         self.returned =
             validate_batch(self.returned..self.submitted, self.config.frame_duration, packets.iter().map(|p| (p.pts, p.dts, p.key)), self.session.drained)?;
         Ok(packets)
@@ -1058,6 +1047,20 @@ mod tests {
         assert_ne!(id(&fresh), id(&younger));
         assert_ne!(id(&fresh), id(&held));
         assert!(take().unwrap().is_none());
+        // Keep both other surfaces held. The failed job must release its
+        // retained source before cancel, and a live cancel must do the same.
+        use crate::lifecycle::JobSlot;
+        let mut job = Some(JobSlot::new(1, fresh));
+        let callbacks = Callbacks::<()>::new(queue);
+        callbacks.record(|| Err("delayed failure".into()));
+        assert_eq!(job.as_mut().unwrap().run(|_| callbacks.take()).unwrap().unwrap_err(), "delayed failure");
+        let recovered = take().unwrap().unwrap();
+        assert_eq!(id(&recovered), free_id);
+        JobSlot::end(&mut job, 1);
+        job = Some(JobSlot::new(2, recovered));
+        assert!(take().unwrap().is_none());
+        JobSlot::end(&mut job, 2);
+        assert_eq!(id(&take().unwrap().unwrap()), free_id);
         eprintln!("CoreVideo {codec:?} {width}x{height} recycled only the released surface");
     }
 }

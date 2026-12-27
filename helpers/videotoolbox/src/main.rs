@@ -16,6 +16,8 @@
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod engine;
 #[cfg(any(target_os = "macos", test))]
+mod lifecycle;
+#[cfg(any(target_os = "macos", test))]
 mod picture;
 #[cfg(any(target_os = "macos", test))]
 mod pressure;
@@ -53,6 +55,7 @@ mod helper {
     use serde_json::{Value, json};
 
     use crate::engine::VideoLease;
+    use crate::lifecycle::JobSlot;
     use crate::picture::{Input, Picture};
     use crate::probe::Probes;
     use crate::queue::Queue;
@@ -86,8 +89,6 @@ mod helper {
         guard: Option<Match>,
         frames: u64,
         video_bytes: u64,
-        /// It reported an error: only `cancel` is answered now.
-        failed: bool,
         // Session::drop completes callbacks and invalidates the encoder
         // before field drop order releases the cross-process lease.
         _lease: VideoLease,
@@ -160,7 +161,7 @@ mod helper {
             }
         }
         let mode = mode.unwrap_or(Launch::Legacy(None));
-        let (mut file, mut job) = (None::<File>, None::<Job>);
+        let (mut file, mut job) = (None::<File>, None::<JobSlot<Job>>);
         let mut offered = Probes::default();
         for line in std::io::stdin().lock().lines() {
             let request: Value = serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -197,7 +198,7 @@ mod helper {
                                 continue;
                             }
                             say(&reply)?;
-                            job = Some(new);
+                            job = Some(JobSlot::new(id, new));
                         }
                         Err((code, message)) => say(&json!({"op": "error", "job": id, "code": code, "message": message}))?,
                     }
@@ -206,13 +207,12 @@ mod helper {
                     let file = file.as_mut().ok_or("no exchange file")?;
                     let id = number(&request, "job")?;
                     let job = job.as_mut().filter(|j| j.id == id).ok_or("no such job")?;
-                    if job.failed {
-                        continue;
-                    }
                     let frame = if op == "encode.flush" { None } else { Some(number(&request, "frame")?) };
-                    let done = match frame {
-                        Some(frame) => encode(job, file, frame, &request, mode).map(|packets| (packets, None)),
-                        None => flush(job, file, &request, mode).map(|(packets, reply)| (packets, Some(reply))),
+                    let Some(done) = job.run(|live| match frame {
+                        Some(frame) => encode(live, file, frame, &request, mode).map(|packets| (packets, None)),
+                        None => flush(live, file, &request, mode).map(|(packets, reply)| (packets, Some(reply))),
+                    }) else {
+                        continue;
                     };
                     match done {
                         Ok((packets, flushed)) => {
@@ -222,7 +222,6 @@ mod helper {
                             }
                         }
                         Err((code, message)) => {
-                            job.failed = true;
                             let mut reply = json!({"op": "error", "job": id, "code": code, "message": message});
                             if let Some(frame) = frame {
                                 reply["frame"] = json!(frame);
@@ -231,18 +230,11 @@ mod helper {
                         }
                     }
                 }
-                "cancel" => {
+                "cancel" | "encode.close" => {
                     let id = number(&request, "job")?;
-                    // (ends the session: nothing touches the job's regions after the reply)
-                    if job.as_ref().is_some_and(|active| active.id == id) {
-                        job = None;
-                    }
-                    say(&json!({"op": "cancelled", "job": id}))?;
-                }
-                "encode.close" => {
-                    let id = number(&request, "job")?;
-                    if job.as_ref().is_some_and(|active| active.id == id) {
-                        job = None;
+                    JobSlot::end(&mut job, id);
+                    if op == "cancel" {
+                        say(&json!({"op": "cancelled", "job": id}))?;
                     }
                 }
                 "shutdown" => break,
@@ -343,7 +335,7 @@ mod helper {
         let lease = VideoLease::acquire().map_err(encoder_error)?;
         let record = offered.open_record(config, || trial_record(config, queue, mode)).map_err(unsupported)?;
         let encoder = VtEncoder::new(config, queue).map_err(unsupported)?;
-        Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, failed: false, _lease: lease })
+        Ok(Job { id, encoder, config, surface_offered, record, slots, ready: VecDeque::new(), guard, frames: 0, video_bytes: 0, _lease: lease })
     }
 
     // Only advertise a profile after a real hardware frame at the selected
