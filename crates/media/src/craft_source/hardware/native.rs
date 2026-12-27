@@ -15,6 +15,10 @@ const MAX_SEEK_INPUTS: usize = 512;
 const MAX_SEEK_OUTPUTS: usize = 16;
 
 impl Route {
+    pub(super) fn native_jump(&self, target: usize) -> bool {
+        !self.frames.is_empty() && target != self.first + self.frames.len() && target + 1 != self.first
+    }
+
     pub(super) fn native_long_seek(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
         let pool = self.ready.as_ref().is_some_and(|(_, install)| install.pool);
         self.native_window(format, track, target, room, slots, pool)
@@ -37,7 +41,7 @@ impl Route {
         // last pictures instead of speculatively reading past the request.
         // A disjoint jump gives no evidence for reading a forward suffix.
         // One exact picture also leaves room for a return to the old position.
-        let isolated = pool && len != 0 && target != self.first + len;
+        let isolated = pool && self.native_jump(target);
         let keep = if reverse || isolated { capacity.min(1) } else { capacity };
         let mut run = Batch::plan_bounded(format, track, target, room, keep, transfer, MAX_SEEK_INPUTS)?;
         if reverse {
@@ -45,11 +49,9 @@ impl Route {
             run.download = run.target;
         }
         if pool {
-            self.park_native(run, room, slots);
-            self.clear_active();
-        } else {
-            self.clear();
+            return Some(self.replace_native(run, reverse, room, slots));
         }
+        self.clear();
         self.descending = reverse;
         Some(run)
     }
