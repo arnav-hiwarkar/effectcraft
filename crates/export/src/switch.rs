@@ -40,6 +40,8 @@ pub(crate) enum Exact {
     Vp9Shared,
     /// Repeated ProRes slices share conversion and compression within a picture.
     ProResSlices,
+    /// Draw up to four disjoint groups of moving footprints.
+    DamageBands,
 }
 
 impl Exact {
@@ -60,6 +62,7 @@ impl Exact {
             Self::PngCycle => "EFFECTCRAFT_PNG_CYCLE",
             Self::MatteReuse => "EFFECTCRAFT_SEQUENCE_MATTE_REUSE",
             Self::Vp9Shared => "EFFECTCRAFT_VP9_SHARED",
+            Self::DamageBands => "EFFECTCRAFT_TESSERA_DAMAGE_BANDS",
             Self::ProResSlices => "EFFECTCRAFT_PRORES_SLICES",
         }
     }

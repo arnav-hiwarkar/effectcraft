@@ -341,9 +341,9 @@ impl crate::pipeline::Picture for Pixels {
         self.patched(&part, rect, size.0).map(Arc::new)
     }
 
-    fn patched_pair(&self, parts: [(PxRect, Vec<u8>); 2], w: u32) -> Option<Self> {
+    fn patched_parts(&self, parts: Vec<(PxRect, Vec<u8>)>, w: u32) -> Option<Self> {
         match self {
-            Pixels::Rgba(rgba) => rgba.patched_pair(parts, w).map(Pixels::Rgba),
+            Pixels::Rgba(rgba) => rgba.patched_parts(parts, w).map(Pixels::Rgba),
             Pixels::Yuv420(to, frame) => {
                 let mut out = frame.clone();
                 for (rect, part) in parts {
