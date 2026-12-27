@@ -177,7 +177,7 @@ impl DiskCache {
             let (body, files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, decode)?;
             self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
             let mut sources = Sources { files, generation, drops };
-            if !sources.unchanged(self) {
+            if !sources.files.packet_sources() || !sources.unchanged(self) {
                 return None;
             }
             // Pending paths already passed against this immutable list.

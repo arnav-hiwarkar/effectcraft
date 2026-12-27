@@ -1764,7 +1764,7 @@ impl DiskCache {
             return miss();
         };
         self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
-        if self.made_of_dropped(&files, &drops) || !files.unchanged(virtual_id) {
+        if (kind == Kind::Encoded && !files.packet_sources()) || self.made_of_dropped(&files, &drops) || !files.unchanged(virtual_id) {
             self.discard_on_miss(kind, key);
             return miss();
         }
@@ -2358,7 +2358,7 @@ impl DiskCache {
         };
         self.note_read(bytes, u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
         self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
-        if self.made_of_dropped(&files, &drops) || !files.unchanged(None) {
+        if !files.packet_sources() || self.made_of_dropped(&files, &drops) || !files.unchanged(None) {
             return miss();
         }
         self.hit(kind, key);
@@ -2371,7 +2371,7 @@ impl DiskCache {
     pub fn holds_encoded(&self, key: u128) -> bool {
         let drops = self.drops_now();
         self.contains(Kind::Encoded, key)
-            && self.entry_files(Kind::Encoded, key).is_some_and(|files| !self.made_of_dropped(&files, &drops) && files.unchanged(None))
+            && self.entry_files(Kind::Encoded, key).is_some_and(|files| files.packet_sources() && !self.made_of_dropped(&files, &drops) && files.unchanged(None))
     }
 
     /// Queue a piece of an exported stream for writing with the source files its pictures were
@@ -2696,6 +2696,7 @@ fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> 
         // EntryFiles::encode writes a path length, the path, a tag and the stamp fields.
         let fields = match file.stamp {
             EntryStamp::Native { .. } => 8 + 1 + 16,
+            EntryStamp::Content { .. } => 8 + 1 + 16 + 16,
             EntryStamp::Virtual { .. } => 8 + 8,
             EntryStamp::Missing => 0,
             EntryStamp::Settled { .. } => 8 + 1 + 16 + 16 + 8,

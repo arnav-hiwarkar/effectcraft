@@ -7,12 +7,17 @@
 //! `0` a file on disk (`u64 size`, `u8 has time`, `i128 time`: nanoseconds since the Unix epoch,
 //! negative before it), `1` bytes from the browser's file table (`u64 size`, `u64 content
 //! hash`), `2` a file that could not be read, `3` a file on disk as `0`, then `i128` when it was
-//! last changed in any way and `u64` its number in the file system ([`EntryFiles::settled`]).
+//! last changed in any way and `u64` its number in the file system ([`EntryFiles::settled`]),
+//! `4` as `0` followed by a 128-bit content fingerprint.
 
 use std::sync::Arc;
 
 use super::VirtualFileId;
 use crate::reads::{FileStamp, MAX_READ_FILES, ReadFile, ReadFiles};
+
+// Never scan a large movie per packet group on a filesystem without
+// change times. Bound the total across the list, including on decode.
+const CONTENT_LIMIT: u64 = 1 << 20;
 
 /// Longest path an entry stores (bytes): a longer one is not a path this app opened.
 pub(super) const MAX_PATH_BYTES: usize = 1 << 16;
@@ -36,6 +41,9 @@ pub enum EntryStamp {
     Virtual { len: u64, hash: u64 },
     /// It could not be read when the frame was made: it still must not be readable.
     Missing,
+    /// Full file fingerprint at packet settlement. This does not establish
+    /// the change time required for same-job speculative reuse.
+    Content { len: u64, modified: Option<i128>, digest: u128 },
     /// As `Native`, with what a program can't set back: when the file system last changed the
     /// file in any way (nanoseconds since the Unix epoch), and the file's number.
     Settled { len: u64, modified: Option<i128>, changed: i128, number: u64 },
@@ -78,19 +86,29 @@ impl EntryFiles {
 
     /// The list with each file on disk known by more than its size and modification time, which a
     /// copy of another version may share. `None` when one was changed after `before`, so it may
-    /// not be what was read. Windows tells no more than those two.
+    /// not be what was read. Without change times, fingerprint small inputs
+    /// for subsequent replacement checks and decline large ones.
     pub fn settled(self, before: std::time::SystemTime) -> Option<EntryFiles> {
+        self.settled_with(before, last_change)
+    }
+
+    pub(super) fn settled_with(self, before: std::time::SystemTime, change: fn(&std::fs::Metadata) -> Option<(i128, u64)>) -> Option<EntryFiles> {
         let before = crate::reads::epoch_nanos(before);
+        let mut remaining = CONTENT_LIMIT;
         let settle = |f: EntryFile| {
             let EntryStamp::Native { len, modified } = f.stamp else { return Some(f) };
             let md = std::fs::metadata(&*f.path).ok()?;
             if FileStamp::of_metadata(&md) != (FileStamp::Native { len, modified }) {
                 return None;
             }
-            match last_change(&md) {
+            match change(&md) {
                 Some((changed, _)) if changed > before => None,
                 Some((changed, number)) => Some(EntryFile { stamp: EntryStamp::Settled { len, modified, changed, number }, ..f }),
-                None => Some(f),
+                None => {
+                    remaining = remaining.checked_sub(len)?;
+                    let digest = fingerprint(&f.path, len, modified)?;
+                    Some(EntryFile { stamp: EntryStamp::Content { len, modified, digest }, ..f })
+                }
             }
         };
         self.0.into_iter().map(settle).collect::<Option<_>>().map(EntryFiles)
@@ -102,6 +120,12 @@ impl EntryFiles {
     pub fn settled_before(&self, started: std::time::SystemTime) -> bool {
         let before = crate::reads::epoch_nanos(started);
         self.0.iter().all(|file| matches!(file.stamp, EntryStamp::Settled { changed, .. } if changed <= before))
+    }
+
+    /// Legacy native entries can survive replacement with a restored mtime.
+    /// Only sealed packet readers need this stricter admission rule.
+    pub(super) fn packet_sources(&self) -> bool {
+        self.0.iter().all(|f| matches!(f.stamp, EntryStamp::Settled { .. } | EntryStamp::Content { .. }))
     }
 
     /// The listed files.
@@ -125,7 +149,9 @@ impl EntryFiles {
             .iter()
             .map(|f| {
                 let stamp = match f.stamp {
-                    EntryStamp::Native { len, modified } | EntryStamp::Settled { len, modified, .. } => FileStamp::Native { len, modified },
+                    EntryStamp::Native { len, modified } | EntryStamp::Settled { len, modified, .. } | EntryStamp::Content { len, modified, .. } => {
+                        FileStamp::Native { len, modified }
+                    }
                     EntryStamp::Virtual { .. } => FileStamp::Virtual,
                     EntryStamp::Missing => FileStamp::Missing,
                 };
@@ -134,8 +160,7 @@ impl EntryFiles {
             .collect()
     }
 
-    /// Whether every file still is what the frame was made of: one `metadata` call per file
-    /// (and the hook for files from memory).
+    /// Recheck metadata, stored content fingerprints and virtual file identities.
     pub fn unchanged(&self, virtual_id: Option<VirtualFileId<'_>>) -> bool {
         self.0.iter().all(|f| file_unchanged(f, virtual_id))
     }
@@ -168,6 +193,13 @@ impl EntryFiles {
                     append(&hash.to_le_bytes())?;
                 }
                 EntryStamp::Missing => append(&[2])?,
+                EntryStamp::Content { len, modified, digest } => {
+                    append(&[4])?;
+                    append(&len.to_le_bytes())?;
+                    append(&[u8::from(modified.is_some())])?;
+                    append(&modified.unwrap_or(0).to_le_bytes())?;
+                    append(&digest.to_le_bytes())?;
+                }
                 EntryStamp::Settled { len, modified, changed, number } => {
                     append(&[3])?;
                     append(&len.to_le_bytes())?;
@@ -192,6 +224,7 @@ impl EntryFiles {
         if n > MAX_READ_FILES {
             return Err(DecodeError::Invalid);
         }
+        let mut remaining = CONTENT_LIMIT;
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let len = r.u32()? as usize;
@@ -200,7 +233,7 @@ impl EntryFiles {
             }
             let path: Arc<str> = std::str::from_utf8(r.take(len)?).map_err(|_| DecodeError::Invalid)?.into();
             let stamp = match r.u8()? {
-                tag @ (0 | 3) => {
+                tag @ (0 | 3 | 4) => {
                     let len = r.u64()?;
                     let has = r.u8()?;
                     let t = r.i128()?;
@@ -211,6 +244,10 @@ impl EntryFiles {
                     };
                     match tag {
                         0 => EntryStamp::Native { len, modified },
+                        4 => {
+                            remaining = remaining.checked_sub(len).ok_or(DecodeError::Invalid)?;
+                            EntryStamp::Content { len, modified, digest: u128::from_le_bytes(r.take(16)?.try_into().map_err(|_| DecodeError::Short)?) }
+                        }
                         _ => EntryStamp::Settled { len, modified, changed: r.i128()?, number: r.u64()? },
                     }
                 }
@@ -224,10 +261,30 @@ impl EntryFiles {
     }
 }
 
+fn fingerprint(path: &str, len: u64, modified: Option<i128>) -> Option<u128> {
+    use std::io::Read;
+    let expected = FileStamp::Native { len, modified };
+    if len > CONTENT_LIMIT || FileStamp::native(path)? != expected {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut digest = super::Hash128::default();
+    let mut chunk = [0; 8192];
+    let mut left = usize::try_from(len).ok()?;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        file.read_exact(&mut chunk[..n]).ok()?;
+        digest.write(&chunk[..n]);
+        left -= n;
+    }
+    (file.read(&mut [0]).ok()? == 0 && FileStamp::native(path)? == expected).then(|| digest.finish())
+}
+
 /// Whether the file still matches its stored stamp, by its native stamp or by its in-memory identity.
 fn file_unchanged(f: &EntryFile, virtual_id: Option<VirtualFileId<'_>>) -> bool {
     let from_memory = || virtual_id.and_then(|id| id(&f.path));
     match f.stamp {
+        EntryStamp::Content { len, modified, digest } => fingerprint(&f.path, len, modified) == Some(digest),
         EntryStamp::Native { len, modified } => FileStamp::native(&f.path) == Some(FileStamp::Native { len, modified }),
         EntryStamp::Settled { len, modified, changed, number } => std::fs::metadata(&*f.path)
             .is_ok_and(|md| md.is_file() && FileStamp::of_metadata(&md) == FileStamp::Native { len, modified } && last_change(&md) == Some((changed, number))),
