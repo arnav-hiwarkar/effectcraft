@@ -11,6 +11,7 @@
 mod aom_loop;
 pub mod dmabuf;
 mod holds;
+mod kvazaar;
 pub(super) mod link;
 mod packed;
 pub(super) mod reordered;
@@ -994,7 +995,14 @@ impl Job<'_> {
             self.stream = Session::Running(stream);
             self.samples.provider = provider;
         }
-        Ok(self.stream.active()?.submit(input, limits, &mut self.samples)?)
+        let active = self.stream.active()?;
+        if kvazaar::uses_planar_pipe(self.samples.provider)
+            && let holds::Input::Planes(planes) = input
+            && let holds::Session::Pipe { stream, .. } = active
+        {
+            return kvazaar::submit(stream, limits, planes);
+        }
+        Ok(active.submit(input, limits, &mut self.samples)?)
     }
 
     fn packets(&mut self, batch: holds::Batch) -> Result<Vec<HardwarePacket>, ExportError> {
