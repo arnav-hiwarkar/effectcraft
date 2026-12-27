@@ -541,7 +541,19 @@ impl VideoHelperEncoder {
             }
             self.vt_quality_permille.is_none() || a.takes_vt_quality()
         });
-        let mut left = eligible.clone().count() as u32;
+        let eligible = if self.automatic_history {
+            if r.quality.is_some() {
+                return Err(HardwareRefusal::Declined("bundled calibration requires bitrate control".into()));
+            }
+            let ranked = automatic::candidates(eligible, *r);
+            if ranked.is_empty() {
+                return Err(HardwareRefusal::Declined("no bundled calibration for this movie".into()));
+            }
+            ranked
+        } else {
+            eligible.collect()
+        };
+        let mut left = eligible.len() as u32;
         if left == 0 {
             let why =
                 if self.vt_quality_permille.is_some() { "VT quality requires a VideoToolbox helper" } else { "no video helper accepts this picture geometry" };
@@ -1249,11 +1261,13 @@ impl Exporter for HardwareExporter {
         if job.staged_timeline {
             return None;
         }
-        if self.hardware.adapters.is_empty() && self.hardware.prefer_complete_history() {
+        if self.hardware.prefer_complete_history()
+            && let Some(reason) = automatic::unavailable(&self.hardware.adapters, job)
+        {
             let result = self.files.export_fanout(job, followers, progress)?;
             return Some(result.map(|(mut leader, copies)| {
                 if let Some(timing) = &mut leader.timing {
-                    timing.encoder.push_str(", automatic hardware unavailable (no valid bundled quality calibration)");
+                    timing.encoder.push_str(&format!(", automatic hardware unavailable ({reason})"));
                 }
                 (leader, copies)
             }));
@@ -1274,12 +1288,15 @@ impl Exporter for HardwareExporter {
         {
             return self.files.export_async(job, progress);
         }
-        if self.automatic && self.hardware.adapters.is_empty() && self.hardware.prefer_complete_history() {
+        if self.automatic
+            && self.hardware.prefer_complete_history()
+            && let Some(reason) = automatic::unavailable(&self.hardware.adapters, job)
+        {
             return Box::pin(async move {
-                log::info!("automatic hardware unavailable (no valid bundled quality calibration)");
+                log::info!("automatic hardware unavailable ({reason})");
                 let mut result = self.files.export_async(job, progress).await?;
                 if let Some(timing) = &mut result.timing {
-                    timing.encoder.push_str(", automatic hardware unavailable (no valid bundled quality calibration)");
+                    timing.encoder.push_str(&format!(", automatic hardware unavailable ({reason})"));
                 }
                 Ok(result)
             });
