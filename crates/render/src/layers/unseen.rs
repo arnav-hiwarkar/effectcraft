@@ -162,7 +162,15 @@ impl Renderer<'_> {
         // Look only a bounded distance down from the front. Do not turn
         // a crowded composition into an extra full stack walk per sample.
         let base = visible.len().saturating_sub(9);
-        let first = base + visible[base..].iter().rposition(|l| matches!(l.source, LayerSource::Comp { .. }) || l.track_matte.is_some() || has_effects(l))? + 1;
+        let backdrop = visible[base..].iter().rposition(|l| matches!(l.source, LayerSource::Comp { .. }) || l.track_matte.is_some() || has_effects(l));
+        // A plain shape can require rasterization even without an effect.
+        // Try the bottom of the window only when no earlier candidate won.
+        // The full-canvas proof needs no estimate of the shape's bounds.
+        let first = match backdrop {
+            Some(i) => base + i + 1,
+            None if matches!(visible[base].source, LayerSource::Shape) => base + 1,
+            None => return None,
+        };
         let panels = visible.get(first..)?;
         if panels.len() < 2 {
             return None;

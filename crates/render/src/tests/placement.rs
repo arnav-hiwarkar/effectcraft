@@ -380,6 +380,50 @@ fn a_panel_seam_controls_both_precomp_demand_and_the_entire_blur_halo() {
 }
 
 #[test]
+fn plain_shape_under_static_panels_reappears_through_a_single_column() {
+    let (mut p, id, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut shape = build::layer(&mut p, &comp, "Artwork", LayerSource::Shape, (0, 0), None);
+    let mut ids = Ids(&mut p.next_id);
+    let rect = build::shape_rect(&mut ids, [40.0, 30.0], [0.0, 0.0], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    shape.props.sub_mut("contents").unwrap().children.push(group.into());
+    let mut left = solid(&mut p, &comp, [0.2; 3], 100, 100);
+    left.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
+    let right = solid(&mut p, &comp, [0.4; 3], 100, 100);
+    let mut matted = right.clone();
+    matted.track_matte = Some(TrackMatte { layer: shape.id, kind: MatteKind::Alpha });
+    let mut blurred = right.clone();
+    add_effect(&mut p, &mut blurred, "ec.blur.gaussian", [100.0, 100.0], &[("blurriness", Value::Scalar(6.0))]);
+    let mut screen = right.clone();
+    screen.blend_mode = BlendMode::Screen;
+    p.comp_mut(id).unwrap().layers.extend([right.clone(), left, shape]);
+    let cases = [
+        (right.clone(), 150.0, true),
+        (right.clone(), 151.0, false),
+        (right, 150.5, false),
+        (screen, 150.0, false),
+        (matted, 150.0, false),
+        (blurred, 150.0, false),
+    ];
+    for (mut panel, x, covers) in cases {
+        panel.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        p.comp_mut(id).unwrap().layers[0] = panel;
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.job = Some(1);
+        let ctx = r.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
+        let hidden = r.covered_below(&ctx, &r.visible_layers(&ctx), (200, 100));
+        assert_eq!(hidden, usize::from(covers));
+        let actual = r.comp_frame_cpu(id, Tick::ZERO);
+        assert_eq!(actual, every_layer_drawn(&p, id, Tick::ZERO));
+        if x == 151.0 {
+            assert!(actual.get(100, 50)[3] > actual.get(100, 0)[3]);
+        }
+    }
+}
+
+#[test]
 fn an_opaque_solid_cannot_hide_a_required_movie_failure() {
     use effectcraft_project::{Footage, FootageKind};
     let (mut p, cid, comp) = setup();
