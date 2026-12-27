@@ -1036,6 +1036,92 @@ fn repeat_sequence_shares_one_verified_file_across_batches_and_respects_interior
 }
 
 #[test]
+fn cached_png_losing_a_shared_destination_is_skipped_not_reused() {
+    shared_png_gap(false);
+}
+
+#[test]
+fn stop_during_cached_png_placement_prevents_even_temporary_publication() {
+    shared_png_gap(true);
+}
+
+fn shared_png_gap(cancel: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Run after Skip Existing has selected the missing frames but before
+    // the writer opens them. No thread timing or filesystem polling.
+    struct Placement<'a> {
+        target: &'a str,
+        stop: &'a AtomicBool,
+        cancel: bool,
+    }
+    impl effectcraft_export::StorageQuota for Placement<'_> {
+        fn has_room(&self, path: &str, _: u64) -> bool {
+            if path == self.target {
+                if self.cancel {
+                    self.stop.store(true, Ordering::Relaxed);
+                } else {
+                    std::fs::write(path, b"other writer").unwrap();
+                }
+            }
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut project, comp) = project(dir);
+    let layers = &mut project.comp_mut(comp).unwrap().layers;
+    layers.remove(1);
+    layers.remove(0);
+    let cache = DiskCache::open(dir.join("cache"), 1 << 28).unwrap();
+    let output = OutputModule::for_format(OutputFormat::PngSequence);
+    let cold = run(dir, (&project, comp), &output, Some(&cache)).0;
+    let path = dir.join("shared_[#####].png");
+    let path = path.to_str().unwrap();
+    let gap = sequence_path(path, 1);
+    let target = sequence_path(path, 2);
+    std::fs::write(&gap, b"existing").unwrap();
+    let stop = AtomicBool::new(false);
+    let quota = Placement { target: &target, stop: &stop, cancel };
+    let job = Job {
+        project: &project,
+        footage: &MediaPool::new(),
+        expr: None,
+        accel: None,
+        comp,
+        settings: &RenderSettings { time_span: TimeSpan::LengthOfComp, skip_existing: true, storage_overflow: true, ..Default::default() },
+        output: &output,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, kept: Some(&cache), storage: Some(&quota), stop: Some(&stop), ..Default::default() },
+    };
+    let before = cache.stats().hits;
+    let mut exposed = false;
+    let result = export(&job, &mut |_| {
+        exposed |= stop.load(Ordering::Relaxed) && Path::new(&target).exists();
+        true
+    });
+    assert!(cache.stats().hits > before);
+    assert_eq!(std::fs::read(gap).unwrap(), b"existing");
+    if cancel {
+        assert!(matches!(result, Err(ExportError::Cancelled)));
+        assert!(!exposed && !Path::new(&target).exists());
+    } else {
+        let report = result.unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"other writer");
+        assert_eq!(report.timing.reused_frames, FRAMES - 2);
+        let mut bytes = 0;
+        for (k, expected) in cold.iter().enumerate().filter(|(k, _)| !matches!(*k, 1 | 2)) {
+            assert_eq!(&std::fs::read(sequence_path(path, k as i64)).unwrap(), expected);
+            bytes += expected.len() as u64;
+        }
+        assert_eq!(report.bytes, bytes);
+    }
+}
+
+#[test]
 fn repeat_sequence_reload_between_batches_revokes_held_bytes_before_publication() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

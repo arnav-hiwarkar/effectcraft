@@ -4066,6 +4066,11 @@ impl<'a> Cx<'a> {
 
     pub fn write_frame(&self, path: &str, data: &[u8]) -> crate::Result<u64> {
         use std::io::Write;
+        // Placement can call the storage provider. Recheck Stop after it
+        // returns, before a shared sequence file can become visible.
+        if self.output.format.is_sequence() && self.options.stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(crate::ExportError::Cancelled);
+        }
         let mut file = if self.sink.is_some() {
             self.create(path)?
         } else {
