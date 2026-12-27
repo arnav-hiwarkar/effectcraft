@@ -248,3 +248,29 @@ fn static_reads_reach_the_peer_before_any_release_and_still_require_an_ordered_t
     }
     Ok(())
 }
+
+#[test]
+fn only_the_last_use_of_each_svt_payload_takes_the_seed_allocation() -> io::Result<()> {
+    for frames in [6, 7, 8, 9] {
+        let (mut hold, _wire) = session(true, 8192)?;
+        hold.plan.request.frames = frames;
+        prime(&mut hold);
+        assert!(hold.repeat_planar(0).unwrap());
+        let original = hold.take_packets().unwrap();
+        let storage: Vec<_> = hold.seed.iter().map(|packet| packet.data.as_ptr()).collect();
+        let mut replay = Vec::new();
+        for i in 3..frames {
+            assert!(hold.repeat_planar(u64::from(i - 2)).unwrap());
+            replay.extend(hold.take_packets().unwrap());
+        }
+        replay.extend(hold.finish().unwrap());
+        assert_eq!(replay.len(), frames as usize - original.len());
+        for (i, packet) in replay.iter().enumerate() {
+            let position = i % original.len();
+            assert_eq!(packet.data, original[position].data);
+            assert_eq!(packet.key, original[position].key);
+            assert_eq!(packet.data.as_ptr() == storage[position], i + original.len() >= replay.len());
+        }
+    }
+    Ok(())
+}
