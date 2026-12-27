@@ -1019,6 +1019,27 @@ impl<'a> Cx<'a> {
         self.replay_written.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn describe_reuse(&self, label: &mut String, frames: u64, reused_frames: u64) {
+        if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
+            if reused_frames == frames {
+                label.push_str(", complete cached software video reused");
+            } else if reused_frames < frames {
+                label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
+            label.push_str(", streamed complete video from disk");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(kept) = self.kept.get() {
+            let hits = kept.input_hits.load(std::sync::atomic::Ordering::Relaxed);
+            if hits > 0 {
+                label.push_str(&format!(", {hits} cached inputs re-encoded"));
+            }
+        }
+    }
+
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
         let reused_frames = self.kept.get().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed));
@@ -1063,24 +1084,7 @@ impl<'a> Cx<'a> {
                 if frames > 0 && self.job.options.fragmented_mp4.is_some() {
                     label.push_str(", fragmented MP4");
                 }
-                if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
-                    if reused_frames == frames {
-                        label.push_str(", complete cached software video reused");
-                    } else if reused_frames < frames {
-                        label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
-                    label.push_str(", streamed complete video from disk");
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(kept) = self.kept.get() {
-                    let hits = kept.input_hits.load(std::sync::atomic::Ordering::Relaxed);
-                    if hits > 0 {
-                        label.push_str(&format!(", {hits} cached inputs re-encoded"));
-                    }
-                }
+                self.describe_reuse(&mut label, frames, reused_frames);
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
                 } else if self.output.format == OutputFormat::H264

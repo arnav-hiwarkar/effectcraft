@@ -20,10 +20,7 @@ pub(super) struct BridgePermit(());
 
 impl BridgePermit {
     pub(super) fn acquire() -> Result<Arc<Self>, VideoError> {
-        BRIDGE_BUSY
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| Arc::new(Self(())))
-            .map_err(|_| VideoError::EngineBusy)
+        BRIDGE_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).map(|_| Arc::new(Self(()))).map_err(|_| VideoError::EngineBusy)
     }
 }
 

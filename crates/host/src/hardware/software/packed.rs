@@ -16,7 +16,7 @@ impl Input<'_> {
         match self {
             Self::Surface(bytes) => match depth {
                 8 => bytes.len() == pixels * 3 / 2,
-                10 => bytes.len() == pixels * 3 && bytes.chunks_exact(2).all(|word| word[0] & 63 == 0),
+                10 => bytes.len() == pixels * 3 && bytes.as_chunks::<2>().0.iter().all(|word| word[0] & 63 == 0),
                 _ => false,
             },
             Self::Eight(planes) => depth == 8 && planes.map(<[u8]>::len) == lengths,

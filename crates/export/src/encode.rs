@@ -1936,6 +1936,43 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     Err(enc("built-in movie encoder declined the export"))
 }
 
+/// Prefer the job's own validated pictures to revision inputs. Preserve
+/// this order on both the first batch and overlapped prefetch.
+async fn movie_batch(
+    job: &Cx<'_>,
+    comp: &Comp,
+    ks: Vec<u64>,
+    held: &crate::pipeline::Held<Pixels>,
+    (channels, w, h): (Channels, u32, u32),
+    input: Input,
+    #[cfg(not(target_arch = "wasm32"))] revisions: Option<&crate::kept::Inputs<'_, '_, '_>>,
+) -> Vec<Arc<Pixels>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(cycle) = &job.frontier_cycle
+        && let Some(batch) = cycle.batch(job, &ks, (channels, w, h), input).await
+    {
+        return batch;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pictures) = cache {
+        if let Some(hit) = pictures.batch(&ks) {
+            return hit;
+        }
+        let batch = job.movie_frames(comp, ks.clone(), held, (channels, w, h), input).await;
+        pictures.capture(&ks, &batch);
+        return batch;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(revisions) = revisions
+        && let Some(batch) = revisions.batch(&ks, held).await
+    {
+        return batch;
+    }
+    job.movie_frames(comp, ks, held, (channels, w, h), input).await
+}
+
 /// None only for a proven pre-dispatch refusal, before progress, output or
 /// companions. A missing first packet says nothing about submitted input.
 async fn movie_attempt<'a>(
@@ -1957,9 +1994,20 @@ async fn movie_attempt<'a>(
     {
         return holds.write(job, comp, st, setup).await.map(Some);
     }
+    write_movie_stream(job, comp, st, companions, setup).await
+}
+
+/// Ordinary packet path, including replay and any additional muxers.
+async fn write_movie_stream<'a>(
+    job: &Cx<'a>,
+    comp: &Comp,
+    st: &mut State<'_>,
+    companions: &mut Option<&mut dyn Av1Muxes>,
+    setup: MovieSetup<'a>,
+) -> Result<Option<Report>> {
     check_movie_stop(job)?;
     let fmt = job.output.format;
-    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
+    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
     crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
@@ -1979,9 +2027,7 @@ async fn movie_attempt<'a>(
     let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, opening.first()?.as_ref(), &mut runs)?;
     let replay_parallel = first_run.is_none() && opening.parallel();
     let mut gops = encoders.initial_run(job, &tracks, opening, first_run)?;
-    if first_run.is_none() {
-        reuse = None;
-    }
+    let mut reuse = first_run.and(reuse);
     // Choose Main10 plane sharing before trimming. This input serves every
     // lane, including later fresh runs with different cache opportunities.
     let input = gops.first().input(job.project.settings.bit_depth);
@@ -1997,30 +2043,17 @@ async fn movie_attempt<'a>(
         .filter(|_| first_run == Some(total) && !using_external && !gops.parallel())
         .and_then(|stream| stream.revision_inputs(input, (channels, w, h)));
     let batch_frames = async |ks: Vec<u64>| {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(cycle) = &job.frontier_cycle
-            && let Some(batch) = cycle.batch(job, &ks, (channels, w, h), input).await
-        {
-            return batch;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pictures) = cache {
-            if let Some(hit) = pictures.batch(&ks) {
-                return hit;
-            }
-            let batch = job.movie_frames(comp, ks.clone(), &held, (channels, w, h), input).await;
-            pictures.capture(&ks, &batch);
-            return batch;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(revisions) = &revisions
-            && let Some(batch) = revisions.batch(&ks, &held).await
-        {
-            return batch;
-        }
-        job.movie_frames(comp, ks, &held, (channels, w, h), input).await
+        movie_batch(
+            job,
+            comp,
+            ks,
+            &held,
+            (channels, w, h),
+            input,
+            #[cfg(not(target_arch = "wasm32"))]
+            revisions.as_ref(),
+        )
+        .await
     };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
     let encode_cap = || if workers > 1 { window_cap(workers, window.frames as usize, job.cpu_cap()) } else { None };
@@ -2042,6 +2075,9 @@ async fn movie_attempt<'a>(
         repeats.raw_cycle = job.frontier_cycle.as_ref();
     }
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
+    // A streaming encoder has its own one-picture queue. Do not render
+    // the next window as well when that queue will consume it.
+    let prefetch_end = |end, limit| if streaming().is_some() { end } else { window.movie_end(end, limit) };
     // Single-stream encoders overlap each batch with the next render.
     let opening_end = fragment::opening_end(job, using_external, run_end);
     // VT must establish its parameter sets on frame zero. Let the existing
@@ -2056,7 +2092,7 @@ async fn movie_attempt<'a>(
         (vec![PacketRun::Once(packets.into_iter().flatten().collect())], Vec::new(), None)
     } else {
         let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
-        let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, opening_end) };
+        let next_end = prefetch_end(first_end, opening_end);
         let cap = encode_cap();
         let (pending, ready) = job
             .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<PacketRun>> {
@@ -2268,7 +2304,7 @@ async fn movie_attempt<'a>(
             audio_after(&mut audio, &mut mux, end, &mut cursor)?;
             st.advance(end - i)?;
         } else {
-            let next_end = if streaming().is_some() { end } else { window.movie_end(end, run_end) };
+            let next_end = prefetch_end(end, run_end);
             if ready.is_empty() {
                 ready = batch_frames((i..end).collect()).await;
             }
