@@ -131,17 +131,31 @@ pub(super) fn supervise<T>(
 }
 
 #[cfg(target_os = "linux")]
-fn watch(queue: std::sync::mpsc::Receiver<std::sync::Arc<effectcraft_engine::render_queue::JobShared>>, mut refused: impl FnMut() -> bool) {
+fn watch(
+    queue: std::sync::mpsc::Receiver<std::sync::Arc<effectcraft_engine::render_queue::JobShared>>,
+    refused: impl Fn() -> bool + std::panic::RefUnwindSafe,
+) {
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
     let Ok(job) = queue.recv() else { return };
     // A blocked progress sink can also delay the final poll after the
     // worker exits. Release its queue state without waiting for that poll.
-    while !job.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finished {
-        if refused() {
-            // The RSS lock has been released before acquiring the queue lock.
-            job.cancel();
+    let active = || !job.cancel.load(Ordering::Acquire) && !job.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finished;
+    while active() {
+        // No queue lock across /proc. If sampling unwinds, close the guard
+        // here, since a blocked progress writer can delay the join.
+        let stop = std::panic::catch_unwind(&refused).unwrap_or_else(|_| {
+            peak::monitor_lost();
+            true
+        });
+        if stop {
+            // Completion or an independent cancellation can race the read.
+            // The latched refusal still reaches the final drain/error sample.
+            if active() {
+                job.cancel();
+            }
             return;
         }
         if !matches!(queue.recv_timeout(Duration::from_millis(25)), Err(RecvTimeoutError::Timeout)) {
@@ -317,6 +331,44 @@ mod tests {
         drop(send);
         super::watch(receive, || true);
         assert!(!shared.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_cancelled_job_needs_no_more_monitor_samples() {
+        let shared = Arc::new(JobShared::default());
+        shared.cancel();
+        let (send, receive) = mpsc::channel();
+        send.send(shared).unwrap();
+        drop(send);
+        let sampled = std::sync::atomic::AtomicBool::new(false);
+        super::watch(receive, || sampled.swap(true, Ordering::Relaxed));
+        assert!(!sampled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn completion_during_a_refused_read_does_not_signal_a_finished_worker() {
+        let shared = Arc::new(JobShared::default());
+        let (send, receive) = mpsc::channel();
+        send.send(shared.clone()).unwrap();
+        drop(send);
+        super::watch(receive, || {
+            shared.state.try_lock().unwrap().finished = true;
+            true
+        });
+        assert!(shared.state.lock().unwrap().finished);
+        assert!(!shared.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_unwinding_sample_stops_the_worker_before_the_cli_joins() {
+        let shared = Arc::new(JobShared::default());
+        shared.state.lock().unwrap().pause_requested = true;
+        let (send, receive) = mpsc::channel();
+        send.send(shared.clone()).unwrap();
+        drop(send);
+        super::watch(receive, || panic!("interrupted monitor"));
+        assert!(shared.cancel.load(Ordering::Acquire));
+        assert!(!shared.state.lock().unwrap().pause_requested);
     }
 
     #[test]
