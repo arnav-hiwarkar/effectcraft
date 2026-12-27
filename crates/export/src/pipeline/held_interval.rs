@@ -35,12 +35,31 @@ impl Cx<'_> {
             return None;
         }
         let candidate = |k| {
-            let times = spans.interval(self.settings.frame_time(comp, k))?;
+            let at = self.settings.frame_time(comp, k);
+            let times = spans.interval(at)?;
+            if !times.contains(&at) {
+                return None;
+            }
             let span = Interval { times, frames, to };
             let neighbour = span.contains(self, comp, k + 1) || (k > 0 && span.contains(self, comp, k - 1));
-            (span.contains(self, comp, k) && neighbour).then_some(span)
+            neighbour.then_some(span)
         };
-        candidate(last).or_else(|| ks.iter().copied().min().filter(|&k| k != last).and_then(candidate))
+        if let Some(span) = candidate(last) {
+            return Some(span);
+        }
+        let first = ks.iter().copied().min().filter(|&k| k != last)?;
+        if let Some(span) = candidate(first) {
+            return Some(span);
+        }
+        // A sparse pass can straddle both ramps of a long title. Probe
+        // at most one more requested lane. An unsampled midpoint cannot
+        // seed the retained picture.
+        if ks.len() < 3 || !self.can_hold() {
+            return None;
+        }
+        let middle = first.midpoint(last);
+        let k = ks.iter().copied().filter(|&k| first < k && k < last).min_by_key(|k| k.abs_diff(middle))?;
+        candidate(k)
     }
 }
 
@@ -52,7 +71,7 @@ impl Interval {
     pub(super) fn reference(&self, cx: &Cx<'_>, comp: &Comp) -> Option<(Arc<Frame420>, Option<ReadFiles>)> {
         let slot = cx.retained_gop_picture.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let last = slot.as_ref()?;
-        if last.to != self.to || !last.picture.fits(comp.width, comp.height) || !self.contains(cx, comp, last.index) {
+        if !cx.can_hold() || last.to != self.to || !last.picture.fits(comp.width, comp.height) || !self.contains(cx, comp, last.index) {
             return None;
         }
         Some((Arc::clone(&last.picture), last.files.clone()))
@@ -61,7 +80,9 @@ impl Interval {
     pub(super) fn retain(&self, cx: &Cx<'_>, index: u64, picture: &Pixels, files: Option<ReadFiles>) {
         let Pixels::Held420(planes) = picture else { return };
         let Some(comp) = cx.comp() else { return };
-        if !planes.fits(comp.width, comp.height)
+        if !cx.can_hold()
+            || !self.contains(cx, comp, index)
+            || !planes.fits(comp.width, comp.height)
             || (cx.kept.get().is_some() && !files.as_ref().is_some_and(|f| f.is_complete() && f.is_empty() && !f.is_partial() && !f.is_unkeyed()))
         {
             return;
@@ -162,6 +183,75 @@ mod tests {
     }
 
     #[test]
+    fn long_trimmed_hold_walks_once_across_forward_and_reverse_batches() {
+        use effectcraft_project::render_queue::TimeSpan;
+        use std::sync::atomic::Ordering;
+
+        let rate = FrameRate::FPS_25;
+        let (mut project, id, _) = with_soundtrack();
+        let comp = project.comp_mut(id).unwrap();
+        comp.duration = rate.tick_of(100_010);
+        let card = &mut comp.layers[0];
+        let start = rate.tick_of(3) + Tick(1);
+        let end = rate.tick_of(100_002);
+        card.in_point = start;
+        card.out_point = end;
+        card.props.prop_mut("transform/opacity").unwrap().keys =
+            [0, 100_005].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0))).into();
+        // Output frame zero lands on composition frame two.
+        let time_span = TimeSpan::Custom { start: rate.tick_of(1) + Tick(1), end: comp.duration };
+        let settings = RenderSettings { time_span, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let job = movie_job(&project, id, &settings, &output);
+        let cx = ordinary(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let batch = |ks: &[u64]| cx.gop_interval(comp, ks, size, input, false).unwrap();
+        let span = batch(&[2, 3]);
+        assert!(!span.contains(&cx, comp, 1));
+        assert!(!span.contains(&cx, comp, 100_000));
+        for ks in [[4, 5], [99_998, 99_999], [60, 59], [3, 2]] {
+            assert_eq!(batch(&ks).times, start..end);
+        }
+        let spans = cx.gop_spans.get().unwrap().as_ref().unwrap();
+        assert_eq!(spans.until(start), Some(end));
+        assert_eq!(spans.until(end - Tick(1)), Some(end));
+        assert_eq!(spans.proof_walks.load(Ordering::Relaxed), 1);
+        assert_eq!(spans.until(start - Tick(1)), Some(start));
+        assert_eq!(spans.until(end), Some(comp.duration));
+        assert!(spans.interval(Tick(-1)).is_none());
+        assert!(spans.interval(comp.duration).is_none());
+        assert!(cx.gop_interval(comp, &[2, settings.frame_count(comp)], size, input, false).is_none());
+    }
+
+    #[test]
+    fn cancellation_blocks_a_warm_proof_and_an_already_selected_reference() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (project, id, _) = with_soundtrack();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let stop = AtomicBool::new(false);
+        let mut job = movie_job(&project, id, &settings, &output);
+        job.options.stop = Some(&stop);
+        let cx = ordinary(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let seed = block_on(cx.gop_frames(comp, vec![1], size, input, false));
+        let next = || cx.gop_interval(comp, &[4], size, input, false);
+        let span = next().unwrap();
+        assert!(span.reference(&cx, comp).is_some());
+        stop.store(true, Ordering::Relaxed);
+        assert!(next().is_none());
+        assert!(span.reference(&cx, comp).is_none());
+        *cx.retained_gop_picture.lock().unwrap() = None;
+        span.retain(&cx, 1, &seed[0], None);
+        assert!(cx.retained_gop_picture.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn soundtrack_exception_refuses_hidden_picture_inputs_and_dependencies() {
         use effectcraft_project::{Expression, MatteKind, TrackMatte};
 
@@ -234,6 +324,35 @@ mod tests {
         assert_ne!(actual[0].planes(8, size.1, size.2).unwrap(), actual[1].planes(8, size.1, size.2).unwrap());
         for p in &actual[1..] {
             assert!(matches!(p, Pixels::Held420(a) if Arc::ptr_eq(a, reference)));
+        }
+    }
+
+    #[test]
+    fn sparse_pass_carries_an_interior_plateau_between_moving_ends() {
+        let rate = FrameRate::FPS_25;
+        let (mut project, id, _) = with_soundtrack();
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().keys =
+            [(0, 0.0), (3, 100.0), (7, 100.0), (9, 0.0)].map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v))).into();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let job = movie_job(&project, id, &settings, &output);
+        let cx = ordinary(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let pass = |ks| block_on(cx.gop_frames(comp, ks, size, input, false));
+        let seed = pass(vec![8, 1, 4, 2]);
+        let Pixels::Held420(reference) = &seed[2] else { panic!("missing interior reference") };
+        // The midpoint is held but none of these requests is on it.
+        assert!(cx.gop_interval(comp, &[1, 2, 8], size, input, false).is_none());
+        let ks = vec![5, 1, 8, 6];
+        let actual = pass(ks.clone());
+        let fresh = block_on(cx.draw_gop(comp, ks.clone(), size, input, false));
+        assert_eq!(actual.len(), ks.len());
+        assert_eq!(fresh.len(), ks.len());
+        for ((picture, expected), k) in actual.iter().zip(&fresh).zip(ks) {
+            assert_eq!(picture.planes(8, size.1, size.2).unwrap(), expected.planes(8, size.1, size.2).unwrap());
+            assert_eq!(matches!(picture, Pixels::Held420(p) if Arc::ptr_eq(p, reference)), (3..7).contains(&k));
         }
     }
 
