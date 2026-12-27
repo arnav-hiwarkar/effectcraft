@@ -83,14 +83,7 @@ impl Shared {
         if let Some(alpha) = &tracks.alpha {
             scratch = scratch.checked_add(Lane::probe_scratch(alpha)?)?;
         }
-        Some(Self {
-            previous: None,
-            proof: Proof::Cold,
-            scratch,
-            acquire: |bytes| credits::try_acquire(Stage::Encode, bytes),
-            skipped: false,
-            hits: 0,
-        })
+        Some(Self { previous: None, proof: Proof::Cold, scratch, acquire: |bytes| credits::try_acquire(Stage::Encode, bytes), skipped: false, hits: 0 })
     }
 
     pub(in crate::webm) fn encode(
