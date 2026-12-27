@@ -191,6 +191,50 @@ fn a_delayed_prefix_packet_still_spends_the_rebuild_budget() {
     assert!(job.take_packets().is_err());
 }
 
+fn same(frame: &I420, y: &[u8], u: &[u8], v: &[u8]) -> bool {
+    frame.y == y && frame.u == u && frame.v == v
+}
+
+#[test]
+fn repeated_screen_states_fit_an_exhausted_seed_and_rebuild_after_a_late_change() {
+    let mut screens = screen::Screens::default();
+    let mut left = 24 << 20;
+    let base = [vec![35; 4356], vec![80; 1089], vec![127; 1089]];
+    let mut a = base.clone();
+    a[0][131] ^= 1;
+    a[0][4355] ^= 2;
+    a[1][1088] ^= 4;
+    a[2][1088] ^= 8;
+    let mut b = a.clone();
+    b[2][1088] ^= 16;
+    for picture in [&base, &a, &b] {
+        assert!(screens.remember(picture.each_ref().map(Vec::as_slice), None, &mut left));
+    }
+    left = 0;
+    for picture in [&a, &base, &b, &a] {
+        assert!(screens.remember(picture.each_ref().map(Vec::as_slice), None, &mut left));
+    }
+    // A proper prefix of a known patch is a different picture.
+    let mut prefix = a.clone();
+    prefix[2] = base[2].clone();
+    assert!(!screens.remember(prefix.each_ref().map(Vec::as_slice), None, &mut left));
+    assert!(!screens.matches(7, prefix.each_ref().map(Vec::as_slice), None));
+    for (index, picture) in [&base, &a, &b, &a, &base, &b, &a].into_iter().enumerate() {
+        let [y, u, v] = picture.each_ref().map(Vec::as_slice);
+        assert!(screens.matches(index, [y, u, v], None));
+        assert_eq!(screens.visit(index, |frame| same(frame, y, u, v)), Some(true));
+    }
+    let mut changed = a.clone();
+    for plane in 0..3 {
+        for byte in 0..changed[plane].len() {
+            changed[plane][byte] ^= 1;
+            assert!(!screens.matches(6, changed.each_ref().map(Vec::as_slice), None), "plane {plane}, byte {byte}");
+            changed[plane][byte] ^= 1;
+        }
+    }
+    assert!(screens.matches(3, a.each_ref().map(Vec::as_slice), None));
+}
+
 #[test]
 fn screen_rebuilds_partial_blocks_in_each_plane_without_a_second_full_picture() {
     let mut seed = Seed::new(Request { provider: Provider::KvazaarHevcScreen, width: 66, height: 66, ..request(6) });
@@ -326,6 +370,45 @@ fn screen_loop_rebuilds_the_changed_group_from_its_first_picture() {
     actual.extend(job.finish().unwrap());
     assert_eq!(actual, expected);
     assert_eq!(job.replayed_groups(), Some(1));
+
+    // One base and one patch must suffice for A B B. A changed last
+    // chroma byte in the third group still requires rebuilding A B.
+    let mut repeated = Replay::new(Box::new(LocalHevc::new()), r, None, Box::new(|frames| {
+        assert_eq!(frames, 3);
+        Ok(Box::new(LocalHevc::new()))
+    }));
+    for group in 0..3 {
+        let mut reference = LocalHevc::new();
+        let mut packets = Vec::new();
+        for i in 0..3 {
+            let (mut y, u, mut v) = ([64; 4096], [100; 1024], [140; 1024]);
+            if i > 0 {
+                y[128..192].fill(200);
+            }
+            if group == 0 && i == 2 {
+                repeated.seed.as_mut().unwrap().raw_left = 0;
+            }
+            if group == 2 && i == 2 {
+                v[1023] += 1;
+            }
+            repeated.submit(&y, &u, &v).unwrap();
+            packets.extend(repeated.take_packets().unwrap());
+            if group > 0 && i < 2 {
+                assert!(packets.is_empty());
+            }
+            reference.submit(&y, &u, &v).unwrap();
+        }
+        if group == 2 {
+            packets.extend(repeated.finish().unwrap());
+        }
+        let mut expected = reference.finish().unwrap();
+        for packet in &mut expected {
+            packet.pts += group * 3003;
+            packet.dts = packet.pts;
+        }
+        assert_eq!(packets, expected);
+    }
+    assert_eq!(repeated.replayed_groups(), Some(1));
 }
 
 #[test]

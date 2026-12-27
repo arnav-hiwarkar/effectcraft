@@ -78,17 +78,11 @@ enum Pictures {
     Screens(screen::Screens),
 }
 
-fn same(frame: &I420, y: &[u8], u: &[u8], v: &[u8]) -> bool {
-    frame.y == y && frame.u == u && frame.v == v
-}
-
 impl Pictures {
-    fn matches(&mut self, index: usize, [y, u, v]: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
+    fn matches(&mut self, index: usize, planes: [&[u8]; 3], owner: Option<&SharedI420>) -> bool {
         match self {
-            Self::Screens(screens) => {
-                owner.is_some_and(|picture| screens.same_owner(index, picture)) || screens.visit(index, |frame| same(frame, y, u, v)) == Some(true)
-            }
-            Self::Av1(frames) => frames.matches(index, [y, u, v]),
+            Self::Screens(screens) => screens.matches(index, planes, owner),
+            Self::Av1(frames) => frames.matches(index, planes),
         }
     }
 

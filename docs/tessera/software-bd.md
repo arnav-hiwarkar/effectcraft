@@ -399,7 +399,11 @@ of the first closed group within one export. It needs two complete groups
 of 2 to 300 frames. It does not reuse files from other exports.
 
 The loop route retains the first input plus changed 128-byte blocks of
-each subsequent input relative to the first. The group gets 24 MiB for
+each subsequent input relative to the first. Repeated states can share a
+patch by immutable owner identity or by matching every changed block against
+one of the four most recently stored patches. Replay compares unchanged spans
+and changed blocks directly. Only a fresh tail needs a reconstructed prefix.
+The group gets 24 MiB for
 picture data, including block positions. A patch over one eighth of a
 picture or a group payload above the smaller of 8 MiB and the group's
 rate budget disables reuse. Every repeated group must match all three
