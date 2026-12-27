@@ -124,6 +124,13 @@ def jobs(plan, mode):
     return result
 
 
+def source_hashes(cohort):
+    hashes = {name: digest(job.reference) for name, job in cohort.items()}
+    if len(set(hashes.values())) != len(cohort):
+        raise ValueError("duplicate reference content across scenes")
+    return hashes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
@@ -140,6 +147,10 @@ def main():
     binaries = [Path(shutil.which(name) or name) for name in ("ffmpeg", "ffprobe", "vulkaninfo")]
     binaries.append(args.reducer.resolve())
     pins = {str(p): digest(p) for p in binaries}
+    filters = subprocess.check_output(["ffmpeg", "-hide_banner", "-filters"], text=True, timeout=30)
+    if not re.search(r"^\s*\S+\s+libvmaf\s", filters, re.M):
+        raise ValueError("scoring requires FFmpeg with libvmaf")
+    sources = source_hashes(cohort)
     emit(device=device, binaries=pins, mode=args.mode, base="vaapi", head="vulkan",
          regime="HW fresh-process I420 upload+encode+MP4", order=ORDER)
     first = next(iter(cohort.values()))
@@ -148,7 +159,7 @@ def main():
             encode(api, device, first, first.targets[0], Path(td) / f"{api}.mp4", 1)
     results = []
     for name, job in cohort.items():
-        sha = digest(job.reference)
+        sha = sources[name]
         emit(scene=name, source_sha256=sha, size=job.size, frames=job.frames)
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -169,4 +180,8 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps(dict(overall="inconclusive", error=str(exc))))
+        raise SystemExit(2)

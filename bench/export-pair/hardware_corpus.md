@@ -92,3 +92,40 @@ make the check inconclusive, including harmless mux variation. The helper
 and installed table are hashed after the render call. Keep the installation
 fixed during the check. These three jobs verify routing on this point only.
 They provide no speed estimate and never qualify another rate or device.
+
+## Linux AV1 diagnostic
+
+Use the same scene names, size, frames and reference fields as above with
+`"codec":"av1"`. Supply distinct rendered I420 inputs. Run the six HD
+scenes and three UHD scenes as separate plans on each AMD and Intel host.
+Use increasing kbps for CBR and VBR. For constant quantizer trials add
+`"qindex":[220,190,160,130,100,70,40,20]` in descending order.
+
+```sh
+python3 av1_linux.py hd.json /tools/main10-bd 128 cbr > hd-cbr.jsonl
+python3 av1_linux.py hd.json /tools/main10-bd 128 vbr > hd-vbr.jsonl
+python3 av1_linux.py hd.json /tools/main10-bd 128 cqp > hd-cqp.jsonl
+```
+
+Use trusted PATH tools including vulkaninfo, ffprobe and FFmpeg with both
+AV1 encoders and libvmaf. Record driver and firmware versions alongside
+the results. Keep the Vulkan loader and enumeration order fixed. The node
+number selects /dev/dri/renderD128 in these examples. The runner matches
+its major and minor to Vulkan DRM properties and probes each requested
+mode with a one-frame encode. Acceptance does not prove driver rate
+control. Compare actual payload and decoded quality. A flat or reversed
+ladder cannot pass. Never pool modes, devices or resolutions.
+
+Each target uses five ABBA blocks. The median includes process startup,
+I420 to NV12 conversion, upload, encode, drain and MP4 output. Rendering,
+scoring and hashing are outside the timer. This measures fresh processes
+with potentially warm caches. It cannot establish cold export, iterative,
+cuts-only, PNG or GPU-resident performance. VAAPI is the hardware control.
+There is no comparison to software AV1 or change to export selection.
+
+Only a final overall candidate exits zero. Any positive BD-rate or speed
+below parity anywhere on the shared quality interval kills the candidate
+for that cohort. Mean speed must exceed parity on every metric. Incomplete
+evidence, tied means or unsupported configurations cannot qualify. Retain
+partial JSON lines for diagnosis only. See the shared hardware scorer for
+packet, color, full decode and worst-five-percent VMAF checks.

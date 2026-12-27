@@ -1,10 +1,11 @@
+from argparse import Namespace
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from av1_linux import device_index, jobs, measure, scenes, verdict
+from av1_linux import device_index, jobs, measure, scenes, source_hashes, verdict
 
 
 class LinuxAv1(unittest.TestCase):
@@ -53,4 +54,36 @@ GPU1:
         encode.calls = 1
         with tempfile.TemporaryDirectory() as td, patch("av1_linux.encode", encode):
             with self.assertRaisesRegex(ValueError, "unstable vulkan"):
-                measure(type("Job", (), dict(targets=[100], frames=1)), {}, None, Path(td), None)
+                measure(Namespace(targets=[100], frames=1), {}, None, Path(td), None)
+
+    def test_copies_cannot_fill_out_a_corpus(self):
+        with tempfile.TemporaryDirectory() as td:
+            cohort = {}
+            for scene in ("demo", "moving"):
+                path = Path(td) / scene
+                path.write_bytes(bytes(24))
+                cohort[scene] = Namespace(reference=path)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                source_hashes(cohort)
+
+    def test_cqp_rank_uses_measured_payload_and_per_arm_median(self):
+        job = Namespace(targets=[200, 150, 100, 50], frames=1)
+        report = "".join(f"{name} 20 40 -1 0 1.2 1.1\n"
+                         for name in ("Y", "U", "V", "VMAF", "VMAF-worst-5pct"))
+
+        def encode(api, device, job, target, movie, frames):
+            movie.write_bytes(bytes([target]))
+            return 15 if api == "vaapi" else 10
+
+        def score(movie, *args):
+            return dict(video_bytes=300 - movie.read_bytes()[0], quality=[30] * 5)
+
+        with (tempfile.TemporaryDirectory() as td, patch("av1_linux.encode", encode),
+              patch("av1_linux.score", score),
+              patch("av1_linux.subprocess.check_output", return_value=report) as reduce):
+            measure(job, {}, "reducer", Path(td), lambda **row: None)
+            rows = [s.split() for s in reduce.call_args.kwargs["input"].splitlines()]
+            for arm in (rows[::2], rows[1::2]):
+                self.assertTrue(all(int(a[1]) < int(b[1]) and int(a[2]) < int(b[2])
+                                    for a, b in zip(arm, arm[1:])))
+            self.assertGreater(int(rows[0][3]), int(rows[1][3]))
