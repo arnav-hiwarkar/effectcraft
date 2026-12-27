@@ -1,5 +1,18 @@
 # Hardware video helpers
 
+## Requiring a hardware API for a single CLI export
+
+For an H.264 or HEVC bitrate movie, add `--require-hardware` to a render
+with a trusted live probe such as `--video-helper qsv-probe=/absolute/path/to/helper`.
+Every candidate must use a named probe. The host tries them in order.
+If none opens, or the first input fails before dispatch, the job fails
+and leaves any previous movie intact. Without this flag, explicit helpers
+retain their usual pre-input software fallback. GPU compositing is independent.
+
+This requires the API, not a performance or quality result. A process bridge
+can verify probe packets without confirming physical engine use. Check the
+encoder receipt for that distinction. Auto still requires installed calibration.
+
 ## Automatic selection for native sessions
 
 The desktop app, CLI and native automation sessions look for the bundled

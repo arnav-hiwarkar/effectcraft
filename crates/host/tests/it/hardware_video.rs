@@ -1152,6 +1152,20 @@ fn before_the_first_frame_every_failure_gives_the_software_movie_and_the_reason(
     });
 }
 
+#[test]
+fn required_hardware_refuses_without_replacing_the_previous_movie() {
+    alone("required_hardware_refuses_without_replacing_the_previous_movie", None, || {
+        let (dir, path) = earlier();
+        let missing = VideoAdapter::probe(VideoProvider::Qsv, || Command::new("/no/such/helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![missing]).unwrap();
+        let exporter = HardwareExporter::required(encoder).unwrap();
+        let error = export(&exporter, &module(OutputFormat::H264), &path, None, &mut |_| true).expect_err("must not retry on software");
+        assert!(error.contains("hardware encoding required"), "{error}");
+        only_the_earlier_render(dir.path(), &path, "missing hardware");
+        assert!(HardwareExporter::required(helper("ok")).is_err());
+    });
+}
+
 fn adapter(provider: VideoProvider, advertised: &'static str, scenario: &'static str) -> VideoAdapter {
     VideoAdapter::new(provider, move || {
         let mut cmd = Command::new(std::env::current_exe().expect("this binary"));
@@ -1327,13 +1341,17 @@ fn contradictory_live_claims_block_only_the_offending_device_until_retry() {
 /// Exercise the real helper client's local rejection deterministically. A
 /// subprocess exit after open could race the first write and test either side
 /// of the boundary. Shorten the first plane instead, before any pipe write.
-struct ShortPlane(VideoHelperEncoder);
+struct ShortPlane(VideoHelperEncoder, bool);
 struct OpenedJob<'a> {
     inner: Box<dyn HardwareJob + 'a>,
     cancel: Option<&'a AtomicBool>,
 }
 
 impl HardwareVideo for ShortPlane {
+    fn requires_hardware_api(&self) -> bool {
+        self.1
+    }
+
     fn open<'a>(&'a self, request: &HardwareRequest, stop: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         let inner = self.0.open(request, stop)?;
         Ok(Box::new(OpenedJob { inner, cancel: stop }))
@@ -1379,7 +1397,7 @@ fn local_first_frame_refusal_restarts_only_before_dispatch() {
     alone("local_first_frame_refusal_restarts_only_before_dispatch", None, || {
         let (project, comp) = project();
         let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
-        let provider = ShortPlane(helper("ok"));
+        let provider = ShortPlane(helper("ok"), false);
         let output = module(OutputFormat::H264);
         let (dir, path) = earlier();
         let want = software(&output, dir.path());
@@ -1422,6 +1440,14 @@ fn local_first_frame_refusal_restarts_only_before_dispatch() {
         let error = effectcraft_export::export(&job, &mut |p| p.done == 0).unwrap_err();
         assert!(stop.load(Ordering::Relaxed) && matches!(error, ExportError::Cancelled));
         only_the_earlier_render(dir.path(), &path, "cancelled before dispatch");
+
+        let named = VideoHelperEncoder::from_adapters(vec![adapter(VideoProvider::Qsv, "QSV", "ok")]).unwrap();
+        let strict = ShortPlane(named, true);
+        job.options.stop = None;
+        job.options.hardware = Some(&strict);
+        let error = effectcraft_export::export(&job, &mut |_| true).unwrap_err();
+        assert!(matches!(error, ExportError::Encode(ref why) if why.contains("job's size")), "{error}");
+        only_the_earlier_render(dir.path(), &path, "required hardware declined before dispatch");
     });
 }
 

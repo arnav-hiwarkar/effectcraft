@@ -215,6 +215,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            nvenc-cq tries HEVC target quality under a peak bitrate with the same
                                            size guard. Probe size changes do not certify visual quality.
                                            ROI is off. Native driver settings remain unverified.
+                                           --require-hardware: require a named live --video-helper probe for H.264 or
+                                           HEVC bitrate output. Fail without software fallback, including at startup.
+                                           API selection alone cannot verify physical engine use or quality parity.
                                            --vt-quality-permille: try only vt at this point, keeping the original
                                            bitrate for software fallback. No other helper uses this quality scale.
                                            Intel bitrate trials accept qsv-lp1 through qsv-lp7 and vaapi-lp1
@@ -354,6 +357,7 @@ const FLAGS: &[&str] = &[
     "--demo",
     "--empty",
     "--gpu",
+    "--require-hardware",
     "--list",
     "--schemas",
     "--enabled",
@@ -830,6 +834,9 @@ fn emit(v: &Value, json_out: bool) {
 }
 
 fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
+    if args.flag("--require-hardware") && !args.flag("--video-helper") {
+        return usage_err("--require-hardware needs a named --video-helper probe");
+    }
     if args.flag("--autosave") && cmd != "mcp" {
         return usage_err("--autosave is only supported by mcp");
     }
@@ -1240,7 +1247,17 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         let Ok(q @ 1..=1000) = point.parse::<u16>() else { return usage_err("--vt-quality-permille must be an integer from 1 to 1000") };
         encoder.vt_quality_permille = Some(q);
     }
-    s.exporter = Some(std::sync::Arc::new(HardwareExporter::new(encoder)));
+    let exporter = if args.flag("--require-hardware") {
+        if format == Some(OutputFormat::Av1) || control == Some(RateControlMode::Quality) || encoder.vt_quality_permille.is_some() {
+            return usage_err("--require-hardware needs H.264 or HEVC bitrate output");
+        }
+        let required = HardwareExporter::required(encoder).map_err(Failure::Usage)?;
+        note!("--require-hardware disables software fallback. A hardware API probe does not establish quality parity.");
+        required
+    } else {
+        HardwareExporter::new(encoder)
+    };
+    s.exporter = Some(std::sync::Arc::new(exporter));
     Ok(())
 }
 
@@ -2271,6 +2288,21 @@ mod tests {
         ] {
             let mut s = Session::default();
             assert!(matches!(video_helpers(&args, &mut s), Err(Failure::Usage(_))));
+        }
+    }
+
+    #[test]
+    fn strict_encoder_refuses_legacy_or_incompatible_requests() {
+        let mut s = Session::default();
+        let required = ["--require-hardware"];
+        assert!(video_helpers(&helper_args("qsv-probe", "hevc", &required), &mut s).is_ok());
+        for bad in [
+            helper_args("qsv", "hevc", &required),
+            helper_args("qsv-probe", "av1", &required),
+            helper_args("qsv-probe", "hevc", &["--require-hardware", "--rate-control", "quality"]),
+            helper_args("vt-probe", "hevc", &["--require-hardware", "--vt-quality-permille", "820"]),
+        ] {
+            assert!(matches!(video_helpers(&bad, &mut s), Err(Failure::Usage(_))));
         }
     }
 
