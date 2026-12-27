@@ -227,13 +227,15 @@ impl Picture {
                 return Ok(copied);
             }
             for band in main10_bands(dst, stride, row) {
+                if stride == row {
+                    read_tight_main10_y(reader, band)?;
+                    copied.slot += band.len() as u64;
+                    copied.repacked += band.len() as u64;
+                    continue;
+                }
                 copied.slot += read_rows(reader, band, stride, 0..row).map_err(failed)?;
                 for line in band.chunks_exact_mut(stride) {
-                    let mut bits = 0;
-                    for word in line[..row].as_chunks_mut::<2>().0 {
-                        *word = align(*word, &mut bits);
-                    }
-                    validate_codes(bits)?;
+                    align_luma(&mut line[..row])?;
                     copied.repacked += row as u64;
                 }
             }
@@ -316,6 +318,34 @@ const PITCHED_ROWS: usize = 64;
 fn main10_bands(dst: &mut [u8], stride: usize, row: usize) -> impl Iterator<Item = &mut [u8]> {
     let rows = if stride == row { ((512 << 10) / stride).max(1) } else { PITCHED_ROWS };
     dst.chunks_mut(stride.saturating_mul(rows))
+}
+
+// Each tight band contains whole rows of little-endian words. A read
+// may split a word. Leave its low byte in the mapping until the next
+// successful read and never shift a previously completed word again.
+fn read_tight_main10_y(reader: &mut dyn Read, band: &mut [u8]) -> Result<(), String> {
+    let mut filled = 0;
+    while filled < band.len() {
+        let first = filled & !1;
+        match reader.read(&mut band[filled..]) {
+            Ok(0) => return Err("cannot read Y: unexpected end of input".into()),
+            Ok(n) if n <= band.len() - filled => filled += n,
+            Ok(_) => return Err("cannot read Y: invalid read length".into()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("cannot read Y: {e}")),
+        }
+        let complete = filled & !1;
+        align_luma(&mut band[first..complete])?;
+    }
+    Ok(())
+}
+
+fn align_luma(bytes: &mut [u8]) -> Result<(), String> {
+    let mut bits = 0;
+    for word in bytes.as_chunks_mut::<2>().0 {
+        *word = align(*word, &mut bits);
+    }
+    validate_codes(bits)
 }
 
 /// Read the selected range in each row, skipping all other bytes and padding.
@@ -591,6 +621,49 @@ mod tests {
             }
             assert!(TEN.fill_plane(index, 8, &mut dst, &mut Input::Surface(&mut &data[1..])).is_err());
         }
+    }
+
+    #[test]
+    fn tight_main10_y_resumes_split_words_and_rejects_bad_fragments_before_refill() {
+        struct Split<'a> {
+            src: &'a [u8],
+            step: usize,
+        }
+        impl Read for Split<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                let limit = [1_usize, 0, 2, 5, 7][self.step % 5];
+                self.step += 1;
+                if limit == 0 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let n = limit.min(dst.len());
+                self.src.read(&mut dst[..n])
+            }
+        }
+
+        let row = TEN.row_bytes();
+        let len = row * TEN.height;
+        let mut wire = TEN.grey();
+        for (i, word) in wire[..len].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *word = (1 + 67 * i as u16).to_le_bytes();
+        }
+        let mut expected = vec![0; len];
+        TEN.pack(0, row, &mut expected, &wire).unwrap();
+        let mut dst = vec![0xff; len];
+        let mut reader = Split { src: &wire, step: 0 };
+        let report = TEN.fill_plane(0, row, &mut dst, &mut Input::Planar(&mut reader)).unwrap();
+        assert_eq!(dst, expected);
+        assert_eq!(reader.src, &wire[len..]);
+        assert_eq!(report.slot, len as u64);
+        assert_eq!(report.repacked, report.slot);
+        assert_eq!(report.scratch, 0);
+
+        let mut short = Split { src: &wire[..len - 1], step: 0 };
+        assert!(TEN.fill_plane(0, row, &mut dst, &mut Input::Planar(&mut short)).is_err());
+        wire[1] |= 4;
+        let mut bad = Split { src: &wire, step: 0 };
+        assert!(TEN.fill_plane(0, row, &mut dst, &mut Input::Planar(&mut bad)).is_err());
+        assert_eq!(bad.src, &wire[3..], "the second successful fragment completes the invalid word");
     }
 
     #[test]
