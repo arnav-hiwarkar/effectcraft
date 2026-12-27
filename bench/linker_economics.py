@@ -24,6 +24,15 @@ def key(raw, span, stride):
     return hashlib.sha256(memoryview(raw)[a * stride:b * stride]).digest()
 
 
+def dirty_model(before, after, old, spans, stride):
+    # Only ordered picture identity, with a full cache and no evictions.
+    prior = {key(before, span, stride) for span in old}
+    misses = [(a, b) for a, b in spans if key(after, (a, b), stride) not in prior]
+    frames = sum(b - a for a, b in misses)
+    return dict(groups=len(spans), misses=len(misses), dirty_frames=frames,
+                dirty_fraction=frames / spans[-1][1])
+
+
 def screen(size, wall, revision):
     # Ratios are relative to continuous cold, including the MP4 mux.
     return [name for name, value, limit in [
@@ -131,8 +140,12 @@ def summarize(rows):
     size = median(max(r["anchored_bytes"], r["linked_bytes"]) / r["cold_bytes"] for r in rows)
     wall = median(r["anchored_s"] / r["cold_s"] for r in rows)
     revision = median((r["lookup_encode_s"] + r["link_s"]) / r["cold_s"] for r in rows)
+    # A perfect mux cannot rescue a revision already over budget before linking.
+    no_link = median(r["lookup_encode_s"] / r["cold_s"] for r in rows)
+    link_only = median(r["link_s"] / r["cold_s"] for r in rows)
     kills = screen(size, wall, revision) + sorted({e for r in rows for e in r["errors"]})
     return dict(size_ratio=size, cold_ratio=wall, dirty_link_ratio=revision,
+                zero_link_model_ratio=no_link, link_only_ratio=link_only,
                 kills=kills, verdict="default-off" if kills else "screen-only")
 
 
@@ -145,6 +158,8 @@ def main():
     parser.add_argument("--height", type=int, required=True)
     parser.add_argument("--interval", type=int, default=60)
     parser.add_argument("--pairs", type=int, default=5)
+    parser.add_argument("--plan-only", action="store_true",
+                        help="compare exact picture miss counts without running an encoder")
     opts = parser.parse_args()
     require(opts.pairs > 0 and all(n > 0 and n % 2 == 0 for n in (opts.width, opts.height)),
             "positive pair count and even positive dimensions required")
@@ -153,6 +168,14 @@ def main():
     require(all(len(raw) % opts.stride == 0 for raw in (before, after)), "partial picture")
     old = groups(len(before) // opts.stride, opts.before_cuts, opts.interval)
     spans = groups(len(after) // opts.stride, opts.after_cuts, opts.interval)
+    if opts.plan_only:
+        fixed_old = groups(len(before) // opts.stride, [], opts.interval)
+        fixed_new = groups(len(after) // opts.stride, [], opts.interval)
+        print(json.dumps(dict(regime="modelled-picture-identity",
+                              anchored=dirty_model(before, after, old, spans, opts.stride),
+                              fixed=dirty_model(before, after, fixed_old, fixed_new, opts.stride),
+                              new_edges_only=dirty_model(before, after, fixed_old, spans, opts.stride))))
+        return
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         seed, _ = cold(work / "seed", opts, before, old, True)
@@ -162,7 +185,12 @@ def main():
         for i in range(opts.pairs):
             with tempfile.TemporaryDirectory(dir=work) as pair:
                 rows.append(trial(Path(pair), opts, after, spans, cache, bool(i % 2)))
-        print(json.dumps(dict(before_sha256=hashlib.sha256(before).hexdigest(),
+        dirty = rows[0]["dirty_frames"]
+        print(json.dumps(dict(width=opts.width, height=opts.height, interval=opts.interval,
+                              before_cuts=opts.before_cuts, after_cuts=opts.after_cuts,
+                              dirty_fraction=dirty / spans[-1][1],
+                              ffmpeg=run(work, "ffmpeg", "-version").stdout.splitlines()[0],
+                              before_sha256=hashlib.sha256(before).hexdigest(),
                               after_sha256=hashlib.sha256(after).hexdigest(),
                               frames=spans[-1][1], groups=len(spans), rows=rows,
                               **summarize(rows))))

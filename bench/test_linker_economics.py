@@ -1,6 +1,6 @@
 import unittest
 
-from linker_economics import groups, key, screen, summarize
+from linker_economics import dirty_model, groups, key, screen, summarize
 
 
 class LinkerEconomicsTest(unittest.TestCase):
@@ -8,13 +8,14 @@ class LinkerEconomicsTest(unittest.TestCase):
         before = bytes(range(100))
         after = before[:31] + b"abc" + before[31:]
 
-        def misses(old, new):
-            cache = {key(before, span, 1) for span in groups(len(before), old, 20)}
-            return sum(b - a for a, b in groups(len(after), new, 20)
-                       if key(after, (a, b), 1) not in cache)
-
-        self.assertEqual(misses([31], [31, 34]), len(after) - len(before))
-        self.assertGreater(misses([], []), len(after) // 2)
+        old = groups(len(before), [31], 20)
+        revised = groups(len(after), [31, 34], 20)
+        fixed = groups(len(before), [], 20)
+        self.assertEqual(dirty_model(before, after, old, revised, 1)["dirty_frames"],
+                         len(after) - len(before))
+        self.assertGreater(dirty_model(before, after, fixed, revised, 1)["dirty_fraction"], .5)
+        self.assertGreater(dirty_model(before, after, fixed, groups(len(after), [], 20), 1)
+                           ["dirty_fraction"], .5)
 
     def test_scattered_changes_dirty_whole_groups_including_tail(self):
         before = bytes(range(41))
@@ -43,3 +44,12 @@ class LinkerEconomicsTest(unittest.TestCase):
         self.assertAlmostEqual(result["dirty_link_ratio"], .09)
         self.assertEqual(result["kills"], ["size", "occupancy_decode"])
         self.assertEqual(result["verdict"], "default-off")
+
+    def test_frame_fraction_cannot_stand_in_for_wall_time(self):
+        row = dict(cold_s=10, anchored_s=10, lookup_encode_s=1.1, link_s=.2,
+                   dirty_frames=1, cold_bytes=100, anchored_bytes=100, linked_bytes=100,
+                   errors=[])
+        result = summarize([row])
+        self.assertGreater(result["zero_link_model_ratio"], .1)
+        self.assertLess(result["link_only_ratio"], .1)
+        self.assertEqual(result["kills"], ["dirty_link"])
