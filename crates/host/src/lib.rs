@@ -253,7 +253,7 @@ impl FileExporter {
                 && !j.options.staged_timeline
                 && j.sink.is_none()
                 && matches!(j.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
-                && std::env::var("EFFECTCRAFT_CONTINUOUS_SPILL").is_ok_and(|v| v == "1")
+                && std::env::var_os("EFFECTCRAFT_CONTINUOUS_SPILL").map_or(cfg!(unix) && hardware.is_some(), |v| v == "1")
             {
                 return effectcraft_export::export_continuous_spill_async(&j, &mut report).await.map(export_result).map_err(export_error);
             }
