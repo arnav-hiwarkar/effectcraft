@@ -366,6 +366,32 @@ a different producer, for example decode write 1.5, warp read and byte
 canvas write 5.5, canvas read and final plane write 5.5, encoder read
 1.5. This branch cannot establish that budget or a cold 10× gain.
 
+## Screen sender cost before native import
+
+After an accepted hardware flush, look for `host nv12 surface preparation`
+or `host p010le surface preparation` in the export receipt. The numerator
+sums elapsed time on the single sender after acquiring a slot and before
+sending its request. It includes retained-surface proof, sparse comparisons,
+patch writes and full surface writes. Proof can consume time while writing
+zero bytes. Explicit repeats and planar submissions only count toward the
+input total. The denominator runs from first input preparation through
+the accepted flush, including any rendering gaps. Use the raw nanoseconds
+for comparisons. The 8% decision uses the unrounded ratio.
+
+**Model, sustained UHD at 60 output frames/s.** Eight percent of the
+16.67 ms frame interval is 1.33 ms. A full 3840×2160 frame carries
+12,441,600 NV12 bytes or 24,883,200 P010 bytes. At that threshold a
+sender writing every frame would need 9.33 or 18.66 GB/s of payload
+throughput respectively. A sender share below 8% caps the gain from
+removing that stage alone at less than 1.087× even with no overlap.
+
+This is a screen for sender work, not a measurement of all copies.
+It excludes input validation, patch discovery before submission, GPU
+staging and helper-side import. Do not add overlapping stage durations.
+Park direct import if an isolated end-to-end comparison finds less than
+8% avoidable copy time or if conversion cancels the saving. There is
+no measured hardware speedup here relative to 0.27.1.
+
 ## Prove it wrong
 
 Compare staged and direct modes with and without leases on the same
