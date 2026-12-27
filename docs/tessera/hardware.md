@@ -140,7 +140,12 @@ Five rounds alternate the solo and concurrent arms and the provider order.
 Each export runs in a fresh process. A single `--probe` run uses the same
 arguments as the ordinary example with a named probe selector replacing
 the helper path. Each receipt includes the process decoder delta per output,
-seek count and helper evidence. Compare the solo ratios first. Extra layers
+seek count and helper evidence. The `encoder_report` field retains the full
+render log label, including queue wait times and adaptive depth samples.
+The `encoder` comparison field excludes those volatile queue measurements
+while retaining the AMF/QSV input count or VT queue policy and depth cap.
+The quality sweep still requires identical movie hashes within each arm.
+Compare the solo ratios first. Extra layers
 or retiming can legitimately produce more than one decoder input per output.
 
 Each round compares two movies against twice the faster single render call.
