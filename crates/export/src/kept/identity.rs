@@ -2,11 +2,13 @@
 //! exercise the cut planner, including its live file check. A refusal is
 //! required for unkeyable inputs and is a test failure for keyed controls.
 
+use std::collections::HashSet;
 use std::time::SystemTime;
 
-use effectcraft_project::render_queue::{AlphaMode, Channels, CodecProfile, RenderSettings};
-use effectcraft_project::{BitDepth, Expression, GroupKind, ItemId, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
-use effectcraft_render::{NoFootage, reads::ReadFile};
+use effectcraft_project::render_queue::{AlphaMode, Channels, CodecProfile, CurrentOrOff, ProxyUse, RenderQuality, RenderSettings};
+use effectcraft_project::{BitDepth, ColorSpace, Expression, GroupKind, ItemId, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
+use effectcraft_render::NoFootage;
+use effectcraft_render::reads::{FileStamp, ReadFile};
 use effectcraft_time::FrameRate;
 
 use super::{
@@ -143,9 +145,18 @@ impl Case {
         }
         edit(Graph, "layer order", 0, |c, _| c.comp().layers.swap(0, 1));
         edit(Graph, "depth", 0, |c, _| c.project.settings.bit_depth = BitDepth::Bpc32);
+        edit(Graph, "working space", 0, |c, _| c.project.settings.working_space = Some(ColorSpace::Rec709));
+        edit(Graph, "output space", 0, |c, _| c.project.settings.output_space = Some(ColorSpace::Rec709));
+        edit(Graph, "working gamma", 0, |c, _| c.project.settings.working_gamma = 2.4);
+        edit(Graph, "linear blending", 0, |c, _| c.project.settings.blend_linear = true);
+        edit(Render, "proxy selection", 0, |c, _| c.settings.proxy_use = ProxyUse::UseAll);
+        edit(Render, "guide layers", 0, |c, _| c.settings.guide_layers = CurrentOrOff::Current);
+        edit(Render, "draft", 0, |c, _| c.settings.quality = RenderQuality::Draft);
+        edit(Render, "motion blur", 0, |c, _| c.settings.motion_blur = false);
         edit(Output, "alpha only", 0, |c, _| c.output.channels = Channels::Alpha);
         edit(Output, "alpha interpretation", 0, |c, _| c.output.alpha_mode = AlphaMode::Premultiplied);
         edit(Output, "profile", 0, |c, _| c.output.codec.profile = CodecProfile::Main10);
+        edit(Output, "level", 0, |c, _| c.output.codec.level = Some(41));
         edit(Output, "encoder", 0, |c, _| c.output.format = OutputFormat::Hevc);
     }
 
@@ -201,16 +212,32 @@ fn identity_fuzz_anchored_packets_reject_every_mutation_and_replaced_source() {
     let unit = EncodedUnit {
         packets: (0..2).map(|i| EncodedPacket { data: vec![i], key: i == 0, offset: 0, after: u32::from(i) + 1 }).collect(),
     };
+    let mut weak = ReadFiles::default();
+    weak.add(ReadFile::from_cached_stamp(source.to_str().unwrap(), FileStamp::of_metadata(&meta)));
+    assert!(!cache.put_encoded(key, unit.clone(), &weak, cache.drop_generation(), SystemTime::now()));
+    let mut incomplete = reads.clone();
+    incomplete.mark_incomplete();
+    assert!(!cache.put_encoded(key, unit.clone(), &incomplete, cache.drop_generation(), SystemTime::now()));
     assert!(cache.put_encoded(key, unit.clone(), &reads, cache.drop_generation(), SystemTime::now()));
     cache.flush();
     assert_eq!(cache.get_encoded(key), Some(unit));
     assert_eq!(base.probe(&cache), (Some(key), true));
+    let mut renamed = base.clone();
+    renamed.output.name = "Another delivery".into();
+    renamed.output.output = "elsewhere.mp4".into();
+    assert_eq!(renamed.probe(&cache), (Some(key), true));
 
     let mut count = 0;
+    let mut addresses = HashSet::from([key]);
     base.mutations(|kind, field, n, case| {
         let (candidate, hit) = case.probe(&cache);
-        assert!(!hit && candidate != Some(key), "cut-anchored wrong hit for {field} {n}");
+        assert!(!hit, "cut-anchored wrong hit for {field} {n}");
         assert_eq!(candidate.is_none(), kind == Change::Unkeyable, "unexpected key admission for {field} {n}");
+        if let Some(address) = candidate {
+            // Also catch two different edits that invalidate the original
+            // entry but alias each other, e.g. two second-frame values.
+            assert!(addresses.insert(address), "cut-anchored address alias for {field} {n}");
+        }
         count += 1;
     });
     assert!(count >= 200);
