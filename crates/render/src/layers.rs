@@ -1443,7 +1443,7 @@ impl<'a> Renderer<'a> {
         // coverage using the source grid before allocating its pixel plane.
         // Reuse even a failed placement so expressions run just once.
         let prepared = if layer.switches.adjustment
-            && (track.is_some() || (self.opts.backend == crate::Backend::Cpu && !layer.is_3d() && layer.track_matte.is_none()))
+            && (track.is_some() || (self.active_accel().is_none() && !layer.is_3d() && layer.track_matte.is_none()))
             && !layer.blend_mode.is_stencil()
             // Only the pointwise path intersects every write with the
             // clip, including the implicit unit exterior of an inverse.
@@ -1848,6 +1848,10 @@ impl<'a> Renderer<'a> {
             _ => None,
         };
         // The pointwise allowlist excludes effects that read mask paths.
+        // The rectangle has already clipped the rows and columns. With no
+        // stored patch, every remaining sample has unit coverage, so equal
+        // input colours also share the final blend. Keep a built LUT first.
+        let matte = matte.filter(|m| grade.is_some() || m.opaque_extent.is_none() || !m.image.is_empty());
         let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
             let top = r.y0 as usize + b * band;

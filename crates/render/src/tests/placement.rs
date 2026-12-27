@@ -2043,3 +2043,38 @@ fn translated_adjustment_matches_dense_coverage_without_a_white_plane() {
         }
     }
 }
+
+#[test]
+fn opaque_adjustment_on_cpu_fallback_blends_only_the_tile_intersection() {
+    use crate::canvas::{Canvas, PointPixels};
+
+    let (mut p, cid, comp) = setup();
+    let mut grade = solid(&mut p, &comp, [0.0; 3], 80, 40);
+    grade.switches.adjustment = true;
+    grade.blend_mode = BlendMode::Screen;
+    grade.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(47.0);
+    grade.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 50.0, 0.0]);
+    add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+    let mut reference = grade.clone();
+    let inert = build::mask(&mut Ids(&mut p.next_id), "Mask", ShapePath::rect([4.0, 6.0], 2.0, 3.0), MaskMode::None, [0; 3]);
+    reference.props.sub_mut("masks").unwrap().children.push(inert.into());
+    p.comp_mut(cid).unwrap().layers.push(grade.clone());
+    let clip = crate::color::PxRect { x0: 107, y0: 21, x1: 154, y1: 54 };
+    let full = Renderer::new(&p, &NoFootage, RenderOpts { backend: crate::Backend::Auto, ..Default::default() });
+    let partial = Renderer { clip: Some(clip), ..full };
+    let ctx = full.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    assert!(partial.make_adjustment_matte(&ctx, &grade, (200, 100)).unwrap().image.is_empty());
+    let mut expected = crate::Image::new(200, 100);
+    for (i, px) in expected.data.iter_mut().enumerate() {
+        *px = [(i % 7) as f32 / 16.0, 0.2, 0.4, 0.7];
+    }
+    let base = expected.crop(107, 21, 47, 33);
+    full.draw_layer(&ctx, &reference, &mut expected, false);
+    let expected = expected.crop(107, 21, 47, 33);
+    assert_ne!(expected, base);
+    let mut tile = Canvas::clipped(200, 100, clip);
+    let (_, PointPixels::Floats(rows)) = tile.point_pixels(Some(clip)) else { panic!("expected float rows") };
+    rows.copy_from_slice(&base.data);
+    partial.draw_layer_reusing(&ctx, &grade, &mut tile, false, &mut None);
+    assert_eq!(tile.finish_part(clip), expected);
+}
