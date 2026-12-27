@@ -1683,7 +1683,7 @@ impl<'a> Cx<'a> {
         };
         let proven = match self.choice() {
             Some(c) => constant(c.renderer),
-            None if self.job.settings.frame_count(comp) < PROBE_MIN_JOB => constant(Gpu),
+            // Even a short job can see the adapter retire before its first batch.
             None => constant(Cpu) && constant(Gpu),
         };
         proven && ready()
@@ -2137,13 +2137,19 @@ impl<'a> Cx<'a> {
         if self.choice().is_some() {
             return vec![];
         }
+        // Nothing will be emitted for a skipped batch, so a later batch can still measure.
+        if ks.is_empty() {
+            return vec![];
+        }
+        // A retired adapter cannot recover. Avoid both timing its CPU
+        // fallback and labelling a short software export as GPU output.
+        if !self.job.accel.is_some_and(|a| a.available()) {
+            self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "GPU unavailable before first frame" });
+            return vec![];
+        }
         let total = self.comp().map_or(0, |c| self.job.settings.frame_count(c));
         if total < PROBE_MIN_JOB {
             self.decide(Choice { renderer: crate::JobRenderer::Gpu, gpu_ms: None, cpu_ms: None, why: "the project's renderer (too few frames to measure)" });
-            return vec![];
-        }
-        // Nothing will be emitted for a skipped batch, so a later batch can still measure.
-        if ks.is_empty() {
             return vec![];
         }
         // A resumed sequence can have only one or two missing frames in its first batch.
@@ -4870,6 +4876,16 @@ mod tests {
                     nested_switches: true,
                     options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
                 };
+                let short = RenderSettings {
+                    time_span: crate::render_queue::TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.2) },
+                    ..Default::default()
+                };
+                let short_shared = Mutex::new(None);
+                let short_job = Job { settings: &short, options: crate::JobOptions { renderer: Some(&short_shared), ..Default::default() }, ..job };
+                let short_cx = Cx::new(&short_job);
+                let expected = if stopped { crate::JobRenderer::Cpu } else { crate::JobRenderer::Gpu };
+                assert_eq!(short_cx.render_frames(vec![0], |_, on| on, |_, on| on), vec![expected]);
+                assert_eq!(Cx::new(&short_job).backend(), expected);
                 let cx = Cx::new(&job);
                 let empty = cx.render_frames(Vec::new(), |_, on| on, |_, on| on);
                 assert!(empty.is_empty());
