@@ -5,6 +5,7 @@ use crate::rate::{Target, confirmed, quality_bits};
 use serde_json::{Map, Value, json};
 
 /// Read even when not set, because the driver's own choice changes a comparison.
+#[cfg(target_os = "macos")]
 pub const OBSERVED: [&str; 10] = [
     "EncoderID",
     "PrioritizeEncodingSpeedOverQuality",
