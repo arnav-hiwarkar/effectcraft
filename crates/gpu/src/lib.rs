@@ -398,6 +398,23 @@ impl Gpu {
 }
 
 impl Accelerator for Gpu {
+    fn movie_traffic(&self) -> Option<effectcraft_render::MovieTraffic> {
+        let packed = self.ctx.packed_movie_traffic();
+        Some(effectcraft_render::MovieTraffic {
+            float_bytes: self.ctx.transfer_stats().float_payload,
+            packed_dispatches: packed.submissions,
+            held_pixels: packed.held_pixels,
+            staging_bytes: packed.staging_writes,
+            map_requests: packed.map_requests,
+            map_bytes: packed.map_bytes,
+            view_wait_ns: packed.view_wait_ns,
+            host_copy_bytes: packed.host_writes,
+            host_copy_ns: packed.host_copy_ns,
+            leased_bytes: packed.leased_bytes,
+            device_surfaces: packed.device_surface.frames,
+        })
+    }
+
     fn name(&self) -> String {
         self.ctx.name.clone()
     }

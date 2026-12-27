@@ -164,10 +164,51 @@ pub struct MasterPlanes<'a> {
     pub alpha: Option<&'a mut [u16]>,
 }
 
+/// Cumulative context counters. Include trials and concurrent users of
+/// this device. Mapping a span need not copy it. Elapsed times may overlap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MovieTraffic {
+    pub float_bytes: u64,
+    pub packed_dispatches: u64,
+    pub held_pixels: u64,
+    pub staging_bytes: u64,
+    pub map_requests: u64,
+    pub map_bytes: u64,
+    pub view_wait_ns: u64,
+    pub host_copy_bytes: u64,
+    pub host_copy_ns: u64,
+    pub leased_bytes: u64,
+    pub device_surfaces: u64,
+}
+
+impl MovieTraffic {
+    /// Refuse a reset instead of attributing prior context traffic to this interval.
+    pub fn since(self, old: Self) -> Option<Self> {
+        Some(Self {
+            float_bytes: self.float_bytes.checked_sub(old.float_bytes)?,
+            packed_dispatches: self.packed_dispatches.checked_sub(old.packed_dispatches)?,
+            held_pixels: self.held_pixels.checked_sub(old.held_pixels)?,
+            staging_bytes: self.staging_bytes.checked_sub(old.staging_bytes)?,
+            map_requests: self.map_requests.checked_sub(old.map_requests)?,
+            map_bytes: self.map_bytes.checked_sub(old.map_bytes)?,
+            view_wait_ns: self.view_wait_ns.checked_sub(old.view_wait_ns)?,
+            host_copy_bytes: self.host_copy_bytes.checked_sub(old.host_copy_bytes)?,
+            host_copy_ns: self.host_copy_ns.checked_sub(old.host_copy_ns)?,
+            leased_bytes: self.leased_bytes.checked_sub(old.leased_bytes)?,
+            device_surfaces: self.device_surfaces.checked_sub(old.device_surfaces)?,
+        })
+    }
+}
+
 /// A GPU (or other hardware) backend for the compositor. The CPU [`Renderer`] stays the
 /// reference: an accelerator renders what it supports and returns `None` for the rest, which
 /// then runs on the CPU. Implemented by `effectcraft-gpu`.
 pub trait Accelerator: Send + Sync {
+    /// Read existing counters without submitting work or waiting for the GPU.
+    fn movie_traffic(&self) -> Option<MovieTraffic> {
+        None
+    }
+
     /// Adapter / backend name for status readouts ("Apple M2 (Metal)").
     fn name(&self) -> String;
 
