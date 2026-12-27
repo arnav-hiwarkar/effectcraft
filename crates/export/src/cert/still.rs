@@ -16,7 +16,7 @@ impl<'a> StillSpans<'a> {
         if job.output.format != OutputFormat::Hevc {
             return None;
         }
-        Self::compile(job, comp, true)
+        Self::compile(job, comp)
     }
 
     /// Only the picture is shared across passes. No packet, clock or codec state is reused.
@@ -29,10 +29,10 @@ impl<'a> StillSpans<'a> {
         {
             return None;
         }
-        Self::compile(job, comp, false)
+        Self::compile(job, comp)
     }
 
-    fn compile(job: &Job<'_>, comp: &'a Comp, allow_soundtrack: bool) -> Option<Self> {
+    fn compile(job: &Job<'_>, comp: &'a Comp) -> Option<Self> {
         if !(1..=64).contains(&comp.layers.len()) || !generated_canvas(job, comp) || job.project.settings.bit_depth != BitDepth::Bpc8 {
             return None;
         }
@@ -46,7 +46,10 @@ impl<'a> StillSpans<'a> {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            if allow_soundtrack && soundtrack(job, layer) {
+            // Both callers certify pictures only. Require real sound-only
+            // footage, not just a muted video switch. Every other layer must
+            // independently pass the no-matte, no-parent and filter checks.
+            if soundtrack(job, layer) {
                 continue;
             }
             if !independent(layer) || !transform_properties(layer, true, true) || !fixed_filters(layer.effects()?) {

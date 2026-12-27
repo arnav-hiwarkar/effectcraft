@@ -80,7 +80,7 @@ mod tests {
     use crate::{Job, JobOptions};
     use effectcraft_color::Label;
     use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
-    use effectcraft_project::{ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
+    use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
     use effectcraft_raster::yuv::Codes420;
     use effectcraft_render::{NoFootage, passes::block_on};
     use effectcraft_time::FrameRate;
@@ -92,6 +92,106 @@ mod tests {
         cx.sparse_tiles = false;
         cx.gop_holds.set(false).unwrap();
         cx
+    }
+
+    fn with_soundtrack() -> (Project, ItemId, ItemId) {
+        let rate = FrameRate::FPS_25;
+        let mut project = Project::default();
+        let mut comp = Comp::new(32, 16, rate, rate.tick_of(10));
+        let solid = Solid { width: 12, height: 8, pixel_aspect: 1.0, color: [1.0, 0.0, 0.0] };
+        let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+        let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (12, 8), None);
+        card.props.prop_mut("transform/opacity").unwrap().keys =
+            [(0, 100.0), (5, 0.0), (6, 100.0)].map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v)).hold()).into();
+        comp.layers.push(card);
+        let sound = Footage { kind: FootageKind::Audio, duration: comp.duration, has_audio: true, has_video: false, ..Default::default() };
+        let audio = project.add_item("Audio", Label::Aqua, None, ItemKind::Footage(sound));
+        let mut track = build::layer(&mut project, &comp, "Audio", LayerSource::Footage { item: audio }, (0, 0), None);
+        track.in_point = rate.tick_of(2);
+        track.out_point = rate.tick_of(8);
+        track.props.prop_mut("audio/levels").unwrap().keys =
+            [(2, -12.0), (4, 0.0)].map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Vec2([v; 2]))).into();
+        comp.layers.push(track);
+        let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        (project, id, audio)
+    }
+
+    fn audio_job<'a>(project: &'a Project, comp: ItemId, settings: &'a RenderSettings, output: &'a OutputModule) -> Job<'a> {
+        Job {
+            project,
+            comp,
+            settings,
+            output,
+            path: "card.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn audio_trims_and_levels_preserve_the_picture_but_a_visual_pulse_breaks_the_hold() {
+        let (project, id, _) = with_soundtrack();
+        let settings = RenderSettings::default();
+        for format in [OutputFormat::H264, OutputFormat::Hevc, OutputFormat::Av1] {
+            let output = OutputModule::for_format(format);
+            let job = audio_job(&project, id, &settings, &output);
+            let cx = ordinary(&job);
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let input = Input::Yuv420(Yuv420::default());
+            let pass = |k| block_on(cx.gop_frames(comp, vec![k], size, input, false)).pop().unwrap();
+            let seed = pass(1);
+            let Pixels::Held420(reference) = &seed else { panic!("missing card reference") };
+            let after_fade = pass(4);
+            assert!(matches!(&after_fade, Pixels::Held420(p) if Arc::ptr_eq(p, reference)));
+            let pulse = pass(5);
+            let tail = pass(9);
+            let reverse = pass(7);
+            assert!(matches!((&tail, &reverse), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b)));
+            let fresh = block_on(cx.draw_gop(comp, vec![4, 5, 9, 7], size, input, false));
+            let actual = [after_fade, pulse, tail, reverse];
+            assert_eq!(actual.len(), fresh.len());
+            for (picture, expected) in actual.iter().zip(&fresh) {
+                assert_eq!(picture.planes(8, size.1, size.2).unwrap(), expected.planes(8, size.1, size.2).unwrap());
+            }
+            assert_ne!(actual[0].planes(8, size.1, size.2).unwrap(), actual[1].planes(8, size.1, size.2).unwrap());
+        }
+    }
+
+    #[test]
+    fn soundtrack_exception_refuses_hidden_picture_inputs_and_dependencies() {
+        use effectcraft_project::{Expression, MatteKind, TrackMatte};
+
+        let (project, id, audio) = with_soundtrack();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let eligible = |p: &Project| StillSpans::for_gop(&audio_job(p, id, &settings, &output)).is_some();
+        assert!(eligible(&project));
+        let mut solo = project.clone();
+        solo.comp_mut(id).unwrap().layers[1].switches.solo = true;
+        assert!(!eligible(&solo));
+        let mut expression = project.clone();
+        expression.comp_mut(id).unwrap().layers[1].props.prop_mut("audio/levels").unwrap().expr = Some(Expression { text: "time".into(), enabled: true });
+        assert!(!eligible(&expression));
+        let mut video = project.clone();
+        video.comp_mut(id).unwrap().layers[1].switches.video = false;
+        let ItemKind::Footage(f) = &mut video.items.get_mut(&audio).unwrap().kind else { panic!() };
+        f.has_video = true;
+        assert!(!eligible(&video));
+        let provider = project.comp(id).unwrap().layers[1].id;
+        let mut matte = project.clone();
+        matte.comp_mut(id).unwrap().layers[0].track_matte = Some(TrackMatte { layer: provider, kind: MatteKind::Alpha });
+        assert!(!eligible(&matte));
+        let mut linked = project;
+        let spec = effectcraft_effects::find("ec.channel.setmatte").unwrap();
+        let mut fx = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut linked.next_id), "Matte", [12.0, 8.0]);
+        fx.get_mut("takeMatteFromLayer").unwrap().value = Value::Layer(Some(provider.0));
+        linked.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(fx.into());
+        assert!(!eligible(&linked));
     }
 
     #[test]
