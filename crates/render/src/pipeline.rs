@@ -1677,7 +1677,6 @@ impl<'a> Renderer<'a> {
     /// [`Renderer::source`]; with `quantized`, footage that [`Renderer::prequantized_footage`]
     /// counts comes quantised to the project depth.
     fn source_with(&self, ctx: &EvalCtx, layer: &Layer, quantized: bool) -> Option<Buf> {
-        let s = self.opts.scale;
         match &layer.source {
             LayerSource::Solid { .. } => {
                 let SolidGrid { scale, width, height, pixel } = self.solid_grid(layer)?;
