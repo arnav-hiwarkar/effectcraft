@@ -16,6 +16,25 @@ pub(super) fn uses_planar_pipe(provider: Provider) -> bool {
     )
 }
 
+/// The disposable trial has its own pipe. A returned allocation has
+/// only ever contained this bar on grey, never a live picture. Clear
+/// the whole sweep so we need no assumption about which tick returned.
+pub(super) fn trial_luma(y: &mut Vec<u8>, width: usize, pixels: usize, index: u32) {
+    let recycled = y.len() == pixels;
+    if !recycled {
+        y.clear();
+        y.resize(pixels, 96);
+    }
+    let edge = (index as usize * 4) % 48;
+    for row in y.chunks_exact_mut(width) {
+        if recycled {
+            // Last possible start is 44. Validated width is at least 64.
+            row[..52].fill(96);
+        }
+        row[edge..][..8].fill(200);
+    }
+}
+
 pub(super) fn submit(stream: &mut Stream, limits: Limits<'_>, planes: [&[u8]; 3]) -> Result<(), ExportError> {
     limits.check()?;
     let pixels = stream.pixels;
@@ -66,6 +85,22 @@ mod tests {
     use std::io;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn returned_trial_planes_match_fresh_bars_across_overlap_and_wrap() {
+        for width in [64, 130, 3840] {
+            let pixels = width * 64;
+            let mut slots = [Vec::new(), Vec::new()];
+            for (index, slot) in [(0, 0), (1, 1), (2, 0), (3, 0), (10, 1), (11, 0), (12, 0), (13, 1)] {
+                trial_luma(&mut slots[slot], width, pixels, index);
+                let mut expected = vec![96; pixels];
+                for row in expected.chunks_exact_mut(width) {
+                    row[(index as usize * 4) % 48..][..8].fill(200);
+                }
+                assert_eq!(slots[slot], expected);
+            }
+        }
+    }
 
     #[test]
     fn static_chroma_costs_no_staging_writes_and_an_isolated_edit_preserves_other_blocks() {

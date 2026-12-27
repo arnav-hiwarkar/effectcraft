@@ -425,10 +425,14 @@ impl Software {
                         packed::trial(frame, request.width as usize, luma, depth, i);
                         return;
                     }
-                    frame.y.clear();
-                    frame.y.resize(luma, 96);
-                    for row in frame.y.chunks_exact_mut(request.width as usize) {
-                        row[(i as usize * 4) % 48..][..8].fill(200);
+                    if kvazaar::uses_planar_pipe(request.provider) {
+                        kvazaar::trial_luma(&mut frame.y, request.width as usize, luma, i);
+                    } else {
+                        frame.y.clear();
+                        frame.y.resize(luma, 96);
+                        for row in frame.y.chunks_exact_mut(request.width as usize) {
+                            row[(i as usize * 4) % 48..][..8].fill(200);
+                        }
                     }
                     // Trial chroma is constant, even when a slot returns.
                     frame.u.resize(request.chroma_samples(), 128);
