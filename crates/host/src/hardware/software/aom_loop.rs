@@ -317,6 +317,10 @@ impl HardwareJob for Replay<'_> {
         false
     }
 
+    fn no_input_dispatched(&self) -> bool {
+        self.submitted == 0 && self.active.no_input_dispatched()
+    }
+
     fn replayed_groups(&self) -> Option<u32> {
         Some(self.repeated / self.request.keyint)
     }
