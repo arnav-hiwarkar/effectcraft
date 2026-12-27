@@ -70,6 +70,9 @@ device. It trusts the operator for provenance and nothing for arithmetic.
    above 1e-9 dB (roundoff tolerance) refuses the table. Each encoder
    needs four distinct samples inside that range. Extend the sweep if
    the hardware underspends. Equal requested kbps alone proves nothing.
+   Once VideoToolbox reaches its lowest QP, higher bitrates repeat the same
+   movie. [Check the operating point](../vt-rate.md#what-the-archived-movies-show-at-equal-quality)
+   and extend the sweep downwards instead.
    For each screened VT bitrate, the builder also compares the actual
    decoded Y, U and V PSNR with patched software at that requested kbps.
    A device can spend fewer bytes and win on the fitted curves while
