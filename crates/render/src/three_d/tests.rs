@@ -35,7 +35,7 @@ pub(super) fn solid3(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u
     l
 }
 
-fn set(l: &mut Layer, path: &str, v: Value) {
+pub(super) fn set(l: &mut Layer, path: &str, v: Value) {
     l.props.prop_mut(path).unwrap_or_else(|| panic!("no {path}")).value = v;
 }
 
@@ -180,7 +180,7 @@ fn two_d_layer_breaks_3d_group() {
 
 // ---------------------------------------------------------------- lighting
 
-fn light(p: &mut Project, comp: &Comp, kind: LightKind, pos: [f64; 3]) -> Layer {
+pub(super) fn light(p: &mut Project, comp: &Comp, kind: LightKind, pos: [f64; 3]) -> Layer {
     let mut l = build::layer(p, comp, "Light", LayerSource::Light { kind }, (W, H), None);
     if kind != LightKind::Ambient {
         set(&mut l, "transform/position", Value::Vec3(pos));
