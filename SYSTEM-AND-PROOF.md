@@ -8,6 +8,10 @@ The default CLI uses stock `craft-video`. The [optional offline build](patches/R
 records the exact base patch, application revision and executable digest.
 Historical wavefront measurements apply only to their original configurations.
 Keep stock versus stock and stock versus patched comparisons separate.
+The fork regression workflow's manual `compare_codec` option adds an independent
+five-pair screen in `report/codec`. It validates the same-head build receipt and
+reruns the full corpus on one runner. A changed decode still triggers the usual
+hold for separate quality evaluation.
 
 ## Trying the engine
 

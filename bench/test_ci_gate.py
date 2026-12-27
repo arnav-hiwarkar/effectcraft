@@ -21,6 +21,18 @@ def digest(value):
 
 
 class GateTest(unittest.TestCase):
+    def test_rejects_swapped_or_uncompiled_encoder_measurement(self):
+        from build_patched_cli import DIGEST, PIN
+        stock, patched = digest("stock"), digest("patched")
+        receipt = dict(compiled=True, head="same", codec_rev=PIN, patch_sha256=DIGEST, cli_sha256=patched)
+        ci_gate.verify_codec(receipt, "same", stock, patched)
+        for change in (dict(compiled=False), dict(head="older"), dict(codec_rev="other"),
+                       dict(patch_sha256=digest("other")), dict(cli_sha256=stock)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ci_gate.verify_codec(receipt | change, "same", stock, patched)
+        with self.assertRaises(ValueError):
+            ci_gate.verify_codec(receipt, "same", patched, patched)
+
     def test_hold_profile_isolated_even_after_export_failure(self):
         def inspect(plan, root, side):
             self.assertEqual(os.environ["EFFECTCRAFT_TESSERA_SINK"], "0")

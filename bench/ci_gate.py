@@ -253,7 +253,7 @@ def summary(report):
     return "\n".join(lines) + "\n"
 
 
-def run(holds_profile=False):
+def run(holds_profile=False, codec_profile=False):
     require(list(REGIMES) == list(FRAMES) and census.REPS == 5, "wrong census matrix")
     scenes, held, errors, sources, decodes = {}, {}, {}, set(), {}
     for scene in FRAMES:
@@ -277,7 +277,8 @@ def run(holds_profile=False):
             errors[scene] = f"{type(exc).__name__}: {exc}"
     status = "INCOMPLETE" if errors else "HOLD" if held else "PASS"
     report = dict(status=status, mode="fresh-process CPU, disk cache off",
-                  comparison="same head, exact and card holds off/on" if holds_profile else "base/head",
+                  comparison=("same head, stock vs patched craft-video" if codec_profile else
+                              "same head, exact and card holds off/on" if holds_profile else "base/head"),
                   max_increase_pct=LIMITS, ratio="median paired base/candidate",
                   scenes=scenes, held=held, errors=errors)
     if not errors:
@@ -301,8 +302,21 @@ def run(holds_profile=False):
     return 2 if errors else 1 if held else 0
 
 
+def verify_codec(receipt, revision, stock, patched):
+    from build_patched_cli import DIGEST, PIN
+    require(receipt.get("compiled") is True and receipt.get("head") == revision and
+            receipt.get("codec_rev") == PIN and receipt.get("patch_sha256") == DIGEST,
+            "stale or missing patched encoder receipt")
+    require(receipt.get("cli_sha256") == patched and patched != stock,
+            "patched executable missing, identical to stock, or swapped")
+
+
 def prepare_run(profile=None, environment=None):
-    if profile:
+    if profile == "codec":
+        require(census.BASE.samefile("dist/head") and census.HEAD.samefile("dist/codec/effectcraft-cli"),
+                "wrong encoder comparison binaries")
+        census.REPORT = Path("report/codec")
+    elif profile:
         require(all(binary.samefile("dist/head") for binary in (census.BASE, census.HEAD)),
                 "both profile arms must use the head binary")
         census.REPORT = Path("report") / profile
@@ -311,6 +325,10 @@ def prepare_run(profile=None, environment=None):
     run_id = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
     manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
                     generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
+    if profile == "codec":
+        receipt = read(Path("dist/codec/receipt.json"))
+        verify_codec(receipt, os.environ["GITHUB_SHA"], census.sha(census.BASE), census.sha(census.HEAD))
+        manifest["codec_experiment"] = receipt
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
         prefix = Path("dist") / ("head" if profile else side)
         if profile:
@@ -318,7 +336,7 @@ def prepare_run(profile=None, environment=None):
         require(prefix.with_suffix(".rev").read_text().strip() == os.environ[ref], "wrong revision")
         require(prefix.with_suffix(".run").read_text().strip() == run_id, "mixed build attempts")
         manifest[side] = dict(revision=os.environ[ref], sha256=census.sha(binary))
-        if profile:
+        if environment:
             manifest[side]["switches"] = environment("base" if side == "base" else "plain")
         census.invoke(binary, "--help")
     census.save("manifest", manifest)
@@ -326,14 +344,18 @@ def prepare_run(profile=None, environment=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
-    holds = parser.parse_args().holds
-    if holds:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
+    mode.add_argument("--codec", action="store_true", help="compare stock and patched CLIs at one head")
+    args = parser.parse_args()
+    if args.codec:
+        prepare_run("codec")
+    elif args.holds:
         prepare_run("holds", hold_environment)
     else:
         prepare_run()
     expression_scenes.install(census)
-    return run(holds)
+    return run(args.holds, args.codec)
 
 
 if __name__ == "__main__":
