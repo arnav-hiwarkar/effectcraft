@@ -124,6 +124,43 @@ fn refusal_never_pulls_pixels_and_bad_planes_never_send_frame() {
 }
 
 #[test]
+fn a_pending_odd_picture_sheds_spare_capacity_and_moves_tight_planes() {
+    let (pts, Frame420::Bits8(mut planes)) = picture(1) else { panic!("expected 8-bit input") };
+    planes.y.reserve(4096);
+    let chroma = planes.u.as_ptr();
+    let mut frames = std::iter::once(Ok((pts, Frame420::Bits8(planes))));
+    let (tx, events) = sync_channel(2);
+    let (reply, rx) = sync_channel(1);
+    tx.send(Event::Input { size: (3, 3), reply }).unwrap();
+    tx.send(Event::Done(Ok(()))).unwrap();
+    pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames, |_| Ok(())).unwrap();
+
+    let pending = rx.recv().unwrap().unwrap();
+    let [y, u, v] = pending.planes.map(|plane| plane.into_vec());
+    assert_eq!(pending.pts, pts);
+    assert_eq!(y.capacity(), y.len());
+    assert_eq!(u.as_ptr(), chroma);
+    assert_eq!((y, u, v), (vec![1; 9], vec![11; 4], vec![21; 4]));
+}
+
+#[test]
+fn unsupported_depth_and_malformed_planes_never_cross_the_input_channel() {
+    for frame in [
+        Frame420::Bits10(Planes { y: vec![0; 9], u: vec![0; 4], v: vec![0; 4] }),
+        Frame420::Bits8(Planes { y: vec![0; 9], u: vec![0; 5], v: vec![0; 3] }),
+    ] {
+        let (tx, events) = sync_channel(1);
+        let (reply, rx) = sync_channel(1);
+        tx.send(Event::Input { size: (3, 3), reply }).unwrap();
+        drop(tx);
+        let mut frames = std::iter::once(Ok((0, frame)));
+        let err = pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames, |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    }
+}
+
+#[test]
 fn flush_cannot_hide_lost_output_or_trailing_bytes() {
     let file = tempfile::tempfile().unwrap();
     for tail in [vec![Message::Flush], vec![packet(0), Message::Flush, Message::Close]] {
@@ -136,7 +173,7 @@ fn flush_cannot_hide_lost_output_or_trailing_bytes() {
 fn cancellation_wins_over_a_queued_request_and_sink_failure_stops_the_stream() {
     let (tx, events) = sync_channel(1);
     let (reply, rx) = sync_channel(1);
-    tx.send(Event::Input(reply)).unwrap();
+    tx.send(Event::Input { size: (3, 3), reply }).unwrap();
     let err = pump(&events, &AtomicBool::new(true), || Ok(()), &mut std::iter::once(Ok(picture(0))), |_| Ok(())).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     drop(tx);
@@ -196,7 +233,7 @@ fn a_clean_exit_permits_done_but_never_another_input_pull() {
     let mut frames = std::iter::from_fn(|| panic!("pulled after helper exit"));
     let (tx, events) = sync_channel(1);
     let (reply, _rx) = sync_channel(1);
-    tx.send(Event::Input(reply)).unwrap();
+    tx.send(Event::Input { size: (3, 3), reply }).unwrap();
     let err = pump(&events, &abort, || process.running(), &mut frames, |_| Ok(())).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
 
