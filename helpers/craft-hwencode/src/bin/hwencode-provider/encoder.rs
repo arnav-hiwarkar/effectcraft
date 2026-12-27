@@ -426,11 +426,25 @@ struct Submissions {
     draining: AtomicBool,
 }
 
+// The host can cache Unsupported and retry a different NVENC trial.
+// A corrupt packet stream says nothing about which settings are supported.
+fn packet_error(trial: Trial, error: io::Error) -> io::Error {
+    if trial != Trial::Off && error.kind() == io::ErrorKind::InvalidData {
+        io::Error::other(error)
+    } else {
+        error
+    }
+}
+
+fn read_packet(stream: &mut Packets<impl io::BufRead, impl io::Read>, size: [u32; 2], rate: [u32; 2], codec: &str, trial: Trial) -> Output<Packet> {
+    stream.next(size, rate, codec).map_err(|error| packet_error(trial, error))
+}
+
 impl Submissions {
     fn check(&self, emitted: u64, pts: i64, trial: Trial) -> Result<()> {
         let submitted = self.started.load(Ordering::Acquire);
         if emitted > submitted || pts as u64 >= submitted {
-            return Err(invalid("unrequested encoder packet"));
+            return Err(packet_error(trial, invalid("unrequested encoder packet")));
         }
         if submitted - emitted < trial.depth() as u64 && !self.draining.load(Ordering::Acquire) {
             return Err(invalid("NVENC packet arrived before the requested lookahead input"));
@@ -578,7 +592,7 @@ impl Encoder {
             let mut stream = Packets::new(BufReader::new(stderr), stdout, reorder);
             let mut count = 0;
             loop {
-                let mut next = stream.next(size, rate, codec);
+                let mut next = read_packet(&mut stream, size, rate, codec, trial);
                 if let Ok(Some(packet)) = &next {
                     count += 1;
                     if let Err(error) = submissions.check(count, packet.pts, trial) {
@@ -701,14 +715,19 @@ mod tests {
             input.check(emitted, pts, trial).unwrap();
             // The next packet is still within the raw submission count.
             // It can no longer have used the measured number of future inputs.
-            assert!(input.check(emitted + 1, pts + 1, trial).is_err());
+            let early = input.check(emitted + 1, pts + 1, trial);
+            assert!(early.is_err());
+            // This is a valid packet that contradicts the requested depth.
+            assert_eq!(super::super::open_error(1, early.unwrap_err()).unwrap()["code"], "unsupported");
             for other in [Trial::Off, Trial::Control, Trial::Spatial, Trial::Temporal] {
                 input.check(emitted + 1, pts + 1, other).unwrap();
             }
             input.draining.store(true, Ordering::Release);
             let last = input.started.load(Ordering::Acquire);
             input.check(last, last as i64 - 1, trial).unwrap();
-            assert!(input.check(last + 1, last as i64 - 1, trial).is_err());
+            let extra = input.check(last + 1, last as i64 - 1, trial);
+            assert!(extra.is_err());
+            assert_eq!(super::super::open_error(1, extra.unwrap_err()).unwrap()["code"], "encoder");
             assert!(input.check(last, last as i64, trial).is_err());
         }
     }
@@ -731,6 +750,25 @@ mod tests {
         let by = Instant::now() + Duration::from_secs(1);
         let error = probe_write(&written, &output, &ReaderEnd::default(), by, &mut pending, |_, _| Err(invalid("not an IDR"))).unwrap_err();
         assert_eq!(error.to_string(), "not an IDR");
+    }
+
+    #[test]
+    fn nvenc_trial_transport_corruption_cannot_seed_a_control_retry_or_refusal_cache() {
+        let header = "#tb 0: 1/30\n#codec_id 0: h264\n#dimensions 0: 128x128\n";
+        let payload = [1u8, 2, 3];
+        for descriptor in ["1,0,0,1,3,0x000a0006\n", "0,0,0,1,3,0x000a0007\n"] {
+            let meta = format!("{header}{descriptor}");
+            for trial in [Trial::Control, Trial::Spatial, Trial::Temporal, Trial::Lookahead, Trial::Lookahead3, Trial::TemporalLookahead] {
+                let mut stream = Packets::new(meta.as_bytes(), payload.as_slice(), false);
+                let next = read_packet(&mut stream, [128, 128], [30, 1], "h264", trial);
+                let terminal = ReaderEnd::default();
+                assert!(terminal.observe(&next));
+                // Either the early terminal signal or the FIFO may win the race.
+                for error in [terminal.check().unwrap_err(), next.unwrap_err()] {
+                    assert_eq!(super::super::open_error(1, error).unwrap()["code"], "encoder");
+                }
+            }
+        }
     }
 
     #[test]
