@@ -1,5 +1,15 @@
 //! Exact CPU movie tiles for translated solid layers. A tile is a run
 //! of identical 2×2 cells in both axes, not an estimate from sampled pixels.
+//!
+//! Hypothesis: a cut between sparse poses can stay within the conversion
+//! budget even when comparing them would exceed it. A 320×224 ramp turning
+//! from horizontal to vertical needs 160×112 cells for the joint proof,
+//! but each direction alone needs only a strip.
+//! Disproof of reusing a predecessor on the new grid alone: fade the
+//! vertical ramp almost to transparent over the first horizontal colour.
+//! Every new representative can match the old left edge in Main10 while
+//! the old right edge differs by a code. Require fresh expansion in this
+//! case. Any plane difference from a full draw rejects the optimisation.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -159,8 +169,7 @@ impl Grid {
         rgba
     }
 
-    fn convert(cx: &Cx<'_>, comp: &Comp, (w, h): (u32, u32), old: Option<&[Card]>, now: &[Card], mode: Mode, input: Input) -> Option<(Self, Pixels)> {
-        let pipe = Pipe::of(&cx.project.settings);
+    fn compact((w, h): (u32, u32), old: Option<&[Card]>, now: &[Card], pipe: Pipe, dither_bg: Option<[f32; 3]>) -> Option<(Self, Image)> {
         let mut grid = Self::new(w, h, old.unwrap_or_default(), now);
         // A direction change across a cut can split both axes. Bound
         // the product before creating even the first compact picture.
@@ -168,16 +177,46 @@ impl Grid {
             return None;
         }
         let mut img = grid.image(now, pipe);
-        let small = if matches!(mode, Mode::Dithered(_)) {
+        if let Some(bg) = dither_bg {
             let prior = old.map(|cards| grid.image(cards, pipe));
-            if grid.refine(&img, prior.as_ref(), comp.background)? {
+            if grid.refine(&img, prior.as_ref(), bg)? {
                 img = grid.image(now, pipe);
             }
-            input.of_rgba8(grid.dithered(&img, comp.background), img.width, img.height)
+        }
+        Some((grid, img))
+    }
+
+    fn convert(
+        cx: &Cx<'_>,
+        comp: &Comp,
+        size: (u32, u32),
+        previous: Option<(&[Card], &Arc<Pixels>)>,
+        now: &[Card],
+        mode: Mode,
+        input: Input,
+    ) -> Option<(usize, Arc<Pixels>)> {
+        let pipe = Pipe::of(&cx.project.settings);
+        let bg = matches!(mode, Mode::Dithered(_)).then_some(comp.background);
+        // The old edges and dither cuts are needed only for comparison.
+        // Drop the old picture with those cuts, before any equality probe.
+        let (grid, img, prior) = if let Some((old, picture)) = previous
+            && let Some((grid, img)) = Self::compact(size, Some(old), now, pipe, bg)
+        {
+            (grid, img, Some(picture))
+        } else {
+            let (grid, img) = Self::compact(size, None, now, pipe, bg)?;
+            (grid, img, None)
+        };
+        let small = if let Some(bg) = bg {
+            input.of_rgba8(grid.dithered(&img, bg), img.width, img.height)
         } else {
             input.pack(cx, comp, &img, Channels::Rgb, img.width, img.height)
         };
-        mode.accepts(&small, img.width, img.height).then_some((grid, small))
+        if !mode.accepts(&small, img.width, img.height) {
+            return None;
+        }
+        let converted = (grid.x.len() - 1) * (grid.y.len() - 1);
+        Some((converted, grid.picture(small, prior)?))
     }
 
     /// In both poses every cell of a tile has the same four phases. Check
@@ -343,9 +382,8 @@ impl Cx<'_> {
                 return None;
             }
             if old != Some(now.as_slice()) {
-                let (grid, small) = Grid::convert(self, comp, (w, h), old, now, mode, input)?;
-                converted += (grid.x.len() - 1) * (grid.y.len() - 1);
-                let next = grid.picture(small, picture.as_ref())?;
+                let (cells, next) = Grid::convert(self, comp, (w, h), old.zip(picture.as_ref()), now, mode, input)?;
+                converted += cells;
                 held += usize::from(picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, &next)));
                 picture = Some(next);
             } else {
@@ -840,6 +878,92 @@ mod tests {
                     assert_eq!(*got, want, "depth {color_depth:?}, frame {k}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn crossed_deep_ramps_cannot_hold_a_matching_left_edge_through_a_fade() {
+        let (mut project, id) = shallow_ramp();
+        let comp = project.comp_mut(id).unwrap();
+        (comp.width, comp.height) = (320, 224);
+        comp.background = [0.5001; 3];
+        let rate = comp.frame_rate;
+        let layer = &mut comp.layers[0];
+        layer.out_point = comp.duration;
+        // Keep the original anchor. The ramp starts inside the first
+        // chroma cell and ends at the bottom right of the canvas.
+        let position = layer.props.prop_mut("transform/position").unwrap();
+        position.keys.clear();
+        position.value = Value::Vec3([32.5, 16.5, 0.0]);
+        let end = layer.props.prop_mut("effects/#1/end").unwrap();
+        end.keys[0].value = Value::Vec2([319.0, 0.0]);
+        end.keys[1].value = Value::Vec2([0.0, 223.0]);
+        layer.props.prop_mut("transform/opacity").unwrap().keys = [100.0, 0.01, 100.0, 0.0]
+            .into_iter()
+            .enumerate()
+            .map(|(k, opacity)| Keyframe::new(rate.tick_of(k as i64), Value::Scalar(opacity)))
+            .collect();
+        let item = layer.source.item().unwrap();
+        let ItemKind::Solid(solid) = &mut project.item_mut(item).unwrap().kind else { panic!() };
+        (solid.width, solid.height) = (319, 223);
+
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let input = Input::Main10 { share_with_gop: false };
+        for color_depth in [ColorDepth::Bpc16, ColorDepth::Bpc32] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let (_, frames) = cx.tile_movie(comp, &[0, 1, 2, 3], None, size, input).unwrap();
+            let mut full = cx.renderer();
+            full.cache = None;
+            let mut luma = Vec::new();
+            for (k, frame) in frames.iter().enumerate() {
+                let img = full.comp_frame(id, rate.tick_of(k as i64));
+                let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                let Pixels::Yuv420(_, Frame420::Bits10(want)) = expected else { panic!() };
+                let Pixels::Yuv420(_, Frame420::Bits10(got)) = frame.as_ref() else { panic!() };
+                assert_eq!(got, &want, "depth {color_depth:?}, frame {k}");
+                luma.push(want.y);
+            }
+            let w = comp.width as usize;
+            // The odd left edge isolates one mixed cell. The next cell
+            // represents the entire remaining width in the vertical pose.
+            assert!(luma[0].chunks_exact(w).zip(luma[1].chunks_exact(w)).all(|(a, b)| a[..4] == b[..4]));
+            assert!(luma[0][2 * w - 1] > luma[1][2 * w - 1]);
+            assert_ne!(luma[2], luma[3]);
+            assert_eq!(luma[1], luma[3]);
+            for channels in [Channels::Alpha, Channels::Rgba] {
+                assert!(cx.tile_movie(comp, &[0, 1], None, (channels, comp.width, comp.height), input).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_dither_footprints_expand_independently_when_the_joint_grid_is_dense() {
+        let (mut project, id) = shallow_ramp();
+        let comp = project.comp_mut(id).unwrap();
+        (comp.width, comp.height) = (192, 96);
+        comp.layers[0].props.prop_mut("transform/position").unwrap().keys[1].value = Value::Vec3([142.5, 70.5, 0.0]);
+        let settings = RenderSettings { color_depth: ColorDepth::Bpc32, ..Default::default() };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = job(&project, id, &settings, &output);
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Codes420::Eight.into());
+        // Each noisy footprint fits the quarter-canvas cap. Their combined
+        // x and y cuts would also subdivide both empty off-diagonal regions.
+        let order = [0, 1, 0];
+        let (_, frames) = cx.tile_movie(comp, &order, None, size, input).unwrap();
+        let mut full = cx.renderer();
+        full.cache = None;
+        for (k, frame) in order.into_iter().zip(frames) {
+            let img = full.comp_frame(id, comp.frame_rate.tick_of(k as i64));
+            let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+            let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (frame.as_ref(), expected) else { panic!() };
+            assert_eq!(got, &want, "frame {k}");
         }
     }
 
