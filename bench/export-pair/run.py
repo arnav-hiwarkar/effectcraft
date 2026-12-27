@@ -1,0 +1,128 @@
+"""Paired Linux CPU export receipts. Each job runs in a new process."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+SCENES = ("moving", "matte", "matte-blur", "motion-blur", "matte-screen", "adjust",
+          "pre-blur", "pre-echo", "hidden", "exposed", "cards", "title")
+SMOKE = [(scene, "raw", 960, 540, 4) for scene in SCENES]
+SMOKE += [
+    ("demo", "h264", 1920, 1080, 3),
+    ("alpha", "raw", 641, 359, 5),
+    ("cards", "raw", 3840, 2160, 2),
+    ("footage", "h264", 640, 360, 6),
+    ("moving", "av1", 320, 180, 6),
+    ("moving", "hevc", 640, 360, 6),
+    ("moving", "main10", 640, 360, 6),
+    ("alpha", "prores", 640, 360, 6),
+    ("cards", "h264", 960, 540, 24),
+]
+FULL = [(scene, "raw", 1920, 1080, 12) for scene in SCENES] + SMOKE[len(SCENES):]
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def decode(path, geometry, codec, alpha):
+    probe = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
+        "-show_entries", "stream=width,height,pix_fmt,codec_name", path,
+    ], timeout=90)
+    info, = json.loads(probe)["streams"]
+    expected = {"main10": "hevc", "raw": "rawvideo"}.get(codec, codec)
+    pix = info["pix_fmt"]
+    if (info["width"], info["height"]) != geometry or info["codec_name"] != expected:
+        raise ValueError(f"stream mismatch {info}")
+    if codec == "main10" and "10" not in pix:
+        raise ValueError(f"missing 10-bit samples {pix}")
+    if alpha and not pix.startswith(("argb", "rgba", "bgra", "abgr", "yuva", "gbrap")):
+        raise ValueError(f"missing alpha {pix}")
+    # Preserve native depth and alpha, and require every decoded frame.
+    out = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-i", path, "-map", "0:v:0",
+        "-fps_mode", "passthrough", "-threads", "1", "-pix_fmt", pix, "-f", "framehash", "-hash", "sha256", "-",
+    ], text=True, timeout=180)
+    hashes = [line.split(",")[-1].strip() for line in out.splitlines() if not line.startswith("#")]
+    return info, hashes
+
+
+def measure(exe, case, root, threads):
+    scene, codec, w, h, n = case
+    suffix = "mov" if codec in ("raw", "prores") else "mp4"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EFFECTCRAFT_")}
+    env["RAYON_NUM_THREADS"] = str(threads)
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        movie = Path(work) / f"render.{suffix}"
+        with tempfile.TemporaryFile(dir=work) as log:
+            start = time.monotonic()
+            with subprocess.Popen([exe, *map(str, case), movie], stdout=log, stderr=log, env=env) as p:
+                try:
+                    while True:
+                        pid, status, usage = os.wait4(p.pid, os.WNOHANG)
+                        if pid:
+                            p.returncode = os.waitstatus_to_exitcode(status)
+                            break
+                        if time.monotonic() - start > 300:
+                            raise TimeoutError(case)
+                        time.sleep(0.005)
+                finally:
+                    if p.returncode is None:
+                        p.kill()
+            elapsed = time.monotonic() - start
+            log.seek(0)
+            report = log.read().decode(errors="replace")
+        if p.returncode:
+            raise RuntimeError(f"exit {p.returncode}: {report[-1500:]}")
+        rw, rh, frames, size, wall, render, encode = report.strip().splitlines()[-1].split()
+        if (int(rw), int(rh), int(frames), int(size)) != (w, h, n, movie.stat().st_size):
+            raise ValueError(f"unexpected report {report[-500:]}")
+        info, hashes = decode(movie, (w, h), codec, scene == "alpha")
+        if len(hashes) != n:
+            raise ValueError(f"decoded {len(hashes)} of {n}")
+        return dict(wall_s=float(wall), render_s=float(render),
+                    encode_s=None if encode == "None" else float(encode[5:-1]),
+                    process_s=elapsed, cpu_s=usage.ru_utime + usage.ru_stime,
+                    max_rss_kib=usage.ru_maxrss, size=int(size), file_sha256=digest(movie),
+                    video=info, frames_sha256=hashes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", type=Path)
+    parser.add_argument("binaries", nargs="+", type=Path)
+    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--codecs-only", action="store_true")
+    args = parser.parse_args()
+    bins = [(p.resolve(strict=True), digest(p)) for p in args.binaries]
+    if args.repeat < 1 or args.threads < 1 or len({p.name for p, _ in bins}) != len(bins):
+        parser.error("positive repeat and threads, unique binary names required")
+    failed = False
+    with args.results.open("x") as receipts:
+        for i, case in enumerate(FULL if args.full else SMOKE):
+            if args.codecs_only and case[1] == "raw":
+                continue
+            for rep in range(args.repeat):
+                for exe, sha in bins[::(-1 if (rep + i) % 2 else 1)]:
+                    row = dict(case=case, rep=rep, binary=exe.name, sha256=sha,
+                               threads=args.threads, load=os.getloadavg())
+                    try:
+                        row.update(measure(exe, case, args.results.parent, args.threads))
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
+                        row["error"] = str(err)
+                        failed = True
+                    print(json.dumps(row), file=receipts, flush=True)
+                    print(*case, rep, exe.name, row.get("wall_s", row.get("error")), flush=True)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

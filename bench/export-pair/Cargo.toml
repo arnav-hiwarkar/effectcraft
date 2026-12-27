@@ -1,0 +1,19 @@
+# Stage under apps/ in each source archive. This keeps the same caller on both revisions.
+[package]
+name = "export-pair"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+effectcraft-export.workspace = true
+effectcraft-project.workspace = true
+effectcraft-render.workspace = true
+effectcraft-raster.workspace = true
+effectcraft-effects.workspace = true
+effectcraft-color.workspace = true
+effectcraft-keyframe.workspace = true
+effectcraft-time.workspace = true
+
+[lints]
+workspace = true
