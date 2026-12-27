@@ -146,8 +146,10 @@ frames, missing probe evidence and differing frame counts disqualify the run.
 The native Mac session lock stays in force. A busy second VT session can
 therefore decline this experiment.
 
-A median ratio at or below one rules out a throughput gain for this workload.
-A larger number merits further testing only. Check source identity, actual
+A median below 1.20× keeps the provider pair exclusive on this machine
+and profile. The summary reports `minimum_pair_speedup` and
+`throughput_gate_passed`. Passing qualifies the timing evidence alone.
+Check source identity, actual
 engine use, device overlap, output timing, decoded quality, rate, memory and
 thermal stability before considering any production concurrency change.
 The example cannot prove that a driver ran two engines, and never changes
@@ -185,8 +187,10 @@ locks still apply. Two VT sessions cannot qualify. MF stays exclusive.
    `EFFECTCRAFT_HW_PAIR_V1` to the host using the same generation and
    explicit bitrate probe adapters. The operator supplies the physical and
    quality evidence. The host checks the reported limits and recomputes
-   whether concurrent calls overlapped in all rounds and won at least
-   three against twice the faster solo. It still validates each live open.
+   whether concurrent calls overlapped in all five rounds and delivered
+   at least 1.20× throughput in three or more. Each ratio divides twice
+   the faster solo duration by the enclosing pair wall. The host still
+   validates each live open.
    Missing, malformed or unmatched evidence keeps exclusive admission.
    Remove the variable to disable the experiment.
 

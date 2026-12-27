@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+use effectcraft_helper_host::video::client::{MIN_PAIR_SPEEDUP, pair_speedup};
 use effectcraft_host::hardware::VideoAdapter;
 use effectcraft_media::GopStats;
 use effectcraft_project::render_queue::{EncoderChoice, RenderTiming};
@@ -119,13 +120,8 @@ fn compare(solo: [&Value; 2], pair: [&Value; 2], wall: f64) -> Result<f64, Strin
             return Err("frame count, renderer, encoder choice or probe changed between arms".into());
         }
     }
-    // Pair wall encloses both render calls, so their sum must exceed it
-    // to establish overlap. This cannot establish physical engine identity.
-    let (left, right) = (seconds(pair[0])?, seconds(pair[1])?);
-    if !wall.is_finite() || wall < left.max(right) || left + right <= wall {
-        return Err("no demonstrated overlap between export calls".into());
-    }
-    Ok(2.0 * seconds(solo[0])?.min(seconds(solo[1])?) / wall)
+    pair_speedup([seconds(solo[0])?, seconds(solo[1])?, seconds(pair[0])?, seconds(pair[1])?, wall])
+        .ok_or_else(|| "invalid duration or no demonstrated overlap between export calls".into())
 }
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
@@ -191,7 +187,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     ratios.sort_by(f64::total_cmp);
     let summary = json!({
         "project_sha256":project_hash, "format":format, "kbps":bitrate,
-        "median_throughput_vs_best_single":ratios[2], "quality_verified":false, "engine_count_verified":false,
+        "median_throughput_vs_best_single":ratios[2], "minimum_pair_speedup":MIN_PAIR_SPEEDUP,
+        "throughput_gate_passed":ratios[2] >= MIN_PAIR_SPEEDUP, "quality_verified":false, "engine_count_verified":false,
         "pair_trial":{"keys":keys, "seconds":seconds}
     });
     println!("{summary}");

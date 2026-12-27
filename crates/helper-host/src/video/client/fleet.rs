@@ -65,6 +65,21 @@ impl InstalledCalibration {
     }
 }
 
+/// Minimum median throughput relative to running the faster solo twice.
+pub const MIN_PAIR_SPEEDUP: f64 = 1.2;
+
+/// The two concurrent render calls must fit inside the measured wall
+/// and overlap. Include startup in the denominator and never give the
+/// pair credit for how slowly its weaker provider runs in isolation.
+pub fn pair_speedup(seconds: [f64; 5]) -> Option<f64> {
+    let [a, b, left, right, wall] = seconds;
+    if seconds.iter().any(|&s| !s.is_finite() || s <= 0.0) || wall < left.max(right) || left + right <= wall {
+        return None;
+    }
+    let ratio = (a.min(b) / wall) * 2.0;
+    ratio.is_finite().then_some(ratio)
+}
+
 impl Profile {
     fn lane(&self, key: u64) -> Option<Lane> {
         let keys = [u64::from_str_radix(&self.keys[0], 16).ok()?, u64::from_str_radix(&self.keys[1], 16).ok()?];
@@ -78,12 +93,11 @@ impl Profile {
                 return None;
             }
         }
+        // At least three qualifying rounds put the median at or above
+        // the floor. Even a losing round must demonstrate valid overlap.
         let mut wins = 0;
-        for [a, b, left, right, wall] in self.seconds {
-            if a.min(b) <= 0.0 || left.min(right) <= 0.0 || wall < left.max(right) || left + right <= wall {
-                return None;
-            }
-            wins += usize::from(2.0 * a.min(b) > wall);
+        for seconds in self.seconds {
+            wins += usize::from(pair_speedup(seconds)? >= MIN_PAIR_SPEEDUP);
         }
         (wins >= 3).then_some(Lane { keys, bit: 1 << index })
     }
@@ -183,6 +197,23 @@ mod tests {
         pool.busy &= !second;
         assert!(pool.claim(None).is_ok());
         assert!(pool.claim(p.lane(11)).is_err());
+    }
+
+    #[test]
+    fn marginal_gains_and_two_outliers_cannot_enable_fanout() {
+        let mut p = profile();
+        // Three 1.1x rounds and two strong wins. The old >1 gate admitted this.
+        p.seconds[..3].fill([5.5, 8.0, 8.0, 9.0, 10.0]);
+        assert!(p.lane(10).is_none());
+        // Exactly 1.2x is sufficient, irrespective of provider order.
+        p.seconds[2] = [8.0, 6.0, 9.0, 8.0, 10.0];
+        assert!(p.lane(10).is_some());
+        // A fabricated short wall or a non-overlapping losing round
+        // invalidates the entire measurement, even with three good wins.
+        p.seconds[0] = [5.5, 8.0, 8.0, 9.0, 8.5];
+        assert!(p.lane(10).is_none());
+        p.seconds[0] = [5.5, 8.0, 8.0, 9.0, 17.0];
+        assert!(p.lane(10).is_none());
     }
 
     #[test]
