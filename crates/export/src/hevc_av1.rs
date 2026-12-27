@@ -67,6 +67,18 @@ impl Words {
 
 type StockResult = std::result::Result<(Vec<u8>, bool, Option<usize>), String>;
 
+/// A requested oracle trial must never silently benchmark the stock encoder.
+/// Only the separate experimental delta supplies the inherent method.
+trait StockOracle {
+    fn encode_with_merge_oracle(&mut self, frame: &craft_video::hevc::Frame<'_>) -> StockResult;
+}
+
+impl StockOracle for craft_video::hevc::Encoder {
+    fn encode_with_merge_oracle(&mut self, _: &craft_video::hevc::Frame<'_>) -> StockResult {
+        Err("HEVC merge oracle requires the experimental codec build".into())
+    }
+}
+
 /// The pinned encoder has no hint API. When the optional wavefront delta
 /// is linked, Rust prefers its inherent method for nonempty proposals. Use
 /// the ordinary entry point explicitly for empty input and cache catch-up.
@@ -90,6 +102,15 @@ pub(crate) fn render_hints_available() -> bool {
 
 fn encode_hevc(p: &Planes<u16>, enc: &mut craft_video::hevc::Encoder, w: usize, regions: &[Region]) -> Result<Packet> {
     let frame = craft_video::hevc::Frame { y: &p.y, u: &p.u, v: &p.v, y_stride: w, uv_stride: w.div_ceil(2) };
+    // Select once per process, before any timed comparisons. This trial
+    // derives its own vectors from the live codec, including during repairs.
+    static ORACLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ORACLE.get_or_init(|| std::env::var("EFFECTCRAFT_HEVC_MERGE_ORACLE").as_deref() == Ok("1")) {
+        let (data, key, hits) = enc.encode_with_merge_oracle(&frame).map_err(enc_err)?;
+        let verified = hits.ok_or_else(|| enc_err("HEVC merge oracle did not report its verified search count"))?;
+        log::debug!(target: "effectcraft_export", "HEVC merge oracle key={key} verified_searches={verified} qp=unchanged");
+        return Ok(Packet { data, key, cto: 0 });
+    }
     let (data, key, hits) = if regions.is_empty() {
         StockHevc::encode_with_render_hints(enc, &frame, regions).map_err(ExportError::Encode)?
     } else {
