@@ -1,0 +1,78 @@
+diff --git a/crates/video/src/h264/encode/mod.rs b/crates/video/src/h264/encode/mod.rs
+index 2ebe89d..54eac8c 100644
+--- a/crates/video/src/h264/encode/mod.rs
++++ b/crates/video/src/h264/encode/mod.rs
+@@ -1497,4 +1497,20 @@ mod tests {
+     }
+
++    #[test]
++    fn p_skip_preserves_chroma_only_changes() {
++        let mut cfg = EncoderConfig::new(16, 16, 30, 1);
++        cfg.bframes = 0;
++        cfg.scenecut = false;
++        let packets = |u, v| {
++            streams(&cfg, |enc, t| {
++                let (u, v) = if t == 0 { (128, 128) } else { (u, v) };
++                enc.encode(&YuvFrame { y: &[128; 256], u: &[u; 64], v: &[v; 64], y_stride: 16, uv_stride: 8 }, t as i64).unwrap()
++            })
++        };
++        let unchanged = packets(128, 128);
++        assert_ne!(unchanged[1], packets(192, 128)[1]);
++        assert_ne!(unchanged[1], packets(128, 64)[1]);
++    }
++
+     #[test]
+     fn nv12_input_codes_the_same_stream_as_planar_input() {
+diff --git a/crates/video/src/h264/encode/slice/b_slices.rs b/crates/video/src/h264/encode/slice/b_slices.rs
+index babfc4c..47eeb96 100644
+--- a/crates/video/src/h264/encode/slice/b_slices.rs
++++ b/crates/video/src/h264/encode/slice/b_slices.rs
+@@ -209,5 +209,4 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+             Self::cand_inter_info(&mut c, Part::P8x8, refs, dmv, [[Mv::ZERO; 4]; 2]);
+             c.code.part = Part::P16x16;
+-            c.cost = satd(&src.y, 16, &y, 16, 16, 16) as u64 + ((lam * 2) >> 8) as u64;
+             self.code_inter(src, &y, &u, &v, qp, &mut c);
+             if c.code.cbp == 0 {
+@@ -220,4 +219,6 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                 }
+             }
++            // An accepted direct skip never competes with another candidate.
++            c.cost = satd(&src.y, 16, &y, 16, 16, 16) as u64 + ((lam * 2) >> 8) as u64;
+             best = Some(c);
+         }
+diff --git a/crates/video/src/h264/encode/slice/macroblock.rs b/crates/video/src/h264/encode/slice/macroblock.rs
+index a472f81..ec872da 100644
+--- a/crates/video/src/h264/encode/slice/macroblock.rs
++++ b/crates/video/src/h264/encode/slice/macroblock.rs
+@@ -29,13 +29,13 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+         let src = Src { y: src_y, u: src_u, v: src_v };
+         let edges = self.edges(mx, my, av);
+-        let best = match f.st {
++        let mut best = match f.st {
+             SliceType::I => self.analyse_intra(&MbCtx { mx, my, qp, av, e: &edges, src: &src }, u64::MAX),
+             SliceType::P => self.analyse_p(mx, my, qp, av, &edges, &src),
+             SliceType::B => self.analyse_b(mx, my, qp, av, &edges, &src),
+         };
+-        self.commit(mx, my, qp, *best);
++        self.commit(mx, my, qp, &mut best);
+     }
+
+-    fn commit(&mut self, mx: usize, my: usize, qp: u8, mut c: Cand<P>) {
++    fn commit(&mut self, mx: usize, my: usize, qp: u8, c: &mut Cand<P>) {
+         let (px, py) = (mx * 16, my * 16);
+         // reconstruction
+diff --git a/crates/video/src/h264/encode/slice/motion.rs b/crates/video/src/h264/encode/slice/motion.rs
+index 5fbe54b..985d654 100644
+--- a/crates/video/src/h264/encode/slice/motion.rs
++++ b/crates/video/src/h264/encode/slice/motion.rs
+@@ -280,5 +280,9 @@ impl<'a, 'b, P: Pixel> SliceEnc<'a, 'b, P> {
+                 c.code.kind = MbKind::PInter;
+                 c.code.part = Part::P16x16;
+-                self.code_inter(src, &y, &u, &v, qp, &mut c);
++                // Zero luma SAD alone says nothing about chroma. Only a complete
++                // match guarantees zero residuals. The skip path installs all planes.
++                if s != 0 || src.u != u || src.v != v {
++                    self.code_inter(src, &y, &u, &v, qp, &mut c);
++                }
+                 if c.code.cbp == 0 {
+                     c.code.kind = MbKind::PSkip;
