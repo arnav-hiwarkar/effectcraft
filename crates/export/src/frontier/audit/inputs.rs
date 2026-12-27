@@ -181,6 +181,22 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_read_error_cannot_return_a_partial_match() {
+        for middle in [2, 9] {
+            let mut inputs = Inputs::reserve(&[1], 3, 3, MAX_BYTES).unwrap();
+            for byte in 1..=3 {
+                inputs.record(i64::from(byte), &[byte]).unwrap();
+            }
+            let result = inputs.replace(|i| match i {
+                0 => Ok(vec![1]),
+                1 => Ok(vec![middle]),
+                _ => Err(Status::Failed(crate::io("failed final access unit"))),
+            });
+            assert!(matches!(result, Err(Status::Failed(crate::ExportError::Io(_)))));
+        }
+    }
+
+    #[test]
     fn an_identical_call_does_not_cover_its_delayed_picture() {
         let mut inputs = Inputs::reserve(&[1], 4, 4, MAX_BYTES).unwrap();
         for (i, count) in [0, 1, 2, 0].into_iter().enumerate() {

@@ -367,12 +367,17 @@ impl Review<'_> {
                 consume(picture)?;
             }
         }
-        for picture in decoder.flush() {
-            consume(picture)?;
-        }
+        // Flush can return delayed pictures alongside a deferred error.
+        // Preserve that failure even if a tail picture would also veto the
+        // upgrade or a stop arrives while the decoder drains.
+        let tail = decoder.flush();
         if let Some(error) = decoder.take_error() {
             return Err(failed(error));
         }
+        for picture in tail {
+            consume(picture)?;
+        }
+        run.remaining(job)?;
         if displayed != report.frames || display_shot != self.floors.len() {
             return Err(reject("incomplete preview decode"));
         }
