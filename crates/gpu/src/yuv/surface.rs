@@ -95,10 +95,11 @@ impl Drop for ReturnBuffers {
     fn drop(&mut self) {
         // Mapped drops its view and unmap guard first. A failed unmap
         // retires the owner, in which case discard the allocation.
-        if self.owner.check().is_ok()
-            && let Some((slot, buffers)) = self.buffers.take()
-        {
+        let Some((slot, buffers)) = self.buffers.take() else { return };
+        if self.owner.check().is_ok() {
             slot.recycle(buffers);
+        } else {
+            super::Pool::retire(&slot.pool);
         }
     }
 }
@@ -106,7 +107,7 @@ impl Drop for ReturnBuffers {
 impl Pending<'_> {
     fn copy_surface(self) -> Option<Vec<u8>> {
         let size = self.layout.surface_bytes()?;
-        let pipe = self.pipe;
+        let pipe = self.owner.pipe;
         let bytes = self.finish_with(|view, copied| {
             if view.len() as u64 != size {
                 return Err("unexpected surface readback length".into());
@@ -124,14 +125,14 @@ impl Pending<'_> {
     fn lease(self, format: Format) -> Option<SurfaceLease> {
         let size = self.layout.surface_bytes()?;
         let waiting = web_time::Instant::now();
-        let view = self.g.queued_view(&self.map).inspect_err(|e| log::error!(target: "effectcraft_gpu", "surface map: {e}")).ok()?;
+        let view = self.owner.g.queued_view(&self.map).inspect_err(|e| log::error!(target: "effectcraft_gpu", "surface map: {e}")).ok()?;
         let wait = waiting.elapsed();
-        if view.len() as u64 != size || self.g.check_health().is_err() {
+        if view.len() as u64 != size || self.owner.g.check_health().is_err() {
             return None;
         }
         let owner = self.map.owner.clone();
         let storage = Box::new(Mapped { view, _map: Mutex::new(self.map), _release: ReturnBuffers { buffers: Some((self.slot, self.buffers)), owner } });
-        self.pipe.leased(size, wait);
+        self.owner.pipe.leased(size, wait);
         Some(SurfaceLease { format, size: (self.layout.w, self.layout.h), storage })
     }
 }
@@ -358,6 +359,50 @@ mod tests {
         let recycled = submit().unwrap();
         assert_eq!(recycled.buffers.mapped_buffer(), &mapped);
         assert_eq!(recycled.lease(format).unwrap().bytes(), next.bytes());
+    }
+
+    #[test]
+    fn losing_a_device_with_a_borrowed_surface_discards_idle_history_on_release() {
+        let Some(_) = crate::tests::gpu() else { return };
+        let gpu = crate::Gpu::try_headless().unwrap();
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+        let format = Format::P010Le;
+        let src = g.upload_image(&noise(66, 34, 63)).unwrap();
+        let lease = || {
+            let packing = Packing { target: Target::StagedSurface, pipeline, resize: None };
+            start_for(&mut Enc::new(g), pipe, (66, 34), [0.0; 3], conversion(format), packing, |_| Some(src.clone())).unwrap().lease(format).unwrap()
+        };
+        let held = lease();
+        drop(lease());
+        assert!(!pipe.pool.lock().unwrap().free.is_empty());
+        let before = g.packed_movie_traffic();
+        g.device_failure_notifier()("lost with outstanding surface".into());
+        drop(held);
+        assert!(pipe.pool.lock().unwrap().free.is_empty());
+        assert!(Slot::reserve_for(&pipe.pool, 1024, Target::StagedSurface, true).is_none());
+        assert_eq!(g.packed_movie_traffic(), before);
+    }
+
+    #[test]
+    fn a_cancelled_map_exerts_pressure_only_until_its_queue_pin_drops() {
+        let pool = std::sync::Arc::new(Mutex::new(crate::yuv::Pool::default()));
+        let target = Target::StagedSurface;
+        let size = 4096;
+        let charge = target.charge(size).unwrap();
+        let reserve = || Slot::reserve_for(&pool, size, target, false).unwrap().0;
+        let held = reserve();
+        let abandoned = reserve();
+        let fence = abandoned.pin.clone();
+        drop(abandoned);
+        assert!(!pool.lock().unwrap().can_lease(charge));
+        drop(fence);
+        // The temporary-copy path consults pressure before the next reserve.
+        assert!(pool.lock().unwrap().can_lease(charge));
+        assert_eq!(pool.lock().unwrap().bytes(), charge);
+        drop(held);
+        assert_eq!(pool.lock().unwrap().bytes(), 0);
     }
 
     #[test]

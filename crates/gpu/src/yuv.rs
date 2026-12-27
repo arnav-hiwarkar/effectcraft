@@ -325,13 +325,30 @@ struct Pool {
     busy: Vec<(Weak<()>, u64)>,
     overflow: Option<(Weak<()>, u64)>,
     generation: u64,
+    retired: bool,
 }
 
 impl Pool {
+    /// A lost device cannot supply another frame. Drop completed allocations
+    /// and their damage history, but keep every live reader and queue charge.
+    fn retire(owner: &Mutex<Self>) {
+        let mut pool = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !pool.retired {
+            pool.retired = true;
+            pool.generation = pool.generation.wrapping_add(1);
+            let idle = std::mem::take(&mut pool.free);
+            drop(pool);
+            // Buffer destruction can call back into the driver.
+            drop(idle);
+        }
+    }
+
     /// Reserve space for one temporary readback and one overflow slot.
     #[cfg(not(target_arch = "wasm32"))]
     fn can_lease(&self, bytes: u64) -> bool {
-        self.busy.len() < SLOTS - 1 && bytes <= POOL_BYTES / (SLOTS as u64 + 1)
+        // The temporary-copy decision also calls this before reserve_for
+        // prunes weak entries left by a failed or abandoned map.
+        !self.retired && bytes <= POOL_BYTES / (SLOTS as u64 + 1) && self.busy.iter().filter(|(pin, _)| pin.strong_count() != 0).count() < SLOTS - 1
     }
 
     fn busy_bytes(&self) -> u64 {
@@ -359,6 +376,9 @@ impl Slot {
     // Charge the private consumer result until delivery, or staging for a host read.
     fn reserve_for(owner: &Arc<Mutex<Pool>>, size: u64, target: Target, allow_overflow: bool) -> Option<(Self, Option<Buffers>)> {
         let mut pool = owner.lock().ok()?;
+        if pool.retired {
+            return None;
+        }
         pool.busy.retain(|(pin, _)| pin.strong_count() != 0);
         let bytes = target.charge(size)?;
         if bytes > POOL_BYTES - pool.busy_bytes() {
@@ -396,7 +416,7 @@ impl Slot {
         if let Ok(mut pool) = self.pool.lock() {
             let mine = Arc::downgrade(&self.pin);
             pool.busy.retain(|(pin, _)| !pin.ptr_eq(&mine));
-            if pool.generation == self.generation {
+            if !pool.retired && pool.generation == self.generation {
                 pool.free.push(buffers);
                 return true;
             }
@@ -425,11 +445,24 @@ impl YuvPipe {
     }
 }
 
+/// Covers early exits during submission, map failure and abandonment. Check
+/// after the map drops because unmapping can itself retire the context.
+struct ReadbackOwner<'a> {
+    g: &'a crate::GpuContext,
+    pipe: &'a YuvPipe,
+}
+
+impl Drop for ReadbackOwner<'_> {
+    fn drop(&mut self) {
+        if self.g.check_health().is_err() {
+            Pool::retire(&self.pipe.pool);
+        }
+    }
+}
+
 /// A frame whose planes the device is making. Only finish can return buffers
 /// to the pool, after the mapped view is gone and the map has been released.
 pub(crate) struct Pending<'a> {
-    g: &'a crate::GpuContext,
-    pipe: &'a YuvPipe,
     path: Path,
     // Drop order matters on abandonment. Cancel/unmap before releasing the
     // buffers and reader credit. The queue holds its own completion pin.
@@ -437,6 +470,7 @@ pub(crate) struct Pending<'a> {
     buffers: Buffers,
     slot: Slot,
     layout: Layout,
+    owner: ReadbackOwner<'a>,
 }
 
 impl Pending<'_> {
@@ -449,16 +483,16 @@ impl Pending<'_> {
 
     fn finish_with<T>(self, read: impl FnOnce(&[u8], &mut u64) -> Result<T, String>) -> Option<T> {
         let waiting = web_time::Instant::now();
-        let result = self.g.read_queued(self.map, |view| {
+        let result = self.owner.g.read_queued(self.map, |view| {
             let wait = waiting.elapsed();
             let mut copied = 0;
             let start = web_time::Instant::now();
             let output = read(view, &mut copied);
-            self.pipe.copied(self.path, copied, start.elapsed(), wait);
+            self.owner.pipe.copied(self.path, copied, start.elapsed(), wait);
             output
         });
         let planes = result.map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()?;
-        self.g.check_health().ok()?;
+        self.owner.g.check_health().ok()?;
         self.slot.recycle(self.buffers);
         Some(planes)
     }
@@ -697,6 +731,7 @@ fn submit<'a, I: Into<MovieInput>>(
     render: impl FnOnce(&mut Enc<'a>) -> Option<I>,
 ) -> Option<Pending<'a>> {
     let g = e.g;
+    let owner = ReadbackOwner { g, pipe: yp };
     let MovieKernel { path, pipe, layout, params, size, active, loads, input_size, .. } = kernel;
     let (w, h) = (layout.w, layout.h);
     // Abandoned maps can leave the only fitting slot pinned until a poll.
@@ -793,7 +828,7 @@ fn submit<'a, I: Into<MovieInput>>(
     let done = g.work_done()?;
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
     log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, {kind} fused={} bgra_bytes={intermediate} reads={reads} map={size} staged={staged} reused={reused}", extra.is_some());
-    Some(Pending { g, pipe: yp, path, map, buffers, slot, layout })
+    Some(Pending { path, map, buffers, slot, layout, owner })
 }
 
 #[cfg(test)]
@@ -1046,16 +1081,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rejected_mapped_rows_discard_only_their_own_buffers_and_count_the_copy() {
+        let Some(g) = crate::tests::gpu() else { return };
+        let yp = super::YuvPipe::new(&g.ctx.device).unwrap();
+        let src = g.ctx.upload_image(&noise(97, 61, 7)).unwrap();
+        let submit = || super::start_image(&mut Enc::new(&g.ctx), &yp, &src, [0.0; 3], Conversion::Rgb8(Yuv420::default())).unwrap();
+        let other = submit();
+        let bad = submit();
+        let rejected = bad.buffers.mapped_buffer().clone();
+        let layout = bad.layout;
+        let result = bad.finish_with(|view, copied| {
+            // Simulate a short final plane after Y and U were copied.
+            layout.read_counted::<u8>(&view[..view.len() - 1], copied)
+        });
+        assert!(result.is_none());
+        let traffic = *yp.traffic.lock().unwrap();
+        assert!(traffic.host_reads > 0 && traffic.host_reads < layout.size());
+        assert_eq!(traffic.host_reads, traffic.host_writes);
+        assert_eq!(traffic.planar.host_payload, traffic.host_reads);
+        assert!(yp.pool.lock().unwrap().free.is_empty());
+        let expected = other.finish().unwrap();
+        let next = submit();
+        assert_ne!(next.buffers.mapped_buffer(), &rejected);
+        assert_eq!(next.finish().unwrap(), expected);
+    }
+
+    #[test]
     fn loss_before_consumption_discards_packed_frames() {
         let Some(_) = crate::tests::gpu() else { return };
         let g = crate::Gpu::try_headless().unwrap();
         let yp = g.ctx.yuv_pipe().unwrap();
         let src = g.ctx.upload_image(&noise(97, 61, 7)).unwrap();
         let submit = || super::start_image(&mut Enc::new(&g.ctx), yp, &src, [0.0; 3], Conversion::Rgb8(Yuv420::default()));
+        // Leave an unrelated completed allocation in the cache. The failed
+        // eight-bit frame must invalidate that history as well as its own.
+        super::start_image(&mut Enc::new(&g.ctx), yp, &src, [0.0; 3], Conversion::Main10).unwrap().finish().unwrap();
+        let before = g.ctx.packed_movie_traffic();
         let pending = submit().unwrap();
+        assert!(!yp.pool.lock().unwrap().free.is_empty());
         g.ctx.device_failure_notifier()("lost during packed readback".into());
         assert!(pending.finish().is_none());
         assert!(yp.pool.lock().unwrap().free.is_empty());
+        let after = g.ctx.packed_movie_traffic();
+        assert!(after.map_bytes > before.map_bytes && after.storage_writes > before.storage_writes);
+        assert_eq!((after.acquired_views, after.host_reads, after.host_writes), (before.acquired_views, before.host_reads, before.host_writes));
         assert!(submit().is_none());
         assert!(g.ctx.check_health().unwrap_err().contains("lost during packed readback"));
     }
