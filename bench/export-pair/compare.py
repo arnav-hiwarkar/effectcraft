@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import geometric_mean, median
 import sys
 
-from run import FULL, SMOKE
+from run import DEMO, FULL, SMOKE
 
 
 def summarize(rows, cases, baseline, candidate, repeat):
@@ -56,6 +56,18 @@ def paired_ratios(pairs):
             for metric in ("wall_s", "process_s", "max_rss_kib")}
 
 
+def demo_verdict(status, pairs):
+    if status != "FILE_MATCH" or pairs is None:
+        return "REJECT"
+    if len(pairs[0]) < 5:
+        return "SCREEN"
+    if paired_ratios(pairs)["wall_s"] < 1.10:
+        return "KILLED"
+    if max(r["max_rss_kib"] for r in pairs[1]) > max(r["max_rss_kib"] for r in pairs[0]):
+        return "RSS_REGRESSION"
+    return "PASS"
+
+
 def aggregate(verdicts):
     # One vote per complete case. No subset scores when a decoder or trial failed.
     if not verdicts or any(pairs is None for _, _, pairs in verdicts):
@@ -74,12 +86,14 @@ def main():
     parser.add_argument("baseline")
     parser.add_argument("candidate")
     parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--full", action="store_true")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--full", action="store_true")
+    suite.add_argument("--demo", action="store_true", help="complete cold H.264 intro, frames 0–299")
     parser.add_argument("--codecs-only", action="store_true")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("expected at least one measurement")
-    cases = FULL if args.full else SMOKE
+    cases = DEMO if args.demo else FULL if args.full else SMOKE
     if args.codecs_only:
         cases = [case for case in cases if case[1] != "raw"]
     rows = [json.loads(line) for line in args.receipts.read_text().splitlines()]
@@ -94,6 +108,11 @@ def main():
         peaks = [max(r["max_rss_kib"] for r in group) / 1024 for group in pairs]
         metrics = [*times, ratios["wall_s"], *peaks, ratios["process_s"], ratios["max_rss_kib"]]
         print(*case, status, *(f"{number:.3f}" for number in metrics))
+    if args.demo:
+        (_, status, pairs), = verdicts
+        verdict = demo_verdict(status, pairs)
+        print("cold demo H.264", verdict)
+        return int(verdict != "PASS")
     summary = aggregate(verdicts)
     if not summary:
         print("Aggregate withheld due to incomplete or changed output")

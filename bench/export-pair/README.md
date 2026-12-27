@@ -322,3 +322,19 @@ above 1.10 or any job wall regression above 2%. Drift in file bytes,
 decoded frames or stream description aborts scoring. Inspect individual
 rows for noise and route eligibility. These timings include fallback
 paths. They don't measure warm project reuse, cuts-only, HW or PNG.
+
+### Cold H.264 demo gate
+
+Stage the same caller on both sides. Use distinct binary names and a fresh receipt path.
+
+```sh
+python3 run.py demo.jsonl /path/base /path/candidate --demo --repeat 5 --threads 4 --cpu
+python3 compare.py demo.jsonl base candidate --demo --repeat 5
+```
+
+This runs frames 0–299 of the 1080p intro at 4500 kb/s. The three-frame smoke
+case still starts at frame 12. Each pair alternates launch order. The gate needs
+five or more complete pairs, identical files and decoded frames, median paired
+export wall speedup ≥1.10× and no increase in peak RSS. Only PASS returns zero.
+The separate process ratio includes startup. Render and encode busy times may
+overlap. Do not add them or infer wall shares from them.

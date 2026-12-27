@@ -1,7 +1,7 @@
 """Checks for false speedups caused by incomplete pairs or silent output changes."""
 import unittest
 
-from compare import SMOKE, aggregate, summarize
+from compare import SMOKE, aggregate, demo_verdict, summarize
 
 
 class Pairs(unittest.TestCase):
@@ -37,6 +37,17 @@ class Pairs(unittest.TestCase):
         self.assertEqual(summary["wall_s"][1:], (other, 0.25))
         self.assertEqual(summary["max_rss_kib"][1], self.case)
         self.assertFalse(aggregate(rows + [(SMOKE[2], "INCOMPLETE", None)]))
+
+    def test_demo_requires_whole_export_gain_and_no_peak_regression(self):
+        pairs = [[self.base] * 5, [self.head] * 5]
+        self.assertEqual(demo_verdict("FILE_MATCH", pairs), "PASS")
+        self.assertEqual(demo_verdict("PIXEL_MATCH", pairs), "REJECT")
+        self.assertEqual(demo_verdict("INCOMPLETE", None), "REJECT")
+        self.assertEqual(demo_verdict("FILE_MATCH", [side[:3] for side in pairs]), "SCREEN")
+        pairs[1][0] = dict(self.head, max_rss_kib=101)
+        self.assertEqual(demo_verdict("FILE_MATCH", pairs), "RSS_REGRESSION")
+        pairs[1][:3] = [dict(self.head, wall_s=0.95, encode_s=0.001)] * 3
+        self.assertEqual(demo_verdict("FILE_MATCH", pairs), "KILLED")
 
     def test_bad_metrics_cannot_improve_the_score(self):
         for changes in (dict(process_s=float("nan")), dict(max_rss_kib=-1), dict(threads=0)):

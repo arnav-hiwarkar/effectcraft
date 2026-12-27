@@ -24,6 +24,7 @@ SMOKE += [
     ("alpha", "prores", 640, 360, 6),
     ("cards", "h264", 960, 540, 24),
 ]
+DEMO = [("demo-full", "h264", 1920, 1080, 300)]
 FULL = [(scene, "raw", 1920, 1080, 24 if scene.startswith("matte") else 12) for scene in SCENES] + SMOKE[len(SCENES):]
 
 
@@ -121,7 +122,9 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--cpu", action="store_true", help="include process CPU milliseconds per frame and average core use")
-    parser.add_argument("--full", action="store_true")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--full", action="store_true")
+    suite.add_argument("--demo", action="store_true", help="complete cold H.264 intro, frames 0–299")
     parser.add_argument("--codecs-only", action="store_true")
     args = parser.parse_args()
     bins = [(p.resolve(strict=True), digest(p)) for p in args.binaries]
@@ -129,7 +132,7 @@ def main():
         parser.error("positive repeat and threads, unique binary names required")
     failed = False
     with args.results.open("x") as receipts:
-        for i, case in enumerate(FULL if args.full else SMOKE):
+        for i, case in enumerate(DEMO if args.demo else FULL if args.full else SMOKE):
             if args.codecs_only and case[1] == "raw":
                 continue
             for rep in range(args.repeat):

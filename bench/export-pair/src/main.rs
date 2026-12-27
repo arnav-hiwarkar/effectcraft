@@ -50,7 +50,7 @@ fn effect(p: &mut Project, l: &mut Layer, id: &str, param: &str, value: f64, (w,
 
 fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
     let demo_name = match name {
-        "demo" => Some(demo::MAIN_COMP),
+        "demo" | "demo-full" => Some(demo::MAIN_COMP),
         "demo-lower" => Some("Lower Third"),
         "demo-3d" => Some(demo::SHOWCASE_3D),
         _ => None,
@@ -297,10 +297,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let rate = project.comp(comp).ok_or("missing comp")?.frame_rate;
     let frames: i64 = count.parse()?;
-    if !(1..=300).contains(&frames) || rate.tick_of(12 + frames) > project.comp(comp).ok_or("missing comp")?.duration {
+    // Keep the existing smoke window intact. The complete intro has no preroll to spare.
+    let first = if name == "demo-full" { 0 } else { 12 };
+    if !(1..=300).contains(&frames) || rate.tick_of(first + frames) > project.comp(comp).ok_or("missing comp")?.duration {
         return Err("expected 1 to 300 frames within the composition".into());
     }
-    let settings = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(12), end: rate.tick_of(12 + frames) }, ..Default::default() };
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(first), end: rate.tick_of(first + frames) }, ..Default::default() };
     let job = Job {
         project: &project,
         comp,
