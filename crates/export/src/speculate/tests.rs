@@ -71,6 +71,30 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
     assert_eq!(std::fs::read(&path).unwrap(), delivered);
     assert!(worker.receipt().wasted_frames > 0);
 
+    // Same revision, range and quality. Neither change can use the sealed
+    // tail, and a fresh export must not keep its private cache alive.
+    let mut av1 = output.clone();
+    av1.format = OutputFormat::Av1;
+    let mut main10 = output.clone();
+    main10.codec.profile = CodecProfile::Main10;
+    for incompatible in [&av1, &main10] {
+        assert!(warm(&mut worker, job(&output), 3));
+        let stale = Arc::downgrade(&worker.ready.as_ref().unwrap().spool.cache);
+        let before = worker.receipt();
+        let mut progressed = false;
+        let fresh = worker
+            .export(job(incompatible), &mut |_| {
+                progressed = true;
+                assert!(stale.upgrade().is_none());
+                true
+            })
+            .unwrap();
+        assert!(progressed);
+        assert_eq!(fresh.timing.reused_frames, 0);
+        assert_eq!(worker.receipt().misses, before.misses + 1);
+        assert_eq!(worker.receipt().wasted_frames - before.wasted_frames, report.timing.reused_frames);
+    }
+
     assert!(warm(&mut worker, job(&output), 3));
     let miss = worker.export(job(&changed), &mut |_| true).unwrap();
     assert_eq!(miss.timing.reused_frames, 0);
