@@ -51,7 +51,7 @@ Bytes the hardware movie used, relative to software bytes at the same PSNR:
 - **HEVC fails** a budget of 15% more bytes on both scenes.
 - **H.264 passes** it against the built-in encoder, but was only 1.5 to 1.7 times
   as fast before correcting for quality.
-- Software saves just 3 to 14% of its encoder time at the hardware's luma quality.
+- Software saves just 6 to 14% of its encoder time at the hardware's luma quality.
   Scaling the median export times by that gives about 9.4 (moving) and 11.1 (title)
   times for HEVC, and 1.4 and 1.6 times for H.264.
 
