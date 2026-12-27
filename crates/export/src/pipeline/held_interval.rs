@@ -35,12 +35,31 @@ impl Cx<'_> {
             return None;
         }
         let candidate = |k| {
-            let times = spans.interval(self.settings.frame_time(comp, k))?;
+            let at = self.settings.frame_time(comp, k);
+            let times = spans.interval(at)?;
+            if !times.contains(&at) {
+                return None;
+            }
             let span = Interval { times, frames, to };
             let neighbour = span.contains(self, comp, k + 1) || (k > 0 && span.contains(self, comp, k - 1));
-            (span.contains(self, comp, k) && neighbour).then_some(span)
+            neighbour.then_some(span)
         };
-        candidate(last).or_else(|| ks.iter().copied().min().filter(|&k| k != last).and_then(candidate))
+        if let Some(span) = candidate(last) {
+            return Some(span);
+        }
+        let first = ks.iter().copied().min().filter(|&k| k != last)?;
+        if let Some(span) = candidate(first) {
+            return Some(span);
+        }
+        // A sparse pass can straddle both ramps of a long title. Probe
+        // at most one more requested lane. An unsampled midpoint cannot
+        // seed the retained picture.
+        if ks.len() < 3 || !self.can_hold() {
+            return None;
+        }
+        let middle = first.midpoint(last);
+        let k = ks.iter().copied().filter(|&k| first < k && k < last).min_by_key(|k| k.abs_diff(middle))?;
+        candidate(k)
     }
 }
 
@@ -305,6 +324,35 @@ mod tests {
         assert_ne!(actual[0].planes(8, size.1, size.2).unwrap(), actual[1].planes(8, size.1, size.2).unwrap());
         for p in &actual[1..] {
             assert!(matches!(p, Pixels::Held420(a) if Arc::ptr_eq(a, reference)));
+        }
+    }
+
+    #[test]
+    fn sparse_pass_carries_an_interior_plateau_between_moving_ends() {
+        let rate = FrameRate::FPS_25;
+        let (mut project, id, _) = with_soundtrack();
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap().keys =
+            [(0, 0.0), (3, 100.0), (7, 100.0), (9, 0.0)].map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v))).into();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let job = movie_job(&project, id, &settings, &output);
+        let cx = ordinary(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let pass = |ks| block_on(cx.gop_frames(comp, ks, size, input, false));
+        let seed = pass(vec![8, 1, 4, 2]);
+        let Pixels::Held420(reference) = &seed[2] else { panic!("missing interior reference") };
+        // The midpoint is held but none of these requests is on it.
+        assert!(cx.gop_interval(comp, &[1, 2, 8], size, input, false).is_none());
+        let ks = vec![5, 1, 8, 6];
+        let actual = pass(ks.clone());
+        let fresh = block_on(cx.draw_gop(comp, ks.clone(), size, input, false));
+        assert_eq!(actual.len(), ks.len());
+        assert_eq!(fresh.len(), ks.len());
+        for ((picture, expected), k) in actual.iter().zip(&fresh).zip(ks) {
+            assert_eq!(picture.planes(8, size.1, size.2).unwrap(), expected.planes(8, size.1, size.2).unwrap());
+            assert_eq!(matches!(picture, Pixels::Held420(p) if Arc::ptr_eq(p, reference)), (3..7).contains(&k));
         }
     }
 
