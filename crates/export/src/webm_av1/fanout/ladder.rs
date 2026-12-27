@@ -162,6 +162,15 @@ struct Video {
 }
 
 impl Video {
+    // Only charged packets count against the group limit. A parallel
+    // encode may also have produced an uncharged packet for this tick.
+    fn discard_group(&mut self) -> usize {
+        self.pending = None;
+        let bytes = self.group.drain(..).map(|block| block.data.capacity()).sum();
+        self.mux.clear();
+        bytes
+    }
+
     fn open(job: &Cx, output: &OutputModule, first: usize, rate: FrameRate, room: &mut u64, scales: &mut Vec<Scale>) -> Result<Self> {
         let comp = job.comp().ok_or(ExportError::NoComp)?;
         let (w, h) = output.output_size(comp, job.settings);
@@ -335,6 +344,9 @@ impl<'a> Ladder<'a> {
             self.poses.clear();
         }
         self.scales.truncate(slots);
+        for video in &mut self.videos[videos..] {
+            self.remaining += video.discard_group();
+        }
         self.videos.truncate(videos);
         self.active.truncate(keep);
     }
@@ -486,7 +498,10 @@ impl Renditions for Ladder<'_> {
         let scales = &self.scales;
         let mut keep = 0;
         let mut parallel = false;
-        'batches: for batch in self.videos.chunks_mut(width) {
+        let mut eligible = self.videos.len();
+        'batches: while keep < eligible {
+            let end = (keep + width).min(eligible);
+            let batch = &mut self.videos[keep..end];
             // The codec's output size is unknown until its history advances.
             // Split unused group space before dispatch. Near the limit, give
             // each rung the whole remainder in turn to avoid needless refusals.
@@ -504,10 +519,11 @@ impl Renditions for Ladder<'_> {
             }
             // Only the owner transfers packets into mux storage, in queue
             // order. A failure drops the advanced suffix with its histories.
-            for video in batch {
+            while keep < end.min(eligible) {
                 if stopped(job) {
                     break 'batches;
                 }
+                let video = &mut self.videos[keep];
                 let packet = if concurrent {
                     video.pending.take()
                 } else {
@@ -518,14 +534,25 @@ impl Renditions for Ladder<'_> {
                 if let Some(pool) = self.pool {
                     let ceiling = effectcraft_render::memory::Accountant::global().budget();
                     let acquire = || pool.acquire(&[(Stage::Mux, bytes)], ceiling);
-                    // Drop optional retention before abandoning an advanced
-                    // encoder. Retry once without waiting for other owners.
-                    let permit = acquire().or_else(|| if self.poses.yield_to_mux() { acquire() } else { None });
+                    // A later rate can still own packets from earlier ticks
+                    // of this group. It cannot publish if this video fails.
+                    // After poses, retire those groups from the back, retrying
+                    // only when storage was returned. Defer all writer joins
+                    // until the surviving prefix has its reservations.
+                    let mut permit = acquire().or_else(|| if self.poses.yield_to_mux() { acquire() } else { None });
+                    while permit.is_none() && eligible > keep + 1 {
+                        eligible -= 1;
+                        let freed = self.videos[eligible].discard_group();
+                        self.remaining += freed;
+                        if freed > 0 {
+                            permit = acquire();
+                        }
+                    }
                     let Some(permit) = permit else { break 'batches };
-                    video.mux.push(permit);
+                    self.videos[keep].mux.push(permit);
                 }
                 self.remaining -= bytes;
-                video.group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
+                self.videos[keep].group.push(Block { ms: frame_ms(self.rate, index), track: 1, key: packet.key, data: packet.data, discard_ns: 0 });
                 keep += 1;
             }
         }
