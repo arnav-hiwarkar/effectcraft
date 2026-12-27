@@ -67,7 +67,9 @@ fn repeat_export_invalidates_static_spans_after_edits() {
                     _ => {}
                 }
                 let r = Renderer::new(&revision, &NoFootage, RenderOpts::default());
-                let memo = FrameKeys::for_export(&r, id, 16);
+                let memo = FrameKeys::export_plan(&r, id, 16, false);
+                let spans = FrameKeys::export_plan(&r, id, 16, true);
+                assert!(spans.solid_spans);
                 assert!(memo.activity.is_some());
                 let walk = FrameKeys::new(&r, id);
                 let mut caught = false;
@@ -77,18 +79,22 @@ fn repeat_export_invalidates_static_spans_after_edits() {
                     let key = r.frame_key(id, time, &memo).unwrap();
                     assert_eq!(Some(key), r.frame_key(id, time, &walk));
                     let cold = r.comp_frame(id, time);
+                    let span_key = r.frame_key(id, time, &spans).unwrap();
+                    assert!(*history.entry(span_key).or_insert_with(|| cold.clone()) == cold, "{start}..{end} {edit} stale span hit {frame}");
                     let picture = history.entry(key).or_insert_with(|| cold.clone());
                     assert!(*picture == cold, "{start}..{end} {edit} stale frame {frame}");
                     if edit == "original" {
-                        baseline.push(key);
+                        baseline.push((key, span_key));
                     } else if edit == "undo" {
-                        assert_eq!(key, baseline[slot]);
+                        assert_eq!((key, span_key), baseline[slot]);
                     } else {
                         // Negative control: replay as though this edit were omitted.
-                        caught |= history[&baseline[slot]] != cold;
+                        let changed = history[&baseline[slot].0] != cold;
+                        caught |= changed;
+                        assert_eq!(span_key != baseline[slot].1, changed, "{start}..{end} {edit} frame {frame}");
                         if frame < start || frame >= end + i64::from(edit == "extend") {
                             outside += 1;
-                            hits += usize::from(key == baseline[slot]);
+                            hits += usize::from(key == baseline[slot].0);
                         }
                     }
                 }
@@ -101,6 +107,51 @@ fn repeat_export_invalidates_static_spans_after_edits() {
 }
 
 #[test]
+fn solid_repeats_follow_sampled_activity_across_subframe_trims() {
+    let (mut p, outer, id) = nested();
+    let rate = FrameRate::FPS_30;
+    let mut seed = 0x5eed_u32;
+    let mut history = HashMap::new();
+    for _ in 0..256 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let start = rate.tick_of(i64::from(seed % 8));
+        let end = rate.tick_of(8 + i64::from((seed >> 8) % 8));
+        let mut previous: Option<(Vec<u128>, [u128; 2])> = None;
+        // Neither trim crosses a progressive sample. Probe the single ticks
+        // too, as a different sampling schedule must still see the change.
+        for offset in [0, 1 + i64::from(seed) % (rate.tick_of(1).0 - 1)] {
+            let layer = &mut p.comp_mut(id).unwrap().layers[0];
+            (layer.in_point, layer.out_point) = (Tick(start.0 - offset), Tick(end.0 - offset));
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let keys = FrameKeys::export_plan(&r, id, 16, true);
+            assert!(keys.solid_spans);
+            let mut sample = |t| {
+                let key = r.frame_key(id, t, &keys).unwrap();
+                let fresh = r.comp_frame(id, t);
+                assert!(*history.entry(key).or_insert_with(|| fresh.clone()) == fresh, "seed {seed} at {t:?}");
+                key
+            };
+            let sequence: Vec<_> = (0..16).map(|i| r.frame_key(id, rate.tick_of(i), &keys).unwrap()).collect();
+            let edges = [sample(Tick(start.0 - 1)), sample(Tick(end.0 - 1))];
+            if let Some((prior, boundaries)) = previous {
+                assert_eq!(sequence, prior);
+                assert_ne!(edges[0], boundaries[0]);
+                assert_ne!(edges[1], boundaries[1]);
+            }
+            previous = Some((sequence, edges));
+        }
+    }
+    let tint = effect(&mut p, "ec.color.tint");
+    p.comp_mut(id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(tint.into());
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    for comp in [id, outer] {
+        let keys = FrameKeys::export_plan(&r, comp, 16, true);
+        assert!(!keys.solid_spans);
+        assert_eq!(r.frame_key(comp, Tick::ZERO, &keys), r.frame_key(comp, Tick::ZERO, &FrameKeys::new(&r, comp)));
+    }
+}
+
+#[test]
 fn export_keys_keep_a_single_tick_flash_between_identical_holds() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -110,7 +161,7 @@ fn export_keys_keep_a_single_tick_flash_between_identical_holds() {
     let partial = AtomicBool::new(false);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
     r.partial = Some(&partial);
-    let memo = FrameKeys::for_export(&r, inner, 240);
+    let memo = FrameKeys::export_plan(&r, inner, 240, false);
     let ordinary = FrameKeys::new(&r, inner);
     // Visit both sides of the flash before sampling the flash itself.
     for i in (0..240).step_by(2).chain((0..240).rev().step_by(2)) {
