@@ -62,7 +62,8 @@ fn refresh(src: &[u8], dst: &mut Vec<u8>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hardware::software::{I420, InputPicture, Upload, channel, sync_channel};
+    use crate::hardware::software::{HardwareJob, I420, InputPicture, Job, Packet, Samples, Session, Upload, channel, holds, sync_channel};
+    use std::io;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -122,6 +123,51 @@ mod tests {
             let upload: Upload = next.try_recv().unwrap();
             assert_eq!(upload.view().unwrap().planes, planes);
             recycle.send(upload.recycle()).unwrap();
+        }
+    }
+
+    #[test]
+    fn worker_failure_cannot_turn_into_an_empty_successful_drain_on_retry() {
+        for queued in [false, true] {
+            let (frames, _next) = sync_channel(2);
+            let (recycle, idle) = sync_channel(2);
+            drop(recycle);
+            let (done, packets) = channel();
+            let worker = std::thread::spawn(move || {
+                if queued {
+                    // Output is provisional even if it beats the last write.
+                    done.send(Packet { index: 0, grid_pts: 0, picture: effectcraft_software::Picture::HevcIdr, bytes: vec![1] }).unwrap();
+                }
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "interrupted encoder write"))
+            });
+            let stream = Stream {
+                pixels: 4096,
+                queued,
+                frames: Some(frames),
+                idle,
+                packets,
+                worker: Some(worker),
+                pressure: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            let mut job = Job {
+                offline: None,
+                stream: Session::Running(holds::Session::Pipe { stream, first: 0, den: 1, reused: 0 }),
+                quality: None,
+                config: Vec::new(),
+                stop: None,
+                description: String::new(),
+                den: 1,
+                samples: Samples::new(Provider::KvazaarHevcFast),
+                groups: None,
+                probe: None,
+                rejected: false,
+            };
+            let first = if queued { job.finish().map(drop) } else { job.submit(&[96; 4096], &[128; 1024], &[128; 1024]) };
+            assert!(matches!(first, Err(ExportError::Encode(why)) if why.contains("interrupted encoder write")));
+            assert_eq!(job.no_input_dispatched(), !queued);
+            assert!(job.take_packets().is_err());
+            assert!(job.finish().is_err());
         }
     }
 }

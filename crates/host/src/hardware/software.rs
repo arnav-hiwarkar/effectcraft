@@ -930,10 +930,28 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    // A worker's join result can be taken only once. Once a Kvazaar
+    // operation fails, another poll or drain must not mistake that absent
+    // handle for a clean exit. Preserve the original error and queued flag.
+    fn perform<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, ExportError>) -> Result<T, ExportError> {
+        self.usable()?;
+        let result = operation(self);
+        if result.is_err() && kvazaar::uses_planar_pipe(self.samples.provider) {
+            self.stop_stream();
+        }
+        result
+    }
+
+    fn stop_stream(&mut self) {
+        self.rejected = true;
+        if let Session::Running(stream) = &self.stream {
+            stream.cancel();
+        }
+    }
+
     // Resolve scene grain from the actual first luma plane before either
     // input representation can start the live encoder or consume a credit.
     fn submit_planar(&mut self, input: holds::Input<'_>) -> Result<(), ExportError> {
-        self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
         if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
             limits.check()?;
@@ -1059,34 +1077,33 @@ impl HardwareJob for Job<'_> {
         !self.accepts_surface()
     }
     fn submit_shared_i420(&mut self, picture: SharedI420) -> Result<(), ExportError> {
-        self.submit_planar(holds::Input::Shared(&picture))
+        self.perform(|job| job.submit_planar(holds::Input::Shared(&picture)))
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         if self.accepts_surface() {
             return self.submit_packed(packed::Input::Eight([y, u, v]));
         }
-        self.submit_planar(holds::Input::Planes([y, u, v]))
+        self.perform(|job| job.submit_planar(holds::Input::Planes([y, u, v])))
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        self.usable()?;
-        let ready = self.stream.active()?.drain(None)?;
-        self.packets(ready)
+        self.perform(|job| {
+            let ready = job.stream.active()?.drain(None)?;
+            job.packets(ready)
+        })
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        self.usable()?;
-        let rest = self.stream.active()?.drain(Some(Limits { stop: self.stop, by: None }))?;
-        let packets = self.packets(rest)?;
-        if let Some(groups) = &self.groups {
-            groups.order.complete().map_err(ExportError::Encode)?;
-        }
-        Ok(packets)
+        self.perform(|job| {
+            let rest = job.stream.active()?.drain(Some(Limits { stop: job.stop, by: None }))?;
+            let packets = job.packets(rest)?;
+            if let Some(groups) = &job.groups {
+                groups.order.complete().map_err(ExportError::Encode)?;
+            }
+            Ok(packets)
+        })
     }
     fn reject(&mut self, why: &str) {
         log::warn!(target: "effectcraft_host", "stopped the software encoder: {why}");
-        self.rejected = true;
-        if let Session::Running(stream) = &self.stream {
-            stream.cancel();
-        }
+        self.stop_stream();
     }
 }
 

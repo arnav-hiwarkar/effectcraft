@@ -197,6 +197,45 @@ fn only_clean_master_synthesis_supplies_a_reopenable_private_table() -> io::Resu
 }
 
 #[test]
+fn kvazaar_output_and_eof_cannot_mask_a_short_final_chroma_write() -> io::Result<()> {
+    let movie = Request { provider: Provider::KvazaarHevcFast, ..request(1) };
+    let slots = Slots::reusable(movie, 6144)?;
+    let mut receipt = DrainReceipt::new(movie, [0; 32], slots.usage);
+    let (input, frames) = mpsc::sync_channel(1);
+    let (events, done) = mpsc::sync_channel(1);
+    let started = AtomicU32::new(0);
+    let mut frames = Some(frames);
+    let mut pending = VecDeque::new();
+    let result = pump(
+        input,
+        || {
+            if let Some(frames) = frames.take() {
+                // The real writer runs out of space one byte before the end
+                // of V. Deliver both reader events before its error.
+                let mut short = [0u8; 4096 + 1024 + 1023];
+                let error = write_frames(&mut short[..], frames, &events, &started, movie).err().expect("short pipe");
+                assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+                assert!(done.try_recv().is_err());
+                let idr = Packet { index: 0, grid_pts: 0, picture: Picture::HevcIdr, bytes: vec![1] };
+                pending.push_back(Ok(Event::Packet(idr, started.load(Ordering::Acquire))));
+                pending.push_back(Ok(Event::Eof));
+                pending.push_back(Err(error));
+            }
+            pending.pop_front().expect("unexpected event request")
+        },
+        &mut receipt,
+        &AtomicBool::new(false),
+        slots.free,
+        |_, _| Ok(()),
+        |_| Ok(()),
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+    assert_eq!(receipt.frames_written, 0);
+    assert!(receipt.validate(movie, [0; 32]).is_err());
+    Ok(())
+}
+
+#[test]
 fn shared_writer_uses_original_planes_even_on_short_writes_and_rejects_invalid_views_before_credit() -> io::Result<()> {
     use std::sync::Arc;
 
