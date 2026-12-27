@@ -31,6 +31,7 @@ pub(super) fn enabled(work: &Work) -> bool {
 /// leader's complete bitrate history. The queue shares its renderer choice.
 pub(super) struct Stages {
     packets: bool,
+    mirrors: bool,
     ladder: bool,
     pcm: bool,
     pending: VecDeque<Publication>,
@@ -39,6 +40,7 @@ pub(super) struct Stages {
 impl Stages {
     pub(super) fn new() -> Self {
         Self {
+            mirrors: std::env::var_os("EFFECTCRAFT_MP4_FANOUT").is_some_and(|v| v == "1"),
             packets: std::env::var("EFFECTCRAFT_AV1_FANOUT").is_ok_and(|v| v == "1"),
             ladder: std::env::var("EFFECTCRAFT_AV1_LADDER").is_ok_and(|v| v == "1"),
             pcm: std::env::var("EFFECTCRAFT_PCM_FANOUT").is_ok_and(|v| v == "1"),
@@ -70,6 +72,7 @@ impl Stages {
         }
         let enabled = match job.item.output.format {
             OutputFormat::Av1 => self.packets,
+            OutputFormat::H264 | OutputFormat::Hevc => self.mirrors,
             OutputFormat::Wav | OutputFormat::Aiff => self.pcm,
             OutputFormat::WebM => self.ladder && job.item.output.webm_codec == WebmVideoCodec::Av1,
             _ => false,
@@ -91,7 +94,7 @@ impl Stages {
             followers
         };
         let next = followers.first()?;
-        if next.item.output.format == OutputFormat::Av1 || job.item.output.format == OutputFormat::WebM {
+        if matches!(next.item.output.format, OutputFormat::Av1 | OutputFormat::H264 | OutputFormat::Hevc) || job.item.output.format == OutputFormat::WebM {
             // Only the leader renders. Never block on deferred GPU readback
             // or bypass quota-based routing for an independent destination.
             if effectcraft_render::passes::is_deferred(job.accel) || (job.storage.is_some() && job.item.settings.storage_overflow) {
@@ -130,7 +133,11 @@ fn needs_reconstruction(project: &Project, planned: &PlannedOutput) -> bool {
 }
 
 fn compatible_format(leader: &OutputModule, next: &OutputModule) -> bool {
-    if leader.format.is_audio_only() {
+    if matches!(leader.format, OutputFormat::H264 | OutputFormat::Hevc) {
+        // Avoid invoking fanout for a different rate, soundtrack or codec.
+        let projected = OutputModule { name: next.name.clone(), output: next.output.clone(), ..leader.clone() };
+        projected == *next
+    } else if leader.format.is_audio_only() {
         next.format.is_audio_only() && leader.audio_sample_rate == next.audio_sample_rate
     } else {
         next.format == OutputFormat::WebM && next.webm_codec == WebmVideoCodec::Av1
@@ -389,6 +396,23 @@ mod tests {
         assert_eq!(companions(&split).len(), 1);
         outputs[1].item.settings.frame_rate = Some(FrameRate::FPS_29_97);
         assert!(companions(&outputs).is_empty());
+    }
+
+    #[test]
+    fn mp4_mirrors_stop_at_the_first_track_or_rate_change() {
+        for format in [OutputFormat::H264, OutputFormat::Hevc] {
+            let mut outputs = [delivery(1, "a.mp4"), delivery(2, "b.mp4"), delivery(3, "c.mp4")];
+            for planned in &mut outputs {
+                planned.item.output.format = format;
+            }
+            assert_eq!(companions(&outputs).len(), 2);
+            outputs[2].item.output.audio_channels = 1;
+            outputs[0].item.output.audio_channels = 2;
+            outputs[1].item.output.audio_channels = 2;
+            assert_eq!(companions(&outputs).len(), 1);
+            outputs[1].item.output.bitrate_kbps += 1;
+            assert!(companions(&outputs).is_empty());
+        }
     }
 
     #[test]

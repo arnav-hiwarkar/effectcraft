@@ -1189,6 +1189,16 @@ pub struct HardwareExporter {
 }
 
 impl HardwareExporter {
+    // Both normal and mirrored exports negotiate through the same
+    // calibrated provider. Never open a new session for a copy.
+    fn movie_policy(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
+        #[cfg(not(target_os = "linux"))]
+        let auto_screen = false;
+        (auto_screen || self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto)).then_some(auto_screen)
+    }
+
     pub fn new(hardware: VideoHelperEncoder) -> Self {
         Self { files: FileExporter::default(), hardware, automatic: false }
     }
@@ -1213,7 +1223,17 @@ impl Exporter for HardwareExporter {
         if !self.automatic {
             return None;
         }
-        self.files.export_fanout(job, followers, progress)
+        if !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc) {
+            return self.files.export_fanout(job, followers, progress);
+        }
+        if job.staged_timeline {
+            return None;
+        }
+        let Some(auto_screen) = self.movie_policy() else {
+            return self.files.fanout_with(job, followers, Some(&self.hardware), progress);
+        };
+        let movie = nvenc::Movie::new(&self.hardware, job, auto_screen);
+        self.files.fanout_with(job, followers, Some(&movie), progress)
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
         // Automatic selection must not replace an explicit request for
@@ -1225,13 +1245,9 @@ impl Exporter for HardwareExporter {
         {
             return self.files.export_async(job, progress);
         }
-        #[cfg(target_os = "linux")]
-        let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
-        #[cfg(not(target_os = "linux"))]
-        let auto_screen = false;
-        if !auto_screen && !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
+        let Some(auto_screen) = self.movie_policy() else {
             return self.files.export_with(job, None, Some(&self.hardware), progress);
-        }
+        };
         Box::pin(async move {
             let movie = nvenc::Movie::new(&self.hardware, job, auto_screen);
             self.files.export_with(job, None, Some(&movie), progress).await

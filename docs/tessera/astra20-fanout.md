@@ -14,11 +14,11 @@ The public Rust entry point `export_av1_fanout` returns the MP4 report and a pre
 
 ## Identical MP4 deliveries
 
-With the same opt-in, place up to 15 adjacent AV1 MP4 copies after an AV1 MP4 leader in one strict native queue item. Use the same settings, including the soundtrack and all metadata controls. Only the module name and destination template can differ. The first follower selects either MP4 copies or WebM companions. A different container, a split module or an edited output ends that run. The queue resumes at the first unstaged slot.
+With the same opt-in, place up to 15 adjacent AV1 MP4 copies after an AV1 MP4 leader in one strict native queue item. Use the same settings, including the soundtrack and all metadata controls. Only the module name and destination template can differ. A CPU batch without storage routing may interleave matching AV1 WebM companions and MP4 copies. A split module or incompatible output ends that run. The queue resumes at the first unstaged slot.
 
 The MP4 copy path accepts an attached synchronous compositor in the native GUI. Deferred readback, active quota routing, external encoders, RGBA, project links, sinks and timeline staging are excluded. Use fresh absolute sibling paths and stable source files. With an attached quota hook, turn off storage overflow. The host still respects the queue's progress and cancellation barriers.
 
-`export_av1_copies` uses one video stream, PCM mix, AAC encoder and mux. Every accepted write and backpatch goes to independent private files. Position queries need no follower seek. The output worker must finish and confirm the file length before a copy is eligible. A failed write retires that copy and its suffix. A failed leader yields no stages. Stage publication checks the destination and output module again. Each file consumes disk space and writer capacity. No delivery reads back a published path or shares its inode.
+`export_av1_copies` uses one video stream, PCM mix, AAC encoder and mux. Every accepted write and backpatch goes to independent private files. Position queries need no follower seek. The output worker must finish and confirm the file length before a copy is eligible. A failed write retires that copy and its suffix. A failed leader yields no stages. Queue publication checks the destination, output module, original project and render settings again. Each file consumes disk space and writer capacity. No delivery reads back a published path or shares its inode.
 
 ## Data and failure boundaries
 
@@ -51,3 +51,12 @@ Separate the following comparisons before aggregating results.
 5. Compare twelve equal MP4 modules with the same queue running serially, with and without an attached native compositor. Repeat with active overflow, a changed AAC sample rate, an occupied path and Stop at a follower. Check independent bytes after editing a published file. If the serial queue takes twelve equal passes, a 10× result requires all extra writes, scheduling and publication to fit below 20% of a single pass. Measure a warm serial baseline separately.
 
 The new controls are unrun. Independent decoding, constrained-disk trials and per-scene measurements remain open. Report elapsed time through publication, peak memory, geometric mean and worst regression for each regime. A reduction in encode or mix count alone cannot establish a wall-time speedup.
+
+
+## H.264 and HEVC mirrors
+
+Set `EFFECTCRAFT_MP4_FANOUT=1` for identical H.264 or HEVC modules in the same strict native queue item. The same 15-follower limit and fresh sibling path requirements apply. The first module negotiates automatic hardware selection and handles any permitted software fallback. Explicit hardware exporters, independent rate groups, fragmented MP4 and HEVC VFR stay on their ordinary paths. Rate-controlled cache hits require a whole history. The copies receive every mux write, including the AAC tail and final index patches.
+
+The Rust entry point `export_mp4_copies` accepts H.264, HEVC or AV1. Use `publish_for` at each original queue slot. Keep source files and providers stable through the batch. A stage shares the leader's encoding cost. Measure wall time from the first export through the last publication, including cleanup.
+
+For a paired trial, alternate three fresh output paths with the switch off and on. Match settings, disk cache state, encoder choice and machine load. Repeat with twelve paths, with silence and with 44.1 kHz audio ending between frame boundaries. Compare full files against the leader, plus independently decoded video, PTS and audio against standalone export. Include an occupied middle path and an incompatible audio slot. Reject any stale or incomplete delivery. Keep the feature opt-in until three outputs improve by at least 1.3× while peak memory stays within 1.5× a single export.
