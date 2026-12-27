@@ -862,8 +862,9 @@ impl HardwareJob for Job<'_> {
         false
     }
     fn no_input_dispatched(&self) -> bool {
+        let ffmpeg = self.samples.provider == Provider::FfmpegAomRealtime8 || self.accepts_surface();
         matches!(self.stream, Session::AwaitingScene { .. })
-            || (self.accepts_surface() && matches!(&self.stream, Session::Running(holds::Session::Pipe { stream, .. }) if !stream.queued))
+            || (ffmpeg && matches!(&self.stream, Session::Running(holds::Session::Pipe { stream, .. }) if !stream.queued))
     }
     fn bit_depth(&self) -> u8 {
         self.samples.provider.surface_depth().unwrap_or(8)
@@ -986,6 +987,40 @@ mod tests {
         drop(recycle);
         let open = Limits { stop: None, by: None };
         assert!(matches!(stream.submit(open, |_| panic!("disconnected")), Err(Failure::Io(_))));
+    }
+
+    #[test]
+    fn a_failed_first_pipe_submission_can_retry_but_a_queued_picture_cannot() {
+        for recipe in [Provider::FfmpegAomRealtime8, Provider::FfmpegX265Nv12, Provider::FfmpegX265P010] {
+            for accepted in [false, true] {
+                let (frames, next) = sync_channel(2);
+                let (recycle, idle) = sync_channel(2);
+                let (_done, packets) = channel();
+                recycle.send(I420::default()).unwrap();
+                drop(recycle);
+                let mut stream =
+                    Stream { pixels: 4096, queued: false, frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
+                let limits = Limits { stop: None, by: None };
+                if accepted {
+                    assert!(stream.submit(limits, |_| {}).is_ok());
+                }
+                drop(next);
+                assert!(stream.submit(limits, |_| {}).is_err());
+                let job = Job {
+                    stream: Session::Running(holds::Session::Pipe { stream, first: 0, den: 1, reused: 0 }),
+                    quality: None,
+                    config: Vec::new(),
+                    stop: None,
+                    description: String::new(),
+                    den: 1,
+                    samples: Samples::new(recipe),
+                    groups: None,
+                    probe: None,
+                    rejected: false,
+                };
+                assert_eq!(job.no_input_dispatched(), !accepted);
+            }
+        }
     }
 
     #[test]

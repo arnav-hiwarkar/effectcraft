@@ -325,3 +325,38 @@ fn an_exited_truncated_or_stalled_child_never_completes_a_packed_movie() -> io::
     }
     Ok(())
 }
+
+#[test]
+fn missing_or_wrong_ffmpeg_pin_refuses_before_input_or_output() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let dir = std::env::temp_dir().join(format!("effectcraft-ffmpeg-pin-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let executable = dir.join("ffmpeg");
+    let hashed = Cell::new(false);
+    let attempt = |provider| {
+        crate::encode(
+            Request { provider, ..request(1) },
+            crate::Install { executable: &executable, expected_sha256: [1; 32] },
+            |_| {
+                hashed.set(true);
+                Ok([2; 32])
+            },
+            &AtomicBool::new(false),
+            |_| panic!("unverified helper consumed input"),
+            |_| panic!("unverified helper published output"),
+        )
+        .unwrap_err()
+    };
+    assert_eq!(attempt(Provider::FfmpegX265Nv12).kind(), io::ErrorKind::NotFound);
+    assert!(!hashed.get());
+    // Original synthetic signature only. No executable code or installed codec.
+    File::options().create_new(true).write(true).mode(0o700).open(&executable)?.write_all(b"\x7fELF")?;
+    for provider in [Provider::FfmpegAomRealtime8, Provider::FfmpegX265Nv12, Provider::FfmpegX265P010] {
+        hashed.set(false);
+        assert_eq!(attempt(provider).kind(), io::ErrorKind::InvalidInput);
+        assert!(hashed.get());
+    }
+    std::fs::remove_file(executable)?;
+    std::fs::remove_dir(dir)
+}
