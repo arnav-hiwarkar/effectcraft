@@ -235,6 +235,44 @@ fn a_buffered_reply_cannot_claim_a_later_submission_or_reused_slot() {
 }
 
 #[test]
+fn a_receipt_buffered_with_hello_cannot_open_the_stream() {
+    let input = burst([hello(), stream().1]).chain(burst([Message::Flush]));
+    let frames = std::iter::from_fn(|| panic!("pulled after unsolicited receipt"));
+    let file = tempfile::tempfile().unwrap();
+    let err = replay_input(input, frames, |_| panic!("accepted unsolicited receipt"), &file, &mut Vec::new(), &AtomicBool::new(false)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn buffered_tail_packets_are_valid_but_flush_must_follow_the_request() {
+    let flush = burst([Message::Flush]).into_inner();
+    for early in [0, 1] {
+        let mut batch = burst([Message::Frame { slot: 0, pts: 0 }, Message::Frame { slot: 1, pts: 1001 }, packet(0), packet(1001)]);
+        batch.get_mut().extend_from_slice(&flush[..early]);
+        let input = burst([hello()]).chain(burst([stream().1])).chain(batch).chain(&flush[early..]);
+        let mut packets = Vec::new();
+        let consume = |message| {
+            if let Message::Packet { pts, .. } = message {
+                packets.push(pts);
+            }
+            Ok(())
+        };
+        let mut sent = Vec::new();
+        let result = replay_input(input, (0..2).map(picture), consume, &tempfile::tempfile().unwrap(), &mut sent, &AtomicBool::new(false));
+        assert_eq!(packets, [0, 1001]);
+        if early == 0 {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            let mut commands = sent.as_slice();
+            while !commands.is_empty() {
+                assert_ne!(Message::read_from(&mut commands).unwrap(), Message::Close);
+            }
+        }
+    }
+}
+
+#[test]
 fn fragmented_packets_arrive_before_the_next_pull_and_survive_drain() {
     let mut wire = Vec::new();
     hello().write_to(&mut wire).unwrap();
