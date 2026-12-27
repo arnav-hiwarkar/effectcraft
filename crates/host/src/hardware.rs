@@ -206,6 +206,7 @@ impl VideoAdapter {
             VideoError::Stopped => return HardwareRefusal::Stopped,
             e if self.provider.is_none() => e.to_string(),
             VideoError::Job { code, .. } => format!("refused ({code:?})"),
+            VideoError::EngineBusy => "hardware video bridge already reserved".into(),
             VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
             VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
             VideoError::CachedTimeout => "recent probe timed out with the same settings, retry in Settings".into(),

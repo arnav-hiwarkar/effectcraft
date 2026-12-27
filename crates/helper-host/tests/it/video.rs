@@ -1091,12 +1091,36 @@ fn check_probe_refusals(exe: &Path) -> bool {
     all
 }
 
+fn check_bridge_admission(exe: &Path) -> Result<bool, VideoError> {
+    blocklist::clear();
+    let mut nvenc = command(exe, "drain_reuse");
+    nvenc.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr");
+    let mut first = named(nvenc)?;
+    let mut qsv = command(exe, "patch");
+    qsv.env("EFFECTCRAFT_HW_RATE", "vbr");
+    let mut second = named(qsv)?;
+    let a = EncodeParams { device: "nvenc".into(), ..params() };
+    let b = EncodeParams { device: "qsv".into(), ..params() };
+    let job = first.open_encoder_bounded(&a, u64::MAX)?.job;
+    if !matches!(second.open_encoder_bounded(&b, u64::MAX), Err(VideoError::EngineBusy)) {
+        return Ok(false);
+    }
+    first.cancel(job)?;
+    second.open_encoder_bounded(&b, u64::MAX)?;
+    if !matches!(first.open_encoder_bounded(&a, u64::MAX), Err(VideoError::EngineBusy)) {
+        return Ok(false);
+    }
+    drop(second);
+    first.open_encoder_bounded(&a, u64::MAX)?;
+    Ok(true)
+}
+
 fn check_retired_slots(exe: &Path) -> bool {
     blocklist::clear();
     let slots = 2 * (u64::from(WIDTH * HEIGHT) * 3 / 2 + (1 << 20));
     let run = |scenario: &str, budget| -> Result<Vec<EncodedPacket>, VideoError> {
         let mut cmd = command(exe, scenario);
-        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL");
+        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr");
         let mut h = named(cmd)?;
         let p = EncodeParams { device: "nvenc".into(), ..params() };
         let job = h.open_encoder_bounded(&p, budget)?.job;
@@ -1137,6 +1161,8 @@ pub fn run_checks(exe: &Path) -> bool {
     let mut all = check_probe_isolation(exe);
     all &= check_malformed_probes(exe);
     all &= check_probe_refusals(exe);
+    let admission = check_bridge_admission(exe);
+    all &= check("video: bridge APIs share one session until cancellation or teardown", admission == Ok(true), &admission);
     all &= check_retired_slots(exe);
 
     // A job: more frames than fit in flight, so the helper's pace sets ours.

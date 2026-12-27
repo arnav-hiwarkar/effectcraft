@@ -28,6 +28,23 @@ drain. A first-submit failure can already mean the helper consumed input.
 Any such failure must abort and preserve the old destination. Never splice
 streams, infer concurrency from slot count or substitute cached packets.
 
+## Process bridge concurrency
+
+The named NVENC, AMF, QSV, VAAPI and MF process bridges share one
+nonblocking reservation per host process. Their API names cannot establish
+independent hardware capacity. A competing export can complete discovery
+but declines before exchange reservation and the live `encode.open` probe.
+Contention does not charge a crash or cache an unsupported configuration.
+Successful drain or cancellation releases the reservation after close.
+On forced termination a delayed reaper retains it until the helper exits.
+Separate host processes and other applications can still contend. VT has
+[its own scheduling policy](vt-scheduling.md).
+
+This is an unmeasured concurrency limit. Compare a single export with
+concurrent pairs at identical settings, including fallback CPU work. Do
+not enable segment parallelism without higher total throughput than the
+best single session and independent verification of every segment.
+
 ## Kill criteria
 
 Reject the change if a helper starts without opt-in, a changed request is
