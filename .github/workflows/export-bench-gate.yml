@@ -17,6 +17,10 @@ on:
         description: Full fork commit to compare against
         type: string
         required: true
+      compare_stack:
+        description: Compare both clean application revisions with stock and all four encoder patches
+        type: boolean
+        default: false
       compare_codec:
         description: Also compare stock and pinned patched craft-video at the same head
         type: boolean
@@ -50,7 +54,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.gate_sha || github.sha }}
-          sparse-checkout: bench
+          sparse-checkout: |
+            bench
+            patches
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -67,6 +73,11 @@ jobs:
       - name: Require a specific HOLD for the masked 4K slowdown and a clean control PASS
         run: |
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "${{ inputs.compare_stack }}" == true ]]; then
+            test "$BASE_SHA" != "$GITHUB_SHA"
+            test "${{ inputs.compare_codec }}" != true
+            test "${{ inputs.compare_holds }}" != true
+          fi
           git rev-parse HEAD > bench/gate.rev
           test "$(git -C tools rev-parse HEAD)" = "$GENERATOR"
           test "$(git -C census rev-parse HEAD)" = "$CENSUS"
@@ -78,6 +89,7 @@ jobs:
           path: |
             bench/*.py
             bench/gate.rev
+            patches/*.patch
             census/bench/*.py
             tools/bench/*.py
           if-no-files-found: error
@@ -85,7 +97,7 @@ jobs:
   build:
     needs: controls
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: ${{ inputs.compare_stack && 160 || 100 }}
     strategy:
       fail-fast: false
       matrix:
@@ -127,6 +139,17 @@ jobs:
         run: |
           # Stock was copied to dist before reusing this isolated runner's Cargo target.
           python3 bench/build_patched_cli.py --target-dir target --out dist/codec
+      - uses: actions/download-artifact@v4
+        if: inputs.compare_stack
+        with:
+          name: harness-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codec-experiment
+      - name: Build the same pinned patch stack on each clean application tree
+        if: inputs.compare_stack
+        run: |
+          test ! -s "dist/$SIDE.build.diff"
+          python3 "$RUNNER_TEMP/codec-experiment/bench/build_patched_cli.py" \
+            --stack --project "$PWD" --target-dir target --out "dist/$SIDE-stack"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -137,7 +160,7 @@ jobs:
   measure:
     needs: [controls, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.compare_stack && 355 || 120 }}
     env:
       RAYON_NUM_THREADS: '4'
     steps:
@@ -180,10 +203,19 @@ jobs:
           ln -s "$PWD/dist/head" "$BENCH/cli-base"
           ln -s "$PWD/dist/codec/effectcraft-cli" "$BENCH/cli-repeat"
           python3 -u bench/ci_gate.py --codec
+      - name: Separate codec, application and combined effects on this runner
+        if: ${{ !cancelled() && inputs.compare_stack && hashFiles('report/gate.json') != '' }}
+        run: |
+          chmod +x dist/{base,head}-stack/effectcraft-cli
+          failed=0
+          for pair in base-codec head-codec application combined; do
+            python3 -u bench/codec_matrix.py "$pair" || failed=1
+          done
+          exit "$failed"
       - name: Show per-scene results and worst regressions
         if: always()
         run: |
-          for summary in report/summary.md report/holds/summary.md report/codec/summary.md; do
+          for summary in report/summary.md report/*/summary.md; do
             if [[ -f "$summary" ]]; then
               cat "$summary" >> "$GITHUB_STEP_SUMMARY"
               echo >> "$GITHUB_STEP_SUMMARY"
