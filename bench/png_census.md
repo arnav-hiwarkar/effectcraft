@@ -78,7 +78,11 @@ encode at the same time. `wall_share` uses that same export denominator.
 `stages.union_ns` includes overlaps for each stage. Never add these values.
 Use the largest disjoint slice to choose an ablation. With fixed scheduling,
 even removing 100% of a stage occupying less than 3/23 of wall cannot
-produce 1.15×. Check the inclusive union before ruling out overlapping work.
+produce 1.15×. `stages.below_1_15x_ceiling` lists those stages per trial
+using the inclusive union. A stage outside the list still needs a measured
+ablation. Encode can clear this mathematical bound and fail the stricter
+15% screen below. Older captures without spans provide neither a stage
+ranking nor a list of eliminated stages.
 For the historical 5.92× case, reaching 10× requires removing 40.8% of
 remaining wall. Confirm with paired untraced whole exports on the same
 revision and settings, checking decoded samples, output size and peak RSS.
