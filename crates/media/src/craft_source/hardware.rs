@@ -1,5 +1,6 @@
 //! Optional hardware reads. One private, seek-independent video fragment per
 //! batch. A failed batch has no effect on the software decoder or its cache.
+mod native;
 mod output;
 mod prefetch;
 mod process;
@@ -285,6 +286,23 @@ impl Batch {
         Self::plan(format, track, target, free.min(2 * WINDOW_LIMIT), slots.checked_sub(active)?, Transfer::SequentialSurface)
     }
 
+    // Every compressed picture of the run, in order. None on cancellation or
+    // a picture that would not decode on its own terms.
+    fn samples(self, file: &Mp4File, source: &dyn ByteSource, index: usize, mut each: impl FnMut(&[u8], bool) -> Option<()>) -> Option<()> {
+        for i in self.start..self.end {
+            if cancelled() {
+                return None;
+            }
+            let data = file.read_sample(source, index, i).ok()?;
+            let is_sync = file.tracks[index].samples[i].is_sync;
+            if !picture(self.format.codec, &data, is_sync) {
+                return None;
+            }
+            each(&data, is_sync)?;
+        }
+        Some(())
+    }
+
     fn fragment(self, file: &Mp4File, source: &dyn ByteSource, index: usize) -> Option<Vec<u8>> {
         let track = &file.tracks[index];
         let (w, h) = (self.format.width as u16, self.format.height as u16);
@@ -296,17 +314,10 @@ impl Batch {
         entry.video.as_mut()?.color = Some(isobmff::ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false });
         let mut writer = FragmentedWriter::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4));
         let id = writer.add_track(TrackConfig::new(entry, CLOCK)).ok()?;
-        for i in self.start..self.end {
-            if cancelled() {
-                return None;
-            }
-            let data = file.read_sample(source, index, i).ok()?;
-            let is_sync = track.samples[i].is_sync;
-            if !picture(self.format.codec, &data, is_sync) {
-                return None;
-            }
-            writer.write_sample(id, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync }).ok()?;
-        }
+        self.samples(file, source, index, |data, is_sync| {
+            writer.write_sample(id, WriteSample { data, duration: 1, composition_offset: 0, is_sync }).ok()?;
+            Some(())
+        })?;
         let data = writer.finish().ok()?.into_inner();
         (data.len() <= INPUT_LIMIT + (1 << 20)).then_some(data)
     }
@@ -406,7 +417,7 @@ impl Route {
                 && install.prefetch()
                 && let Some(batch) = self.prediction(format, track, room, slots)
                 && let Some(permit) = process::Permit::acquire()
-                && let Some(input) = batch.fragment(file, source, index)
+                && let Some(input) = install.input(batch, file, source, index)
             {
                 self.parked.clear();
                 self.pending = prefetch::Pending::start(batch, self.descending, move |stop| install.decode(batch, input, permit, stop)).ok();
@@ -438,7 +449,7 @@ impl Route {
             let transfer = if install.sequential_gop { self.forward_transfer(track, target, transfer) } else { transfer };
             let Some(batch) = self.demand(format, track, target, room, slots, transfer) else { return Ok(None) };
             let Some(permit) = process::Permit::acquire() else { return Ok(None) };
-            let Some(input) = batch.fragment(file, source, index) else {
+            let Some(input) = install.input(batch, file, source, index) else {
                 if cancelled() {
                     self.clear();
                     return Err(MediaError::Cancelled);

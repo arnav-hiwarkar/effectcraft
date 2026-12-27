@@ -34,6 +34,33 @@ The debug `hardware raw pipe` line tracks actual host reads on every returning r
 
 Cache publication logs give input frame count, preroll removed before download, verified raw bytes, cached frames and elapsed microseconds on the demand path through cache insertion, including the remaining wait for prefetched results. Clearing a window logs its distinct frame use. These counters omit failed batches and work on unused predictions. Use whole-export wall for the decision. A successful receipt alone cannot prove physical acceleration or pixel parity.
 
+### Native VideoToolbox decoder
+
+**Source only: never compiled, run or timed.** `EFFECTCRAFT_HW_DECODE=videotoolbox-native` replaces ffmpeg on macOS with this repository's own helper, `helpers/videotoolbox/src/bin/effectcraft-decoder-videotoolbox`. Build it on a Mac with `cargo build --release` in `helpers/videotoolbox`, then point `EFFECTCRAFT_HW_VT_DECODER` at the absolute path of the resulting executable of that name. The file checks, empty environment, single process, 12-second deadline, admission rules, window sizes and software fallback are those of the ffmpeg route. EffectCraft does not build, ship or look for the helper.
+
+What differs from the ffmpeg route:
+
+- The compressed run goes over stdin as a small private header, the parameter sets and the length-prefixed pictures. There is no container to write or parse. `hardware/native.rs` writes it and `wire.rs` reads it. Both test the same example bytes.
+- The session requires a hardware decoder and reads `UsingHardwareAcceleratedVideoDecoder` back after opening and again after the last picture. Without both confirmations there is no receipt. The host requires that first receipt line here and refuses it from ffmpeg. This is VideoToolbox's own statement, not a device trace.
+- Every picture is matched to its ordinal, including preroll. A dropped, interrupted, failed, missing or repeated picture fails the run. Preroll pictures are checked but not copied.
+- Up to four pictures are submitted and not yet written out, so decoding overlaps the copy to the pipe.
+
+It still costs a process start for every batch, a copy out of the pixel buffer, a pipe and the host's unpacking. It does not hand a surface to the GPU.
+
+Kill it on any Y, U, V, time or order difference from software, a receipt without confirmed hardware, a surviving process, or less than 1.10× whole export against software on the corpus above. If ffmpeg is at least as fast, the only reason to keep it is the hardware confirmation.
+
+#### Builder prompt for what is left
+
+> Work on a Mac from the branch that adds `videotoolbox-native`. Hunt as if a 10× is still hiding. None has been found, and nothing here has been measured. Do the steps in order and stop at a failed one.
+>
+> 1. **Compile and test.** In `helpers/videotoolbox`: `cargo clippy --all-targets` and `cargo test`. In the workspace: `cargo clippy -p effectcraft-media --all-targets` and `cargo test -p effectcraft-media`. The code was written without a compiler, so expect errors. Fix them without weakening a check.
+> 2. **Parity.** Compare every Y, U and V code, time and order with software for AVC Baseline, Main and High, HEVC Main and Main10, 720p to UHD, sizes that are not a multiple of 16, forward, reverse, scattered and last-frame reads. Kill a helper mid-run, truncate its input and cancel a request. No process may survive and software must take over.
+> 3. **Time.** Alternate software, ffmpeg and native on whole exports over all scene types, including those without footage. Report the geometric mean, the worst regression and the share of eligible footage. Split a batch into process start, session creation, decode, copy, pipe and unpack.
+> 4. **One process for many batches.** Only if start and session creation exceed 1/11 of export wall time. Keep one session per source, flush between batches, and keep one receipt per batch. Kill it if a picture can cross batches or an idle helper outlives its source.
+> 5. **Reordered pictures.** `regular()` admits only `pts == dts`, so B-frame footage goes to software. First count how much real footage that excludes. Then send each picture's presentation ordinal, admit closed GOPs only, bound the reorder depth by the stream's own value, and verify order against the source index. Kill it on any wrong frame at a seek.
+> 6. **Surface hand-off.** Agree the device and export transport with the GPU lane first; it owns that code. This side can offer an IOSurface-backed pixel buffer kept alive until the consumer releases it. Kill it if copy, pipe and unpack in step 3 total less than 1/11 of wall time.
+> 7. **Packaging and discovery.** Only after steps 2 and 3 pass, as a separate change.
+
 ### Repeated decode from the same IDR
 
 For a synchronous VAAPI trial set `EFFECTCRAFT_HW_SEQUENTIAL_GOP=1`.
