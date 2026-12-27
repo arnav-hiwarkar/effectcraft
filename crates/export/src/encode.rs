@@ -1984,29 +1984,13 @@ impl MovieEncoders {
 // Inspect only continuous histories. Do not expose the candidate cache,
 // software preset or worker grant to an automatic provider on a miss.
 fn preferred_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) -> Option<(MovieSetup<'a>, MovieOpening<'a>, crate::kept::Preferred)> {
-    let provider = job.options.hardware?;
-    if !provider.prefer_complete_history()
-        || !provider.fallback_history()
-        || job.even_groups
-        || job.cut_groups.is_some()
-        || job.source_link.is_some()
-        || job.intermediate.is_some()
-        || job.kept.get().is_some()
-        || job.frame_times.is_some()
-        || !(job.output.format == OutputFormat::H264
-            || (job.output.format == OutputFormat::Hevc && job.output.codec.rate_control == crate::render_queue::RateControlMode::Bitrate))
-        || !job.options.kept?.has_encoded()
-    {
-        return None;
-    }
+    let store = crate::kept::before_hardware(job, total)?;
     let mut trial = job.history_candidate();
+    trial.kept.set(store).ok()?;
     trial.rate_reuse = job.rate_reuse;
     if let Some(host) = job.job.expr {
         let plan = crate::ExportPlan::resolve(comp, job.settings, job.output, job.project.settings.bit_depth);
         trial.planned_expr.get_or_init(|| plan.expression_graph(&trial.project, trial.job.comp, host));
-    }
-    if !crate::kept::enable_fallback_history(&trial) {
-        return None;
     }
     let setup = prepare_movie(&trial, comp, w, h, total, false).ok()?;
     let rate = setup.tracks.rate;
@@ -2023,7 +2007,8 @@ fn preferred_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) ->
         threads,
         gop_pool: setup.limits.gop_pool,
     };
-    let opening = encoders.start(&trial, comp, &setup.tracks, 1, None).ok()?;
+    // Opening the software header must not select a rendering path.
+    let opening = encoders.opening(&trial, 0..total, None).ok()?;
     let initial = opening.first().ok()?;
     let (_, stream) = movie_stream(&trial, comp, &setup.tracks, setup.keyint, false, initial.as_ref());
     let ready = stream?.preferred(rate.den, initial.media_start().unwrap_or(0))?;

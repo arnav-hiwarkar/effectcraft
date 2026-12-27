@@ -30,6 +30,8 @@ use rayon::prelude::*;
 use crate::{Cx, Job, JobRenderer};
 
 pub(crate) mod anchors;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod automatic;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod inputs;
@@ -76,20 +78,42 @@ fn build() -> Option<u128> {
     })
 }
 
-/// Only an open refusal can arm built-in MP4 reuse. A strict file job
-/// can reuse its own closed groups without a persistent cache.
-pub(crate) fn enable_fallback_history(cx: &Cx<'_>) -> bool {
+fn eligible_history(cx: &Cx<'_>) -> bool {
     use effectcraft_project::render_queue::RenderLog;
 
-    if cfg!(target_arch = "wasm32")
-        || !crate::hardware::takes(cx.output.format)
-        || !cx.options.strict_footage
-        || cx.even_groups
-        || cx.sink.is_some()
-        || cx.options.staged_timeline
-        || cx.options.log == RenderLog::PlusPerFrameInfo
-        || effectcraft_render::passes::is_deferred(cx.job.accel)
+    !cfg!(target_arch = "wasm32")
+        && crate::hardware::takes(cx.output.format)
+        && cx.options.strict_footage
+        && !cx.even_groups
+        && cx.sink.is_none()
+        && !cx.options.staged_timeline
+        && cx.options.log != RenderLog::PlusPerFrameInfo
+        && !effectcraft_render::passes::is_deferred(cx.job.accel)
+}
+
+/// Keep the candidate private until the entire packet history is validated.
+/// A miss must leave the hardware attempt with no packet reader or writer.
+pub(crate) fn before_hardware<'a>(cx: &Cx<'a>, total: u64) -> Option<Kept<'a>> {
+    if !cx.options.hardware.is_some_and(|provider| provider.prefer_complete_history() && provider.fallback_history())
+        || !eligible_history(cx)
+        || cx.rate_reuse == RateReuse::Groups
+        || cx.cut_groups.is_some()
+        || cx.source_link.is_some()
+        || cx.intermediate.is_some()
+        || cx.kept.get().is_some()
+        || cx.frame_times.is_some()
+        || !(1..=MAX_HISTORY_PACKETS).contains(&total)
+        || !(cx.output.format == OutputFormat::H264 || (cx.output.format == OutputFormat::Hevc && cx.output.codec.rate_control == RateControlMode::Bitrate))
+        || !cx.options.kept?.has_encoded()
     {
+        return None;
+    }
+    Kept::new(cx.job)
+}
+
+/// Only a pre-input refusal can arm a writer or partial software replay.
+pub(crate) fn enable_fallback_history(cx: &Cx<'_>) -> bool {
+    if !eligible_history(cx) {
         return false;
     }
     // A configured store keeps its own admission and spill policy. If it

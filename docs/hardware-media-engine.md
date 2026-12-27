@@ -5,7 +5,9 @@ order with `--video-helper API=ABSOLUTE_PATH`. Embedders can opt into
 `installed_video_helper` with the running executable’s absolute directory.
 It looks in the adjacent `helpers` folder or the bundle’s `Contents/Helpers`
 on macOS. Discovery launches nothing. Projects cannot select programs.
-The ordinary file exporter and browser path stay on software.
+Native sessions automatically consider calibrated bundled providers for
+eligible H.264 and HEVC movies. The standalone file exporter and browser
+path stay on software.
 
 ## What reaches an encoder
 
@@ -28,23 +30,33 @@ excludes child and driver allocations.
 Native helpers allow software history by default. Set `EFFECTCRAFT_FALLBACK_HISTORY=0`
 before creating the exporter to disable it. An explicit value other than `1` disables it.
 This does not create a disk cache.
-The exporter still negotiates the requested session on every job. Only an open refusal
-before rendering can enable the existing software video cache. A provider that opens
+An explicit provider still negotiates the requested session on every job.
+Automatic selection first looks for a complete built-in H.264 or bitrate HEVC
+movie when the strict store already has encoded entries. It opens the software
+configuration to match the sample entry and timing, then retains the validated
+packets or disk cursor through muxing. A hit reports cached video, skips the
+hardware probe and rebuilds audio. A miss releases the candidate and its
+worker reservations before ordinary provider selection. A cache containing
+unrelated entries can therefore add setup and frame-key work on a miss.
+
+Only a refusal before rendering can enable software capture or partial group
+reuse with a configured provider. A provider that opens
 successfully cannot read or populate it, even if the first frame fails locally before
 dispatch. Cancellation and uncertain writes never trigger cache replay.
 
 Reuse across exports requires strict file exports with a configured disk cache. Even groups, staged
 timelines, deferred readbacks and per-frame logs stay out. H.264 and bitrate-controlled
 HEVC or AV1 require a complete matching built-in video history. A miss encodes that
-whole video in software.
+whole video with the selected encoder.
 
 On Unix the file exporter allows larger, complete H.264 and bitrate-controlled
 HEVC or AV1 MP4 histories by default for strict jobs with a disk cache.
 Direct software exports and permitted helper refusals share these histories.
 Set `EFFECTCRAFT_CONTINUOUS_SPILL=0` to keep only buffered histories or
 `EFFECTCRAFT_CONTINUOUS_SPILL=1` to request streaming on other native
-platforms. A configured helper must still decline at open and allow fallback
-history. A successful helper continues to supply every packet.
+platforms. Automatic selection can replay a complete stored movie before
+opening a provider. An explicit helper must decline at open and allow
+fallback history. A successful helper continues to supply every packet.
 
 On Unix, capture moves to a private file once the video payload exceeds the smaller
 of 64 MiB and the job's cache budget. The disk cache must have room for capture,

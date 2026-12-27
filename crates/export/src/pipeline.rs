@@ -1229,7 +1229,7 @@ impl<'a> Cx<'a> {
                     label.push_str(", fragmented MP4");
                 }
                 self.describe_reuse(&mut label, frames, reused_frames);
-                if let Some(choice) = self.h264_auto.get() {
+                if let Some(choice) = self.h264_auto.get().filter(|_| !matches!(self.hardware.get(), Some(Ok(_)))) {
                     label.push_str(&choice.summary());
                 } else if self.output.format == OutputFormat::H264
                     && self.output.h264_preset == crate::render_queue::H264Preset::Auto

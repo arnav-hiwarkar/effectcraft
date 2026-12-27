@@ -259,7 +259,8 @@ pub enum HardwareRefusal {
 
 pub trait HardwareVideo: Send + Sync {
     /// Only automatic selection may prefer an already complete built-in
-    /// movie before opening a provider. Explicit choices always open first.
+    /// movie before opening a provider. Requires fallback_history permission.
+    /// Explicit choices always open first.
     fn prefer_complete_history(&self) -> bool {
         false
     }
