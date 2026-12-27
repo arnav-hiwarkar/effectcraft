@@ -134,11 +134,12 @@ impl Route {
     fn native_short(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
         let stride = self.scrub.reverse_stride(format, room, slots);
         let reverse = !self.frames.is_empty() && target < self.first && (target + 1 == self.first || stride);
+        let available = self.native_slots(track, target, format, room, slots);
         let batch = if reverse {
             let sustained = stride || (self.descending && self.used.count_ones() as usize == self.frames.len());
-            Batch::reverse(format, track, target, room, slots, sustained)?
+            Batch::reverse(format, track, target, room, available, sustained)?
         } else {
-            let keep = if self.native_jump(target) { slots.min(1) } else { slots };
+            let keep = if self.native_jump(target) { available.min(1) } else { available };
             Batch::plan(format, track, target, room, keep, transfer)?
         };
         Some(self.replace_native(batch, reverse, room, slots))
@@ -528,6 +529,69 @@ mod tests {
         assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
         let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
         assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn native_repeated_idr_crossings_displace_speculation_before_verified_seam_pictures() {
+        let movie = generated_h264_movie(144, 128, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let bytes = format.bytes();
+        // Enter from either side. The first turn has no history and can
+        // fill the pool. The return must keep the opposite edge resident.
+        for (sequence, width) in [(&[127, 127, 128, 127][..], 2), (&[128, 127, 128], 2), (&[126, 127, 128, 129, 128, 127], 4)] {
+            for (slots, room) in [(width, WINDOW_LIMIT), (64, (width + 1) * bytes - 1)] {
+                let mut route = Route::default();
+                for &target in sequence {
+                    let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                        hit
+                    } else {
+                        let transfer = route.mac_transfer(target, true);
+                        let run = route
+                            .native_short(format, track, target, room, slots, transfer)
+                            .or_else(|| route.native_window(format, track, target, room, slots, true))
+                            .unwrap();
+                        assert_eq!(run.start, track.sync_sample_before(target));
+                        let parked = route.parked.iter().map(|w| w.frames.len()).sum::<usize>();
+                        assert!(parked + run.retained().len() <= width);
+                        publish(&mut route, track, run, target)
+                    };
+                    check(track, target, &frame);
+                }
+                let edge = 128 - width / 2..128 + width / 2;
+                let originals: Vec<_> = edge.clone().map(|target| route.lookup(target, true).expect("seam fits").0).collect();
+                for target in edge.clone().rev().chain(edge.clone()) {
+                    let (hit, _) = route.lookup(target, true).unwrap();
+                    check(track, target, &hit);
+                    assert!(Arc::ptr_eq(&hit, &originals[target - edge.start]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_first_crossing_and_one_slot_still_request_the_available_run() {
+        let movie = generated_h264_movie(32, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for slots in [1, 2] {
+            let mut route = Route::default();
+            for target in [16, 16, 16, 15, 16] {
+                if let Some((hit, _)) = route.lookup(target, true) {
+                    check(track, target, &hit);
+                    continue;
+                }
+                let transfer = route.mac_transfer(target, true);
+                let run = route.native_short(format, track, target, WINDOW_LIMIT, slots, transfer).unwrap();
+                if target == 15 || slots == 1 {
+                    assert_eq!(run.retained().len(), slots);
+                }
+                check(track, target, &publish(&mut route, track, run, target));
+            }
+            assert_eq!(route.lookup(15, true).is_some(), slots > 1);
+        }
     }
 
     #[test]
