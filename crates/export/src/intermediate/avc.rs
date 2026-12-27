@@ -153,8 +153,8 @@ impl AvcIntermediate {
         // solo switch or a proxy can change the picture, so neither is exempt.
         picture.layers.retain(|layer| {
             let LayerSource::Footage { item } = layer.source else { return true };
-            layer.video
-                || layer.solo
+            layer.switches.video
+                || layer.switches.solo
                 || !job
                     .project
                     .item(item)
