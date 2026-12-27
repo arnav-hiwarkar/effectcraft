@@ -798,8 +798,11 @@ fn note_layout_fonts(ctx: &EvalCtx, styles: &[effectcraft_keyframe::CharStyle], 
             fonts::FaceData::Shared(_) => log.mark_incomplete(),
             fonts::FaceData::File(_) => {
                 if let Some((path, meta)) = face.file_read() {
-                    let stamp = meta.map_or(FileStamp::Missing, FileStamp::of_metadata);
-                    log.note(ReadFile::new(path.to_string_lossy().as_ref(), stamp));
+                    let path = path.to_string_lossy();
+                    log.note(match meta {
+                        Some(md) => ReadFile::from_open_file(path.as_ref(), md, None),
+                        None => ReadFile::new(path.as_ref(), FileStamp::Missing),
+                    });
                 }
             }
         }

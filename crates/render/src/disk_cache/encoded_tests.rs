@@ -20,6 +20,63 @@ fn source(path: &str) -> ReadFiles {
     [ReadFile::new(path, FileStamp::native(path).unwrap())].into_iter().collect()
 }
 
+// Exercise both ends of the no-change-time fallback on Unix runners too.
+#[cfg(not(target_arch = "wasm32"))]
+fn content_source(path: &str) -> ReadFiles {
+    let stamp = FileStamp::native(path).unwrap();
+    let identity = entry_files::read_identity_with(path, stamp, |_| None);
+    [ReadFile { path: path.into(), stamp, identity }].into_iter().collect()
+}
+
+// Whole-history replay can skip drawing and encoding an unchanged movie.
+// One picture from a superseded read invalidates that entire history.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn replacement_before_settlement_cannot_sign_old_packets_with_the_new_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    let replacement = dir.path().join("replacement");
+    for (name, data) in [(&file, b"old"), (&replacement, b"new")] {
+        fs::write(name, data).unwrap();
+        fs::File::options().write(true).open(name).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+    let original = source(path);
+    let content = content_source(path);
+    let metadata = fs::metadata(path).unwrap();
+    fs::rename(replacement, &file).unwrap();
+    let fresh = source(path);
+    assert_eq!(original.get(path), fresh.get(path));
+    // A cached read can predate the job. Neither the start time nor the
+    // weak stamp distinguishes these versions at settlement.
+    let started = SystemTime::now();
+    assert!(EntryFiles::of(&content, None).unwrap().settled_with(started, |_| None).is_none());
+    // The media pool can finish decoding an already opened file after
+    // the replacement. Its evidence must come from that original input.
+    let decoded = [ReadFile::from_open_file(path, &metadata, Some(b"old"))].into_iter().collect();
+    assert!(!dc.put_encoded(1, unit(1), &decoded, dc.drop_generation(), started));
+    assert!(!dc.put_encoded(1, unit(1), &original, dc.drop_generation(), started));
+    let capture = history::Capture::begin(&dc, dc.history_epoch(), 1, 0, |dir| tempfile::tempfile_in(dir), |_| Some(u64::MAX)).unwrap();
+    assert!(capture.append(&dc, &[1], true, 0, 1).unwrap().finish(&dc, &original, started).is_none());
+    let mut mixed = fresh.clone();
+    mixed.extend(&original);
+    assert!(!dc.put_encoded(1, unit(1), &mixed, dc.drop_generation(), started));
+    store(&dc, 1, 2, &fresh);
+}
+
+#[test]
+fn weak_frame_dependencies_cannot_be_upgraded_by_reopening_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path().join("cache"), 1 << 20).unwrap();
+    let file = dir.path().join("source");
+    let path = file.to_str().unwrap();
+    fs::write(path, b"source").unwrap();
+    dc.put_frame_now(1, 1, 1, &[1; 4], &source(path));
+    let (_, cached) = dc.get_frame(1, None).unwrap();
+    assert!(!dc.put_encoded(1, unit(1), &cached, dc.drop_generation(), SystemTime::now()));
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn restored_time_cannot_revive_packets_on_filesystems_without_change_times() {
@@ -33,7 +90,7 @@ fn restored_time_cannot_revive_packets_on_filesystems_without_change_times() {
     };
     let mut bytes = vec![17; 32_769];
     write(&bytes);
-    let weak = EntryFiles::of(&source(path), None).unwrap();
+    let weak = EntryFiles::of(&content_source(path), None).unwrap();
     let sealed = weak.clone().settled_with(SystemTime::now(), |_| None).unwrap();
     assert!(!sealed.settled_before(SystemTime::now()));
     for (key, files) in [(1, weak.clone()), (2, sealed)] {

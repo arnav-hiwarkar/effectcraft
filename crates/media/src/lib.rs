@@ -154,13 +154,13 @@ pub(crate) fn read_regular_file(path: &std::path::Path) -> std::io::Result<Vec<u
 
 /// [`read_regular_file`] with the file's identity, from the metadata of the open file (no
 /// second look at the path).
-pub(crate) fn read_regular_file_stamped(path: &std::path::Path) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
+pub(crate) fn read_regular_file_stamped(path: &std::path::Path) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
     #[cfg(test)]
     count_open(path);
     read_open_regular_file(path, std::fs::File::open(path)?)
 }
 
-fn read_open_regular_file(path: &std::path::Path, mut file: std::fs::File) -> std::io::Result<(Vec<u8>, effectcraft_render::reads::FileStamp)> {
+fn read_open_regular_file(path: &std::path::Path, mut file: std::fs::File) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
     use std::io::Read;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -182,7 +182,7 @@ fn read_open_regular_file(path: &std::path::Path, mut file: std::fs::File) -> st
     } else {
         file.read_to_end(&mut bytes)?;
     }
-    Ok((bytes, effectcraft_render::reads::FileStamp::of_metadata(&meta)))
+    Ok((bytes, meta))
 }
 
 /// The most bytes a read of `path` takes before it fails: `.pcraft` files have the PhotoCraft

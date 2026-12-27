@@ -18,7 +18,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use craft_exr::seek;
-use effectcraft_render::reads::FileStamp;
+use effectcraft_render::reads::{FileStamp, ReadFile};
 
 use crate::exr_index::ExrIndex;
 
@@ -42,6 +42,16 @@ pub(crate) enum ExrSource {
 pub(crate) struct Opened {
     pub(crate) reader: Box<dyn ReadSeek>,
     pub(crate) stamp: FileStamp,
+    original: Option<std::fs::Metadata>,
+}
+
+impl Opened {
+    pub(crate) fn read_file(&self, path: &str) -> ReadFile {
+        match &self.original {
+            Some(md) => ReadFile::from_open_file(path, md, None),
+            None => ReadFile::from_cached_stamp(path, self.stamp),
+        }
+    }
 }
 
 /// How long a file's identity, once read, stands for it ([`recent_stamp`], #3334): every request
@@ -139,7 +149,7 @@ impl ExrSource {
     /// #2134), with its identity from the open file.
     pub(crate) fn open(&self) -> std::io::Result<Opened> {
         match self {
-            ExrSource::Bytes(b) => Ok(Opened { reader: Box::new(std::io::Cursor::new(b.clone())), stamp: FileStamp::Virtual }),
+            ExrSource::Bytes(b) => Ok(Opened { reader: Box::new(std::io::Cursor::new(b.clone())), stamp: FileStamp::Virtual, original: None }),
             ExrSource::File(path) => {
                 #[cfg(test)]
                 crate::count_open(path);
@@ -148,7 +158,7 @@ impl ExrSource {
                 if !meta.is_file() {
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));
                 }
-                Ok(Opened { stamp: FileStamp::of_metadata(&meta), reader: Box::new(file) })
+                Ok(Opened { stamp: FileStamp::of_metadata(&meta), reader: Box::new(file), original: Some(meta) })
             }
             ExrSource::Localized { original, copy, stamp } => {
                 let local = || -> std::io::Result<Opened> {
@@ -161,7 +171,7 @@ impl ExrSource {
                     if !meta.is_file() || !complete {
                         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: not a complete copy", copy.display())));
                     }
-                    Ok(Opened { stamp: *stamp, reader: Box::new(file) })
+                    Ok(Opened { stamp: *stamp, reader: Box::new(file), original: None })
                 };
                 // (a copy evicted or damaged meanwhile: the share)
                 local().or_else(|_| ExrSource::File(original.clone()).open())

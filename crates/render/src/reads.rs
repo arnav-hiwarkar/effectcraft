@@ -52,17 +52,42 @@ pub fn epoch_nanos(t: std::time::SystemTime) -> i128 {
     }
 }
 
+/// Evidence from the read, before a later packet writer can encounter a
+/// different file under the same path, size and modification time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum ReadIdentity {
+    Change(i128, u64),
+    Content(u128),
+}
+
 /// One file a render read.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ReadFile {
     pub path: Arc<str>,
     pub stamp: FileStamp,
+    pub(crate) identity: Option<ReadIdentity>,
 }
 
 impl ReadFile {
-    /// A file read with the given path and stamp.
+    /// Record the path at read time. Readers holding the original file
+    /// should use its metadata and bytes directly.
     pub fn new(path: impl Into<Arc<str>>, stamp: FileStamp) -> ReadFile {
-        ReadFile { path: path.into(), stamp }
+        let path = path.into();
+        let identity = crate::disk_cache::read_identity(&path, stamp);
+        ReadFile { path, stamp, identity }
+    }
+
+    /// Use the original handle's metadata, and the actual input bytes when
+    /// available. A stream without change times or full bytes can't settle.
+    pub fn from_open_file(path: impl Into<Arc<str>>, md: &std::fs::Metadata, bytes: Option<&[u8]>) -> ReadFile {
+        let identity = crate::disk_cache::open_identity(md, bytes);
+        ReadFile { path: path.into(), stamp: FileStamp::of_metadata(md), identity }
+    }
+
+    /// A cached input that only retained a weak stamp. Reopening the
+    /// current path cannot prove which file supplied the cached pixels.
+    pub fn from_cached_stamp(path: impl Into<Arc<str>>, stamp: FileStamp) -> ReadFile {
+        ReadFile { path: path.into(), stamp, identity: None }
     }
 }
 
@@ -128,9 +153,10 @@ pub struct ReadFiles {
 }
 
 impl PartialEq for ReadFiles {
-    /// The same files with the same identities (where the reads come from doesn't count).
+    /// Frame and layer lists compare their stored stamps. Their disk
+    /// representation doesn't retain the extra evidence for packet writers.
     fn eq(&self, other: &Self) -> bool {
-        self.files == other.files && self.incomplete == other.incomplete
+        self.incomplete == other.incomplete && self.stamps().eq(other.stamps())
     }
 }
 
@@ -139,17 +165,24 @@ impl Eq for ReadFiles {}
 impl std::hash::Hash for ReadFiles {
     /// Hashes what [`PartialEq`] compares.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.files.hash(state);
+        self.files.len().hash(state);
+        for stamp in self.stamps() {
+            stamp.hash(state);
+        }
         self.incomplete.hash(state);
     }
 }
 
 impl ReadFiles {
+    fn stamps(&self) -> impl Iterator<Item = (&str, FileStamp)> {
+        self.files.iter().map(|f| (f.path.as_ref(), f.stamp))
+    }
+
     /// Note a file read (once per path).
     pub fn add(&mut self, file: ReadFile) {
         match self.files.binary_search_by(|f| f.path.cmp(&file.path)) {
             Ok(i) => {
-                if self.files.get(i).is_some_and(|f| f.stamp != file.stamp) {
+                if self.files.get(i).is_some_and(|f| f != &file) {
                     self.incomplete = true;
                 }
             }
