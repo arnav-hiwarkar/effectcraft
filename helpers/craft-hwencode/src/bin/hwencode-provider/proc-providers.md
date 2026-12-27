@@ -87,8 +87,12 @@ must declare them at open. The bridge returns a job-scoped `unsupported`
 for any `roi`, `qp_map` or `picture_qp` field in `encode.open`, including
 empty or null values. This happens before encoder startup and also applies
 when the scalar HEVC QP or bitrate would otherwise be valid. No capability
-is advertised for these controls. Unexpected frame fields remain protocol
-errors after opening.
+is advertised for these controls. If any of these fields arrive on an
+actual planar, surface, repeated surface or patched surface input, the
+bridge returns `unsupported` with the job and exact input frame index
+before reading or reusing the picture. The job ends without a packet
+acknowledgement. Cancel and close remain available. No scalar fallback is
+allowed after submission. Other unknown frame fields remain protocol errors.
 
 For experimental HEVC target quality, keep the trusted `EFFECTCRAFT_HW_FFMPEG`
 setting above. Leave `EFFECTCRAFT_HW_RATE`, `EFFECTCRAFT_HW_BFRAMES` and
