@@ -169,10 +169,14 @@ impl Headers {
     }
 
     pub(super) fn parse(&self, rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool) -> Result<Option<hevc::slice::SliceHeader>, String> {
-        self.parse_slices(rest, output, cqp, keep_prior).map(|s| s.hevc)
+        self.parse_slices(rest, output, cqp, keep_prior, false).map(|s| s.hevc)
     }
 
-    pub(super) fn parse_slices(&self, mut rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool) -> Result<Slices, String> {
+    pub(super) fn parse_b1(&self, rest: &[u8], output: &mut Readback, keep_prior: bool) -> Result<Slices, String> {
+        self.parse_slices(rest, output, None, keep_prior, true)
+    }
+
+    pub(super) fn parse_slices(&self, mut rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool, b1: bool) -> Result<Slices, String> {
         if cqp.is_some() && !matches!(self, Self::Hevc { .. }) {
             return Err("fixed luma QP requires HEVC".into());
         }
@@ -196,6 +200,9 @@ impl Headers {
                     if !matches!(header.nal_unit_type, 1 | 5) {
                         continue;
                     }
+                    if b1 && avc_prev.is_some() {
+                        return Err("multiple slices in B1 trial".into());
+                    }
                     let lookup = |id| sets.get(&id).map(|p| (p, sps.as_ref())).ok_or_else(|| avc::Error::MissingParameterSet(format!("PPS {id}")));
                     let body = prefix(data);
                     let (slice, pps, _) = avc::slice::SliceHeader::parse(&body, header, lookup).map_err(|e| e.to_string())?;
@@ -218,6 +225,11 @@ impl Headers {
                     let header = hevc::slice::NalHeader::parse(nal).map_err(|e| e.to_string())?;
                     if !header.is_vcl() {
                         continue;
+                    }
+                    // Count dependent segments too. They share an independent
+                    // header but still add a second VCL to the access unit.
+                    if b1 && last_segment.is_some() {
+                        return Err("multiple slices in B1 trial".into());
                     }
                     let lookup =
                         |id| sets.get(&id).map(|p| (Arc::clone(p), Arc::clone(sps))).ok_or_else(|| hevc::Error::MissingParameterSet(format!("PPS {id}")));

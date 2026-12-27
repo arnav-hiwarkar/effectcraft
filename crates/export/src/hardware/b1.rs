@@ -11,7 +11,7 @@ use craft_video::hevc::decode::{
     slice::SliceHeader,
 };
 
-use super::{HardwareCodec, HardwarePacket, HardwareRequest, Headers, Packet, Readback, Samples, headers::Slices, next_nal, picture};
+use super::{HardwareCodec, HardwarePacket, HardwareRequest, Headers, Packet, Readback, Samples, headers::Slices, picture};
 
 impl Samples {
     /// The key flag and absolute DTS = (n - 1) * den have been checked.
@@ -61,44 +61,31 @@ enum Kind {
     B,
 }
 
-// A single AVC slice begins with first_mb_in_slice = ue(0), a one bit.
-// The next ue is slice_type. P is 0 or 5, B is 1 or 6. All four codes
-// fit in that first byte. The full header has already been parsed.
-fn avc_prediction(first: u8) -> Option<Kind> {
-    if first >> 6 == 0b11 || first >> 2 == 0b100110 {
-        Some(Kind::P)
-    } else if first >> 4 == 0b1010 || first >> 2 == 0b100111 {
-        Some(Kind::B)
-    } else {
-        None
+// The slice parser has already checked the single VCL requirement.
+// Both forms of AVC slice_type (individual and all slices) are legal.
+fn avc_prediction(slice_type: u32) -> Option<Kind> {
+    match slice_type {
+        0 | 5 => Some(Kind::P),
+        1 | 6 => Some(Kind::B),
+        _ => None,
     }
 }
 
-fn kind(mut data: &[u8], hevc: Option<&SliceHeader>) -> Result<Kind, String> {
-    let mut found = None;
-    while !data.is_empty() {
-        let nal = next_nal(&mut data).ok_or("broken trial sample")?;
-        let byte = *nal.first().ok_or("empty trial NAL")?;
-        let slice = if let Some(slice) = hevc {
-            match byte >> 1 {
-                19 | 20 => Kind::Idr,
-                0 | 1 if slice.is_b() => Kind::B,
-                0 | 1 if !slice.is_intra() => Kind::P,
-                0..=31 => return Err("unsupported HEVC picture in B1 trial".into()),
-                _ => continue,
-            }
-        } else {
-            match byte & 31 {
-                5 => Kind::Idr,
-                1 => nal.get(1).copied().and_then(avc_prediction).ok_or("expected AVC P or B picture")?,
-                _ => continue,
-            }
+fn kind(slices: &Slices) -> Result<Kind, String> {
+    if let Some(slice) = &slices.avc {
+        return match (slice.idr, slice.slice_type_raw) {
+            (true, 2 | 7) => Ok(Kind::Idr),
+            (true, _) => Err("expected AVC I slice at B1 IDR".into()),
+            (false, raw) => avc_prediction(raw).ok_or_else(|| "expected AVC P or B picture".into()),
         };
-        if found.replace(slice).is_some() {
-            return Err("multiple slices in B1 trial".into());
-        }
     }
-    found.ok_or_else(|| "missing B1 picture".into())
+    let slice = slices.hevc.as_ref().ok_or("missing B1 picture")?;
+    match slice.nal.nal_type {
+        19 | 20 => Ok(Kind::Idr),
+        0 | 1 if slice.is_b() => Ok(Kind::B),
+        0 | 1 if !slice.is_intra() => Ok(Kind::P),
+        _ => Err("unsupported HEVC picture in B1 trial".into()),
+    }
 }
 
 impl HardwareRequest {
@@ -121,8 +108,8 @@ impl HardwareRequest {
             if picture(self.codec, data)? != (want == Kind::Idr) {
                 return Err("missing or unexpected IDR in B1 probe".into());
             }
-            let slices = headers.parse_slices(data, &mut output, None, i != 0)?;
-            if kind(data, slices.hevc.as_ref())? != want || slices.hevc.as_ref().is_some_and(|s| s.poc_lsb != poc) {
+            let slices = headers.parse_b1(data, &mut output, i != 0)?;
+            if kind(&slices)? != want || slices.hevc.as_ref().is_some_and(|s| s.poc_lsb != poc) {
                 return Err("expected IDR, future P, reordered B and forced IDR in B1 probe".into());
             }
             let coded = order.decode(&headers, &slices)?;
@@ -294,11 +281,11 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn movie(&mut self, packet: &Packet, headers: &Headers, slices: &Slices, rate: [u32; 2]) -> Result<(), String> {
         let poc = self.order.decode(headers, slices)?;
-        self.observe(packet, slices.hevc.as_ref(), rate, poc)
+        self.observe(packet, slices, rate, poc)
     }
 
-    fn observe(&mut self, packet: &Packet, slice: Option<&SliceHeader>, rate: [u32; 2], poc: i32) -> Result<(), String> {
-        let prediction = kind(&packet.data, slice)?;
+    fn observe(&mut self, packet: &Packet, slices: &Slices, rate: [u32; 2], poc: i32) -> Result<(), String> {
+        let prediction = kind(slices)?;
         self.order.accept(prediction, i64::from(packet.cto), i64::from(rate[1]), poc)?;
         self.b_pictures += u64::from(prediction == Kind::B);
         self.rate.window(packet.data.len(), rate);
@@ -365,22 +352,24 @@ mod tests {
     #[test]
     fn reordered_movie_requires_the_b_slice_on_the_early_display_tick() {
         let mut output = Output::default();
-        let mut packet = Packet { data: vec![0, 0, 0, 2, 1, 0b1100_0000], key: false, cto: 2002 };
+        let (_, headers, data) = pictures(HardwareCodec::H264);
+        let mut packet = Packet { data: data[1].clone(), key: false, cto: 2002 };
+        let mut slices = headers.parse_b1(&packet.data, &mut Readback::default(), true).unwrap();
         let rate = [30000, 1001];
         output.order.accept(Kind::Idr, 1001, 1001, 0).unwrap();
-        output.observe(&packet, None, rate, 4).unwrap();
+        output.observe(&packet, &slices, rate, 4).unwrap();
         assert!(output.drained().is_err());
         packet.cto = 0;
-        assert!(output.observe(&packet, None, rate, 2).is_err());
-        packet.data[5] = 0b1010_0000;
+        assert!(output.observe(&packet, &slices, rate, 2).is_err());
+        slices.avc.as_mut().unwrap().slice_type_raw = 1;
         for wrong in [0, 4, 6] {
-            assert!(output.observe(&packet, None, rate, wrong).is_err());
+            assert!(output.observe(&packet, &slices, rate, wrong).is_err());
         }
-        output.observe(&packet, None, rate, 2).unwrap();
+        output.observe(&packet, &slices, rate, 2).unwrap();
         output.drained().unwrap();
         assert_eq!(output.b_pictures, 1);
         packet.cto = 1001;
-        assert!(output.observe(&packet, None, rate, 6).is_err());
+        assert!(output.observe(&packet, &slices, rate, 6).is_err());
     }
 
     #[test]
@@ -404,7 +393,7 @@ mod tests {
         out.drained().unwrap();
     }
 
-    fn encoded_pictures(codec: HardwareCodec) -> (HardwareRequest, Vec<u8>, Vec<Vec<u8>>) {
+    fn encoded_pictures(codec: HardwareCodec, avc_slices: usize) -> (HardwareRequest, Vec<u8>, Vec<Vec<u8>>) {
         use craft_video::{h264, hevc};
 
         let r = HardwareRequest {
@@ -426,7 +415,7 @@ mod tests {
             cfg.format = h264::PacketFormat::LengthPrefixed;
             cfg.color = h264::ColorConfig { primaries: 1, transfer: 1, matrix: 1, full_range: false };
             cfg.bframes = 0;
-            cfg.slices = 1;
+            cfg.slices = avc_slices;
             cfg.scenecut = false;
             let mut enc = h264::Encoder::new(cfg).unwrap();
             let frame = h264::YuvFrame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
@@ -445,7 +434,7 @@ mod tests {
     }
 
     fn pictures(codec: HardwareCodec) -> (HardwareRequest, Headers, Vec<Vec<u8>>) {
-        let (r, config, data) = encoded_pictures(codec);
+        let (r, config, data) = encoded_pictures(codec, 1);
         let (_, headers) = r.configuration(&config, 1, false).unwrap();
         (r, headers, data)
     }
@@ -456,7 +445,7 @@ mod tests {
 
         // Scale both sides of 30000/1001 to cross 2^32 ticks in a
         // small table. Exercise mux metadata only, with I/P payloads.
-        let (mut r, config, data) = encoded_pictures(HardwareCodec::H264);
+        let (mut r, config, data) = encoded_pictures(HardwareCodec::H264, 1);
         r.rate = [300_000_000, 10_010_000];
         r.keyint = 7;
         r.frames = 62 * 7 + 3;
@@ -522,8 +511,8 @@ mod tests {
     fn recovery_idr_resets_wrapped_hevc_order_without_restarting_movie_time() {
         let (mut r, mut headers, data) = pictures(HardwareCodec::Hevc);
         let mut readback = Readback::default();
-        let mut key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap();
-        let mut inter = headers.parse_slices(&data[1], &mut readback, None, true).unwrap();
+        let mut key = headers.parse_b1(&data[0], &mut readback, false).unwrap();
+        let mut inter = headers.parse_b1(&data[1], &mut readback, true).unwrap();
         // Exercise many wraps and a legal higher layer in a short test.
         let Headers::Hevc { sps, .. } = &mut headers else { unreachable!() };
         let sps = std::sync::Arc::make_mut(sps);
@@ -574,8 +563,8 @@ mod tests {
     fn hevc_reference_marking_must_leave_room_to_show_the_b_before_its_anchor() {
         let (_, headers, data) = pictures(HardwareCodec::Hevc);
         let mut readback = Readback::default();
-        let key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap().hevc.unwrap();
-        let mut anchor = headers.parse_slices(&data[1], &mut readback, None, true).unwrap().hevc.unwrap();
+        let key = headers.parse_b1(&data[0], &mut readback, false).unwrap().hevc.unwrap();
+        let mut anchor = headers.parse_b1(&data[1], &mut readback, true).unwrap().hevc.unwrap();
         let Headers::Hevc { sps, .. } = headers else { unreachable!() };
         let mut sps = (*sps).clone();
         sps.max_num_reorder = 1;
@@ -617,8 +606,8 @@ mod tests {
     fn avc_reference_numbers_wrap_only_on_references_and_restart_at_the_cut() {
         let (_, mut headers, data) = pictures(HardwareCodec::H264);
         let mut readback = Readback::default();
-        let mut key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap();
-        let mut inter = headers.parse_slices(&data[1], &mut readback, None, true).unwrap();
+        let mut key = headers.parse_b1(&data[0], &mut readback, false).unwrap();
+        let mut inter = headers.parse_b1(&data[1], &mut readback, true).unwrap();
         let Headers::Avc { sps, .. } = &mut headers else { unreachable!() };
         sps.log2_max_frame_num = 4;
         let mut order = Order::default();
@@ -655,7 +644,7 @@ mod tests {
             samples.b1 = Some(Output::default());
             let mut feed = |i: usize, pts: i64| {
                 let packet = samples.one(HardwarePacket { data: data[i].clone(), key: i == 0, pts, dts: pts - 1001 }).unwrap();
-                let slices = headers.parse_slices(&packet.data, &mut readback, None, i != 0).unwrap();
+                let slices = headers.parse_b1(&packet.data, &mut readback, i != 0).unwrap();
                 samples.b1.as_mut().unwrap().movie(&packet, &headers, &slices, r.rate)
             };
             feed(0, 0).unwrap();
@@ -665,14 +654,32 @@ mod tests {
     }
 
     #[test]
+    fn b1_rejects_a_second_slice_even_when_it_belongs_to_the_same_picture() {
+        let (r, config, data) = encoded_pictures(HardwareCodec::H264, 2);
+        let (_, headers) = r.configuration(&config, 1, false).unwrap();
+        let mut output = Readback::default();
+        for sample in data {
+            super::picture(r.codec, &sample).unwrap();
+            headers.validate(&sample, &mut output, None).unwrap();
+            assert!(headers.parse_b1(&sample, &mut output, false).is_err());
+        }
+    }
+
+    #[test]
     fn both_avc_slice_type_encodings_distinguish_future_anchors_from_b_pictures() {
+        let prediction = |first| {
+            let body = [first];
+            let mut bits = craft_media::bitstream::BitReader::new(&body);
+            assert_eq!(bits.read_ue().unwrap(), 0);
+            avc_prediction(bits.read_ue().unwrap())
+        };
         for first in [0b1100_0000, 0b1001_1011] {
-            assert!(avc_prediction(first) == Some(Kind::P));
+            assert!(prediction(first) == Some(Kind::P));
         }
         for first in [0b1010_1111, 0b1001_1100] {
-            assert!(avc_prediction(first) == Some(Kind::B));
+            assert!(prediction(first) == Some(Kind::B));
         }
-        assert!(avc_prediction(0b1011_0000).is_none());
+        assert!(prediction(0b1011_0000).is_none());
     }
 
     #[test]

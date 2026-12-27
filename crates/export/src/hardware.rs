@@ -967,7 +967,7 @@ impl Hardware<'_> {
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
                 let slices = self
                     .headers
-                    .parse_slices(&packet.data, &mut self.readback, self.cqp, keep_prior)
+                    .parse_slices(&packet.data, &mut self.readback, self.cqp, keep_prior, self.samples.b1.is_some())
                     .map_err(|why| format!("invalid video slice header: {why}"))?;
                 if let Some(b1) = &mut self.samples.b1 {
                     b1.movie(packet, &self.headers, &slices, self.rate)?;
