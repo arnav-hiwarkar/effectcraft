@@ -5,6 +5,7 @@
 mod aperture;
 mod cards;
 mod crop_window;
+mod held_interval;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod hevc_rows;
 mod limited;
@@ -744,6 +745,7 @@ pub(crate) struct Cx<'a> {
     free: std::sync::OnceLock<Option<u64>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
+    gop_spans: std::sync::OnceLock<Option<crate::cert::still::StillSpans<'a>>>,
     retained_gop_picture: Mutex<Option<GopHold>>,
     card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
@@ -1016,6 +1018,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
+            gop_spans: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
             split_damage: crate::switch::Exact::SplitDamage.on(),
             covered_holds: crate::switch::Exact::CoveredHolds.on(),
@@ -3506,11 +3509,13 @@ impl<'a> Cx<'a> {
 
     /// Frames of one pass that show one picture ([`Cx::held_key`], as [`Cx::shared`] goes by for
     /// consecutive frames) drawn once, on either compositor and whatever the comp is made of.
-    /// Nothing is carried to a later pass: a file may have changed by then.
+    /// Only a certified interval of generated artwork may cross a pass boundary.
     async fn keyed_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input, packed: bool) -> Option<Vec<Pixels>> {
+        use held_interval::Key;
         use rayon::prelude::*;
+
         // (the encoders take these two as shared planes)
-        if ks.len() < 2
+        if ks.is_empty()
             || !self.job.options.strict_footage
             || self.frame_times.is_some()
             || size.0 != Channels::Rgb
@@ -3519,30 +3524,59 @@ impl<'a> Cx<'a> {
         {
             return None;
         }
-        let keys: Vec<Option<u64>> = self.timed(Stage::Render, || ks.par_iter().map(|k| self.held_key(comp, *k)).collect());
+        let interval = self.timed(Stage::Render, || self.gop_interval(comp, ks, size, input, packed));
+        if ks.len() < 2 && interval.is_none() {
+            return None;
+        }
+        let keys: Vec<_> = self.timed(Stage::Render, || {
+            ks.par_iter()
+                .map(|&k| {
+                    if interval.as_ref().is_some_and(|span| span.contains(self, comp, k)) {
+                        Some(Key::Interval)
+                    } else {
+                        self.held_key(comp, k).map(Key::Picture)
+                    }
+                })
+                .collect()
+        });
         let mut seen = std::collections::HashMap::new();
+        let carry = interval.as_ref().and_then(|span| span.reference(self, comp));
+        let base = usize::from(carry.is_some());
+        if carry.is_some() {
+            seen.insert(Key::Interval, 0);
+        }
         let mut firsts = Vec::with_capacity(ks.len());
         let mut slots = Vec::with_capacity(ks.len());
         for (&k, key) in ks.iter().zip(keys) {
+            let next = firsts.len() + base;
             let slot = match key {
-                Some(key) => *seen.entry(key).or_insert(firsts.len()),
-                None => firsts.len(),
+                Some(key) => *seen.entry(key).or_insert(next),
+                None => next,
             };
-            if slot == firsts.len() {
+            if slot == next {
                 firsts.push(k);
             }
             slots.push(slot);
         }
-        if firsts.len() == ks.len() {
+        if firsts.len() == ks.len() && interval.is_none() {
             return None;
         }
-        let drawn = self.draw_gop(comp, firsts.clone(), size, input, packed).await;
+        let drawn = if firsts.is_empty() { Vec::new() } else { self.draw_gop(comp, firsts.clone(), size, input, packed).await };
         // A fallback can invalidate the compositor key during the draw.
         if !self.can_hold() || drawn.len() != firsts.len() {
             return None;
         }
-        let mut pictures = Vec::with_capacity(drawn.len());
+        let mut pictures = Vec::with_capacity(drawn.len() + base);
+        let carried = carry.map(|(picture, files)| {
+            pictures.push(Pixels::Held420(picture));
+            files
+        });
         for picture in drawn {
+            if interval.is_some()
+                && !matches!(&picture, Pixels::Yuv420(mode, Frame420::Bits8(p)) if input == Input::Yuv420(*mode) && p.fits(size.1, size.2))
+            {
+                return None;
+            }
             pictures.push(match picture {
                 Pixels::Yuv420(_, planes) => Pixels::Held420(Arc::new(planes)),
                 shared @ (Pixels::Held420(_) | Pixels::Hevc10(_)) => shared,
@@ -3550,7 +3584,14 @@ impl<'a> Cx<'a> {
             });
         }
         let complete = slots.iter().map(|&slot| pictures.get(slot)?.share()).collect::<Option<Vec<_>>>()?;
-        self.note_slots(ks, &slots, &self.slot_files(None, &firsts));
+        let files = self.slot_files(carried, &firsts);
+        if base == 0
+            && let Some(span) = interval
+            && let Some(&slot) = seen.get(&Key::Interval)
+        {
+            span.retain(self, *firsts.get(slot)?, pictures.get(slot)?, files.get(slot)?.clone());
+        }
+        self.note_slots(ks, &slots, &files);
         log::debug!(target: "effectcraft_export", "GOP pass drew {} of {} pictures", firsts.len(), ks.len());
         Some(complete)
     }

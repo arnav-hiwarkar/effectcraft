@@ -13,11 +13,27 @@ pub(crate) struct StillSpans<'a>(&'a Comp);
 
 impl<'a> StillSpans<'a> {
     pub(crate) fn new(job: &Job<'_>, comp: &'a Comp) -> Option<Self> {
-        if !(1..=64).contains(&comp.layers.len())
-            || !generated_canvas(job, comp)
-            || job.output.format != OutputFormat::Hevc
-            || job.project.settings.bit_depth != BitDepth::Bpc8
+        if job.output.format != OutputFormat::Hevc {
+            return None;
+        }
+        Self::compile(job, comp, true)
+    }
+
+    /// Only the picture is shared across passes. No packet, clock or codec state is reused.
+    pub(crate) fn for_gop(job: &Job<'a>) -> Option<Self> {
+        let comp = job.project.comp(job.comp)?;
+        if !matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+            || job.options.staged_timeline
+            || !comp.width.is_multiple_of(2)
+            || !comp.height.is_multiple_of(2)
         {
+            return None;
+        }
+        Self::compile(job, comp, false)
+    }
+
+    fn compile(job: &Job<'_>, comp: &'a Comp, allow_soundtrack: bool) -> Option<Self> {
+        if !(1..=64).contains(&comp.layers.len()) || !generated_canvas(job, comp) || job.project.settings.bit_depth != BitDepth::Bpc8 {
             return None;
         }
         let plan = ExportPlan::compile(job).ok()?;
@@ -30,7 +46,7 @@ impl<'a> StillSpans<'a> {
             if cancelled(job.options.stop) || comp.layers.iter().take(i).any(|l| l.id == layer.id) {
                 return None;
             }
-            if soundtrack(job, layer) {
+            if allow_soundtrack && soundtrack(job, layer) {
                 continue;
             }
             if !independent(layer) || !transform_properties(layer, true, true) || !fixed_filters(layer.effects()?) {
@@ -59,6 +75,13 @@ impl<'a> StillSpans<'a> {
     /// Exclusive limit of a constant interval starting at `at`. Returning
     /// `at` itself declines a moving segment, even if its endpoints agree.
     pub(crate) fn until(&self, at: Tick) -> Option<Tick> {
+        Some(self.interval(at)?.end)
+    }
+
+    /// Intersect each layer's half-open interval so a sparse pass can also
+    /// reuse a later reference. An interpolated segment grants no interval.
+    pub(crate) fn interval(&self, at: Tick) -> Option<std::ops::Range<Tick>> {
+        let mut start = Tick::ZERO;
         let mut end = self.0.duration;
         for layer in &self.0.layers {
             if matches!(layer.source, LayerSource::Footage { .. }) {
@@ -69,21 +92,28 @@ impl<'a> StillSpans<'a> {
                 continue;
             }
             if at >= layer.out_point {
+                start = start.max(layer.out_point);
                 continue;
             }
+            start = start.max(layer.in_point);
             end = end.min(layer.out_point);
             // Independent layers have 100% stretch. Key times are layer-relative.
             let local = layer.layer_time(at);
             for node in &layer.transform()?.children {
                 let keys = &node.as_prop()?.keys;
                 let next = keys.partition_point(|key| key.time <= local);
+                if next > 0 {
+                    // An earlier key below the tick range cannot shorten the
+                    // interval inside the composition.
+                    start = start.max(Tick(layer.start_time.0.saturating_add(keys[next - 1].time.0)));
+                }
                 let Some(boundary) = keys.get(next) else { continue };
                 if next != 0 && keys[next - 1].out_interp != Interp::Hold {
-                    return Some(at);
+                    return Some(at..at);
                 }
                 end = end.min(Tick(layer.start_time.0.checked_add(boundary.time.0)?));
             }
         }
-        Some(end)
+        Some(start..end)
     }
 }
