@@ -12,6 +12,7 @@ mod aom_loop;
 mod holds;
 pub(super) mod link;
 mod packed;
+pub(super) mod reordered;
 mod screen;
 mod svt;
 
