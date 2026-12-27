@@ -73,6 +73,12 @@ def verify_depth(info, raw):
     delta[N//2:] *= -1
     if not np.all((delta >= .5) & (delta <= 1.5)):
         raise ValueError(f"lost one-code contrast: {delta.tolist()}")
+    # A spatial mix of 512 and 516 can average 513 after an 8-bit round trip.
+    # Require the actual off-grid code on most of each bright patch.
+    for i, frame in enumerate(y):
+        bright = frame[:, W//2:] if i < N//2 else frame[:, :W//2]
+        if np.count_nonzero(bright == 513) <= bright.size // 2:
+            raise ValueError(f"lost bright patch precision at frame {i}")
     return delta.tolist()
 
 
