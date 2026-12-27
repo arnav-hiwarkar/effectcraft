@@ -27,7 +27,7 @@ impl ExactBatch {
         if plan.render_depth() != BitDepth::Bpc8 {
             return None;
         }
-        let mut batch = Self::classify(job, comp, plan, None, frames, MovieProof::CycleCenters)?;
+        let mut batch = Self::classify(job, comp, plan, None, frames, MovieProof::CycleCenters, None)?;
         if batch.draw.len() > limit {
             return None;
         }

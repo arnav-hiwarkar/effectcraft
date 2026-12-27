@@ -569,7 +569,7 @@ enum MovieProof {
 impl ExactBatch {
     pub fn new(job: &Job<'_>, previous: Option<u64>, frames: &[u64]) -> Option<Self> {
         let comp = job.project.comp(job.comp)?;
-        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, MovieProof::Planes)
+        Self::classify(job, comp, native_plan(job, comp)?, previous, frames, MovieProof::Planes, None)
     }
 
     /// A queue attaches layer caches and an expression host even to generated
@@ -600,7 +600,9 @@ impl ExactBatch {
             || cx.output.crop.enabled
             || cx.project.settings.bit_depth != BitDepth::Bpc8
             || cx.job.project.settings.bit_depth != BitDepth::Bpc8
-            || comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
+            || comp.layers.iter().any(|l| {
+                l.track_matte.is_some() || l.preserve_transparency || l.transform().and_then(|tr| tr.get("opacity")).is_some_and(|p| p.expr.is_some())
+            });
         let proof = if whole_pose { MovieProof::Durations } else { MovieProof::PrivateTrack };
         Self::for_movie(cx, previous, frames, proof)
     }
@@ -657,10 +659,21 @@ impl ExactBatch {
         } else {
             movie_plan(job, comp)?
         };
-        Self::classify(job, comp, plan, previous, frames, proof)
+        // Only the complete-pose duration writer gets an expression proof.
+        // Ask the actual renderer host, including its export specialization.
+        let host = if proof == MovieProof::Durations { cx.renderer_on(crate::JobRenderer::Cpu).expr } else { None };
+        Self::classify(job, comp, plan, previous, frames, proof, host)
     }
 
-    fn classify(job: &Job<'_>, comp: &Comp, plan: ExportPlan<'_>, previous: Option<u64>, frames: &[u64], kind: MovieProof) -> Option<Self> {
+    fn classify(
+        job: &Job<'_>,
+        comp: &Comp,
+        plan: ExportPlan<'_>,
+        previous: Option<u64>,
+        frames: &[u64],
+        kind: MovieProof,
+        host: Option<&dyn effectcraft_render::ExprHost>,
+    ) -> Option<Self> {
         if frames.is_empty() || frames.len() > MAX_FRAMES as usize || !job.output.format.is_movie() {
             return None;
         }
@@ -683,7 +696,7 @@ impl ExactBatch {
             } else {
                 independent(layer)
             };
-            if !supported || !transform_properties(layer, true, linked) {
+            if !supported || !transform_with_host(layer, true, linked, host) {
                 return None;
             }
             let tint = match layer.source {
@@ -1123,8 +1136,11 @@ impl<'a> Source<'a> {
 /// Bound the work *before* evaluating a keyframed property. Restrict the
 /// values and the ease vectors that the keyframe evaluator can copy.
 fn keys(p: &Property, valid: impl Fn(&Value) -> bool) -> bool {
-    p.expr.is_none()
-        && valid(&p.value)
+    p.expr.is_none() && valid_keys(p, valid)
+}
+
+fn valid_keys(p: &Property, valid: impl Fn(&Value) -> bool) -> bool {
+    valid(&p.value)
         && p.keys.len() <= MAX_KEYS
         && p.keys.windows(2).all(|k| k[0].time < k[1].time && k[1].time.0.checked_sub(k[0].time.0).is_some())
         && p.keys.iter().all(|k| {
@@ -1142,6 +1158,10 @@ fn plain_properties(layer: &Layer, sample_opacity: bool) -> bool {
 }
 
 fn transform_properties(layer: &Layer, sample_opacity: bool, sample_rotation: bool) -> bool {
+    transform_with_host(layer, sample_opacity, sample_rotation, None)
+}
+
+fn transform_with_host(layer: &Layer, sample_opacity: bool, sample_rotation: bool, host: Option<&dyn effectcraft_render::ExprHost>) -> bool {
     let root = &layer.props;
     let content = matches!(layer.source, LayerSource::Shape | LayerSource::Text | LayerSource::Footage { .. });
     if !matches!(root.kind, GroupKind::Plain) || root.children.len() != 4 + usize::from(content) {
@@ -1162,8 +1182,14 @@ fn transform_properties(layer: &Layer, sample_opacity: bool, sample_rotation: bo
     }
     tr.children.iter().all(|n| {
         let Some(p) = n.as_prop() else { return false };
-        if p.expr.is_some() || p.match_id.len() > 16 || !tr.get(&p.match_id).is_some_and(|first| std::ptr::eq(first, p)) {
+        if p.match_id.len() > 16 || !tr.get(&p.match_id).is_some_and(|first| std::ptr::eq(first, p)) {
             return false;
+        }
+        if p.expr.is_some() {
+            return sample_opacity
+                && p.match_id == "opacity"
+                && valid_keys(p, |v| matches!(v, Value::Scalar(x) if (0.0..=100.0).contains(x)))
+                && host.is_some_and(|h| h.preserves_scalar(p));
         }
         if p.match_id == "position" {
             return keys(p, |v| matches!(v, Value::Vec3(x) if x.iter().all(|c| c.is_finite())));

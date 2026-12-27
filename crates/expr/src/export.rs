@@ -182,6 +182,28 @@ impl Graph {
 }
 
 impl ExprHost for Planned {
+    fn preserves_scalar(&self, prop: &Property) -> bool {
+        // The bare script binding reads the pre-expression scalar. Even
+        // an evaluation error restores exactly that value in EvalCtx.
+        let Some(e) = &prop.expr else { return false };
+        let Value::Scalar(base) = prop.value else { return false };
+        if !e.enabled || e.text.len() > 32 || !base.is_finite() {
+            return false;
+        }
+        let text = e.text.trim_ascii();
+        if matches!(text, "value" | "value;") {
+            return true;
+        }
+        // A static literal is safe only when fallback agrees too. Accept
+        // canonical decimal integers, excluding JS legacy octal syntax.
+        prop.keys.is_empty()
+            && text.len() <= 3
+            && !text.is_empty()
+            && (text.len() == 1 || !text.starts_with('0'))
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && text.parse::<u16>().is_ok_and(|n| f64::from(n).to_bits() == base.to_bits())
+    }
+
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
         let Some(e) = &prop.expr else { return Ok(value.clone()) };
         let out = evaluate_out(self, ctx, layer, prop, value, &e.text, Input::property(Some(&self.graph)))?;
