@@ -2,7 +2,7 @@
 //! No codec padding or field conversion. The caller owns negotiation and submission.
 
 mod bytes;
-pub use bytes::rgba8_pair;
+pub use bytes::{rgba8_pair, rgba8_pair_over};
 
 use crate::{Image, Px};
 use rayon::prelude::*;

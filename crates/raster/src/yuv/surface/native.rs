@@ -51,7 +51,8 @@ impl BlockPixel for Px {
 impl BlockPixel for [u8; 4] {
     #[inline(always)]
     fn identical(a: &[Self; WIDTH], b: &[Self; WIDTH]) -> bool {
-        a == b
+        // Reject ordinary footage before comparing two complete vectors.
+        a[0] == b[0] && a == b
     }
 }
 
@@ -91,8 +92,17 @@ pub(super) fn run<P: BlockPixel, const N: usize>(
                     continue;
                 }
                 let pixels = [a, b];
+                // Identical scanlines share the matrix, even for a horizontal
+                // gradient. Keep both sets of differences in the original
+                // chroma sum order and never reuse coordinate-dependent RGB.
+                let same = dither_y.is_none() && P::identical(a, b);
                 let a = row(cpu, a, ya, [x, y], rgb, code);
-                let b = row(cpu, b, yb, [x, y + 1], rgb, code);
+                let b = if same {
+                    *yb = *ya;
+                    a
+                } else {
+                    row(cpu, b, yb, [x, y + 1], rgb, code)
+                };
                 let mut u = [[0; N]; LANES];
                 let mut v = u;
                 super::super::chroma(&a[0], &b[0], &mut u, code);

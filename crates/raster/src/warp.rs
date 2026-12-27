@@ -1339,15 +1339,7 @@ pub fn draw_byte_pair_runs_over<S: AsRef<Image>>(
         scratch.clear();
         return [0..0, 0..0];
     }
-    let (a, b) = base.split_at(width);
-    let cut = (width / 2) & !1;
-    let mut runs = [0usize..0, 0..0];
-    for (run, half) in runs.iter_mut().zip([0..cut, cut..width]) {
-        let occupied = paired_content(&a[half.clone()], &b[half.clone()], fill);
-        if !occupied.is_empty() {
-            *run = half.start + occupied.start..half.start + occupied.end;
-        }
-    }
+    let runs = content_runs(base, fill);
     // Dense pairs already have to visit almost every cell. Avoid a
     // second traversal of the layer stack and a fragmented copy.
     if width - runs[0].len() - runs[1].len() < 64 {
@@ -1357,6 +1349,33 @@ pub fn draw_byte_pair_runs_over<S: AsRef<Image>>(
         return [0..width, 0..0];
     }
     draw_runs(warps, top, width, Some(base), runs, scratch)
+}
+
+/// Borrow both rows without drawing only when no pending layer can write
+/// either one. Return the same cell-aligned occupied spans as the draw path.
+pub fn borrowed_byte_runs<S: AsRef<Image>>(warps: &[Warp<S>], top: usize, base: &[[u8; 4]], fill: [u8; 4]) -> Option<[std::ops::Range<usize>; 2]> {
+    if base.is_empty() || !base.len().is_multiple_of(4) || warps.iter().any(|warp| warp.y.start < top.saturating_add(2) && top < warp.y.end) {
+        return None;
+    }
+    let [left, right] = content_runs(base, fill);
+    if !left.is_empty() && !right.is_empty() && right.start - left.end < 128 {
+        return Some([left.start..right.end, 0..0]);
+    }
+    Some([left, right])
+}
+
+fn content_runs(base: &[[u8; 4]], fill: [u8; 4]) -> [std::ops::Range<usize>; 2] {
+    let width = base.len() / 2;
+    let (a, b) = base.split_at(width);
+    let cut = (width / 2) & !1;
+    let mut runs = [0usize..0, 0..0];
+    for (run, half) in runs.iter_mut().zip([0..cut, cut..width]) {
+        let occupied = paired_content(&a[half.clone()], &b[half.clone()], fill);
+        if !occupied.is_empty() {
+            *run = half.start + occupied.start..half.start + occupied.end;
+        }
+    }
+    runs
 }
 
 fn draw_runs<S: AsRef<Image>>(
