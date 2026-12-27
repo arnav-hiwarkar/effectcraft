@@ -11,7 +11,7 @@ use super::{Input, Open, Refusal, Region, Result, Surface, invalid};
 const HOLD_BLOCK: usize = 64 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Retained {
+pub(super) enum Retained {
     Planar,
     Surface,
 }
@@ -50,6 +50,12 @@ impl Picture {
                 *code = if (x..x + 16).contains(&col) { 192 } else { 16 };
             }
         }
+    }
+
+    // Track the last accepted source even when its bytes are with the
+    // writer. A planar source alone grants neither repeat nor patch rights.
+    pub(super) fn source(&self) -> Option<Retained> {
+        self.retained
     }
 
     // The writer temporarily owns the allocation. Never interpret an
@@ -118,7 +124,7 @@ impl Picture {
                 offset += raw.len() as u64;
             }
         }
-        self.retained = None;
+        self.retained = Some(Retained::Planar);
         Ok(slot.out)
     }
 
@@ -129,7 +135,12 @@ impl Picture {
             Input::Repeat { previous, frame } => {
                 // The writer returns the exact input allocation after each
                 // successful pipe write. The exchange slot may be overwritten.
-                if retained.is_none() || previous.checked_add(1) != Some(frame) {
+                let allowed = match retained {
+                    Some(Retained::Surface) => true,
+                    Some(Retained::Planar) => self.planar_repeat,
+                    None => false,
+                };
+                if !allowed || previous.checked_add(1) != Some(frame) {
                     return Err(invalid("no matching retained surface"));
                 }
                 let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
@@ -171,7 +182,7 @@ impl Picture {
                 pack(y, &self.chroma, uv, plan.bit_depth == 10)?;
                 // Only the successfully validated, pipe-ready allocation
                 // may be repeated. Neither exchange slot is a baseline.
-                self.retained = self.planar_repeat.then_some(Retained::Planar);
+                self.retained = Some(Retained::Planar);
                 Ok(slot.out)
             }
             Input::Surface(layout) => {
@@ -373,6 +384,7 @@ mod tests {
             file.write_all_at(&[0, 0], 0)?;
             picture.read(&file, &plan, 0, Input::Planar(&planes))?;
             assert_ne!(picture.bytes, oracle.bytes);
+            assert!(matches!(picture.source(), Some(Retained::Planar)));
             assert!(picture.read(&file, &plan, slot, repeat()).is_err());
             picture.planar_repeat = true;
             file.write_all_at(&planar, 0)?;
@@ -382,6 +394,7 @@ mod tests {
             picture.read(&file, &plan, 0, repeat())?;
             picture.read(&file, &plan, slot, Input::Repeat { previous: 1, frame: 2 })?;
             assert_eq!(picture.bytes, oracle.bytes);
+            assert!(matches!(picture.source(), Some(Retained::Planar)));
             let wrong_origin = Input::Patch { previous: 2, frame: 3, spans: &spans };
             assert!(picture.read(&file, &plan, slot, wrong_origin).is_err());
             picture.read(&file, &plan, slot, Input::Surface(layout))?;
