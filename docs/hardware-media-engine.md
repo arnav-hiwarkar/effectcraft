@@ -1,44 +1,27 @@
-# Hardware video export experiment
+# Hardware video export
 
-**Off by default and unmeasured on this revision.** Only a native host that explicitly constructs
-`HardwareExporter` chooses a helper. The headless `hardware_export` example takes the executable
-path from its operator. No desktop setting, saved project, environment override, CLI render flag
-or automatic discovery enables this. The standard `FileExporter` and browser path use software.
-The host never gives the child a project path or output path.
+Native CLI renders can select [trusted providers](tessera/hardware.md) in preference
+order with `--video-helper API=ABSOLUTE_PATH`. Embedders can opt into
+`installed_video_helper` with the running executable’s absolute directory.
+It looks in the adjacent `helpers` folder or the bundle’s `Contents/Helpers`
+on macOS. Discovery launches nothing. Projects cannot select programs.
+The ordinary file exporter and browser path stay on software.
 
 ## What reaches an encoder
 
-| Component | Included source | Scope |
-| --- | --- | --- |
-| `crates/export/src/hardware.rs` | A single hardware job, typed planar inputs, packet and track checks | H.264 High or HEVC Main in MP4, progressive RGB, Rec. 709 limited, 8-bit 4:2:0 |
-| `crates/host/src/hardware.rs` | Explicit command factory, negotiated mode, actual session report | No device search or installation |
-| `crates/helper-host/src/video` | [Video protocol](video-helper-protocol.md), two exchange slots, delay and time limits | At most 256 MiB per exchange, including drain space. This excludes driver and child allocations |
-| `helpers/videotoolbox` | Existing macOS helper, hardware required on each opened session | Bitrate or one explicit [quality point](vt-rate.md). No P010, alpha, ProRes or AV1 |
-| `helpers/craft-hwencode` | Standalone policy library, mock encoder and probe program | Separate from the live wire. No vendor driver calls or automatic probing |
+The [video protocol](video-helper-protocol.md) separates a capability advertisement
+from a successful session. The host negotiates H.264 High, HEVC Main or Main10
+for compatible MP4 jobs. Each provider must accept the actual input depth,
+colour, geometry and rate request. A provider name or a successful probe alone
+does not establish support. See the [quality and readback policy](tessera/arena-5.md)
+for VideoToolbox. Quality equivalence and throughput remain unmeasured on this merge.
 
-The hook opens before the first picture. An unavailable or incompatible helper permits a
-disclosed software fallback using the original settings. The job rejects impossible RGBA
-output. A matte-only job stays on software. Standard H.264 and HEVC output sizing applies
-before negotiation, including cropping odd dimensions. A specific H.264 Speed or Quality
-preset stays on software, as do HEVC Main 10, constant quality and explicit levels.
-The VT quality experiment requires the exact point in the reply and a hardware acknowledgement.
-Its accepted point replaces the bitrate in the execution report. The original bitrate is for
-software fallback only.
-
-The application submits the same immutable 8-bit planes used by the frame pipeline.
-A held frame still receives a separate timestamp and submission. One serial encoder handles
-the full movie. By default, an external encoder request bypasses disk packet storage for
-the entire export, including fallback. No external packet can seed a software export. The software
-exporter keeps its continuous rate history. The host handles AAC, MP4 presentation edits,
-drain and publication through the existing staged replacement path. Once submission starts,
-a failure stops the movie. Cancellation never retries in software.
-
-The validator checks parameter-set references, progressive profile and geometry, color
-contradictions and picture boundaries. It accepts a restricted subset of slice layouts.
-It does not reconstruct slices or prove fidelity. A coarse quality readback, unsupported
-header, unexpected packet order, parameter drift, missing frames or a changed color
-description disqualifies a run. See [the comparison procedure](vt-rate.md) for the
-historical quality deficit and the unperformed equal-size screen.
+Provider startup can advance to the next trusted command or disclose software
+fallback with the original settings. After submission, an error stops the movie.
+The host accounts for packet delay, validates timestamps and parameter sets,
+drains the session and stages the output before publication. Packet inspection
+cannot prove reconstruction or perceptual fidelity. The 256 MiB exchange limit
+excludes child and driver allocations.
 
 ## Repeated software fallback
 
@@ -55,11 +38,12 @@ timelines, deferred readbacks and per-frame logs stay out. H.264 and bitrate-con
 HEVC or AV1 require a complete matching built-in video history. A miss encodes that
 whole video in software.
 
-On Unix a strict native helper export with a disk cache also allows larger,
-complete H.264 and bitrate-controlled HEVC or AV1 MP4 histories by default.
+On Unix the file exporter allows larger, complete H.264 and bitrate-controlled
+HEVC or AV1 MP4 histories by default for strict jobs with a disk cache.
+Direct software exports and permitted helper refusals share these histories.
 Set `EFFECTCRAFT_CONTINUOUS_SPILL=0` to keep only buffered histories or
-`EFFECTCRAFT_CONTINUOUS_SPILL=1` to enable streaming for direct software
-exports too. A configured helper must still decline at open and allow fallback
+`EFFECTCRAFT_CONTINUOUS_SPILL=1` to request streaming on other native
+platforms. A configured helper must still decline at open and allow fallback
 history. A successful helper continues to supply every packet.
 
 On Unix, capture moves to a private file once the video payload exceeds the smaller

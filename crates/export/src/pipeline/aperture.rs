@@ -59,12 +59,7 @@ impl Aperture {
         let Damage::Rect(rect) = damage else { return damage };
         let Some((_, local)) = self.intersect(rect) else { return Damage::Nothing };
         let (w, h) = self.size();
-        let rect = PxRect {
-            x0: local.x0 & !1,
-            y0: local.y0 & !1,
-            x1: local.x1.next_multiple_of(2).min(w),
-            y1: local.y1.next_multiple_of(2).min(h),
-        };
+        let rect = PxRect { x0: local.x0 & !1, y0: local.y0 & !1, x1: local.x1.next_multiple_of(2).min(w), y1: local.y1.next_multiple_of(2).min(h) };
         let area = u64::from(rect.x1 - rect.x0) * u64::from(rect.y1 - rect.y0);
         // Dense damage costs a clone of the old picture as well as the draw.
         if area * 4 >= u64::from(w) * u64::from(h) * 3 { Damage::Whole } else { Damage::Rect(rect) }

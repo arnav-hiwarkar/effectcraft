@@ -27,7 +27,7 @@ impl ExactBatch {
         if plan.render_depth() != BitDepth::Bpc8 {
             return None;
         }
-        let mut batch = Self::classify(job, comp, plan, None, frames, MovieProof::CycleCenters)?;
+        let mut batch = Self::classify(job, comp, plan, None, frames, MovieProof::CycleCenters, None)?;
         if batch.draw.len() > limit {
             return None;
         }
@@ -39,10 +39,7 @@ impl ExactBatch {
         }
         // Bound speculative transform evaluation and leave large jobs on
         // the ordinary path. The renderer itself bounds samples per shutter.
-        if count > 2
-            || job.settings.frame_count(comp) > 256
-            || !(0.0..=720.0).contains(&comp.shutter_angle)
-            || !(-360.0..=360.0).contains(&comp.shutter_phase)
+        if count > 2 || job.settings.frame_count(comp) > 256 || !(0.0..=720.0).contains(&comp.shutter_angle) || !(-360.0..=360.0).contains(&comp.shutter_phase)
         {
             return None;
         }

@@ -843,8 +843,7 @@ fn identical_matte_centres_do_not_hide_an_excursion_inside_the_shutter() {
         matte.switches.video = false;
         matte.switches.motion_blur = true;
         let hold = |t, x| Keyframe::new(Tick(t), Value::Vec3([x, 50.0, 0.0])).hold();
-        matte.props.prop_mut("transform/position").unwrap().keys =
-            vec![hold(0, 30.0), hold(frame.0 + frame.0 / 32, 160.0), hold(frame.0 + frame.0 / 5, 30.0)];
+        matte.props.prop_mut("transform/position").unwrap().keys = vec![hold(0, 30.0), hold(frame.0 + frame.0 / 32, 160.0), hold(frame.0 + frame.0 / 5, 30.0)];
         *layer = solid(p, comp, [1.0; 3], comp.width, comp.height);
         layer.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
         comp.layers.push(matte);

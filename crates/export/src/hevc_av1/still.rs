@@ -232,10 +232,7 @@ fn snapshot<'a>(enc: &Encoder, p: &'a Planes<u16>, budget: Option<usize>) -> Opt
 fn has_poc(packet: &Packet, poc: u32) -> bool {
     let Some((len, nal)) = packet.data.split_first_chunk::<4>() else { return false };
     let [2, 1, a, b, _, ..] = nal else { return false };
-    !packet.key
-        && packet.cto == 0
-        && u32::from_be_bytes(*len) as usize == nal.len()
-        && u32::from(u16::from_be_bytes([*a, *b])) == (0xd005 | (poc << 3))
+    !packet.key && packet.cto == 0 && u32::from_be_bytes(*len) as usize == nal.len() && u32::from(u16::from_be_bytes([*a, *b])) == (0xd005 | (poc << 3))
 }
 
 fn retime(packet: &mut Packet, from: u32, to: u32) -> Result<()> {

@@ -88,12 +88,7 @@ fn candidate(dir: &Path, clip: &Clip, baseline: &Movie, report: &mut Value) -> R
     Ok(movie)
 }
 
-fn select(
-    dir: &Path,
-    clip: &Clip,
-    report: &mut Value,
-    try_helper: impl FnOnce(&Path, &Clip, &Movie, &mut Value) -> Result<Movie>,
-) -> Result<Movie> {
+fn select(dir: &Path, clip: &Clip, report: &mut Value, try_helper: impl FnOnce(&Path, &Clip, &Movie, &mut Value) -> Result<Movie>) -> Result<Movie> {
     let cpu = measure(dir, clip, clip.frames(), "native.bin", || clip.native(&dir.join("native.bin")))?;
     report["native"] = cpu.receipt.clone();
     let start = Instant::now();

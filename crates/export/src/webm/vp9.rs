@@ -54,11 +54,7 @@ impl Tracks {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn scratch(&self, reuse: bool) -> usize {
-        std::iter::once(&self.color)
-            .chain(&self.alpha)
-            .filter(|cfg| reuse || (self.screen && can_display(cfg)))
-            .filter_map(Lane::scratch)
-            .sum()
+        std::iter::once(&self.color).chain(&self.alpha).filter(|cfg| reuse || (self.screen && can_display(cfg))).filter_map(Lane::scratch).sum()
     }
 
     pub(super) fn validate(&self, index: u64, color: &EncodedFrame, alpha: Option<&EncodedFrame>) -> Result<()> {

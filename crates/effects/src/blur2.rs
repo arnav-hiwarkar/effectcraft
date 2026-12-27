@@ -863,9 +863,7 @@ mod tests {
                     for y in 0..i64::from(h) {
                         for x in 0..i64::from(w) {
                             let sample = |dx: i64, dy: i64| plum(filtered.get_clamped(x + dx, y + dy));
-                            let derivative = |f: &dyn Fn(i64, i64) -> f32| {
-                                f(1, -1) + 2.0 * f(1, 0) + f(1, 1) - f(-1, -1) - 2.0 * f(-1, 0) - f(-1, 1)
-                            };
+                            let derivative = |f: &dyn Fn(i64, i64) -> f32| f(1, -1) + 2.0 * f(1, 0) + f(1, 1) - f(-1, -1) - 2.0 * f(-1, 0) - f(-1, 1);
                             let dx = derivative(&sample);
                             let dy = derivative(&|i, j| sample(j, i));
                             let p = filtered.get(x, y);

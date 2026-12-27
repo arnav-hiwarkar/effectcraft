@@ -97,14 +97,35 @@ A window peak can exceed a configured rate without proving a VBV violation.
 None of these observations identifies an effective driver control, or
 proves decoded quality, energy savings or faster encoding.
 
-## Partial surface uploads for moving graphics
+## Reuse of live inputs and partial uploads
 
-Set `EFFECTCRAFT_AMF_QSV_PATCH=1` with a tuned AMF or QSV selector such
-as `amf-speed-vbr` or `qsv-std4-cqp`. Compare with the same selector and
-the switch unset. The [helper extension](../video-helper-protocol.md)
-requires both retained surfaces and negotiated patch support. Earlier
-helpers continue to receive full uploads. The held-GOP experiment stays
-separate. Unshared submissions interrupt the comparison.
+Ordinary and tuned AMF/QSV exports use the
+[negotiated capabilities](../video-helper-protocol.md) by default. The
+host requires a compatible surface format and repeat support for the
+selected device, profile, depth, colour and rate control. The held-GOP
+experiment stays separate. Unshared submissions interrupt comparison.
+
+| Shared movie input | Default when negotiated |
+| --- | --- |
+| Owned NV12 or P010LE | Repeat the same allocation. For distinct live allocations, check the layout and sample five regions to reject likely motion. Compare all bytes for equality or compute exact changes with `surface_patch_v1`. |
+| Mapped GPU surface | Repeat only the same live allocation. The exporter never keeps a mapping alive for the next tick. |
+| Native 8-bit or Main10 planes | With `planar_repeat_v1`, repeat the same allocation or identical Y, U and V planes. The helper already packed the first input. Each repeat skips exchange payload and repacking. |
+
+Weak references expire when the producer drops the picture. Expiry,
+layout changes and unsupported operations fall back to full uploads.
+Probes only reject candidates. After an expensive failed comparison,
+skip seven comparison attempts while continuing to recognize identical
+allocations. Older helpers can still accept negotiated surface repeats.
+
+For a full-upload control, set `EFFECTCRAFT_RETAIN_SURFACE=0` and leave
+`EFFECTCRAFT_AMF_QSV_PATCH` unset. To keep repeats but disable sparse
+updates, set only `EFFECTCRAFT_AMF_QSV_PATCH=0`.
+
+### Optional retained baseline
+
+Set only `EFFECTCRAFT_AMF_QSV_PATCH=1` to compare across expired render
+windows when the helper advertises patch support. Compare the same
+selector with both switches unset to isolate the cost of retention.
 
 The shared movie submission path accepts both CPU and GPU pictures, even
 for a two-frame export. It compares the finished output after compositing
@@ -114,8 +135,8 @@ In this case the exporter performs the helper's packing step on the
 existing codes, preserving the original 8-bit or deep render conversion.
 NV12 has luma followed by U/V pairs. P010LE shifts each validated
 ten-bit code left six places and stores little-endian words. The helper
-receives a surface request. A planar request on the wire still breaks
-the chain.
+receives a surface request. Sending the original planes instead breaks
+the surface patch chain.
 
 The exporter recognizes the same immutable planar allocation by weak
 identity. Fresh planes are compared directly against the previous

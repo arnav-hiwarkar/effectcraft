@@ -120,9 +120,7 @@ impl Grid {
                 }
             }
         }
-        let count = |axis: &[usize], split: &[bool]| -> usize {
-            axis.windows(2).zip(split).map(|(pair, &all)| if all { pair[1] - pair[0] } else { 1 }).sum()
-        };
+        let count = |axis: &[usize], split: &[bool]| -> usize { axis.windows(2).zip(split).map(|(pair, &all)| if all { pair[1] - pair[0] } else { 1 }).sum() };
         let cols = count(&self.x, &split_x);
         let rows = count(&self.y, &split_y);
         // Cap the Cartesian product before allocating, even for disjoint
@@ -190,10 +188,7 @@ impl Grid {
         let y = 4 * j * sw + 2 * i;
         let a = self.y[j] * cw + self.x[i];
         let b = 4 * self.y[j] * cw + 2 * self.x[i];
-        old.u[a] == src.u[c]
-            && old.v[a] == src.v[c]
-            && old.y[b..b + 2] == src.y[y..y + 2]
-            && old.y[b + 2 * cw..][..2] == src.y[y + 2 * sw..][..2]
+        old.u[a] == src.u[c] && old.v[a] == src.v[c] && old.y[b..b + 2] == src.y[y..y + 2] && old.y[b + 2 * cw..][..2] == src.y[y + 2 * sw..][..2]
     }
 
     /// Expand one plane in scan order. A unit is a horizontal pair for
@@ -714,17 +709,12 @@ mod tests {
         let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
         let mut layer = build::layer(&mut project, &comp, "Ramp", LayerSource::Solid { item }, (63, 31), None);
         layer.out_point = rate.tick_of(2);
-        layer.props.prop_mut("transform/position").unwrap().keys = vec![
-            Keyframe::new(Tick::ZERO, Value::Vec3([48.5, 36.5, 0.0])),
-            Keyframe::new(rate.tick_of(1), Value::Vec3([142.5, 36.5, 0.0])),
-        ];
+        layer.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([48.5, 36.5, 0.0])), Keyframe::new(rate.tick_of(1), Value::Vec3([142.5, 36.5, 0.0]))];
         let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
         let mut ramp = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut project.next_id), "Ramp", [63.0, 31.0]);
         ramp.get_mut("start").unwrap().value = Value::Vec2([0.0; 2]);
-        ramp.get_mut("end").unwrap().keys = vec![
-            Keyframe::new(Tick::ZERO, Value::Vec2([63.0, 0.0])),
-            Keyframe::new(rate.tick_of(1), Value::Vec2([0.0, 31.0])),
-        ];
+        ramp.get_mut("end").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Vec2([63.0, 0.0])), Keyframe::new(rate.tick_of(1), Value::Vec2([0.0, 31.0]))];
         // Both end colours round to the same undithered RGB byte.
         for (name, gray) in [("startColor", 0.5001), ("endColor", 0.5013)] {
             ramp.get_mut(name).unwrap().value = Value::Color([gray, gray, gray, 1.0]);
@@ -869,10 +859,8 @@ mod tests {
         let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
         let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (12, 8), None);
         card.out_point = rate.tick_of(2);
-        card.props.prop_mut("transform/position").unwrap().keys = vec![
-            Keyframe::new(Tick::ZERO, Value::Vec3([32.0, 14.0, 0.0])),
-            Keyframe::new(rate.tick_of(1), Value::Vec3([63.0, 25.0, 0.0])),
-        ];
+        card.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([32.0, 14.0, 0.0])), Keyframe::new(rate.tick_of(1), Value::Vec3([63.0, 25.0, 0.0]))];
         comp.layers.push(card);
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let output = OutputModule::for_format(OutputFormat::Hevc);

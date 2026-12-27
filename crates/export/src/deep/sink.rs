@@ -143,9 +143,7 @@ fn planes((w, h): (u32, u32), margins: Option<Margins<'_>>, rgb: impl Fn(usize, 
         let full = if bottom.is_empty() { 0 } else { w / BLOCK * BLOCK };
         // A block touching either active row, an odd tail or codec padding
         // uses the original sampler. Transparent margins show the background.
-        let clear = margins.as_ref().filter(|m| row + 1 < m.visible.1).map(|m| {
-            ((m.active)(row), (m.active)(row + 1), m.visible.0, m.background)
-        });
+        let clear = margins.as_ref().filter(|m| row + 1 < m.visible.1).map(|m| ((m.active)(row), (m.active)(row + 1), m.visible.0, m.background));
         for x in (0..full).step_by(BLOCK) {
             if let Some((a, b, width, [l, u, v])) = &clear
                 && x + BLOCK <= *width

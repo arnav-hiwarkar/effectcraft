@@ -26,12 +26,12 @@ pub(super) enum Run {
 /// can accept. Once found at the start, coalesce the whole gap in one
 /// command. A dense frame must take a linear scan even with short writes.
 pub(super) fn leading_run(bytes: &[u8], capacity: usize) -> Run {
-    let mut blocks = bytes.chunks_exact(BLOCK);
+    let mut blocks = bytes.as_chunks::<BLOCK>().0.iter();
     let limit = capacity.div_ceil(BLOCK);
-    let first = blocks.by_ref().take(limit).position(|block| block == ZERO.as_slice());
+    let first = blocks.by_ref().take(limit).position(|block| block == &ZERO);
     match first {
         None => Run::Data(bytes.len()),
-        Some(0) => Run::Hole((1 + blocks.take_while(|block| *block == ZERO.as_slice()).count()) * BLOCK),
+        Some(0) => Run::Hole((1 + blocks.take_while(|block| *block == &ZERO).count()) * BLOCK),
         Some(index) => Run::Data(index * BLOCK),
     }
 }

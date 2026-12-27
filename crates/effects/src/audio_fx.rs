@@ -896,12 +896,9 @@ mod tests {
     #[test]
     fn sparse_delay_keeps_the_dense_feedback_order_and_partial_oldest_tap() {
         let mut params = defaults("ec.audio.delay");
-        for (rate, ms, feedback, history, frames) in [
-            (48_000, 500.0, 50.0, 264_000, 1600),
-            (44_101, 73.125, 99.0, 9190, 511),
-            (8_000, 100.0, 0.0, 733, 101),
-            (8_000, 100.0, 31.0, 0, 41),
-        ] {
+        for (rate, ms, feedback, history, frames) in
+            [(48_000, 500.0, 50.0, 264_000, 1600), (44_101, 73.125, 99.0, 9190, 511), (8_000, 100.0, 0.0, 733, 101), (8_000, 100.0, 31.0, 0, 41)]
+        {
             params.values.insert("delayTime".into(), num(ms));
             params.values.insert("feedback".into(), num(feedback));
             let tail = DelayTail::new(&params, rate, history, frames).unwrap();

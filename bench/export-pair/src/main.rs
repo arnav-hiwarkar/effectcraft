@@ -190,7 +190,33 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
     (p, id)
 }
 
+// Keep instrumentation out of timed runs. Only the renderer census and
+// confirmed culls go to stderr, separately from the timing receipt.
+struct Census;
+
+impl log::Log for Census {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        matches!(metadata.target(), "effectcraft_export" | "effectcraft_cover")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        use std::io::Write;
+        if self.enabled(record.metadata()) {
+            let message = record.args().to_string();
+            if message.starts_with("split_census ") || message.starts_with("cpu_") {
+                let _ = writeln!(std::io::stderr().lock(), "{message}");
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1") {
+        log::set_logger(&Census).map_err(|_| "census logger already in use")?;
+        log::set_max_level(log::LevelFilter::Trace);
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [name, codec, width, height, count, path] = args.as_slice() else { return Err("scene codec width height frames path".into()) };
     let (mut project, comp) = scene(name, (width.parse()?, height.parse()?));

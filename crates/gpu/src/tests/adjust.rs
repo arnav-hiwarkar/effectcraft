@@ -357,3 +357,87 @@ fn original_survives_padding_reuse_and_cpu_fallback() {
         }
     }
 }
+
+/// Exercise the actual export walk against the uncropped GPU walk. A missed
+/// optimisation would leave the same pixels but still upload the white matte.
+#[test]
+fn sparse_adjustments_keep_fractional_edges_and_recheck_changed_effects() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        let mut s = Scene::new(depth);
+        let bg = s.footage(97, 61);
+        s.push(bg);
+        let mut grade = s.solid([0.0; 3], 19, 13);
+        grade.switches.adjustment = true;
+        s.effect(&mut grade, "ec.channel.invert", &[]);
+        let render = |scene: &Scene, export| {
+            let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.gpu_export = export;
+            r.accel = Some(g);
+            let before = g.context().transfer_stats().upload_bytes;
+            let result = g.render(&r, scene.cid, Tick::ZERO).unwrap();
+            (result.data, g.context().transfer_stats().upload_bytes - before)
+        };
+        s.push(grade.clone());
+        for (x, y, opacity) in [(48.5, 30.5, 100.0), (42.125, 19.75, 62.5), (4.25, 2.375, 33.0), (95.125, 57.625, 80.0)] {
+            set(&mut grade, "transform/position", crate::tests::v3(x, y));
+            set(&mut grade, "transform/opacity", n(opacity));
+            s.p.comp_mut(s.cid).unwrap().layers[0] = grade.clone();
+            let (expected, full) = render(&s, false);
+            let (actual, patch) = render(&s, true);
+            assert_eq!(actual, expected, "{depth:?} at {x},{y}");
+            assert!(patch < full, "the virtual footprint still uploaded");
+        }
+        // Sampled taps need only a halo. The larger running Gaussian at
+        // the far corner would need both prefixes, so it must stay whole.
+        let mut sampled = grade.clone();
+        s.effect(&mut sampled, "ec.blur.gaussian", &[("blurriness", n(3.5))]);
+        s.p.comp_mut(s.cid).unwrap().layers[0] = sampled;
+        let (expected, full) = render(&s, false);
+        let (actual, patch) = render(&s, true);
+        assert_eq!(actual, expected);
+        assert!(patch < full);
+        s.effect(&mut grade, "ec.blur.gaussian", &[("blurriness", n(6.0))]);
+        s.p.comp_mut(s.cid).unwrap().layers[0] = grade.clone();
+        assert_eq!(render(&s, true), render(&s, false));
+        // Near the origin both running sums start on the original grid.
+        set(&mut grade, "transform/position", crate::tests::v3(7.125, 5.75));
+        s.effect(&mut grade, "ec.blur.fastbox", &[("radius", n(1.0)), ("iterations", n(2.0))]);
+        s.p.comp_mut(s.cid).unwrap().layers[0] = grade;
+        let (expected, full) = render(&s, false);
+        let (actual, patch) = render(&s, true);
+        assert_eq!(actual, expected);
+        assert!(patch < full);
+    }
+}
+
+/// The planner can be checked without an adapter. Orthogonal sampled
+/// blurs expand only the axes they read. A long running sum needs its
+/// prefix even when the same radius alone would still fit.
+#[test]
+fn adjustment_support_composes_per_axis_and_declines_large_prefixes() {
+    let mut scene = Scene::new(BitDepth::Bpc8);
+    let mut base = scene.solid([0.2; 3], 17, 11);
+    base.switches.adjustment = true;
+    set(&mut base, "transform/position", crate::tests::v3(65.25, 42.25));
+    let mut horizontal = base.clone();
+    scene.effect(&mut horizontal, "ec.blur.gaussian", &[("blurriness", n(2.0)), ("dimensions", Value::Enum(1))]);
+    let mut both = horizontal.clone();
+    scene.effect(&mut both, "ec.blur.gaussian", &[("blurriness", n(2.0)), ("dimensions", Value::Enum(2))]);
+    let mut running = base.clone();
+    scene.effect(&mut running, "ec.blur.fastbox", &[("radius", n(2.0)), ("iterations", n(1.0))]);
+    let mut spatial = base.clone();
+    scene.effect(&mut spatial, "ec.stylize.mosaic", &[]);
+    scene.push(base.clone());
+    let r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    let ctx = r.eval_ctx(scene.cid, Tick::ZERO).unwrap();
+    let size =
+        |l: &effectcraft_project::Layer| crate::ops::AdjustmentPatch::new(&r, &ctx, l, (scene.comp.width, scene.comp.height), 1.0).map(|patch| patch.size);
+    let (w, h) = size(&base).unwrap();
+    let (x, y) = size(&horizontal).unwrap();
+    assert!(x > w && y == h);
+    let (xy_w, xy_h) = size(&both).unwrap();
+    assert!(xy_w == x && xy_h > y);
+    assert!(size(&running).is_none());
+    assert!(size(&spatial).is_none());
+}

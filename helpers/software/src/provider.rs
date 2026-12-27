@@ -7,6 +7,7 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
+        Provider::FfmpegAomRealtime8 | Provider::FfmpegX265Nv12 | Provider::FfmpegX265P010 => "ffmpeg",
         Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => "SvtAv1EncApp",
         Provider::AomAv1Realtime8
         | Provider::AomAv1LumaGrain
@@ -14,7 +15,8 @@ pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnO
         | Provider::AomAv1Good6
         | Provider::AomAv1Realtime8Screen
         | Provider::AomAv1Realtime10Screen
-        | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_) => "aomenc",
+        | Provider::AomAv1Good6Screen
+        | Provider::AomAv1Superres(_) => "aomenc",
         Provider::KvazaarHevcFast
         | Provider::KvazaarHevcScreen
         | Provider::KvazaarHevcIntra
@@ -66,6 +68,76 @@ impl Request {
             }
         };
         match provider {
+            Provider::FfmpegAomRealtime8 | Provider::FfmpegX265Nv12 | Provider::FfmpegX265P010 => {
+                // No filename, shell, probing of other streams or guessed timebase.
+                // Close stdin at the exact picture count. A frame cap could exit
+                // early and hide a broken producer or truncate the drain.
+                let rate = (target_kbps * 1000).to_string();
+                let (input, output) = match provider.surface_depth() {
+                    Some(10) => ("p010le", "yuv420p10le"),
+                    Some(_) => ("nv12", "yuv420p"),
+                    None => ("yuv420p", "yuv420p"),
+                };
+                pairs(&[
+                    ("-v", "error"),
+                    ("-f", "rawvideo"),
+                    ("-pixel_format", input),
+                    ("-video_size", &format!("{width}x{height}")),
+                    ("-framerate", &fps),
+                    ("-threads", "1"),
+                    // A raw 120 fps stream can otherwise exhaust WINDOW
+                    // before the demuxer ends its initial stream analysis.
+                    // Every input property is already fixed above.
+                    ("-probesize", "32"),
+                    ("-analyzeduration", "1"),
+                    ("-fpsprobesize", "0"),
+                    ("-filter_threads", "1"),
+                    // Output-only tagging lets swscale reinterpret already
+                    // limited BT.709 samples as an unknown input matrix.
+                    ("-color_primaries", "bt709"),
+                    ("-color_trc", "bt709"),
+                    ("-colorspace", "bt709"),
+                    ("-color_range", "tv"),
+                    ("-i", "pipe:0"),
+                    ("-map", "0:v:0"),
+                    ("-fps_mode", "passthrough"),
+                    ("-threads", &threads.to_string()),
+                    ("-b:v", &rate),
+                    ("-g", &keyint.to_string()),
+                    ("-color_primaries", "bt709"),
+                    ("-color_trc", "bt709"),
+                    ("-colorspace", "bt709"),
+                    ("-color_range", "tv"),
+                ]);
+                if provider.is_hevc() {
+                    // One frame worker, no lookahead or frame reordering. Reserve
+                    // the remaining requested workers for wavefront processing.
+                    let pool = if threads == 1 { "none".into() } else { (threads - 1).to_string() };
+                    let options = format!(
+                        "aud=1:repeat-headers=1:open-gop=0:bframes=0:rc-lookahead=0:scenecut=0:info=0:high-tier=0:pools={pool}:frame-threads=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited"
+                    );
+                    pairs(&[("-c:v", "libx265"), ("-pix_fmt", output), ("-preset", "ultrafast"), ("-tune", "zerolatency"), ("-x265-params", &options)]);
+                } else {
+                    pairs(&[
+                        ("-c:v", "libaom-av1"),
+                        ("-usage", "realtime"),
+                        ("-cpu-used", "8"),
+                        ("-lag-in-frames", "0"),
+                        ("-row-mt", "1"),
+                        ("-tile-columns", &(u32::from(width >= 1280) + u32::from(width >= 2560)).to_string()),
+                        ("-minrate", &rate),
+                        ("-maxrate", &rate),
+                        ("-bufsize", &rate),
+                        // Some wrappers otherwise leave primaries and transfer unspecified.
+                        ("-aom-params", "color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709"),
+                    ]);
+                }
+                pairs(&[("-flush_packets", "1"), ("-f", if provider.is_hevc() { "hevc" } else { "ivf" })]);
+                // Otherwise a truncated final raw picture can exit successfully.
+                args.insert(0, "-xerror".into());
+                args.insert(0, "-nostdin".into());
+                args.push("pipe:1".into());
+            }
             Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => pairs(&[
                 ("-i", "stdin"),
                 ("-b", "/dev/stdout"),
@@ -97,7 +169,8 @@ impl Request {
             | Provider::AomAv1Good6
             | Provider::AomAv1Realtime8Screen
             | Provider::AomAv1Realtime10Screen
-            | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_) => {
+            | Provider::AomAv1Good6Screen
+            | Provider::AomAv1Superres(_) => {
                 let good = matches!(provider, Provider::AomAv1Good6 | Provider::AomAv1Good6Screen | Provider::AomAv1Superres(_));
                 let screen = matches!(provider, Provider::AomAv1Realtime8Screen | Provider::AomAv1Realtime10Screen | Provider::AomAv1Good6Screen);
                 args.extend(

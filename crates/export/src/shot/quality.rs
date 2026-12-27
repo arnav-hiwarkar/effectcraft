@@ -146,15 +146,7 @@ pub enum Rejection {
 impl Pick {
     /// The baseline must be an independently timed full encode in the same
     /// regime. Elapsed includes sample selection through full verification.
-    pub fn verify(
-        &self,
-        target: Target,
-        movie: Scores,
-        full: &Measurement,
-        baseline: Duration,
-        search: Duration,
-        elapsed: Duration,
-    ) -> Result<(), Rejection> {
+    pub fn verify(&self, target: Target, movie: Scores, full: &Measurement, baseline: Duration, search: Duration, elapsed: Duration) -> Result<(), Rejection> {
         if full.shots.is_empty()
             || self.sample.shots.len() != full.shots.len()
             || !full.shots.iter().chain(&self.sample.shots).all(valid)

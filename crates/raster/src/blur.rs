@@ -378,7 +378,13 @@ pub fn directional_blur_region(img: &Image, angle_deg: f64, length: f64, origin:
 /// Keep the same destination grid, offset arithmetic, summation order and
 /// denominator as the full blur. Only skip taps whose four neighbours are zero.
 fn sparse_directional(
-    img: &Image, [x0, y0, x1, y1]: [u32; 4], [dx, dy]: [f64; 2], length: f64, n: usize, origin: [u32; 2], [ox, oy, end_x, end_y]: [u32; 4],
+    img: &Image,
+    [x0, y0, x1, y1]: [u32; 4],
+    [dx, dy]: [f64; 2],
+    length: f64,
+    n: usize,
+    origin: [u32; 2],
+    [ox, oy, end_x, end_y]: [u32; 4],
 ) -> Image {
     let [base_x, base_y] = origin.map(f64::from);
     let span = |lo: u32, hi: u32, offset: f64, start: u32, end: u32| {

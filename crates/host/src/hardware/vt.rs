@@ -133,7 +133,7 @@ impl VideoHelperEncoder {
             format!("VideoToolbox (hardware and VT rate v1 settings reported by helper, prepared {plan})")
         };
         let probe = Some(EncoderProbe { checked_packets: None, delay_bound_frames: opened.delay });
-        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe, hold: None, video: Some(permit) })
+        Ok(Job { helper, opened, description, bit_depth: r.bit_depth, quality: r.quality, guard: None, probe, hold: None, amf_qsv: false, video: Some(permit) })
     }
 }
 
@@ -260,6 +260,22 @@ mod tests {
         }
         let duplicate = adapter(json!([row, row]))?;
         assert!(select(duplicate.vt_points.as_deref().ok_or("no points")?, &r).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreachable_offline_peak_declines_before_any_helper_or_movie_input() -> Result<(), String> {
+        let mut row = calibration();
+        row.as_object_mut().unwrap().remove("vt_quality_permille");
+        row["frames"] = json!(60);
+        row["match_video_bytes"] = json!(3_003_000);
+        row["bitrate_kbps"] = json!(12000);
+        row["max_kbps"] = json!(12000);
+        row["max_frame_qp"] = json!(26);
+        let mut trial = adapter(json!([row]))?;
+        trial.command = Box::new(|| panic!("an impossible matched average started the helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial])?;
+        assert!(matches!(encoder.open(&request(), None), Err(HardwareRefusal::Declined(why)) if why.contains("one-second limit")));
         Ok(())
     }
 

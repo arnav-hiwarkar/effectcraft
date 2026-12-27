@@ -83,9 +83,13 @@ fn planar(parent: &ProRes, input: &Frame) -> Option<(Frame, Vec<usize>)> {
     let pixels = w.checked_mul(h)?;
     let dx = if input.chroma == ChromaFormat::Yuv444 { 1 } else { 2 };
     let depth = if dx == 1 { 12 } else { 10 };
-    if (input.width, input.height) != (parent.w, parent.h) || input.chroma != parent.chroma() || input.interlace != Interlace::Progressive
+    if (input.width, input.height) != (parent.w, parent.h)
+        || input.chroma != parent.chroma()
+        || input.interlace != Interlace::Progressive
         || input.bit_depth != depth
-        || input.y.len() != pixels || input.cb.len() != pixels / dx || input.cr.len() != pixels / dx
+        || input.y.len() != pixels
+        || input.cb.len() != pixels / dx
+        || input.cr.len() != pixels / dx
         || input.alpha.as_ref().map(Vec::len) != parent.alpha.then_some(pixels)
     {
         return None;
@@ -151,8 +155,13 @@ fn expand(encoded: &[u8], order: &[usize], width: u16, height: u16, target: usiz
     let (mut header, offset, end) = FrameHeader::parse(encoded).ok()?;
     let picture = encoded.get(offset..end)?;
     let mut ph = PictureHeader::parse(picture).ok()?;
-    if end != encoded.len() || header.header_size != 20 || header.width as usize != WIDTH || header.height as usize != ph.num_slices * HEIGHT
-        || ph.header_size != 8 || ph.log2_slice_mbs != 3 || ph.picture_size != picture.len()
+    if end != encoded.len()
+        || header.header_size != 20
+        || header.width as usize != WIDTH
+        || header.height as usize != ph.num_slices * HEIGHT
+        || ph.header_size != 8
+        || ph.log2_slice_mbs != 3
+        || ph.picture_size != picture.len()
         || order.len() != usize::from(width) / WIDTH * usize::from(height).div_ceil(HEIGHT)
     {
         return None;

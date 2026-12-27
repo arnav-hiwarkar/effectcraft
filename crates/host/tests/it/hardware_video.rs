@@ -20,7 +20,7 @@ use effectcraft_engine::render_queue::CANCELLED;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
 use effectcraft_export::{ExportError, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo};
 use effectcraft_helper_host::video::wire::{
-    Codec, Device, EncodeCaps, EncodeOpen, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, VideoHello, VideoReply, VideoRequest,
+    Codec, Device, EncodeCaps, EncodeOpen, ErrorCode, MAGIC, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply, VideoRequest,
 };
 use effectcraft_host::FileExporter;
 use effectcraft_host::hardware::{HardwareExporter, VideoAdapter, VideoHelperEncoder, VideoProvider};
@@ -34,6 +34,12 @@ const ALONE: &str = "EC_ALONE";
 /// Records a hang or a protocol milestone for the isolated parent test.
 const MARK: &str = "EC_STAND_IN_MARK";
 const FRAMES: u64 = 70;
+
+// Original solid sequence. All four colours round to RGB8 (128,128,128).
+// Their limited BT.709 codes change by one in Y, Cb or Cr. Check them in
+// the other process before a lossy encoder can hide a missing low bit.
+const DEEP: [([f32; 3], [u16; 3]); 4] =
+    [([0.5002; 3], [502, 512, 512]), ([0.5014; 3], [503, 512, 512]), ([0.5002, 0.5002, 0.5026], [502, 513, 512]), ([0.5033, 0.5002, 0.5002], [503, 512, 513])];
 
 // --- the stand-in helper --------------------------------------------------------------------
 
@@ -100,10 +106,11 @@ impl StandIn {
         match request {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
+            VideoRequest::EncodeSurface { job, frame, slot, layout: SurfaceLayout::P010le } if self.is("deep_surface") => {
+                self.p010(job, frame, slot);
+            }
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
-            VideoRequest::EncodeSurface { job, frame, .. }
-            | VideoRequest::SurfacePatch { job, frame, .. }
-            | VideoRequest::RepeatSurface { job, frame, .. } => {
+            VideoRequest::EncodeSurface { job, frame, .. } | VideoRequest::SurfacePatch { job, frame, .. } | VideoRequest::RepeatSurface { job, frame, .. } => {
                 say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -137,7 +144,15 @@ impl StandIn {
             surface_formats: vec![],
             repeat_surface: false,
         };
-        let encode = vec![caps("h264", "high"), caps("hevc", "main")];
+        let mut encode = vec![caps("h264", "high"), caps("hevc", "main")];
+        if self.is("deep_surface") || self.is("deep_planar") {
+            let mut ten = caps("hevc", "main10");
+            ten.bit_depths = vec![10];
+            if self.is("deep_surface") {
+                ten.surface_formats.push("p010le".into());
+            }
+            encode.push(ten);
+        }
         let bridge = self.scenario.starts_with("bridge_").then(|| std::env::var("EFFECTCRAFT_HW_PROVIDER").expect("per-child API"));
         let device = Device {
             id: bridge.clone().unwrap_or_else(|| "cpu".into()),
@@ -187,6 +202,10 @@ impl StandIn {
             }
             Codec::Hevc => {
                 let mut c = hevc::EncoderConfig::new(w, open.height, open.rate[0], open.rate[1]);
+                if self.is("deep_surface") || self.is("deep_planar") {
+                    assert_eq!((open.profile.as_str(), open.bit_depth), ("main10", 10));
+                    c.profile = hevc::Profile::Main10;
+                }
                 (c.rate, c.keyint) = (hevc::RateControl::Bitrate { kbps: open.bitrate_kbps }, open.keyint);
                 (c.colour_primaries, c.transfer_characteristics, c.matrix_coeffs) = (1, 1, 1);
                 let e = hevc::Encoder::new(c).expect("HEVC encoder");
@@ -223,6 +242,11 @@ impl StandIn {
             if self.is("bridge_stale") {
                 value["live_probe"]["rate"] = serde_json::json!([30, 1]);
             }
+            if self.is("bridge_wrong_rate") {
+                value["requested_rate"] = serde_json::json!({
+                    "mode":"cbr", "average_kbps":average, "peak_kbps":average, "buffer_kbits":average, "driver_readback":false
+                });
+            }
             if self.is("bridge_partial") {
                 value.as_object_mut().unwrap().remove("requested_rate");
             }
@@ -234,11 +258,21 @@ impl StandIn {
         self.open = Some(open);
     }
 
-    fn read(&mut self, plane: &Plane) -> Vec<u8> {
-        let mut data = vec![0; plane.len as usize];
+    fn read(&mut self, region: Region) -> Vec<u8> {
+        let mut data = vec![0; region.len as usize];
         let file = self.file.as_mut().expect("hello came first");
-        file.seek(SeekFrom::Start(plane.offset)).and_then(|_| file.read_exact(&mut data)).expect("read a plane");
+        file.seek(SeekFrom::Start(region.offset)).and_then(|_| file.read_exact(&mut data)).expect("read picture bytes");
         data
+    }
+
+    fn p010(&mut self, job: u64, frame: u64, slot: u32) {
+        let open = self.open.as_ref().unwrap();
+        let input = open.slots[slot as usize].input;
+        assert_eq!(input.len, u64::from(open.width) * u64::from(open.height) * 3);
+        let bytes = self.read(input);
+        let (y, uv) = bytes.split_at(bytes.len() * 2 / 3);
+        let component = |i: usize| uv.chunks_exact(4).flat_map(|pair| [pair[i], pair[i + 1]]).collect();
+        self.encode_picture(job, frame, slot, [y.to_vec(), component(0), component(2)]);
     }
 
     fn frame(&mut self, job: u64, frame: u64, slot: u32, planes: &[Plane; 3]) {
@@ -262,18 +296,49 @@ impl StandIn {
                 _ => {}
             }
         }
-        let [y, u, v] = planes.each_ref().map(|p| self.read(p));
+        assert!(!self.is("deep_surface"), "expected negotiated P010LE");
+        if self.is("deep_planar") {
+            let open = self.open.as_ref().unwrap();
+            let slot = open.slots[slot as usize].input;
+            let mut at = slot.offset;
+            for (plane, scale) in planes.iter().zip([1, 2, 2]) {
+                let (w, h) = (open.width / scale, open.height / scale);
+                assert_eq!((plane.offset, plane.size, plane.stride), (at, [w, h], w * 2));
+                assert_eq!(plane.len, u64::from(w * 2) * u64::from(h));
+                at += plane.len;
+            }
+            assert_eq!(Some(at), slot.end());
+        }
+        let picture = planes.each_ref().map(|p| self.read(Region { offset: p.offset, len: p.len }));
+        self.encode_picture(job, frame, slot, picture);
+    }
+
+    fn encode_picture(&mut self, job: u64, frame: u64, slot: u32, picture: [Vec<u8>; 3]) {
+        let shift = if self.is("deep_surface") { 6 } else { 0 };
         let open = self.open.as_ref().expect("a job is open");
         let (w, den) = (open.width as usize, i64::from(open.rate[1]));
         let Slot { out, .. } = open.slots[slot as usize];
         let pts = frame as i64 * den;
         match self.encoder.as_mut().expect("a job is open") {
             Encoder::H264(e) => {
+                let [y, u, v] = picture;
                 let picture = h264::YuvFrame { y: &y, u: &u, v: &v, y_stride: w, uv_stride: w / 2 };
                 self.ready.extend(e.try_encode(&picture, pts).expect("encode"));
             }
             Encoder::Hevc(e) => {
-                let [y, u, v] = [y, u, v].map(|p| p.into_iter().map(u16::from).collect::<Vec<_>>());
+                let [y, u, v] = if open.bit_depth == 10 {
+                    let count = w * open.height as usize;
+                    let expected = DEEP[frame as usize].1;
+                    std::array::from_fn(|i| {
+                        let (words, tail) = picture[i].as_chunks::<2>();
+                        assert!(tail.is_empty());
+                        assert_eq!(words.len(), if i == 0 { count } else { count / 4 });
+                        assert!(words.iter().all(|&word| u16::from_le_bytes(word) == expected[i] << shift), "frame {frame}, plane {i}");
+                        words.iter().map(|&word| u16::from_le_bytes(word) >> shift).collect::<Vec<_>>()
+                    })
+                } else {
+                    picture.map(|p| p.into_iter().map(u16::from).collect::<Vec<_>>())
+                };
                 let p = e.encode_at(&hevc::Frame { y: &y, u: &u, v: &v, y_stride: w, uv_stride: w / 2 }, pts).expect("encode");
                 self.ready.push(h264::Packet { data: p.data, pts: p.pts, dts: p.dts, keyframe: p.keyframe, frame_type: h264::FrameType::P, qp: 0 });
             }
@@ -661,6 +726,40 @@ fn streamed_fallback_keeps_the_previous_movie_on_stop_or_purge() {
     });
 }
 
+fn direct_software_history(streamed: bool) {
+    let (dir, path) = earlier();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+    let (project, comp) = project();
+    let om = module(OutputFormat::H264);
+    let with = FileExporter::default();
+    let run = |budget| {
+        let result = export_with_budget(&with, &om, &path, None, &mut |_| true, (&project, comp), (Some(&cache), budget, true)).unwrap();
+        cache.flush();
+        result.timing.unwrap()
+    };
+    // The ordinary seed fits in RAM. Read it under a one-byte budget to
+    // exercise the large-video cursor without depending on free disk space.
+    assert_eq!(run(None).reused_frames, 0);
+    let reference = std::fs::read(&path).unwrap();
+    let replay = run(Some(1));
+    assert_eq!(replay.reused_frames, FRAMES);
+    assert_eq!(replay.encoder.contains("streamed complete video from disk"), streamed);
+    assert!(std::fs::read(&path).unwrap() == reference);
+}
+
+#[test]
+fn direct_software_streams_complete_histories_by_default_on_unix() {
+    let name = "direct_software_streams_complete_histories_by_default_on_unix";
+    isolated(name, None, &[("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")], || direct_software_history(cfg!(unix)));
+}
+
+#[test]
+fn direct_software_still_honours_the_buffered_only_setting() {
+    let name = "direct_software_still_honours_the_buffered_only_setting";
+    let env = [("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"), ("EFFECTCRAFT_CONTINUOUS_SPILL", "0")];
+    isolated(name, None, &env, || direct_software_history(false));
+}
+
 fn native_refusal_uses_history(enabled: bool, streamed: bool) {
     let (dir, path) = earlier();
     let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
@@ -849,11 +948,7 @@ fn strict_diskless_refusal_replays_only_closed_quality_groups_by_default() {
 #[test]
 fn declined_hevc_can_replay_a_cold_hold_then_use_disk_history() {
     let name = "declined_hevc_can_replay_a_cold_hold_then_use_disk_history";
-    let env = [
-        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
-        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
-        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
-    ];
+    let env = [("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"), ("EFFECTCRAFT_TESSERA_REPEATS", "0"), ("EFFECTCRAFT_SPLICE_REPLAY", "1")];
     isolated(name, None, &env, || {
         let (dir, path) = earlier();
         let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
@@ -954,11 +1049,7 @@ fn a_hidden_alpha_matte_pulse_interrupts_fallback_replay() {
     use effectcraft_project::{MatteKind, TrackMatte};
 
     let name = "a_hidden_alpha_matte_pulse_interrupts_fallback_replay";
-    let env = [
-        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
-        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
-        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
-    ];
+    let env = [("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"), ("EFFECTCRAFT_TESSERA_REPEATS", "0"), ("EFFECTCRAFT_SPLICE_REPLAY", "1")];
     isolated(name, None, &env, || {
         let (dir, path) = earlier();
         let (mut project, comp) = project();
@@ -1070,6 +1161,50 @@ fn adapter(provider: VideoProvider, advertised: &'static str, scenario: &'static
 }
 
 #[test]
+fn main10_preserves_sub_byte_changes_through_the_exchange_and_open_refusal() {
+    use effectcraft_engine::color::Label;
+    use effectcraft_project::BitDepth;
+    use effectcraft_project::render_queue::CodecProfile;
+
+    alone("main10_preserves_sub_byte_changes_through_the_exchange_and_open_refusal", None, || {
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc16;
+        let rate = FrameRate::FPS_30;
+        let mut comp = Comp::new(64, 64, rate, rate.tick_of(DEEP.len() as i64));
+        for (index, (color, _)) in DEEP.into_iter().enumerate() {
+            let solid = Solid { width: 64, height: 64, pixel_aspect: 1.0, color };
+            let item = project.add_item("Swatch", Label::Red, None, ItemKind::Solid(solid));
+            let mut layer = build::layer(&mut project, &comp, "Swatch", LayerSource::Solid { item }, (64, 64), None);
+            layer.in_point = rate.tick_of(index as i64);
+            layer.out_point = rate.tick_of(index as i64 + 1);
+            comp.layers.push(layer);
+        }
+        let id = project.add_item("Sub-byte changes", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut output = module(OutputFormat::Hevc);
+        output.codec.profile = CodecProfile::Main10;
+        let (_dir, path) = earlier();
+        let run = |exporter: &dyn Exporter| {
+            let report = export_with_cache(exporter, &output, &path, None, &mut |_| true, (&project, id), None).unwrap();
+            let timing = report.timing.unwrap();
+            assert_eq!(timing.frames, DEEP.len() as u64);
+            (timing.movie.unwrap().choice, std::fs::read(&path).unwrap())
+        };
+        let (_, reference) = run(&FileExporter::default());
+        for (api, name, scenario, expected) in [
+            (VideoProvider::VideoToolbox, "VideoToolbox", "deep_surface", EncoderChoice::ExternalAccepted),
+            (VideoProvider::Qsv, "QSV", "deep_planar", EncoderChoice::ExternalAccepted),
+            // This device advertises only eight bits. Require a full software retry.
+            (VideoProvider::Amf, "AMF", "ok", EncoderChoice::OpenDeclined),
+        ] {
+            let encoder = VideoHelperEncoder::from_adapters(vec![adapter(api, name, scenario)]).unwrap();
+            let (choice, movie) = run(&HardwareExporter::new(encoder));
+            assert_eq!(choice, expected, "{scenario}");
+            assert!(movie == reference, "{scenario} changed the Main10 movie");
+        }
+    });
+}
+
+#[test]
 fn vt_backpressure_follows_the_validated_tail_into_the_export_receipt() {
     alone("vt_backpressure_follows_the_validated_tail_into_the_export_receipt", None, || {
         for scenario in ["vt_queue", "vt_queue_bad"] {
@@ -1120,7 +1255,8 @@ fn bridge(provider: VideoProvider, scenario: &'static str) -> VideoAdapter {
         let mut cmd = Command::new(std::env::current_exe().expect("this binary"));
         cmd.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).env(MOCK_API, "stand-in");
         // Model an inherited selection which must not override the next attempt.
-        cmd.env("EFFECTCRAFT_HW_PROVIDER", "wrong");
+        cmd.env("EFFECTCRAFT_HW_PROVIDER", "wrong").env("EFFECTCRAFT_HW_RATE", "vbr");
+        cmd.env("EFFECTCRAFT_HW_BFRAMES", if scenario == "bridge_lost_b" { "1" } else { "0" });
         cmd
     })
 }
@@ -1160,6 +1296,30 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
                 assert!(receipt.contains("software encoder (hardware encoding was not used"), "{receipt}");
             }
             assert!(std::fs::read(&path).expect("movie") == want);
+        }
+    });
+}
+
+#[test]
+fn contradictory_live_claims_block_only_the_offending_device_until_retry() {
+    alone("contradictory_live_claims_block_only_the_offending_device_until_retry", None, || {
+        let (dir, path) = earlier();
+        let om = module(OutputFormat::Hevc);
+        let run = |candidates| {
+            let encoder = VideoHelperEncoder::from_adapters(candidates).expect("probe candidates");
+            export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).unwrap().timing.unwrap().encoder
+        };
+        for scenario in ["bridge_stale", "bridge_wrong_rate", "bridge_lost_b"] {
+            effectcraft_helper_host::blocklist::clear();
+            for _ in 0..effectcraft_helper_host::blocklist::CRASH_LIMIT {
+                let receipt = run(vec![bridge(VideoProvider::Qsv, scenario)]);
+                assert!(receipt.contains("software encoder (hardware encoding was not used"), "{receipt}");
+            }
+            let receipt = run(vec![bridge(VideoProvider::Qsv, "bridge_ok"), bridge(VideoProvider::Amf, "bridge_ok")]);
+            assert!(receipt.contains("QSV device blocked") && receipt.contains("AMF (helper reported forced IDR"), "{receipt}");
+            effectcraft_helper_host::blocklist::clear();
+            let receipt = run(vec![bridge(VideoProvider::Qsv, "bridge_ok")]);
+            assert!(receipt.contains("QSV (helper reported forced IDR"), "{receipt}");
         }
     });
 }
@@ -1554,7 +1714,24 @@ fn an_unusable_software_encoder_leaves_the_built_in_one_to_make_the_movie() {
     let unpinned = format!("svt-av1={}", program.display());
     let pinned = format!("svt-av1@sha256:{}={}", "00".repeat(32), program.display());
     let missing = format!("aom-av1={}", tools.path().join("aomenc").display());
-    for (specs, why) in [(vec![&unpinned], "its trial failed"), (vec![&pinned], "pin mismatch"), (vec![&missing, &unpinned], "libaom")] {
+    let ffmpeg = tools.path().join("ffmpeg");
+    std::fs::copy("/bin/true", &ffmpeg).expect("an executable without video output");
+    let bad_pin = format!("ffmpeg-aom-rt8@sha256:{}={}", "00".repeat(32), ffmpeg.display());
+    let peer = tools.path().join("effectcraft-ffmpeg");
+    std::fs::copy(&ffmpeg, &peer).unwrap();
+    let (empty_ivf, missing_handshake) = {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(std::fs::read(&ffmpeg).unwrap());
+        (format!("ffmpeg-aom-rt8@sha256:{hash:x}={}", ffmpeg.display()), format!("ffmpeg-shm-rt8@sha256:{hash:x}={}", peer.display()))
+    };
+    for (specs, why) in [
+        (vec![&unpinned], "its trial failed"),
+        (vec![&pinned], "pin mismatch"),
+        (vec![&missing, &unpinned], "libaom"),
+        (vec![&bad_pin], "pin mismatch"),
+        (vec![&empty_ivf], "its trial failed"),
+        (vec![&missing_handshake], "FFmpeg shared input failed to open"),
+    ] {
         let (dir, path) = earlier();
         let want = software(&om, dir.path());
         let adapters = specs.iter().map(|s| s.parse::<VideoAdapter>().expect("an adapter")).collect();
@@ -1564,4 +1741,21 @@ fn an_unusable_software_encoder_leaves_the_built_in_one_to_make_the_movie() {
         assert!(encoder.contains("hardware encoding was not used") && encoder.contains(why), "{encoder}");
         assert!(std::fs::read(&path).expect("the movie") == want, "{why}: not the built-in encoder's movie");
     }
+}
+
+#[test]
+fn installed_encoder_requires_a_trusted_app_folder_and_defers_launch() {
+    use effectcraft_host::hardware::{installed_helper_path, installed_video_helper};
+
+    let app = tempfile::tempdir().unwrap();
+    let name = effectcraft_helper_host::video::program_file_name();
+    File::create(app.path().join(&name)).unwrap();
+    assert!(installed_helper_path(app.path()).is_none());
+    let helpers = app.path().join("helpers");
+    std::fs::create_dir(&helpers).unwrap();
+    let program = helpers.join(name);
+    File::create(&program).unwrap();
+    assert_eq!(installed_helper_path(app.path()), Some(program));
+    assert!(installed_video_helper(app.path()).is_some());
+    assert!(installed_helper_path(Path::new(".")).is_none());
 }

@@ -1,6 +1,7 @@
 //! Compare the exact bytes consumed by the pipe writer. Never retain a
 //! GPU mapping, oversized allocation or render window as the baseline.
-use super::{Arc, BitDepth, ByteSurface, Frame420, HardwareRequest, Pixels, SurfaceFormat, Weak};
+use super::planar::Identity as Origin;
+use super::{Arc, BitDepth, ByteSurface, Frame420, HardwareRequest, Pixels, SurfaceFormat};
 
 struct Budget {
     #[cfg(not(target_arch = "wasm32"))]
@@ -18,32 +19,13 @@ impl Budget {
         // A process grant already includes a stage credit when both
         // budgets are active. Do not charge the same allocation twice.
         #[cfg(not(target_arch = "wasm32"))]
-        let credit = if grant.is_none() && crate::credits::enabled() {
-            Some(crate::credits::try_acquire(crate::credits::Stage::Retain, bytes)?)
-        } else {
-            None
-        };
+        let credit = if grant.is_none() && crate::credits::enabled() { Some(crate::credits::try_acquire(crate::credits::Stage::Retain, bytes)?) } else { None };
         Some(Self {
             #[cfg(not(target_arch = "wasm32"))]
             _grant: grant,
             #[cfg(not(target_arch = "wasm32"))]
             _credit: credit,
         })
-    }
-}
-
-enum Origin {
-    Picture(Weak<Pixels>),
-    Held(Weak<Frame420>),
-}
-
-impl Origin {
-    fn same(&self, next: &Self) -> bool {
-        match (self, next) {
-            (Self::Picture(a), Self::Picture(b)) => a.ptr_eq(b),
-            (Self::Held(a), Self::Held(b)) => a.ptr_eq(b),
-            _ => false,
-        }
     }
 }
 
@@ -91,14 +73,15 @@ impl Baseline {
     }
 
     pub(super) fn prepare(&self, pixels: &Arc<Pixels>, depth: u8, render: BitDepth) -> Option<Prepared> {
-        let (frame, origin) = match pixels.as_ref() {
-            Pixels::Yuv420(_, frame) => (frame, Origin::Picture(Arc::downgrade(pixels))),
-            Pixels::Held420(frame) => (frame.as_ref(), Origin::Held(Arc::downgrade(frame))),
+        let frame = match pixels.as_ref() {
+            Pixels::Yuv420(_, frame) => frame,
+            Pixels::Held420(frame) => frame.as_ref(),
             _ => {
                 self.view(pixels)?;
                 return Some(Prepared { picture: Arc::clone(pixels), packing: Packing::Direct, origin: None, _scratch: None });
             }
         };
+        let origin = Origin::any_depth(pixels)?;
         if !frame.fits(self.size.0, self.size.1) || matches!(frame, Frame420::Bits10(_)) != (depth == 10) {
             return None;
         }
@@ -192,10 +175,10 @@ fn same_codes(frame: &Frame420, packed: &[u8]) -> bool {
         }
         Frame420::Bits10(p) => {
             let uv = p.u.iter().zip(&p.v).flat_map(|(&u, &v)| [u, v]);
-            let words = packed.chunks_exact(2);
-            words.remainder().is_empty()
+            let (words, tail) = packed.as_chunks::<2>();
+            tail.is_empty()
                 && words.len() == p.y.len() + p.u.len() + p.v.len()
-                && words.zip(p.y.iter().copied().chain(uv)).all(|(word, code)| code.checked_mul(64) == Some(u16::from_le_bytes([word[0], word[1]])))
+                && words.iter().zip(p.y.iter().copied().chain(uv)).all(|(&word, code)| code.checked_mul(64) == Some(u16::from_le_bytes(word)))
         }
     }
 }

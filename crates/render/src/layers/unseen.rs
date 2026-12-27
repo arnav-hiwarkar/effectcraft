@@ -33,9 +33,9 @@ const SLACK: f64 = 16.0;
 /// The rectangle `[x0, y0, x1, y1]` around `points`. `None` when one is nowhere finite.
 fn bounds(points: impl IntoIterator<Item = Vec2>) -> Option<[f64; 4]> {
     let around = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    points.into_iter().try_fold(around, |[x0, y0, x1, y1], p| {
-        (p.x.is_finite() && p.y.is_finite()).then(|| [x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)])
-    })
+    points
+        .into_iter()
+        .try_fold(around, |[x0, y0, x1, y1], p| (p.x.is_finite() && p.y.is_finite()).then(|| [x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)]))
 }
 
 fn has_effects(layer: &Layer) -> bool {
@@ -256,9 +256,7 @@ impl Renderer<'_> {
         let outside = |samples: usize| {
             let at = self.placement_at(ctx, layer, painted, samples);
             let corners = at.matrices.iter().flat_map(|m| [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| m.apply(vec2(x, y))));
-            bounds(corners).is_some_and(|[x0, y0, x1, y1]| {
-                x1 < -SLACK || y1 < -SLACK || x0 > f64::from(size.0) + SLACK || y0 > f64::from(size.1) + SLACK
-            })
+            bounds(corners).is_some_and(|[x0, y0, x1, y1]| x1 < -SLACK || y1 < -SLACK || x0 > f64::from(size.0) + SLACK || y0 > f64::from(size.1) + SLACK)
         };
         // One in sight at the frame's own time is drawn, without a look at the rest of its shutter.
         outside(1) && (!self.blurred(ctx, layer) || outside(self.mb_samples(ctx, layer, painted))) && !self.evaluates(ctx, layer)
@@ -277,6 +275,6 @@ impl Renderer<'_> {
         let [x0, y0, x1, y1] = area;
         let (w, h) = ((x1 - x0 + 2.0 * around).ceil(), (y1 - y0 + 2.0 * around).ceil());
         let known = [x0, y0, w, h].iter().all(|v| v.is_finite()) && w.max(h) < f64::from(u32::MAX);
-        known.then(|| SourceWindow { size: [w as u32, h as u32], offset: [around - x0, around - y0], scale: 1.0 })
+        known.then_some(SourceWindow { size: [w as u32, h as u32], offset: [around - x0, around - y0], scale: 1.0 })
     }
 }

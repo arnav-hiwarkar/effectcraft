@@ -403,3 +403,38 @@ fn a_solid_read_inside_two_mask_renders_still_obeys_the_sampling_depth_limit() {
     };
     assert!(compare(f.title) < compare(f.shape));
 }
+
+#[test]
+fn scalar_proof_matches_the_vm_and_the_error_fallback() {
+    for (script, keyed, allowed) in [
+        ("value", true, true),
+        (" value; ", false, true),
+        ("75", false, true),
+        ("75", true, false),
+        ("74", false, false),
+        ("075", false, false),
+        ("value + time", false, false),
+        ("value; time", true, false),
+        ("valueAtTime(0)", true, false),
+        ("random(100)", false, false),
+    ] {
+        let mut f = fx();
+        f.set_expr(f.b, OPA, script);
+        let opacity = f.layer_mut(f.b).props.prop_mut(OPA).unwrap();
+        opacity.value = Value::Scalar(75.0);
+        if keyed {
+            opacity.keys = vec![super::Keyframe::new(secs(0.0), Value::Scalar(75.0)), super::Keyframe::new(secs(1.0), Value::Scalar(10.0))];
+        }
+        let p = Arc::new(f.p);
+        let host = Expressions.for_export(&p, f.cid).unwrap();
+        let layer = p.comp(f.cid).unwrap().layer(f.b).unwrap();
+        let prop = layer.props.prop(OPA).unwrap();
+        assert_eq!(host.preserves_scalar(prop), allowed, "{script}");
+        if allowed {
+            for t in [0.0, 0.25, 0.75, 1.0] {
+                let (actual, ..) = run(host.as_ref(), &p, f.cid, f.b, OPA, t);
+                assert_eq!(actual, prop.value_at(layer.layer_time(secs(t))), "{script} at {t}");
+            }
+        }
+    }
+}

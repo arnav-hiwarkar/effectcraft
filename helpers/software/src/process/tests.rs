@@ -278,3 +278,85 @@ fn malformed_input_never_starts_a_write_or_releases_a_credit() {
         assert!(sink.is_empty() && done.try_recv().is_err());
     }
 }
+
+#[test]
+fn packed_hevc_never_writes_a_planar_picture_or_the_wrong_depth() -> io::Result<()> {
+    for (provider, step) in [(Provider::FfmpegX265Nv12, 1), (Provider::FfmpegX265P010, 2)] {
+        let movie = Request { provider, ..request(1) };
+        let frame = I420 { pts: 0, y: vec![64; 4096 * step], u: vec![128; 2048 * step], v: Vec::new() };
+        let mut sink = Vec::new();
+        let started = AtomicU32::default();
+        let wrong = Request { provider: if step == 1 { Provider::FfmpegX265P010 } else { Provider::FfmpegX265Nv12 }, ..movie };
+        assert!(write_picture(&mut sink, &frame, wrong, 0, &started).is_err());
+        let planar = I420 { pts: 0, y: vec![64; 4096], u: vec![128; 1024], v: vec![128; 1024] };
+        assert!(write_picture(&mut sink, &planar, movie, 0, &started).is_err());
+        assert_eq!(started.load(Ordering::Acquire), 0);
+        assert!(sink.is_empty());
+        write_picture(&mut sink, &frame, movie, 0, &started)?;
+        assert_eq!(sink, [frame.y, frame.u].concat());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_exited_truncated_or_stalled_child_never_completes_a_packed_movie() -> io::Result<()> {
+    let job = Request { provider: Provider::FfmpegX265Nv12, ..request(1) };
+    for (binary, args, stop) in
+        [("/bin/false", vec![], false), ("/bin/sh", vec!["-c", "printf '\\000\\000\\001\\106\\001\\020'"], false), ("/bin/sleep", vec!["60"], true)]
+    {
+        let mut receipt = DrainReceipt::new(job, [0; 32], None);
+        receipt.argv = args.into_iter().map(str::to_owned).collect();
+        let cancel = AtomicBool::new(false);
+        let error = stream(
+            &File::open(binary)?,
+            &mut receipt,
+            &cancel,
+            Slots::<I420>::owned().free,
+            |_, frame| {
+                frame.y.resize(4096, 96);
+                frame.u.resize(2048, 128);
+                cancel.store(stop, Ordering::Relaxed);
+                Ok(())
+            },
+            |_| panic!("a partial access unit escaped"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind() == io::ErrorKind::Interrupted, stop);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_or_wrong_ffmpeg_pin_refuses_before_input_or_output() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let dir = std::env::temp_dir().join(format!("effectcraft-ffmpeg-pin-{}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let executable = dir.join("ffmpeg");
+    let hashed = Cell::new(false);
+    let attempt = |provider| {
+        crate::encode(
+            Request { provider, ..request(1) },
+            crate::Install { executable: &executable, expected_sha256: [1; 32] },
+            |_| {
+                hashed.set(true);
+                Ok([2; 32])
+            },
+            &AtomicBool::new(false),
+            |_| panic!("unverified helper consumed input"),
+            |_| panic!("unverified helper published output"),
+        )
+        .unwrap_err()
+    };
+    assert_eq!(attempt(Provider::FfmpegX265Nv12).kind(), io::ErrorKind::NotFound);
+    assert!(!hashed.get());
+    // Original synthetic signature only. No executable code or installed codec.
+    File::options().create_new(true).write(true).mode(0o700).open(&executable)?.write_all(b"\x7fELF")?;
+    for provider in [Provider::FfmpegAomRealtime8, Provider::FfmpegX265Nv12, Provider::FfmpegX265P010] {
+        hashed.set(false);
+        assert_eq!(attempt(provider).kind(), io::ErrorKind::InvalidInput);
+        assert!(hashed.get());
+    }
+    std::fs::remove_file(executable)?;
+    std::fs::remove_dir(dir)
+}

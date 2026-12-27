@@ -10,20 +10,8 @@ use effectcraft_effects::Buf;
 use effectcraft_raster::{AuxChannels, Image};
 
 /// Compute entry points in `kernels.wgsl` (one pipeline each).
-const ENTRIES: &[&str] = &[
-    "warp_blend",
-    "blend_full",
-    "matte",
-    "preserve",
-    "knockout",
-    "blend_beside",
-    "channel_mix",
-    "quantize",
-    "convert",
-    "half",
-    "adjust_mix",
-    "fill",
-];
+const ENTRIES: &[&str] =
+    &["warp_blend", "blend_full", "matte", "preserve", "knockout", "blend_beside", "channel_mix", "quantize", "convert", "half", "adjust_mix", "fill"];
 
 /// Depth of field shares the base module but only Classic 3D runs use these pipelines.
 const BOKEH_ENTRIES: &[&str] = &["bokeh_boost", "bokeh_prefix", "bokeh_gather"];
@@ -199,7 +187,7 @@ fn staging_counts_concurrent_returns_of_the_same_size() {
     assert_eq!(pool[&small].len() as u64 * small, STAGING_BUDGET);
 }
 
-/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
+/// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable while shared).
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
 #[derive(Clone, Debug)]
@@ -1947,6 +1935,9 @@ impl GpuContext {
         if let Ok(mut u) = self.uploads.lock() {
             u.trim_atlas(bytes);
         }
+        if let Ok(mut p) = self.pictures.lock() {
+            p.trim_movie(crate::upload::PICTURE_BUDGET.min(bytes / 4));
+        }
     }
 
     pub fn upload_budget(&self) -> usize {
@@ -2110,6 +2101,20 @@ impl GpuContext {
             p.insert(img, conversion, tex.clone(), crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
         }
         Some(tex)
+    }
+
+    /// The queue write precedes subsequent submissions from any encoder.
+    /// Only the raw upload can cross that boundary. An expansion recorded
+    /// by another encoder may still be waiting to submit.
+    pub(crate) fn packed_movie_texture(&self, frame: &Arc<effectcraft_render::disk_cache::Frame8>) -> Option<GpuImage> {
+        if let Some(image) = self.pictures.lock().ok().and_then(|mut p| p.movie(frame)) {
+            return Some(image);
+        }
+        let image = self.upload_movie_texture(frame)?;
+        if let Ok(mut p) = self.pictures.lock() {
+            p.keep_movie(frame, &image, crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
+        }
+        Some(image)
     }
 
     /// Entries in the footage picture cache.
@@ -2359,6 +2364,18 @@ impl<'g> Enc<'g> {
         }
     }
 
+    /// A later command in this encoder may update a private working
+    /// canvas. Never touch uploads, shared clears, retained pictures or
+    /// images another encoder could still be reading.
+    pub(crate) fn private_canvas(&self, img: &mut GpuImage) -> bool {
+        self.owner != UPLOAD_OWNER
+            && img
+                ._lease
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .is_some_and(|lease| lease.owner == self.owner && !*lease.escaped.get_mut() && std::ptr::eq(lease.pool.as_ptr(), Arc::as_ptr(&self.g.pool)))
+    }
+
     /// Steps (dispatches, copies, mip passes) recorded since the last submit.
     #[cfg(test)]
     pub(crate) fn pending_dispatches(&self) -> usize {
@@ -2534,7 +2551,7 @@ impl<'g> Enc<'g> {
         self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
     }
 
-    /// Copy `src` into a larger zeroed image at (`x`, `y`) (Buf::pad).
+    /// Copy `src` into a larger image at (`x`, `y`), preserving the exterior.
     pub fn copy_into(&mut self, src: &GpuImage, dst: &GpuImage, x: u32, y: u32) {
         let enc = self.record(&[src, dst]);
         enc.copy_texture_to_texture(

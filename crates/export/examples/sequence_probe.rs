@@ -128,12 +128,7 @@ fn queue(scene: &str, (w, h): (u32, u32), path: &str, output: &OutputModule) -> 
         path,
         sink: None,
         nested_switches: true,
-        options: JobOptions {
-            strict_footage: true,
-            caches: Some(JobCaches { cpu: &layers, gpu: &layers }),
-            kept: Some(disk.as_ref()),
-            ..Default::default()
-        },
+        options: JobOptions { strict_footage: true, caches: Some(JobCaches { cpu: &layers, gpu: &layers }), kept: Some(disk.as_ref()), ..Default::default() },
     };
     let report = export(&job, &mut |_| true)?;
     disk.flush();

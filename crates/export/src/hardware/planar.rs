@@ -51,8 +51,7 @@ impl SharedI420 {
     /// A positive result proves identical immutable Y, U and V storage.
     /// Different owners can still have equal samples.
     pub fn same_storage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || matches!((&*self.0, &*other.0), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b))
+        Arc::ptr_eq(&self.0, &other.0) || matches!((&*self.0, &*other.0), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b))
     }
 
     /// Y, U and V in display row order, with no row padding.
@@ -69,19 +68,52 @@ pub(super) enum Identity {
 
 impl Identity {
     pub(super) fn new(pixels: &Arc<Pixels>) -> Option<Self> {
+        if !matches!(packed(pixels), Some(Frame420::Bits8(_))) {
+            return None;
+        }
+        Self::any_depth(pixels)
+    }
+
+    pub(super) fn any_depth(pixels: &Arc<Pixels>) -> Option<Self> {
         match pixels.as_ref() {
-            Pixels::Yuv420(_, Frame420::Bits8(_)) => Some(Self::Packed(Arc::downgrade(pixels))),
-            Pixels::Held420(frame) if matches!(frame.as_ref(), Frame420::Bits8(_)) => Some(Self::Held(Arc::downgrade(frame))),
+            Pixels::Yuv420(..) => Some(Self::Packed(Arc::downgrade(pixels))),
+            Pixels::Held420(frame) => Some(Self::Held(Arc::downgrade(frame))),
             _ => None,
         }
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub(super) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Packed(a), Self::Packed(b)) => a.ptr_eq(b),
             (Self::Held(a), Self::Held(b)) => a.ptr_eq(b),
             _ => false,
         }
+    }
+}
+
+/// Unlike the two rotating software slots, a bridge retains the immediately
+/// preceding pipe picture. Release the upgraded owner before calling it.
+#[derive(Default)]
+pub(super) struct Live {
+    pub last: Option<(u64, Identity)>,
+    compare: super::PackedComparison,
+}
+
+impl Live {
+    pub(super) fn source(&mut self, input: &Identity, pixels: &Pixels, index: u64) -> Option<u64> {
+        let (source, prior) = self.last.as_ref()?;
+        if source.checked_add(1)? != index {
+            return None;
+        }
+        if prior.same(input) {
+            return Some(*source);
+        }
+        let next = packed(pixels)?;
+        let equal = match prior {
+            Identity::Packed(old) => self.compare.equal_planes(packed(old.upgrade()?.as_ref())?, next),
+            Identity::Held(old) => self.compare.equal_planes(old.upgrade()?.as_ref(), next),
+        };
+        equal.then_some(*source)
     }
 }
 
@@ -168,6 +200,30 @@ impl Pair {
 mod tests {
     use super::*;
     use effectcraft_raster::yuv::{Planes, Yuv420};
+
+    #[test]
+    fn main10_repeats_require_live_planes_and_all_chroma_bits() {
+        let frame = Arc::new(Frame420::Bits10(Planes { y: vec![513; 4096], u: vec![512; 1024], v: vec![511; 1024] }));
+        let held = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        let mut live = Live { last: Some((8, Identity::any_depth(&held).unwrap())), ..Live::default() };
+        drop(held);
+        let equal = Arc::new(Pixels::Held420(Arc::new(frame.as_ref().clone())));
+        let identity = Identity::any_depth(&equal).unwrap();
+        assert_eq!(live.source(&identity, &equal, 9), Some(8));
+        assert!(live.source(&identity, &equal, 10).is_none());
+        let mut changed = frame.as_ref().clone();
+        let Frame420::Bits10(p) = &mut changed else { unreachable!() };
+        p.v[888] ^= 1;
+        let pulse = Arc::new(Pixels::Held420(Arc::new(changed)));
+        assert!(live.source(&Identity::any_depth(&pulse).unwrap(), &pulse, 9).is_none());
+        let same = Arc::new(Pixels::Held420(Arc::clone(&frame)));
+        assert_eq!(live.source(&Identity::any_depth(&same).unwrap(), &same, 9), Some(8));
+        let old = Arc::downgrade(&frame);
+        drop(same);
+        drop(frame);
+        assert!(old.upgrade().is_none());
+        assert!(live.source(&identity, &equal, 9).is_none());
+    }
 
     #[test]
     fn pending_pipe_write_keeps_exact_planes_when_the_producer_changes_its_last_chroma_sample() {

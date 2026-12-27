@@ -5,8 +5,8 @@ use effectcraft_project::keyframe::Interp;
 use effectcraft_project::render_queue::OutputFormat;
 
 use super::{
-    BitDepth, Comp, ExportPlan, ItemKind, Job, LayerSource, Tick, cancelled, fixed_filters, fixed_shape, fixed_title, generated_canvas, independent, soundtrack,
-    transform_properties,
+    BitDepth, Comp, ExportPlan, ItemKind, Job, LayerSource, Tick, cancelled, fixed_filters, fixed_shape, fixed_title, generated_canvas, independent,
+    soundtrack, transform_properties,
 };
 
 pub(crate) struct StillSpans<'a>(&'a Comp);

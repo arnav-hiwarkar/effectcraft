@@ -1,15 +1,16 @@
-//! AV1 and HEVC through a software encoder the operator installed: SVT-AV1, libaom or Kvazaar.
+//! AV1 and HEVC through an installed FFmpeg, SVT-AV1, libaom or Kvazaar encoder.
 //!
-//! The CLI paths use the encoder's own program ([`effectcraft_software`]). Nothing is
-//! bundled, found or downloaded. A short trial on the same settings runs before the export's first
+//! The CLI paths use fixed encoder commands ([`effectcraft_software`]). Nothing is
+//! bundled or downloaded. A short trial on the same settings runs before the export's first
 //! frame: it shows that this build takes them, gives the codec configuration, and checks where the
 //! key frames land, so a program that does not fit leaves the built-in encoder to do the work.
 
-//! The explicitly pinned SVT shared-memory helper instead provides its
+//! The explicitly pinned shared-memory helpers instead provide a
 //! sequence header at open, before receiving real pictures.
 
 mod aom_loop;
 mod holds;
+mod packed;
 mod screen;
 mod svt;
 
@@ -71,6 +72,10 @@ impl Software {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
+        let ffmpeg = matches!(name.as_str(), "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" | "ffmpeg-x265" | "ffmpeg-x265-10");
+        if ffmpeg && digest.is_none() {
+            return Some(Err("the FFmpeg helper requires @sha256:HEX".into()));
+        }
         let auto_screen = name == "aom-av1-rt10-auto";
         let loop_seed = matches!(name.as_str(), "aom-av1-rt10-loop" | "kvazaar-screen-loop");
         if loop_seed && digest.is_none() {
@@ -100,6 +105,9 @@ impl Software {
                 }
                 Provider::AomAv1Superres(denom)
             }
+            "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" => Provider::FfmpegAomRealtime8,
+            "ffmpeg-x265" => Provider::FfmpegX265Nv12,
+            "ffmpeg-x265-10" => Provider::FfmpegX265P010,
             // Share the existing SVT input validation. Only the CLI uses its argv.
             _ if shared.is_some() => Provider::SvtAv1P10,
             "svt-av1" => Provider::SvtAv1P10,
@@ -126,7 +134,17 @@ impl Software {
         if (screen || auto_screen) && digest.is_none() {
             return Some(Err("the experimental libaom screen helper requires @sha256:HEX".into()));
         }
-        let program = PathBuf::from(program);
+        // Explicit operator choice only. Resolve relative to the installed
+        // CLI, never PATH, a project, the working directory or an environment variable.
+        let program = if ffmpeg && program == "installed" {
+            let Ok(mut path) = std::env::current_exe() else {
+                return Some(Err("cannot locate the installed CLI".into()));
+            };
+            path.pop();
+            path.join("helpers").join(if shared.is_some() { "effectcraft-ffmpeg" } else { "ffmpeg" })
+        } else {
+            PathBuf::from(program)
+        };
         if !program.is_absolute() {
             return Some(Err("a software encoder needs an absolute executable path".into()));
         }
@@ -138,6 +156,9 @@ impl Software {
     }
 
     pub fn name(&self) -> &'static str {
+        if matches!(self.shared, Some(svt::Preset::Ffmpeg)) {
+            return "FFmpeg libaom shared input";
+        }
         if matches!(self.shared, Some(svt::Preset::P8Card)) {
             return "SVT-AV1 static card replay";
         }
@@ -164,6 +185,9 @@ impl Software {
             Provider::SvtAv1P10Screen => "SVT-AV1 P10 (experimental scene selection)",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
             Provider::SvtAv1SceneGrain(_) => "SVT-AV1 P10 (experimental scene grain, changes pixels)",
+            Provider::FfmpegX265Nv12 => "FFmpeg libx265 (ffmpeg-x265, NV12, ultrafast low delay requested)",
+            Provider::FfmpegX265P010 => "FFmpeg libx265 (ffmpeg-x265-10, P010LE, ultrafast low delay requested)",
+            Provider::FfmpegAomRealtime8 => "FFmpeg libaom (ffmpeg-aom-rt8, realtime 8 requested)",
             Provider::AomAv1Realtime8 => "libaom (realtime 8 requested)",
             Provider::AomAv1LumaGrain => "libaom (realtime 8, experimental added luma grain requested, changes pixels)",
             Provider::AomAv1Realtime10 => "libaom (realtime 10 requested)",
@@ -192,8 +216,9 @@ impl Software {
         if r.codec != codec {
             return Err("does not make this format".into());
         }
-        if r.bit_depth != 8 {
-            return Err("takes 8-bit pictures only".into());
+        let depth = self.provider.surface_depth().unwrap_or(8);
+        if r.bit_depth != depth {
+            return Err(format!("takes {depth}-bit pictures only"));
         }
         let provider = if self.holds {
             Provider::KvazaarHevcFixed(r.hevc_cqp().ok_or("held HEVC needs a quality request")?)
@@ -286,7 +311,7 @@ impl Software {
                     return Err(declined("SVT hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
                 }
             }
-            let expected_sha256 = self.pin.ok_or_else(|| declined("missing SVT helper pin".into()))?;
+            let expected_sha256 = self.pin.ok_or_else(|| declined("missing shared helper pin".into()))?;
             let install = Install { executable: &self.program, expected_sha256 };
             return svt::open(preset, install, request, r, by, stop, earlier);
         }
@@ -316,9 +341,9 @@ impl Software {
             };
             format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
         });
-        let scale = self.fixed_denom().map_or_else(String::new, |d| {
-            format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height)
-        });
+        let scale = self
+            .fixed_denom()
+            .map_or_else(String::new, |d| format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height));
         let rate = match request.provider.fixed_qp() {
             Some(qp) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
             None => format!("{} kbps requested", request.target_kbps),
@@ -351,6 +376,10 @@ impl Software {
             // A bar that moves over grey: enough for predicted frames to hold something.
             stream
                 .submit(limits, |frame| {
+                    if let Some(depth) = request.provider.surface_depth() {
+                        packed::trial(frame, request.width as usize, luma, depth, i);
+                        return;
+                    }
                     frame.y.clear();
                     frame.y.resize(luma, 96);
                     for row in frame.y.chunks_exact_mut(request.width as usize) {
@@ -378,7 +407,10 @@ fn trial_request(whole: Request) -> Request {
     // the real period and exercise an inter picture if the movie has one.
     if matches!(
         whole.provider,
-        Provider::AomAv1Realtime8
+        Provider::FfmpegAomRealtime8
+            | Provider::FfmpegX265Nv12
+            | Provider::FfmpegX265P010
+            | Provider::AomAv1Realtime8
             | Provider::AomAv1LumaGrain
             | Provider::AomAv1Realtime10
             | Provider::AomAv1Good6
@@ -638,6 +670,8 @@ impl Upload {
 /// A running encoder. The adapter asks for frames and hands out packets; its thread turns that
 /// around for an export, which gives frames and takes packets.
 struct Stream {
+    pixels: usize,
+    queued: bool,
     frames: Option<SyncSender<Upload>>,
     idle: Receiver<I420>,
     packets: Receiver<Packet>,
@@ -676,7 +710,7 @@ impl Stream {
             let stage = |packet| done.send(packet).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe));
             effectcraft_software::encode_pictures(request, install, digest, &cancelled, source, stage).map(drop)
         })?;
-        Ok(Self { frames: Some(frames), idle, packets, worker: Some(worker), cancel })
+        Ok(Self { pixels: (request.width * request.height) as usize, queued: false, frames: Some(frames), idle, packets, worker: Some(worker), cancel })
     }
 
     /// Why the encoder takes no more frames.
@@ -706,7 +740,10 @@ impl Stream {
         let frame = fill(frame);
         limits.check()?;
         match frames.try_send(frame) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.queued = true;
+                Ok(())
+            }
             Err(TrySendError::Disconnected(_)) => Err(self.outcome()),
             Err(TrySendError::Full(_)) => Err(Failure::Io(io::Error::other("software encoder input credit lost"))),
         }
@@ -825,7 +862,21 @@ impl HardwareJob for Job<'_> {
         false
     }
     fn no_input_dispatched(&self) -> bool {
+        let ffmpeg = self.samples.provider == Provider::FfmpegAomRealtime8 || self.accepts_surface();
         matches!(self.stream, Session::AwaitingScene { .. })
+            || (ffmpeg && matches!(&self.stream, Session::Running(holds::Session::Pipe { stream, .. }) if !stream.queued))
+    }
+    fn bit_depth(&self) -> u8 {
+        self.samples.provider.surface_depth().unwrap_or(8)
+    }
+    fn accepts_surface(&self) -> bool {
+        self.samples.provider.surface_depth().is_some()
+    }
+    fn submit_surface(&mut self, bytes: &[u8]) -> Result<(), ExportError> {
+        self.submit_packed(packed::Input::Surface(bytes))
+    }
+    fn submit10(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> Result<(), ExportError> {
+        self.submit_packed(packed::Input::Ten([y, u, v]))
     }
     fn av1_superres_denom(&self) -> Option<u8> {
         self.samples.provider.superres_denom()
@@ -860,12 +911,12 @@ impl HardwareJob for Job<'_> {
         self.groups.as_ref().map_or(0, |g| g.order.reorder())
     }
     fn accepts_shared_i420(&self) -> bool {
+        if self.accepts_surface() {
+            return false;
+        }
         // Held HEVC compares the immutable input itself. AV1 lending
         // requires the ordinary pipe, outside loop and SVT transports.
-        let svt = matches!(
-            self.samples.provider,
-            Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_)
-        );
+        let svt = matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_));
         matches!(self.stream, Session::Running(_))
             && (self.samples.provider.is_hevc() || (!svt && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
     }
@@ -875,6 +926,9 @@ impl HardwareJob for Job<'_> {
         Ok(())
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
+        if self.accepts_surface() {
+            return self.submit_packed(packed::Input::Eight([y, u, v]));
+        }
         self.usable()?;
         let limits = Limits { stop: self.stop, by: None };
         if let Session::AwaitingScene { request, program, sha256 } = &self.stream {
@@ -924,7 +978,7 @@ mod tests {
         let (frames, _next) = sync_channel(2);
         let (recycle, idle) = sync_channel(2);
         let (_done, packets) = channel();
-        let mut stream = Stream { frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
+        let mut stream = Stream { pixels: 4096, queued: false, frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
         let stopped = AtomicBool::new(true);
         let limits = Limits { stop: Some(&stopped), by: None };
         assert!(matches!(stream.submit(limits, |_| panic!("cancelled")), Err(Failure::Stopped)));
@@ -933,6 +987,68 @@ mod tests {
         drop(recycle);
         let open = Limits { stop: None, by: None };
         assert!(matches!(stream.submit(open, |_| panic!("disconnected")), Err(Failure::Io(_))));
+    }
+
+    #[test]
+    fn a_failed_first_pipe_submission_can_retry_but_a_queued_picture_cannot() {
+        for recipe in [Provider::FfmpegAomRealtime8, Provider::FfmpegX265Nv12, Provider::FfmpegX265P010] {
+            for accepted in [false, true] {
+                let (frames, next) = sync_channel(2);
+                let (recycle, idle) = sync_channel(2);
+                let (_done, packets) = channel();
+                recycle.send(I420::default()).unwrap();
+                drop(recycle);
+                let mut stream =
+                    Stream { pixels: 4096, queued: false, frames: Some(frames), idle, packets, worker: None, cancel: Arc::new(AtomicBool::new(false)) };
+                let limits = Limits { stop: None, by: None };
+                if accepted {
+                    assert!(stream.submit(limits, |_| {}).is_ok());
+                }
+                drop(next);
+                assert!(stream.submit(limits, |_| {}).is_err());
+                let job = Job {
+                    stream: Session::Running(holds::Session::Pipe { stream, first: 0, den: 1, reused: 0 }),
+                    quality: None,
+                    config: Vec::new(),
+                    stop: None,
+                    description: String::new(),
+                    den: 1,
+                    samples: Samples::new(recipe),
+                    groups: None,
+                    probe: None,
+                    rejected: false,
+                };
+                assert_eq!(job.no_input_dispatched(), !accepted);
+            }
+        }
+    }
+
+    #[test]
+    fn ffmpeg_discovery_is_explicit_pinned_and_limited_to_supported_movies() {
+        let api = format!("ffmpeg-aom-rt8@sha256:{}", "a5".repeat(32));
+        assert!(Software::parse("ffmpeg-aom-rt8", "/opt/ffmpeg").unwrap().is_err());
+        assert!(Software::parse(&api, "ffmpeg").unwrap().is_err());
+        assert!(Software::parse(&api, "./helpers/ffmpeg").unwrap().is_err());
+        assert!(Software::parse("aom-av1", "installed").unwrap().is_err());
+        let enc = Software::parse(&api, "installed").unwrap().unwrap();
+        assert_eq!(enc.program, std::env::current_exe().unwrap().with_file_name("helpers").join("ffmpeg"));
+        let av1 = request(HardwareCodec::Av1);
+        let movie = enc.request(&av1).unwrap();
+        assert_eq!(trial_request(movie).provider, Provider::FfmpegAomRealtime8);
+        assert!(Software::parse("ffmpeg-shm-rt8", "installed").unwrap().is_err());
+        let shared = Software::parse(&api.replace("aom", "shm"), "installed").unwrap().unwrap();
+        assert_eq!(shared.program, enc.program.with_file_name("effectcraft-ffmpeg"));
+        assert!(matches!(shared.shared, Some(svt::Preset::Ffmpeg)));
+        assert_eq!(shared.request(&av1).unwrap().provider, movie.provider);
+        for unsupported in [
+            request(HardwareCodec::Hevc),
+            HardwareRequest { bit_depth: 10, ..av1 },
+            HardwareRequest { width: 127, ..av1 },
+            HardwareRequest { quality: Some(80), ..av1 },
+            HardwareRequest { matrix: 9, ..av1 },
+        ] {
+            assert!(enc.request(&unsupported).is_err());
+        }
     }
 
     #[test]
@@ -1020,7 +1136,7 @@ mod tests {
 
     #[test]
     fn only_a_pinned_scene_recipe_queries_graphics_and_the_trial_follows_the_movie() {
-        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
+        let parse = |name: &str| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
         assert!(parse("svt-av1-scene").is_err());
         let scene = parse(&format!("svt-av1-scene@sha256:{}", "ab".repeat(32))).unwrap();
         let plain = parse("svt-av1").unwrap();

@@ -31,9 +31,7 @@ pub(super) fn reserve(r: Request) -> std::result::Result<Option<Grant>, Hardware
     }
     let raw = u64::from(r.width) * u64::from(r.height) * 3 / 2 * u64::from(r.keyint);
     let bytes = raw.min(INPUT_BYTES as u64) as usize + 2 * PACKET_BYTES;
-    resources::try_acquire(0, bytes, 0)
-        .map(Some)
-        .ok_or_else(|| HardwareRefusal::Declined("insufficient memory for encoder loop replay".into()))
+    resources::try_acquire(0, bytes, 0).map(Some).ok_or_else(|| HardwareRefusal::Declined("insufficient memory for encoder loop replay".into()))
 }
 
 pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256: [u8; 32], grant: Option<Grant>) -> Encoder<'a> {
@@ -100,10 +98,12 @@ impl Pictures {
         match self {
             Self::Av1(frames) => {
                 let mut result = None;
-                frames.with_frame(index, |frame| {
-                    result = Some(consume(frame));
-                    Ok(())
-                }).ok()?;
+                frames
+                    .with_frame(index, |frame| {
+                        result = Some(consume(frame));
+                        Ok(())
+                    })
+                    .ok()?;
                 result
             }
             Self::Screens(screens) => screens.visit(index, consume),
@@ -200,9 +200,7 @@ impl<'a> Replay<'a> {
         let last = self.submitted + 1 == self.request.keyint;
         let fresh = if last { self.active.finish()? } else { self.active.take_packets()? };
         if let Some(seed) = &mut self.seed
-            && (!seed.remember(planes, owner)
-                || !seed.capture(&fresh, self.request.fps_den)
-                || (last && seed.packets.len() != self.request.keyint as usize))
+            && (!seed.remember(planes, owner) || !seed.capture(&fresh, self.request.fps_den) || (last && seed.packets.len() != self.request.keyint as usize))
         {
             log::debug!(target: "effectcraft_host", "loop seed outside input, packet or bitrate budget, encoding the rest fresh");
             self.seed = None;
@@ -242,8 +240,8 @@ impl<'a> Replay<'a> {
 
     fn append(&mut self, start: u32, packets: Vec<HardwarePacket>) -> Result<()> {
         for packet in packets.iter().take(self.prefix_left as usize) {
-            self.prefix_bytes = self.prefix_bytes.checked_sub(packet.data.len())
-                .ok_or_else(|| ExportError::Encode("rebuilt prefix exceeds packet budget".into()))?;
+            self.prefix_bytes =
+                self.prefix_bytes.checked_sub(packet.data.len()).ok_or_else(|| ExportError::Encode("rebuilt prefix exceeds packet budget".into()))?;
             self.prefix_left -= 1;
         }
         let offset = i64::from(start) * i64::from(self.request.fps_den);

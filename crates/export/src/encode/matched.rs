@@ -11,8 +11,8 @@ use effectcraft_render::memory::MemoryHolder;
 use schedule::{Group, Schedule};
 
 use super::{
-    Arc, Brand, Broadcast, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, OutputFormat, Packet, Pixels,
-    Report, Result, SampleEntry, Stage, State, VideoEncoder, Write, WriteSample, Writer, WriterOptions, Yuv420, check_movie_stop, h264_config, mux_err,
+    Arc, Brand, Broadcast, Channels, CodecConfig, Comp, Cx, H264, H264Preset, Input, Instant, MovieSetup, MovieTracks, OutputFormat, Packet, Pixels, Report,
+    Result, SampleEntry, Stage, State, VideoEncoder, Write, WriteSample, Writer, WriterOptions, Yuv420, check_movie_stop, h264_config, mux_err,
 };
 use crate::cert::ExactBatch;
 use crate::pipeline::Held;
@@ -122,7 +122,13 @@ impl<'a> Readback<'a> {
     fn new(pair: [&'a Trial; 2], tracks: &MovieTracks) -> Option<Self> {
         let mut decoder = Decoder::with_threads(1);
         let pixels = u64::from(tracks.w) * u64::from(tracks.h);
-        decoder.set_memory_budget(if pixels <= 512 * 512 { 16 << 20 } else if pixels <= 1920 * 1080 { 64 << 20 } else { 128 << 20 });
+        decoder.set_memory_budget(if pixels <= 512 * 512 {
+            16 << 20
+        } else if pixels <= 1920 * 1080 {
+            64 << 20
+        } else {
+            128 << 20
+        });
         decoder.set_max_picture_luma_samples(u64::from(tracks.w.div_ceil(16)) * u64::from(tracks.h.div_ceil(16)) * 256);
         let CodecConfig::Avc(config) = &pair[0].entry.codec else { return None };
         decoder.configure_avcc(&config.to_bytes()).ok()?;
@@ -151,9 +157,7 @@ impl<'a> Readback<'a> {
 
     fn complete(mut self) -> bool {
         let end = self.pair[0].packets.len() * 2;
-        self.pending.is_empty()
-            && (self.sent == end + 1 || (self.sent == end && self.decoder.flush().is_empty()))
-            && self.decoder.take_error().is_none()
+        self.pending.is_empty() && (self.sent == end + 1 || (self.sent == end && self.decoder.flush().is_empty())) && self.decoder.take_error().is_none()
     }
 }
 
@@ -263,7 +267,13 @@ fn reserve(job: &Cx, tracks: &MovieTracks, distinct: usize) -> Option<Arc<dyn Me
     // Trials run sequentially and release all source planes before
     // comparing decoders. The movie grant already covers one encoder.
     let inputs = pixels.checked_mul(4)?.checked_mul(distinct)?;
-    let decode = if pixels <= 512 * 512 { 32 << 20 } else if pixels <= 1920 * 1080 { 128 << 20 } else { 256 << 20 };
+    let decode = if pixels <= 512 * 512 {
+        32 << 20
+    } else if pixels <= 1920 * 1080 {
+        128 << 20
+    } else {
+        256 << 20
+    };
     let bytes = inputs.max(decode + pixels * 8).checked_add(2 * PACKET_LIMIT + (1 << 20))?;
     if bytes > 384 << 20 || job.free_memory().is_some_and(|free| bytes as u64 > free / 4) {
         return None;

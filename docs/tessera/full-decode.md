@@ -26,11 +26,46 @@ Regression inputs are original inline NV12, P010 and length-prefixed header exam
 
 ## Mac surface residency experiment
 
-The reader requests [VideoToolbox hardware frames](https://mediacoding.dev/library/the-complete-guide-to-hardware-acceleration-in-ffmpeg) with `-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld`. One private fragment can contain several closed IDRs. Every sync flag must still agree with the access unit. The [trim filter](https://ffmpeg.org/ffmpeg-filters.html#trim) counts pictures before `hwdownload`. For a request at ordinal 59 within the fragment, the first 59 frames establish decoder references without crossing the raw pipe. The first returned receipt must still say 59. The host checks every downloaded picture and the final exit status. Synchronous VAAPI also trims before download. CUDA and D3D11VA keep full-preroll verification unless prefetch is explicitly enabled.
+The reader requests [VideoToolbox hardware frames](https://mediacoding.dev/library/the-complete-guide-to-hardware-acceleration-in-ffmpeg) with `-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld`. One private fragment can contain several closed IDRs. Every sync flag must still agree with the access unit. The [trim filter](https://ffmpeg.org/ffmpeg-filters.html#trim) counts pictures before `hwdownload`. For a request at ordinal 59 within the fragment, the first 59 frames establish decoder references without crossing the raw pipe. The first returned receipt must still say 59. The host checks every downloaded picture and the final exit status. Synchronous VAAPI also trims before download. CUDA and D3D11VA keep full-preroll verification by default. Set `EFFECTCRAFT_HW_TRIM_PREROLL=1` before opening the source for a synchronous trial on either backend. Leave prefetch off to isolate the change. The trial keeps compressed input from the preceding sync sample, stops at the next IDR and checks the original ordinals on the downloaded suffix. Prefetch already trims preroll and takes precedence. The switch has no effect on VAAPI or VideoToolbox.
 
 Residency ends at the download filter. NV12 luma goes straight to its final plane. One reusable 64 KiB block stages interleaved chroma and P010 words as the host checksums and unpacks them. No Core Video handle leaves the process. A cache hit needs no child. When every picture of a multi-picture window was requested and the next request immediately follows it, the Mac reader can grow to 64 pictures or 256 MiB, subject to the same source cache, sample and input limits. Other misses start small again. Each miss that starts a process pays startup and decodes again from an IDR.
 
-Debug logs give input frame count, preroll removed before download, verified raw bytes, cached frames and elapsed microseconds on the demand path through cache insertion, including the remaining wait for prefetched results. Clearing a window logs its distinct frame use. These counters omit failed batches and work on unused predictions. Use whole-export wall for the decision. A successful receipt alone cannot prove physical acceleration or pixel parity.
+The debug `hardware raw pipe` line tracks actual host reads on every returning reader, including interrupted, malformed and abandoned predictions. Compare `planned_bytes` with `read_bytes`. Raw completion precedes receipt validation. The reader can stop before consuming all producer output. `read_us` includes blocking, and `outside_read_us` includes allocation, checksum and plane conversion. Neither isolates hardware transfer cost. These timings overlap other work. Use separate device tracing to measure copy cost and disable debug timing for whole-export benchmarks.
+
+Cache publication logs give input frame count, preroll removed before download, verified raw bytes, cached frames and elapsed microseconds on the demand path through cache insertion, including the remaining wait for prefetched results. Clearing a window logs its distinct frame use. These counters omit failed batches and work on unused predictions. Use whole-export wall for the decision. A successful receipt alone cannot prove physical acceleration or pixel parity.
+
+### Repeated decode from the same IDR
+
+For a synchronous VAAPI trial set `EFFECTCRAFT_HW_SEQUENTIAL_GOP=1`.
+For CUDA or D3D11VA also set `EFFECTCRAFT_HW_TRIM_PREROLL=1` in both
+arms. Leave prefetch off. Compare with the same source and trim settings
+without the sequential switch. Mac and prefetch policies are unchanged.
+
+After consuming a dense multi-picture window in order, the next adjacent
+request inside that GOP may keep up to 64 frames or 256 MiB within the
+source budget. The decoder still starts at the preceding sync sample and
+stops before the next one. Jumps, a held offset and incomplete windows do
+not earn growth. A turn after growth can waste the extra download.
+
+**Model only.** One 60-picture closed GOP, one layer, one request per
+output in source order, 3840×2160, ample cache room and compressed input
+within the fragment limit. NV12 fits five pictures at 64 MiB and 21 at
+256 MiB. Replaying the prefix on each miss costs 390 input pictures with
+fixed windows and 138 with growth. P010 fits two and ten respectively,
+giving 930 versus 222. The counts include each requested picture. Both
+arms download 60 pictures. These counts predict neither device time nor
+whole-export speed.
+
+For a single isolated export, compare the delta in `gop_stats().decoded`
+with output frames and check the debug `hardware fragment verified` lines.
+The hardware contribution counts the entire verified input fragment once
+at completion, including preroll and ready predictions later discarded.
+It excludes failed or interrupted fragments. Process-wide counters can
+include concurrent work and late completions. Separate layers, retiming,
+cache reuse and software fallback when interpreting a ratio. Drop the
+trial where the baseline is already near one input per output, where
+memory pressure outweighs saved work, or where whole-export time fails
+to improve. Verify identical decoded planes and times before comparison.
 
 ### Decision on real hardware, still pending
 

@@ -403,6 +403,22 @@ fn over_pairs<T: Default + Copy + Send>(
     over_runs(img, bg, dither, (w, h), |src, len, stride, planes| packed_rows(src, len, stride, planes, &quantize))
 }
 
+// The previous pair stays borrowed only within its own band. Check the ends
+// before the full comparison so a dense row can reject cheaply. Compare raw
+// components including alpha, with no hash or visibility threshold.
+fn same_float_pair(a: &[crate::Px], b: &[crate::Px]) -> bool {
+    if a.len() != b.len() || a.first() != b.first() || a.last() != b.last() {
+        return false;
+    }
+    let mut diff = 0;
+    for (x, y) in a.iter().zip(b) {
+        for c in 0..4 {
+            diff |= x[c].to_bits() ^ y[c].to_bits();
+        }
+    }
+    diff == 0
+}
+
 fn over_runs<T: Default + Copy + Send>(
     img: &crate::Image,
     bg: [f32; 3],
@@ -415,8 +431,7 @@ fn over_runs<T: Default + Copy + Send>(
     let cw = w.div_ceil(2);
     let chroma = cw * h.div_ceil(2);
     let mut p = Planes { y: vec![T::default(); w * h], u: vec![T::default(); chroma], v: vec![T::default(); chroma] };
-    let dst = p.y.par_chunks_mut(2 * w).zip(p.u.par_chunks_mut(cw)).zip(p.v.par_chunks_mut(cw));
-    dst.enumerate().for_each(|(cy, ((ys, us), vs))| {
+    let convert_pair = |cy: usize, ys: &mut [T], us: &mut [T], vs: &mut [T]| {
         let rows = ys.len() / w;
         let mut bytes = [0; 8 * RUN];
         for x in (0..w).step_by(RUN) {
@@ -466,7 +481,41 @@ fn over_runs<T: Default + Copy + Send>(
                 }
             }
         }
-    });
+    };
+
+    // Dither uses absolute y. Probes only choose a schedule. Look for a
+    // patterned repeat away from the top: flat rows already skip nearly
+    // all conversions horizontally, without reading another float pair.
+    let band = (h / 2 / rayon::current_num_threads()).min(16);
+    let repeats = |i: usize| {
+        let start = 2 * w * i;
+        let (a, b) = img.data[start..start + 4 * w].split_at(2 * w);
+        a.chunks_exact(w).any(|row| row.chunks(RUN).any(|run| run[0] != run[run.len() / 2])) && same_float_pair(a, b)
+    };
+    if !dither && w == iw && h == img.height as usize && w >= 128 && h >= 16 && band > 1 && (repeats(h / 6) || repeats(h / 3)) {
+        let bands = p.y.par_chunks_mut(2 * w * band).zip(p.u.par_chunks_mut(cw * band)).zip(p.v.par_chunks_mut(cw * band));
+        bands.enumerate().for_each(|(index, ((y, u), v))| {
+            let mut cached: Option<(&[crate::Px], [&[T]; 3])> = None;
+            let pairs = y.chunks_mut(2 * w).zip(u.chunks_mut(cw)).zip(v.chunks_mut(cw));
+            for (offset, ((ys, us), vs)) in pairs.enumerate() {
+                let cy = index * band + offset;
+                let src = &img.data[2 * w * cy..][..ys.len()];
+                if let Some((prior, [luma, cb, cr])) = cached
+                    && same_float_pair(src, prior)
+                {
+                    ys.copy_from_slice(luma);
+                    us.copy_from_slice(cb);
+                    vs.copy_from_slice(cr);
+                } else {
+                    convert_pair(cy, ys, us, vs);
+                    cached = Some((src, [ys, us, vs]));
+                }
+            }
+        });
+    } else {
+        let dst = p.y.par_chunks_mut(2 * w).zip(p.u.par_chunks_mut(cw)).zip(p.v.par_chunks_mut(cw));
+        dst.enumerate().for_each(|(cy, ((ys, us), vs))| convert_pair(cy, ys, us, vs));
+    }
     p
 }
 

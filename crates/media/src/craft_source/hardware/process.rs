@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use craft_frame::VideoFrame;
 use craft_media_source::cancel::cancelled;
 
-use super::{Batch, CLOCK, Codec, output};
+use super::{Batch, CLOCK, Codec, output, stats};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -39,6 +39,8 @@ pub(super) struct Install {
     executable: File,
     pub(super) api: &'static str,
     pub(super) pool: bool,
+    pub(super) trim_preroll: bool,
+    pub(super) sequential_gop: bool,
     #[cfg(target_os = "linux")]
     device: String,
     #[cfg(any(target_os = "macos", windows))]
@@ -146,6 +148,8 @@ impl Install {
             executable,
             api,
             pool,
+            trim_preroll: env::var("EFFECTCRAFT_HW_TRIM_PREROLL").as_deref() == Ok("1"),
+            sequential_gop: env::var("EFFECTCRAFT_HW_SEQUENTIAL_GOP").as_deref() == Ok("1"),
             #[cfg(target_os = "linux")]
             device,
             #[cfg(any(target_os = "macos", windows))]
@@ -234,7 +238,8 @@ impl Install {
         // All three pipes must progress independently. A write acknowledgement
         // alone says nothing about pictures delayed until the decoder drains.
         let writer = child.worker(move || stdin.write_all(&input))?;
-        let pixels = child.worker(move || output::read(batch, stdout))?;
+        let api = self.api;
+        let pixels = child.worker(move || output::read_pipe(batch, stdout, api))?;
         let timing = child.worker(move || {
             let mut receipt = Vec::new();
             if stderr.take(65537).read_to_end(&mut receipt)? > 65536 {
@@ -258,7 +263,19 @@ impl Install {
                     writer.join().map_err(|_| stopped())??;
                     let pictures = pixels.join().map_err(|_| stopped())??;
                     let receipt = timing.join().map_err(|_| stopped())??;
-                    return pictures.verify(batch.format, &receipt);
+                    let verified = pictures.verify(batch.format, &receipt)?;
+                    // Charge the entire verified fragment exactly once, even
+                    // when the consumer turns away from a ready prediction.
+                    let inputs = (batch.end - batch.start) as u64;
+                    stats::decoded(inputs);
+                    stats::frames(inputs);
+                    log::debug!(
+                        "media: hardware fragment verified api={} input_frames={inputs} downloaded_frames={} retained_frames={}",
+                        self.api,
+                        batch.downloads().len(),
+                        verified.len()
+                    );
+                    return Ok(verified);
                 }
             }
             thread::sleep(Duration::from_millis(4));

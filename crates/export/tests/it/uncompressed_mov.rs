@@ -178,10 +178,8 @@ fn moving_alpha_matte_with_shutter_samples_matches_the_png_sequence() {
     let mut matte = build::layer(&mut p, &comp, "Shutter", LayerSource::Solid { item }, (7, 9), None);
     matte.switches.video = false;
     matte.switches.motion_blur = true;
-    matte.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([8.0, 10.0, 0.0])),
-        Keyframe::new(comp.duration, Value::Vec3([25.0, 10.0, 0.0])),
-    ];
+    matte.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([8.0, 10.0, 0.0])), Keyframe::new(comp.duration, Value::Vec3([25.0, 10.0, 0.0]))];
     let comp = p.comp_mut(cid).unwrap();
     comp.enable_motion_blur = true;
     comp.layers[0].in_point = Tick::ZERO;

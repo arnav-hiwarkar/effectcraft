@@ -77,10 +77,14 @@ fn builtin_hevc_takes_rows_and_preserves_packets_and_timing() {
             let bytes = std::fs::read(&path).unwrap();
             let video = movie.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
             assert_eq!(video.samples.len(), 4);
-            let packets = video.samples.iter().map(|sample| {
-                let data = &bytes[sample.offset as usize..][..sample.size as usize];
-                (sample.pts, sample.dts, sample.duration, sample.is_sync, data.to_vec())
-            }).collect::<Vec<_>>();
+            let packets = video
+                .samples
+                .iter()
+                .map(|sample| {
+                    let data = &bytes[sample.offset as usize..][..sample.size as usize];
+                    (sample.pts, sample.dts, sample.duration, sample.is_sync, data.to_vec())
+                })
+                .collect::<Vec<_>>();
             (video.timescale, packets)
         };
         assert_eq!(run(false), run(true), "{profile:?}");

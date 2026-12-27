@@ -96,13 +96,7 @@ fn assert_fitted(img: &crate::Image, bg: [f32; 3], w: u32, h: u32) {
 fn constant_runs_preserve_both_rows_interior_alpha_edits_and_fractional_dither() {
     let mut img = crate::Image::new(320, 5);
     let bg = [1.0, 0.0, 0.0];
-    let colours = [
-        [166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0],
-        [0.0, 0.0, 1.0, 1.0],
-        [0.0; 4],
-        [0.5, 0.5, 0.5, 1.0],
-        [0.0, 1.0, 0.0, 1.0],
-    ];
+    let colours = [[166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4], [0.5, 0.5, 0.5, 1.0], [0.0, 1.0, 0.0, 1.0]];
     for (row, colour) in img.data.chunks_exact_mut(320).zip(colours) {
         row.fill(colour);
     }
@@ -134,6 +128,43 @@ fn flat_uhd_rows_need_less_than_a_tenth_of_the_quantizations_of_edited_rows() {
         run[83][0] = 1.0;
     }
     assert!(10 * flat < count(&img));
+}
+
+#[test]
+fn repeating_float_bands_keep_both_rows_late_edits_and_the_single_last_row() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let (w, h) = (259usize, 97usize);
+    let mut img = crate::Image::new(w as u32, h as u32);
+    let bg = [0.7, 0.21, 0.02];
+    for (y, row) in img.data.chunks_exact_mut(w).enumerate() {
+        for (x, p) in row.iter_mut().enumerate() {
+            *p = [x as f32 / 600.0, 0.13, (y % 2) as f32 * 0.6, 0.75];
+        }
+    }
+    let count = |img: &crate::Image| {
+        let calls = AtomicUsize::new(0);
+        let result = pool.install(|| {
+            super::over_pairs(img, bg, false, (w, h), |x| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                crate::whole(x + 0.5) as u8
+            })
+        });
+        assert_eq!(Frame420::Bits8(result), Yuv420::default().over(img, bg));
+        calls.into_inner()
+    };
+    let repeated = count(&img);
+    // A bottom-row alpha edit with matching endpoints, a boundary between
+    // bands and a clipped final row. Check VP9, ten-bit and dither too.
+    for (x, y) in [(w - 2, 9), (7, 32), (0, 95)] {
+        img.data[y * w + x][3] = 0.5;
+    }
+    pool.install(|| assert_fitted(&img, bg, w as u32, h as u32));
+    for (i, pair) in img.data.chunks_mut(2 * w).enumerate() {
+        pair[0][0] = i as f32 / 100.0;
+    }
+    assert!(10 * repeated < count(&img));
 }
 
 #[test]

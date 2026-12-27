@@ -1,5 +1,6 @@
 """Cold process regression screen using the fork's pinned census and verifier."""
 import argparse
+import math
 import os
 import statistics
 import sys
@@ -45,13 +46,45 @@ PREVIOUS = list(ORIGINAL) + list(EXTRA)
 BEFORE_MATTES = PREVIOUS + list(expression_scenes.EXPRESSION_SCENES)
 BEFORE_ADJUSTMENTS = BEFORE_MATTES + list(expression_scenes.MATTE_SCENES)
 require(list(ORIGINAL) == list(FRAMES) == census.CORPUS and not EXTRA.keys() & FRAMES.keys()
-        and not expression_scenes.SCENES.keys().intersection(PREVIOUS),
+        and expression_scenes.SCENES.keys().isdisjoint(PREVIOUS),
         "unexpected pinned corpus")
 EXTRA.update(expression_scenes.SCENES)
 FRAMES.update({name: frames for name, (frames, _) in EXTRA.items()})
 REGIMES = ORIGINAL | {name: regime for name, (_, regime) in EXTRA.items()}
 # Candidate increase in percent. Speed ratios emitted by corpus.py are base/head.
 LIMITS = {"ns": 10, "kib": 20}
+
+
+def with_cpu_usage(export):
+    # Linux CI runs one export subprocess tree at a time. The pinned driver
+    # waits for /usr/bin/time and the CLI here. Input generation, decoding
+    # and comparisons run outside this call and must not count against it.
+    import resource
+
+    def measure(plan, root, side):
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        row = export(plan, root, side)
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        user = after.ru_utime - before.ru_utime
+        system = after.ru_stime - before.ru_stime
+        row["child_cpu_ns"] = round((user + system) * 1e9)
+        return row
+
+    return measure
+
+
+def cpu_cost(rows):
+    # A missing process counter is unknown, never evidence of a free export.
+    if not rows or any(row.get("child_cpu_ns", 0) <= 0 for pair in rows for row in pair.values()):
+        return None
+    cost = {}
+    for side in census.SIDES:
+        arm = [pair[side] for pair in rows]
+        cost[side] = dict(
+            ms_per_frame=statistics.median(row["child_cpu_ns"] / row["timing"]["frames"] / 1e6 for row in arm),
+            cores=statistics.median(row["child_cpu_ns"] / row["ns"] for row in arm))
+    cost["ratio"] = statistics.median(pair["base"]["child_cpu_ns"] / pair["plain"]["child_cpu_ns"] for pair in rows)
+    return cost
 
 
 def hold_environment(side):
@@ -81,6 +114,34 @@ def with_switches(export, environment):
                 else:
                     os.environ[key] = value
     return measure
+
+
+def elimination_model(rows):
+    """Conditional limits for future work on the candidate, never a pass criterion.
+
+    Keep the time outside the job and the other stage durations fixed. They can
+    overlap completely inside the job. Reject missing or non-wall-clock timers
+    instead of dropping a slow pair or interpreting an untimed stage as free.
+    """
+    trials = {"remove_render": [], "remove_encode": [], "remove_both": []}
+    for pair in rows:
+        row = pair["plain"]
+        timing = row["timing"]
+        elapsed = row["ns"] / 1e9
+        job, render, encode = (timing.get(k) for k in ("wall_seconds", "render_seconds", "encode_seconds"))
+        audio, write = (timing.get(k, 0) for k in ("audio_seconds", "write_seconds"))
+        if (timing.get("encode_write_seconds") is not None or
+                any(type(v) not in (float, int) or not math.isfinite(v) or v < 0
+                    for v in (elapsed, job, render, encode, audio, write)) or
+                not 0 < max(render, encode, audio, write) <= job <= elapsed):
+            return None
+        outside = elapsed - job
+        for key, retained in (("remove_render", encode), ("remove_encode", render), ("remove_both", 0)):
+            floor = outside + max(retained, audio, write)
+            if floor <= 0:
+                return None
+            trials[key].append(elapsed / floor)
+    return {k: statistics.median(values) for k, values in trials.items()} if rows else None
 
 
 def evaluate(scene, data, holds_profile=False):
@@ -129,7 +190,7 @@ def compare(data, regime, holds, environment):
     decoded = {receipt["decoded"] for receipt in data["checks"].values()}
     output = ("identical bytes" if len(data["checks"]) == 1 else
               "identical decode" if len(decoded) == 1 else "different decode")
-    return dict(regime=regime, output=output, **scores), holds
+    return dict(regime=regime, output=output, cpu=cpu_cost(rows), elimination=elimination_model(rows), **scores), holds
 
 
 def subset_summary(scenes, metric, names):
@@ -206,6 +267,18 @@ def summary(report):
         status = "HOLD" if name in report["held"] else "PASS"
         lines.append(f"| {name} | {regime} | {wall['base']/1e9:.3f} | {wall['head']/1e9:.3f} | "
                      f"{wall['ratio']:.4f} | {scene['kib']['ratio']:.4f} | {scene['output']} | {status} |")
+    cpu = [(name, scene["cpu"]) for name, scene in report["scenes"].items() if scene.get("cpu")]
+    if cpu:
+        lines += ["", "### CPU work per export process",
+                  "Median user plus system CPU, including startup and the timing wrapper. "
+                  "Cores are CPU time divided by elapsed time for each trial. "
+                  "Diagnostics include held scenes and exclude independent decoding.",
+                  "", "| Scene | Base CPU ms/frame | Head CPU ms/frame | Base cores | Head cores | Paired CPU × |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for name, work in cpu:
+            left, right = work["base"], work["plain"]
+            lines.append(f"| {name} | {left['ms_per_frame']:.3f} | {right['ms_per_frame']:.3f} | "
+                         f"{left['cores']:.2f} | {right['cores']:.2f} | {work['ratio']:.3f} |")
     if report["errors"]:
         lines.append("\nIncomplete corpus. Aggregate scores withheld.")
     else:
@@ -250,17 +323,34 @@ def summary(report):
             for side, cost in adjustment.items():
                 lines.append(f"| {side} | {cost['small_over_sharp']:.3f}× | {cost['masked_over_sharp']:.3f}× | "
                              f"{cost['union_over_sharp']:.3f}× | {cost['masked_over_union']:.3f}× |")
+        limits = [(name, data.get("elimination")) for name, data in report["scenes"].items()]
+        if any(model for _, model in limits):
+            lines += ["", "### Conditional speed limits on the candidate",
+                      "Model only, including held rows. Each trial keeps process overhead and remaining "
+                      "stage durations fixed, allows perfect overlap within the job, and removes the named "
+                      "work entirely. Values are medians. Missing or inconsistent stage timing gives a dash.",
+                      "", "| Scene | Remove render | Remove encode | Remove both |",
+                      "|---|---:|---:|---:|"]
+            for name, model in limits:
+                cells = [f"{model[key]:.2f}×" if model else "—"
+                         for key in ("remove_render", "remove_encode", "remove_both")]
+                lines.append(f"| {name} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
 
-def run(holds_profile=False):
+def run(holds_profile=False, codec_profile=False, *, comparison_label=None):
     require(list(REGIMES) == list(FRAMES) and census.REPS == 5, "wrong census matrix")
     scenes, held, errors, sources, decodes = {}, {}, {}, set(), {}
     for scene in FRAMES:
         try:
             # Only consume final rows from a successful invocation in this run.
             # A partial file may exist if the exporter or input recheck failed.
-            census.run_scene(scene)
+            original = census.export
+            try:
+                census.export = with_cpu_usage(original)
+                census.run_scene(scene)
+            finally:
+                census.export = original
             data = read(census.REPORT / f"{scene}.json")
             result, issues = evaluate(scene, data, holds_profile)
             if scene in expression_scenes.RIGS:
@@ -277,7 +367,9 @@ def run(holds_profile=False):
             errors[scene] = f"{type(exc).__name__}: {exc}"
     status = "INCOMPLETE" if errors else "HOLD" if held else "PASS"
     report = dict(status=status, mode="fresh-process CPU, disk cache off",
-                  comparison="same head, exact and card holds off/on" if holds_profile else "base/head",
+                  comparison=comparison_label or (
+                      "same head, stock vs patched craft-video" if codec_profile else
+                      "same head, exact and card holds off/on" if holds_profile else "base/head"),
                   max_increase_pct=LIMITS, ratio="median paired base/candidate",
                   scenes=scenes, held=held, errors=errors)
     if not errors:
@@ -301,8 +393,21 @@ def run(holds_profile=False):
     return 2 if errors else 1 if held else 0
 
 
+def verify_codec(receipt, revision, stock, patched):
+    from build_patched_cli import DIGEST, PIN
+    require(receipt.get("compiled") is True and receipt.get("head") == revision and
+            receipt.get("codec_rev") == PIN and receipt.get("patch_sha256") == DIGEST,
+            "stale or missing patched encoder receipt")
+    require(receipt.get("cli_sha256") == patched and patched != stock,
+            "patched executable missing, identical to stock, or swapped")
+
+
 def prepare_run(profile=None, environment=None):
-    if profile:
+    if profile == "codec":
+        require(census.BASE.samefile("dist/head") and census.HEAD.samefile("dist/codec/effectcraft-cli"),
+                "wrong encoder comparison binaries")
+        census.REPORT = Path("report/codec")
+    elif profile:
         require(all(binary.samefile("dist/head") for binary in (census.BASE, census.HEAD)),
                 "both profile arms must use the head binary")
         census.REPORT = Path("report") / profile
@@ -311,6 +416,16 @@ def prepare_run(profile=None, environment=None):
     run_id = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
     manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
                     generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
+    if profile == "codec":
+        from build_patched_cli import PATCH, DIGEST
+        receipt = read(Path("dist/codec/receipt.json"))
+        require(receipt.get("patches") == [{"name": PATCH.name, "sha256": DIGEST}],
+                "expected only the single codec patch")
+        require(receipt.get("attempt") == run_id, "mixed codec build attempts")
+        stock = census.sha(census.BASE)
+        require(Path("dist/head.sha256").read_text().split()[:1] == [stock], "stock digest changed")
+        verify_codec(receipt, os.environ["GITHUB_SHA"], stock, census.sha(census.HEAD))
+        manifest["codec_experiment"] = receipt
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
         prefix = Path("dist") / ("head" if profile else side)
         if profile:
@@ -318,7 +433,7 @@ def prepare_run(profile=None, environment=None):
         require(prefix.with_suffix(".rev").read_text().strip() == os.environ[ref], "wrong revision")
         require(prefix.with_suffix(".run").read_text().strip() == run_id, "mixed build attempts")
         manifest[side] = dict(revision=os.environ[ref], sha256=census.sha(binary))
-        if profile:
+        if environment:
             manifest[side]["switches"] = environment("base" if side == "base" else "plain")
         census.invoke(binary, "--help")
     census.save("manifest", manifest)
@@ -326,14 +441,18 @@ def prepare_run(profile=None, environment=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
-    holds = parser.parse_args().holds
-    if holds:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--holds", action="store_true", help="compare one head binary with holds off and on")
+    mode.add_argument("--codec", action="store_true", help="compare stock and patched CLIs at one head")
+    args = parser.parse_args()
+    if args.codec:
+        prepare_run("codec")
+    elif args.holds:
         prepare_run("holds", hold_environment)
     else:
         prepare_run()
     expression_scenes.install(census)
-    return run(holds)
+    return run(args.holds, args.codec)
 
 
 if __name__ == "__main__":

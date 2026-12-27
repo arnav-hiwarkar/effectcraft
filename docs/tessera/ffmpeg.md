@@ -1,0 +1,262 @@
+# Pinned FFmpeg software export on Linux
+
+The opt-in routes use the same Export API as [installed software encoders](opus-software.md).
+Choose a bitrate and either libaom AV1 realtime 8 or low-delay x265 HEVC. No executable, library or licence
+is supplied by EffectCraft. No project, script in the project or media file picks
+the command. The operator supplies a trusted native binary and its expected SHA-256.
+
+## Getting and selecting the helper
+
+Obtain an approved Linux build from a reviewed supplier or build from a
+[verified FFmpeg release](https://ffmpeg.org/download.html). Record provenance,
+build options, library versions and digests with the experiment. Verify the digest
+against a trusted manifest before installation. Use a read-only installation with
+trusted loader and library paths. The executable hash does not pin shared libraries.
+Never substitute a binary on the strength of its filename.
+
+1. For the pipe route obtain a build with rawvideo and pipe. AV1 needs IVF,
+   libaom-av1 and its aom-params option. HEVC needs the HEVC elementary
+   muxer, libx265 at the selected depth and its x265-params option. Inspect the exact binary with
+   `-version`, `-buildconf` and `-h encoder=libaom-av1`.
+2. For shared memory, the separately built peer needs a matching approved
+   libavcodec with libaom enabled and libavutil. An example external build is
+   shown below. It is outside the application build and needs its own review.
+3. Install the selected executable at an absolute path with the indicated basename,
+   or under `helpers/` beside the resolved CLI executable. No automatic download,
+   directory enumeration, PATH lookup or current-directory fallback occurs.
+   Replace HEX with the corresponding 64 hex digits. Choose the route explicitly
+   when submitting a bitrate job.
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -o effectcraft-ffmpeg helpers/ffmpeg/effectcraft-ffmpeg.c \
+  $(pkg-config --cflags --libs libavcodec libavutil)
+```
+
+```text
+--video-helper ffmpeg-aom-rt8@sha256:HEX=/opt/effectcraft/helpers/ffmpeg
+--video-helper ffmpeg-x265@sha256:HEX=/opt/effectcraft/helpers/ffmpeg
+--video-helper ffmpeg-x265-10@sha256:HEX=installed
+--video-helper ffmpeg-shm-rt8@sha256:HEX=/opt/effectcraft/helpers/effectcraft-ffmpeg
+--video-helper ffmpeg-shm-rt8@sha256:HEX=installed
+```
+
+The host verifies a regular executable ELF without set-id or group/world write,
+checks file identity around hashing, and launches the open descriptor with an
+empty environment (the pipe sets LC_ALL=C). Use distinct pins. The normal CLI
+does not speak the shared protocol. Installation is opt-in even when the files exist.
+
+## Contract and refusal
+
+Accept opaque progressive, limited-range BT.709 4:2:0, even dimensions
+from 64×64 through 4096×2160, 1–120 fps, and 50–100000 decimal kbps. The request
+must fit the existing software frame, denominator and key interval limits. The
+host submits one displayed picture per tick and owns audio, timestamps, mux,
+output staging and publication. The helper gets no project or destination path.
+Rate, tile count, speed and threading are requests. A successful trial cannot
+prove effective controls or a quality win.
+
+* **HEVC pipe** uses tight NV12 for `ffmpeg-x265` or high-aligned little-endian
+  P010 for `ffmpeg-x265-10`. The selection must match the movie depth. Both
+  accept planar fallback input at that depth and interleave UV in the writer
+  slot. The fixed raw frame size gives the record boundary. There is no
+  private length prefix on stock FFmpeg stdin. The host requests ultrafast,
+  zero latency, one frame worker, closed GOPs, no B frames, AUDs and repeated
+  VPS/SPS/PPS. Annex B picture boundaries use the next AUD or clean EOF.
+  The host checks the trial configuration, strips delimiters and parameter
+  sets for MP4, compares later sets and assigns timestamps by ordinal.
+  Each packet remains provisional through child exit and export validation.
+  Settings are requests. This experiment carries no quality qualification.
+* **AV1 pipe** uses [rawvideo](https://ffmpeg.org/ffmpeg-formats.html#rawvideo)
+  with explicit size, format and frame rate, passthrough timing, zero lag,
+  bounded input analysis, one second of requested rate buffer and
+  [libaom options](https://ffmpeg.org/ffmpeg-codecs.html#libaom_002dav1)
+  for colour. AV1 takes 8-bit I420 only. A short disposable trial checks key spacing and configuration.
+  The live process receives tight Y, U, V through stdin. Separate pipe workers
+  bound outstanding pictures to 32, close stdin at the declared count and drain
+  stdout. Use `-xerror` to fail on a partial raw picture. A whole missing
+  picture can still produce a successful exit and a short stream.
+  Require AV01 IVF v0, matching grid, sequential timestamps, one
+  displayed picture per packet, stable sequence, exact count, EOF and clean exit.
+* **Shared** uses FAV1 below. The host keeps the existing two-slot AV1 ring
+  and packet validator. The child imports changed spans into two aligned,
+  writable frame allocations. The codec may retain references, in which case
+  making a frame writable can copy the previous contents. This is a transport
+  optimization. Each ordinal still gets a new encode and rate-control decision.
+
+Both pipe recipes declare the raw input matrix, transfer, primaries and range
+as well as the output tags. Output tags alone can cause an implicit colour
+conversion before encoding. This changes bytes relative to older AV1 runs.
+Use fresh reference sweeps.
+
+A missing or mismatched executable, failed trial, incompatible configuration
+or failed shared handshake declines before picture one. Follow the ordered
+adapter chain, then the built-in Craft encoder when allowed. An invalid operator
+specification fails parsing. Cancellation stops the job. If a first FAV1 slot
+upload fails or the peer disconnects before accepting any command byte, the
+host can discard the failed session and retry with the built-in encoder.
+An AV1 or HEVC pipe failure before queueing its first picture also permits
+a fresh encoder. After dispatch, failure aborts staged output. This port has no
+independent segment checkpoint from which to restart safely.
+Never splice another encoder into the stream. Inspect the actual encoder
+receipt, including prior declines, before counting a run. Use an explicit
+pipe recipe after the shared recipe only if both installations are approved.
+
+## FAV1 wire
+
+All integers are little-endian u32. Child fd 0 is a read-only mapping source
+for a private file in /dev/shm, exactly two tight I420 pictures. Child fd 1
+is a duplex Unix socket. No raw addresses, file names or arbitrary arguments
+cross it. This dialect differs from SVT1, which keeps four-byte input commands.
+
+1. Host sends 40 bytes containing ASCII FAV1, speed 8, width, height, frame
+   rate numerator and denominator, count, kbps, maximum key interval and
+   requested thread count (1–16). The child validates shape and mapping size.
+2. Encode and drain a disposable neutral key picture with identical controls.
+   Open the live session and allocate both frames. Echo the exact 40 bytes and
+   a length-prefixed probe packet (1–65536 bytes). The host validates the key
+   and sequence against the request before submitting any project picture.
+3. Each command is an ordinal followed by three (offset, length) pairs relative
+   to Y, U and V respectively. Ordinal i uses slot i modulo two. The first two
+   require full planes. Later spans replace bytes relative to i−2 in that slot.
+   A zero length keeps a plane. The host requires a released generation and
+   an immutable identity or exact comparison for a repeat or patch. Otherwise
+   send full planes. The peer splits spans at row boundaries for padded frames.
+4. Child sends (0, i) after importing all changes, then (1, i), packet length
+   and at most 16 MiB of compressed data. The host tracks slot releases
+   separately from packet credit with at most eight outstanding pictures.
+   The peer requires synchronous one-packet output with PTS and DTS equal
+   to i. Delay, reorder, extra output or missing packets fail this dialect.
+5. At count, [drain libavcodec](https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html)
+   with a null frame. Require EOF without extra packets, then (2, count),
+   socket EOF and successful process exit. A malformed reply, stale generation,
+   stall or failed write invalidates the session. Short writes resume at
+   the unsent suffix. Poll timeouts and interruptions check cancellation and
+   the original message deadline before retrying. The host kills and reaps
+   the child on abandoned work.
+
+## Licence and delivery review
+
+This matrix records review boundaries. Separate processes alone do not grant
+redistribution or patent rights. Obtain a decision for the exact build and
+distribution territories before shipping. Keep unreviewed builds operator-only.
+
+| Component | Review boundary |
+| --- | --- |
+| [FFmpeg](https://ffmpeg.org/legal.html) | Default LGPL 2.1 or later. Optional GPL components change the FFmpeg build's terms. Inspect version flags, linked libraries, source offer, notices and relinking obligations for the peer. Exclude nonfree configurations from redistribution. |
+| [x264 and x265](https://ffmpeg.org/general.html) | Standard GPL integrations require GPL-enabled FFmpeg. Review any separately obtained terms and AVC or HEVC patent rights independently. Only the explicit HEVC pipe recipes select x265. |
+| [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1/-/blob/master/LICENSE.md) | BSD 3-Clause Clear. Review the separate patent terms and transitive notices. Existing SVT1 recipes use their own binary. |
+| [libaom](https://aomedia.googlesource.com/aom/+/refs/heads/main/LICENSE) | Preserve notices and check the [patent grant](https://aomedia.googlesource.com/aom/+/refs/heads/main/PATENTS) and third-party components of the pinned revision. Both new recipes require this encoder. |
+| [Kvazaar](https://github.com/ultravideo/kvazaar) | BSD 3-Clause implementation. Review HEVC patent coverage separately. Existing direct recipes remain independent. |
+
+## Falsification and shipping
+
+Hypothesis: inexpensive libaom can dominate the comparison on dense AV1 jobs.
+FAV1 can also avoid nearly all host writes and peer imports after the first
+two pictures of an alternating hold. Kill the latter hypothesis if slot reuse
+does not reduce measured whole-export time against the pipe at matched quality.
+A 10× whole-export result from encoding alone requires other serial work below
+10% of baseline time. Reduced transport bytes cannot establish that.
+
+Run the transport oracle with trusted absolute tool paths and Python 3.11+.
+It requires a complete packet before closing stdin with at most 32 raw frames
+at 120 fps. Default probing can otherwise stall at the input credit limit even
+when a short trial succeeds. It also forces short pipe writes, delays the first
+read, drains in seven-byte chunks and checks incomplete input and output.
+For the 30000/1001 fps clips, ffprobe must report one tick per decoded
+picture from PTS zero on a 1001/30000 time base. The negative controls
+alter the clock, shift the origin or duplicate a timestamp while preserving
+the compressed pictures. Decode uses passthrough timing. FAV1 wraps
+ordinals in a synthetic IVF grid here, so check the exported container
+separately before scoring.
+The pictures use a fractional grid, alternating poses, cross-row edits,
+chroma changes and exact repeats. The optional peer check splits commands
+and reads replies in fragments, then compares full and sparse uploads by
+hashing the entire independent dav1d reconstruction.
+It exercises the binaries directly, outside the Rust host.
+
+```sh
+python3 helpers/ffmpeg/check_transport.py /usr/bin/ffmpeg /usr/bin/ffprobe \
+  --sidecar /opt/effectcraft/helpers/effectcraft-ffmpeg
+```
+
+Check the HEVC port directly with the following command.
+
+```sh
+python3 helpers/ffmpeg/check_hevc.py /usr/bin/ffmpeg /usr/bin/ffprobe
+```
+
+The checker compares packed and planar samples, including the two low
+10-bit code bits. It checks closed key boundaries, colour, declared rate,
+picture count, format and equal decoded frames. Elementary HEVC has no
+container PTS. Verify the final movie independently. Compare the 8-bit
+recipe against `craft-hevc` and keep Main10 out of the 8-bit quality gate.
+
+Run the [paired promotion and perceptual gates](software-bd.md) independently
+for each AV1 recipe against craft-av1. Require the selected receipt and independent
+decode, exact timing, sync, key seeks, range, colour, dimensions, metadata and
+clean cancellation. Include demo, title, cards, moving, footage, heavy, cards4k,
+moving4k, footage4k and short plus alpha, 10-bit and odd refusal controls.
+Add repeated and sparse overlays to the transport comparison. Record cold
+whole-export time including the trial, peak process-tree memory, payload and
+published bytes, chroma, temporal dips and worst frames. Hold on missing proof,
+unsupported input admitted, any fallback counted as success, or a local fitted
+regression. The existing numerical promotion threshold is 3× geometric mean
+speed per plane with no losing scene. A 10× claim needs its own measured regime.
+
+### Local transfer cost
+
+Run `python3 -B helpers/ffmpeg/pipe_cost.py` on Linux to compare a pipe
+with two shared slots written by pwrite. Each reader checksums every byte
+and acknowledges every picture. The sender checks the checksum against
+three alternating generations to catch premature slot reuse. One untimed
+picture precedes eight timed pictures, with five alternating-order pairs.
+JSON lines include every sample and the median wall and combined CPU
+milliseconds per frame. Both processes and the round trip count.
+Setup, conversion, rendering, encoding, pipelining and muxing are excluded.
+The formats describe payload size only. Scheduling can dominate the wall
+measurement. Retain the simpler pipe unless a paired cold export shows at
+least 5% whole-job savings and passes the movie and quality checks above.
+
+### Raw encoder comparison
+
+Run one recipe per source, with two distinct trusted builds of the
+`encbench CODEC SOURCE WIDTH HEIGHT FPS FRAMES OUTPUT kKBPS` driver
+and a trusted FFmpeg installation. Each driver must print its codec,
+target, geometry, bit depth and frame count in its normal receipt.
+Use the same compiler, flags, threads and host for stock and patched
+Craft. Keep the build manifests and library versions with the results.
+The recorded file hashes identify tools, they cannot establish build
+provenance. No driver is built or installed by this experiment.
+
+```sh
+python3 -B helpers/ffmpeg/encoder_oracle.py --recipe svt8 --regime moving \
+  --ffmpeg /usr/bin/ffmpeg --ffprobe /usr/bin/ffprobe \
+  --stock /opt/stock/encbench --patched /opt/patched/encbench \
+  --source /data/moving.yuv --width 1920 --height 1080 --fps 30 --frames 60 \
+  --rates 1000 1500 2200 3300 5000 7500 11000 16500 > moving.json
+svt_gate --encoder < moving.json
+```
+
+The host example reuses the whole-export gate's linear and cubic
+integrators. The input is an exact-length limited BT.709 I420 file
+without a header. A private copy feeds every process. The reported
+wall time includes process startup, file reads, encoding, mux and
+close. It excludes preparation, measurement and rendering. Five cold
+processes per point run in rotating order. Require identical movie
+hashes across repetitions. The first copy supplies packet bytes, key
+and presentation checks and pooled PSNR for each decoded plane.
+Missing tags hold the result even when raw sample ratios are available.
+
+Recipes are `x264`, `x265`, `svt8`, `svt10`, `svt12`, `libaom` (good),
+`libvpx` (VP9), `rav1e`, `kvazaar` (FFmpeg libkvazaar) and diagnostic
+`openh264`. Random-access SVT VQ is distinct from low-delay shared
+memory. For one candidate-only trial per rate use `--smoke` without
+the Craft binaries. Smoke rows can never qualify for review.
+
+Require four or more samples from each ladder inside every shared
+quality interval, covering at least half the larger span. The weaker
+mean speed and larger mean BD loss across both fits must meet 1.5×
+and ≤2% against patched Craft on **every** plane. Kvazaar needs 2×
+and ≤5%. Report stock separately. A review result still needs whole
+exports, perceptual quality, seek and visual controls. No hidden
+retry, automatic fallback or backend selection occurs here.

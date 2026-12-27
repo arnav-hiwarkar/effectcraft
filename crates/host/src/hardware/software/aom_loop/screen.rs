@@ -54,9 +54,11 @@ impl Screens {
         let limit = (*left).min(size / 8) / size_of::<Change>();
         let changed = || {
             [(&base.y, y), (&base.u, u), (&base.v, v)].into_iter().enumerate().flat_map(|(plane, (original, input))| {
-                original.chunks(BLOCK).zip(input.chunks(BLOCK)).enumerate().filter_map(move |(i, (before, after))| {
-                    (before != after).then_some((plane, i * BLOCK, after))
-                })
+                original
+                    .chunks(BLOCK)
+                    .zip(input.chunks(BLOCK))
+                    .enumerate()
+                    .filter_map(move |(i, (before, after))| (before != after).then_some((plane, i * BLOCK, after)))
             })
         };
         let count = changed().take(limit + 1).count();

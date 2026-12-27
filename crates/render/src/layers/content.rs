@@ -76,11 +76,17 @@ impl Renderer<'_> {
                 {
                     log.mark_unkeyed();
                 }
-                Some(crate::text::prepare_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)).sample(defer, self.cache_to_keep()))
+                Some(
+                    crate::text::prepare_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer))
+                        .sample(defer, self.cache_to_keep()),
+                )
             }
             LayerSource::Shape => {
                 let contents = layer.props.sub("contents")?;
-                Some(crate::shapes::prepare_in(ctx, layer, contents, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)).sample(defer, self.cache_to_keep()))
+                Some(
+                    crate::shapes::prepare_in(ctx, layer, contents, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer))
+                        .sample(defer, self.cache_to_keep()),
+                )
             }
             _ => None,
         }

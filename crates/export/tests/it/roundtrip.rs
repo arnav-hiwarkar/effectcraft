@@ -305,21 +305,14 @@ fn deep_prores_revisits_match_fresh_samples_and_pcm_across_a_late_alpha_edit() {
     let item = project.add_item("Solid", Label::Red, None, ItemKind::Solid(solid));
     let mut layer = build::layer(&mut project, &comp, "Moving", LayerSource::Solid { item }, (8, 8), None);
     layer.switches.motion_blur = false;
-    layer.props.prop_mut("transform/position").unwrap().keys = (0..frames)
-        .map(|i| Keyframe::new(rate.tick_of(i), Value::Vec3([if i % 2 == 0 { 9.0 } else { 23.0 }, 8.0, 0.0])))
-        .collect();
-    layer.props.prop_mut("transform/opacity").unwrap().keys = (0..frames)
-        .map(|i| Keyframe::new(rate.tick_of(i), Value::Scalar(if matches!(i, 31 | 43) { 50.05 } else { 50.01 })))
-        .collect();
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        (0..frames).map(|i| Keyframe::new(rate.tick_of(i), Value::Vec3([if i % 2 == 0 { 9.0 } else { 23.0 }, 8.0, 0.0]))).collect();
+    layer.props.prop_mut("transform/opacity").unwrap().keys =
+        (0..frames).map(|i| Keyframe::new(rate.tick_of(i), Value::Scalar(if matches!(i, 31 | 43) { 50.05 } else { 50.01 }))).collect();
     comp.layers.push(layer);
     let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
     for channels in [Channels::Rgba, Channels::Rgb, Channels::Alpha] {
-        let output = OutputModule {
-            channels,
-            audio: AudioOutput::On,
-            prores_profile: ProResProfile::Hq,
-            ..OutputModule::for_format(OutputFormat::ProRes)
-        };
+        let output = OutputModule { channels, audio: AudioOutput::On, prores_profile: ProResProfile::Hq, ..OutputModule::for_format(OutputFormat::ProRes) };
         let render = |strict_footage| {
             let path = dir.join(format!("{channels:?}-{strict_footage}.mov"));
             let job = Job {

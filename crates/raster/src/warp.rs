@@ -151,9 +151,7 @@ struct ShutterPlan {
 // Stepped animation can visit the same pose many times within a shutter.
 // Never group across another pose or approximate a subpixel transform.
 fn shutter_runs(matrices: &[Mat3]) -> impl Iterator<Item = (&Mat3, usize)> {
-    matrices
-        .chunk_by(|a, b| a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()))
-        .map(|run| (&run[0], run.len()))
+    matrices.chunk_by(|a, b| a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits())).map(|run| (&run[0], run.len()))
 }
 
 // The affine bottom row alone does not rule out overflow in inverse cofactors.
@@ -363,30 +361,33 @@ impl<'a> WarpSource<'a> {
         }
         // All mip levels are stable now. Preserve each warp's sampling origin
         // and the original matrix order, including the weight of absent samples.
-        let rows: Vec<_> = poses.iter().map(|ShutterPose { at, inv, depth, skip_clear, count }| {
-            let level = local.get(*depth).and_then(Option::as_ref);
-            let (img, tiles) = if let Some(level) = level {
-                (&level.img, &level.clear)
-            } else if *depth == 0 {
-                (self.src, &self.clear)
-            } else {
-                let (img, tiles) = &self.reduced[*depth - 1];
-                (img, tiles)
-            };
-            let row = AffineRow {
-                window: level.map(|l| l.window),
-                img,
-                clear: if *skip_clear { tiles.as_ref() } else { None },
-                inv,
-                sampling: opts.sampling,
-                opacity: 1.0,
-                levels: None,
-                x0: at.x.start,
-                x1: at.x.end,
-                cols: at.cols.clone(),
-            };
-            (at.y.clone(), row, *count)
-        }).collect();
+        let rows: Vec<_> = poses
+            .iter()
+            .map(|ShutterPose { at, inv, depth, skip_clear, count }| {
+                let level = local.get(*depth).and_then(Option::as_ref);
+                let (img, tiles) = if let Some(level) = level {
+                    (&level.img, &level.clear)
+                } else if *depth == 0 {
+                    (self.src, &self.clear)
+                } else {
+                    let (img, tiles) = &self.reduced[*depth - 1];
+                    (img, tiles)
+                };
+                let row = AffineRow {
+                    window: level.map(|l| l.window),
+                    img,
+                    clear: if *skip_clear { tiles.as_ref() } else { None },
+                    inv,
+                    sampling: opts.sampling,
+                    opacity: 1.0,
+                    levels: None,
+                    x0: at.x.start,
+                    x1: at.x.end,
+                    cols: at.cols.clone(),
+                };
+                (at.y.clone(), row, *count)
+            })
+            .collect();
         let stride = dst.width as usize;
         let band = (bottom - top).div_ceil(rayon::current_num_threads().saturating_mul(4));
         dst.data[(top - oy) * stride..(bottom - oy) * stride]
@@ -1088,7 +1089,9 @@ impl<S: AsRef<Image>> Warp<S> {
         if at.cols.len() >= 64 && at.y.len() >= 64 && !at.trim_corner((width, height), &inv, dims, opts.clip) {
             return Planned::Nothing;
         }
-        let (reduced, window) = if depth > 0 && let Some((small, window)) = window::reduce(img, std::iter::once((depth, &inv, &at))) {
+        let (reduced, window) = if depth > 0
+            && let Some((small, window)) = window::reduce(img, std::iter::once((depth, &inv, &at)))
+        {
             (Some(small), Some(window))
         } else {
             let mut reduced = None;
@@ -2146,10 +2149,8 @@ mod tests {
             (Sampling::Bicubic, 44.0, 0.375, BlendMode::Screen),
             (Sampling::Bilinear, 40.0, 1.0, BlendMode::Normal),
         ] {
-            let matrix = Mat3::translate(vec2(257.25, 159.5))
-                * Mat3::rotate_deg(angle)
-                * Mat3::scale(vec2(scale, scale.abs()))
-                * Mat3::translate(vec2(-256.5, -3.5));
+            let matrix =
+                Mat3::translate(vec2(257.25, 159.5)) * Mat3::rotate_deg(angle) * Mat3::scale(vec2(scale, scale.abs())) * Mat3::translate(vec2(-256.5, -3.5));
             let opts = WarpOpts { sampling, mode, clip: Some(Rect::new(13.0, 7.0, 491.0, 319.0)), seed: 53, opacity: 0.87 };
             let known = Known { bytes: || None, clear: || None };
             let Planned::Later(warp) = Warp::plan((512, 319), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
@@ -2268,9 +2269,7 @@ mod tests {
             let matrix = Mat3::translate(vec2(x, y));
             let opts = WarpOpts { mode, ..Default::default() };
             let known = Known { bytes: || Bytes::new(&src).map(Arc::new), clear: || None };
-            let Planned::Later(warp) = Warp::plan((160, 32), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else {
-                panic!("expected deferred placement")
-            };
+            let Planned::Later(warp) = Warp::plan((160, 32), Borrowed(&src), known, &matrix, &opts, Some(255.0)) else { panic!("expected deferred placement") };
             layers.push(*warp);
         }
         // Patch boundaries can bisect both a cached copy and a seeded
@@ -2491,11 +2490,9 @@ mod tests {
         src.set(512, 258, [1.0, 0.0, 0.5, 1.0]);
         let size = (157, 95);
         let known = || Known { bytes: || None, clear: || None };
-        for (anchor, scale, angle) in [
-            (vec2(508.5, 254.5), vec2(-21.0, 23.0), 31.0),
-            (vec2(252.0, 129.0), vec2(21.0, -23.0), 89.975),
-            (vec2(4.5, 5.5), vec2(24.0, 24.0), -171.0),
-        ] {
+        for (anchor, scale, angle) in
+            [(vec2(508.5, 254.5), vec2(-21.0, 23.0), 31.0), (vec2(252.0, 129.0), vec2(21.0, -23.0), 89.975), (vec2(4.5, 5.5), vec2(24.0, 24.0), -171.0)]
+        {
             let m = Mat3::layer_2d(anchor, vec2(71.5, 38.5), scale, angle);
             for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
                 let clip = Some(Rect::new(63.0, 30.0, 80.0, 47.0));
@@ -2787,8 +2784,7 @@ mod tests {
                     let mut actual = expected.clone();
                     expected.blend_from(&sum, mode, opts.opacity, opts.seed);
                     assert!(source.blend_shutter(&mut actual, &mats, &opts));
-                    assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
-                        "{mode:?} {sampling:?} {w}x{h}");
+                    assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{mode:?} {sampling:?} {w}x{h}");
                 }
             }
         }
@@ -2892,11 +2888,7 @@ mod tests {
     #[test]
     fn shutter_rounds_only_after_blending_and_reports_all_changed_pixels() {
         let src = test_image(13, 9, 17).crop(-37, -23, 97, 67);
-        let poses = [
-            Mat3::translate(vec2(7.75, 3.25)),
-            Mat3::translate(vec2(69.25, 9.0)) * Mat3::rotate_deg(58.0),
-            Mat3::translate(vec2(-250.0, 3.25)),
-        ];
+        let poses = [Mat3::translate(vec2(7.75, 3.25)), Mat3::translate(vec2(69.25, 9.0)) * Mat3::rotate_deg(58.0), Mat3::translate(vec2(-250.0, 3.25))];
         let mut source = WarpSource::new(&src);
         let mut sum = Image::new(119, 93);
         for m in &poses {

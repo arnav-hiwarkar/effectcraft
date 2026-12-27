@@ -12,7 +12,6 @@ import numpy as np
 
 from main10 import decode, reference, score
 from run import digest
-from seek import timeline
 
 
 def vmaf_scores(records, count):
@@ -31,14 +30,24 @@ def raw_file(path, planes):
                 output.write(plane.astype("<u2").tobytes())
 
 
+def payload(info, n):
+    stream, = info["streams"]
+    tick = Fraction(stream["time_base"])
+    packets = sorted(info["packets"], key=lambda p: int(p["pts"]))
+    if len(packets) != n or tick <= 0 or Fraction(stream["avg_frame_rate"]) != 30 or "K" not in packets[0]["flags"]:
+        raise ValueError("expected a 30 fps stream starting with a sync sample")
+    for i, packet in enumerate(packets):
+        if int(packet["size"]) <= 0 or int(packet["pts"]) * tick * 30 != i or int(packet["duration"]) * tick * 30 != 1:
+            raise ValueError(f"invalid Main10 packet at frame {i}")
+    return sum(int(p["size"]) for p in packets)
+
+
 def point(movie, ref, w, h, n, root):
-    timeline(movie, n, Fraction(30))
+    packets = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                       "stream=time_base,avg_frame_rate:packet=pts,duration,size,flags",
+                                       "-of", "json", movie], timeout=120)
+    size = payload(json.loads(packets), n)
     decoded, stream, hashes = decode(movie, w, h, n)
-    packets = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
-                                       "-show_entries", "packet=size", "-of", "json", movie], timeout=120)
-    sizes = [int(p["size"]) for p in json.loads(packets)["packets"]]
-    if len(sizes) != n or min(sizes) <= 0:
-        raise ValueError("invalid HEVC payload sizes")
     raw_file(root / "dist.yuv", decoded)
     opts = ["-f", "rawvideo", "-pixel_format", "yuv420p10le", "-video_size", f"{w}x{h}", "-framerate", "30"]
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", *opts, "-i", "dist.yuv",
@@ -53,7 +62,7 @@ def point(movie, ref, w, h, n, root):
         raise ValueError("lossless plane cannot supply finite PSNR for BD-rate")
     (root / "dist.yuv").unlink()
     (root / "scores.json").unlink()
-    return dict(movie_sha256=digest(movie), video_bytes=sum(sizes), stream=stream, frames_sha256=hashes,
+    return dict(movie_sha256=digest(movie), video_bytes=size, stream=stream, frames_sha256=hashes,
                 psnr=planes, vmaf_frames=[r["metrics"]["vmaf"] for r in records], quality=values)
 
 

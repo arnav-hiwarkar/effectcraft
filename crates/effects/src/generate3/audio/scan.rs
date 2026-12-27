@@ -104,7 +104,7 @@ pub(super) fn render(b: &mut Buf, plan: &MarksPlan, target: Target) -> bool {
     let mut marks = Vec::with_capacity(plan.segs.len());
     let (mut top, mut bottom) = (h, 0);
     for &s in &plan.segs {
-        let halo = (plan.softness > 0.0).then(|| s.r + plan.thickness * plan.softness + 0.5);
+        let halo = (plan.softness > 0.0).then_some(s.r + plan.thickness * plan.softness + 0.5);
         let radius = halo.unwrap_or(s.r);
         if !s.r.is_finite() || s.r < 0.0 || !radius.is_finite() || !s.a.into_iter().chain(s.b).all(f64::is_finite) {
             return false;

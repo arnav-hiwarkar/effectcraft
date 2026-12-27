@@ -4,15 +4,48 @@ use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::{BLOCK_ID, Device, EncodeOpen, VideoError};
 use crate::blocklist;
 
+// The bridge reports API names, not independent physical engines. Until
+// a simultaneous throughput trial proves headroom, admit one probe or
+// movie at a time, including across APIs. Never wait on a nested export.
+static BRIDGE_BUSY: AtomicBool = AtomicBool::new(false);
+
+pub(super) struct BridgePermit(());
+
+impl BridgePermit {
+    pub(super) fn acquire() -> Result<Arc<Self>, VideoError> {
+        BRIDGE_BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).map(|_| Arc::new(Self(()))).map_err(|_| VideoError::EngineBusy)
+    }
+}
+
+impl Drop for BridgePermit {
+    fn drop(&mut self) {
+        BRIDGE_BUSY.store(false, Ordering::Release);
+    }
+}
+
 pub(super) fn setting(cmd: &Command, name: &str) -> Option<OsString> {
     match cmd.get_envs().find(|(key, _)| *key == name) {
         Some((_, value)) => value.map(OsString::from),
         None => std::env::var_os(name),
+    }
+}
+
+// Bind reordering to the child launch. The explicit B1 trials imply one
+// reordered picture even when the operator leaves the environment unset.
+pub(super) fn bridge_reorder(cmd: &Command) -> Option<u32> {
+    let b1 = cmd.get_args().any(|arg| arg == "--mf-b1" || arg.to_str().is_some_and(|s| s.starts_with("--encode-mode=b1-")));
+    match setting(cmd, "EFFECTCRAFT_HW_BFRAMES").as_deref() {
+        None => Some(u32::from(b1)),
+        Some(n) if n == "0" && !b1 => Some(0),
+        Some(n) if n == "1" => Some(1),
+        _ => None,
     }
 }
 
@@ -86,4 +119,25 @@ impl Adapter {
 pub(super) struct Probe {
     pub block_id: String,
     pub plan: blocklist::ProbeTicket,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_b_trials_cannot_be_downgraded_by_the_environment() {
+        let mut cmd = Command::new("bridge");
+        cmd.env_remove("EFFECTCRAFT_HW_BFRAMES");
+        assert_eq!(bridge_reorder(&cmd), Some(0));
+        cmd.env("EFFECTCRAFT_HW_BFRAMES", "1");
+        assert_eq!(bridge_reorder(&cmd), Some(1));
+        for flag in ["--mf-b1", "--encode-mode=b1-lp7-vbr", "--encode-mode=b1-speed-vbr"] {
+            let mut trial = Command::new("bridge");
+            trial.arg(flag).env_remove("EFFECTCRAFT_HW_BFRAMES");
+            assert_eq!(bridge_reorder(&trial), Some(1));
+            trial.env("EFFECTCRAFT_HW_BFRAMES", "0");
+            assert!(bridge_reorder(&trial).is_none());
+        }
+    }
 }

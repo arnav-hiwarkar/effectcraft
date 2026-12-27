@@ -46,7 +46,7 @@ mod prefix;
 pub use across::FrameKeys;
 pub(crate) use damage::pointwise;
 pub use damage::pointwise_effect;
-pub use damage::{Damage, DrawnRects};
+pub use damage::{Damage, DamageRegions, DrawnRects};
 #[cfg(not(target_arch = "wasm32"))]
 pub use finished::QueueBlur;
 pub use prefix::EffectPlan;
@@ -705,20 +705,7 @@ impl LayerCache {
                 g.evict(victim);
             }
         }
-        g.put(
-            key,
-            Entry {
-                pixels,
-                files: files.clone(),
-                bytes,
-                last_use: now,
-                used: crate::memory::tick(),
-                cost_us,
-                reused: false,
-                whole: None,
-                clear: None,
-            },
-        );
+        g.put(key, Entry { pixels, files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false, whole: None, clear: None });
         g.evict_unused();
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.

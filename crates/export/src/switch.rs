@@ -12,10 +12,14 @@ pub(crate) enum Exact {
     Holds,
     /// Read independent files already encoded in this sequence.
     SequenceRepeats,
+    /// Feed unchanged CPU pictures to a fresh rate-controlled AVC stream.
+    RevisionInputs,
     /// Only what moves is drawn again, on stacks of still panels.
     CardHolds,
     /// Only the changed cells of a stack of solids are drawn again.
     Tiles,
+    /// Draw separated CPU damage footprints independently.
+    SplitDamage,
     /// Clip CPU artwork to a small output crop before compositing.
     Crop,
     /// A picture covered by a still, opaque layer is drawn once.
@@ -43,7 +47,9 @@ impl Exact {
         match self {
             Self::Holds => "EFFECTCRAFT_TESSERA_HOLDS",
             Self::SequenceRepeats => "EFFECTCRAFT_TESSERA_SEQUENCE_REPEATS",
+            Self::RevisionInputs => "EFFECTCRAFT_TESSERA_REVISION_INPUTS",
             Self::CardHolds => "EFFECTCRAFT_TESSERA_CARD_HOLDS",
+            Self::SplitDamage => "EFFECTCRAFT_TESSERA_SPLIT_DAMAGE",
             Self::Tiles => "EFFECTCRAFT_TESSERA_TILES",
             Self::Crop => "EFFECTCRAFT_TESSERA_CROP",
             Self::Affine => "EFFECTCRAFT_TESSERA_AFFINE",

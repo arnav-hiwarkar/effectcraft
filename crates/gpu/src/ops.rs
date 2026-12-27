@@ -62,13 +62,38 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
 pub(crate) fn accumulate_warps(e: &mut Enc, mut acc: GpuImage, src: &GpuImage, matrices: &[Mat3], sampling: Sampling) -> GpuImage {
     let mut reduced = Vec::new();
     let weight = 1.0 / matrices.len() as f32;
-    for m in matrices {
+    let size = (acc.width, acc.height);
+    let plans = matrices.iter().filter_map(|m| {
         let opts = WarpOptions { sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 };
-        if let Some(next) = warp_into(e, &acc, (src, &mut reduced), m, opts, Some(weight), None) {
-            acc = next;
-        }
+        warp_plan(size, (src.width, src.height), m, opts, Some(weight), None)
+    });
+    for plan in shutter_runs(plans) {
+        let img = plan.prefilter(e, src, &mut reduced);
+        acc = plan.draw(e, &acc, img, size, None);
     }
     acc
+}
+
+/// One source and one accumulator, before applying a crop origin. Compare
+/// the exact device input, including signed zeros, clipped bounds and mip.
+/// Misses already omitted by warp_plan still count in the original weight.
+fn shutter_runs(plans: impl Iterator<Item = WarpPlan>) -> impl Iterator<Item = WarpPlan> {
+    let mut plans = plans.peekable();
+    std::iter::from_fn(move || {
+        let mut plan = plans.next()?;
+        let mut extra = 0;
+        if plan.params.u[0][3] & 1 != 0 {
+            while extra + 1 < effectcraft_render::MAX_ADAPTIVE_SAMPLES
+                && plans
+                    .next_if(|p| p.depth == plan.depth && p.params.u == plan.params.u && bytemuck::bytes_of(&p.params.f) == bytemuck::bytes_of(&plan.params.f))
+                    .is_some()
+            {
+                extra += 1;
+            }
+        }
+        plan.params.u[1][2] = extra;
+        Some(plan)
+    })
 }
 
 fn warp_into(
@@ -82,10 +107,34 @@ fn warp_into(
 ) -> Option<GpuImage> {
     let plan = warp_plan((dst.width, dst.height), (src.width, src.height), m, opts, accumulate, levels)?;
     let img = plan.prefilter(e, src, reduced);
-    let mut out = e.scratch(dst.width, dst.height);
-    e.pixels("warp_blend", &plan.params, img, Some(dst), &out, None);
-    out.levels = levels;
-    Some(out)
+    Some(plan.draw(e, dst, img, (dst.width, dst.height), levels))
+}
+
+/// One pose on a disposable canvas. Use the ordinary warp's clipped
+/// bounds, inverse rows and mip level even for a partial dispatch.
+pub(crate) fn warp_canvas(e: &mut Enc, dst: &mut GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, levels: Option<f32>) -> GpuImage {
+    let mode = opts.mode;
+    if !matches!(mode, BlendMode::Normal | BlendMode::Screen) {
+        return warp_q(e, dst, src, m, opts, None, levels);
+    }
+    let size = (dst.width, dst.height);
+    let Some(mut plan) = warp_plan(size, (src.width, src.height), m, opts, None, levels) else { return dst.clone() };
+    let mut reduced = Vec::new();
+    let img = plan.prefilter(e, src, &mut reduced);
+    let [x, y, right, bottom] = plan.params.f[4].map(|v| v as u32);
+    if dst.width.max(dst.height) <= 1 << 23 && x < right && y < bottom && right <= dst.width && bottom <= dst.height {
+        // Round to the workgroup grid to reuse scratch sizes across poses.
+        let origin = [x / 16 * 16, y / 16 * 16];
+        let extent = (right.next_multiple_of(16).min(dst.width) - origin[0], bottom.next_multiple_of(16).min(dst.height) - origin[1]);
+        if can_patch(e, dst, origin, extent, mode, levels) {
+            plan.params.u[1][..2].copy_from_slice(&origin);
+            plan.params.u[2][..2].copy_from_slice(&origin);
+            let patch = plan.draw(e, dst, img, extent, levels);
+            e.copy_into(&patch, dst, origin[0], origin[1]);
+            return dst.clone();
+        }
+    }
+    plan.draw(e, dst, img, size, levels)
 }
 
 /// The shader's exact footprint and inputs, shared by full and tiled dispatch.
@@ -95,6 +144,13 @@ pub(crate) struct WarpPlan {
 }
 
 impl WarpPlan {
+    fn draw(&self, e: &mut Enc, dst: &GpuImage, img: &GpuImage, (w, h): (u32, u32), levels: Option<f32>) -> GpuImage {
+        let mut out = e.scratch(w, h);
+        e.pixels("warp_blend", &self.params, img, Some(dst), &out, None);
+        out.levels = levels;
+        out
+    }
+
     pub fn prefilter<'a>(&self, e: &mut Enc, src: &'a GpuImage, reduced: &'a mut Vec<GpuImage>) -> &'a GpuImage {
         while reduced.len() < self.depth {
             reduced.push(half(e, reduced.last().unwrap_or(src)));
@@ -137,13 +193,57 @@ pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, 
 }
 
 fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+    blend_region(e, dst, (src, origin), mode, opacity, seed, (levels, false))
+}
+
+fn can_patch(e: &Enc, dst: &mut GpuImage, [x, y]: [u32; 2], (w, h): (u32, u32), mode: BlendMode, levels: Option<f32>) -> bool {
+    matches!(mode, BlendMode::Normal | BlendMode::Screen)
+        && dst.levels == levels
+        && u64::from(w) * u64::from(h) * 8 < u64::from(dst.width) * u64::from(dst.height)
+        && x.checked_add(w).is_some_and(|end| end <= dst.width)
+        && y.checked_add(h).is_some_and(|end| end <= dst.height)
+        && e.private_canvas(dst)
+}
+
+/// When the backdrop is private and its exterior already has the
+/// requested precision, only the cropped result needs a new texture.
+/// Finish the compute pass before copying it back into the backdrop.
+fn blend_local(
+    e: &mut Enc,
+    dst: &mut GpuImage,
+    (src, origin): (&GpuImage, [u32; 2]),
+    mode: BlendMode,
+    opacity: f32,
+    seed: u32,
+    levels: Option<f32>,
+) -> GpuImage {
+    if can_patch(e, dst, origin, (src.width, src.height), mode, levels) {
+        let patch = blend_region(e, dst, (src, origin), mode, opacity, seed, (levels, true));
+        e.copy_into(&patch, dst, origin[0], origin[1]);
+        return dst.clone();
+    }
+    blend_at(e, dst, (src, origin), mode, opacity, seed, levels)
+}
+
+fn blend_region(
+    e: &mut Enc,
+    dst: &GpuImage,
+    (src, origin): (&GpuImage, [u32; 2]),
+    mode: BlendMode,
+    opacity: f32,
+    seed: u32,
+    (levels, local): (Option<f32>, bool),
+) -> GpuImage {
     let mut p = Params::default();
     p.u[0] = [mode_id(mode), 0, seed, 0];
-    if (src.width, src.height) != (dst.width, dst.height) {
+    if local {
+        p.u[2][..2].copy_from_slice(&origin);
+    } else if (src.width, src.height) != (dst.width, dst.height) {
         p.u[1] = [origin[0], origin[1], src.width, src.height];
     }
     p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
-    let mut out = e.scratch(dst.width, dst.height);
+    let extent = if local { src } else { dst };
+    let mut out = e.scratch(extent.width, extent.height);
     e.pixels("blend_full", &p, src, Some(dst), &out, None);
     out.levels = levels;
     out
@@ -203,6 +303,123 @@ pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bo
     let out = e.scratch(canvas.width, canvas.height);
     e.pixels("channel_mix", &p, canvas, Some(tmp), &out, None);
     out
+}
+
+/// Compose support in output pixels. For a running box sum, a radius
+/// alone is insufficient: resetting the accumulator at the crop edge
+/// changes rounding. Preserve its original start along every such axis.
+fn adjustment_input(
+    ctx: &effectcraft_render::EvalCtx,
+    layer: &effectcraft_project::Layer,
+    scale: f64,
+    dst: (u32, u32),
+    [left, top, right, bottom]: [u32; 4],
+) -> Option<[u32; 4]> {
+    let mut halo = [0u32; 2];
+    let mut prefix = [false; 2];
+    if let Some(effects) = layer.effects().filter(|_| layer.switches.effects) {
+        for group in effects.groups().filter(|g| g.enabled) {
+            let effectcraft_project::GroupKind::Effect { effect } = &group.kind else { return None };
+            if effectcraft_render::cache::pointwise_effect(effect) {
+                continue;
+            }
+            if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") {
+                return None;
+            }
+            let params = effectcraft_effects::flatten_params(group, &mut |p| ctx.value(layer, p));
+            let reach = effectcraft_effects::blur_reach_xy(effect, &params, scale)?;
+            let sampled = effect == "ec.blur.gaussian" && {
+                let sigma = params.f("blurriness").max(0.0) * 0.5 * scale;
+                effectcraft_raster::gaussian_is_exact(sigma, sigma)
+            };
+            for axis in 0..2 {
+                halo[axis] = halo[axis].checked_add(reach[axis])?;
+                prefix[axis] |= !sampled && reach[axis] != 0;
+            }
+        }
+    }
+    Some([
+        if prefix[0] { 0 } else { left.saturating_sub(halo[0]) },
+        if prefix[1] { 0 } else { top.saturating_sub(halo[1]) },
+        right.saturating_add(halo[0]).min(dst.0),
+        bottom.saturating_add(halo[1]).min(dst.1),
+    ])
+}
+
+/// A white, unmasked adjustment solid translated over a local stack.
+/// The same inverse rows and inflated bounds drive the ordinary matte warp.
+pub(crate) struct AdjustmentPatch {
+    origin: [u32; 2],
+    pub size: (u32, u32),
+    params: Params,
+}
+
+impl AdjustmentPatch {
+    pub fn new(
+        r: &effectcraft_render::Renderer,
+        ctx: &effectcraft_render::EvalCtx,
+        layer: &effectcraft_project::Layer,
+        dst: (u32, u32),
+        opacity: f32,
+    ) -> Option<Self> {
+        let levels = r.pipe().levels?;
+        let (pl, src) = r.white_adjustment_placement(ctx, layer)?;
+        let [m] = pl.matrices.as_slice() else { return None };
+        let [[a, b, x], [c, d, y], bottom] = m.0;
+        if pl.sampling != Sampling::Bilinear
+            || [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
+            || bottom != [0.0, 0.0, 1.0]
+            || !x.is_finite()
+            || !y.is_finite()
+            || !opacity.is_finite()
+            || dst.0.max(dst.1).max(src.0).max(src.1) > 1 << 23
+        {
+            return None;
+        }
+        let opts = WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: pl.seed };
+        let plan = warp_plan(dst, src, m, opts, None, None)?;
+        let [left, top, right, bottom] = plan.params.f[4].map(|v| v as u32);
+        if plan.depth != 0 || left >= right || top >= bottom || right > dst.0 || bottom > dst.1 {
+            return None;
+        }
+        let [left, top, right, bottom] = adjustment_input(ctx, layer, r.opts.scale, dst, [left, top, right, bottom])?;
+        let size = (right - left, bottom - top);
+        // Budget for a crop copy and a possible second copy into the private canvas.
+        if 4 * u64::from(size.0) * u64::from(size.1) >= u64::from(dst.0) * u64::from(dst.1) {
+            return None;
+        }
+        let mut params = Params::default();
+        params.u[0] = [0, src.0, src.1, 0];
+        params.u[1] = [left, top, 0, 0];
+        params.f[0] = [opacity, levels, 1.0 / levels, 0.0];
+        params.f[1] = [plan.params.f[0][2], plan.params.f[1][2], 0.0, 0.0];
+        Some(Self { origin: [left, top], size, params })
+    }
+
+    pub fn input(&self, e: &mut Enc, canvas: &GpuImage) -> GpuImage {
+        let [x, y] = self.origin;
+        e.crop(canvas, i64::from(x), i64::from(y), self.size.0, self.size.1)
+    }
+
+    pub fn mix(mut self, e: &mut Enc, canvas: &mut GpuImage, adjusted: &GpuImage) {
+        let levels = Some(self.params.f[0][1]);
+        let patch = canvas.levels == levels && e.private_canvas(canvas);
+        let (w, h) = if patch {
+            self.params.u[1][2..].copy_from_slice(&self.origin);
+            self.size
+        } else {
+            (canvas.width, canvas.height)
+        };
+        let mut out = e.scratch(w, h);
+        e.pixels("adjust_mix", &self.params, canvas, Some(adjusted), &out, None);
+        if patch {
+            e.copy_into(&out, canvas, self.origin[0], self.origin[1]);
+        } else {
+            out.levels = levels;
+            *canvas = out;
+        }
+        log::trace!(target: "effectcraft_gpu", "adjustment input={:?} output={w}x{h} private={patch}", self.size);
+    }
 }
 
 /// Adjustment layer finish: move `canvas` toward `adjusted` by `matte`'s alpha × `opacity`.

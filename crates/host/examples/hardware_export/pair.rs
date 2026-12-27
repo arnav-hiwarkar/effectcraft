@@ -1,0 +1,139 @@
+//! Operator-only crossover trial. Separate export processes keep decoder
+//! counters independent. No changes to application admission or VT leases.
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+use effectcraft_host::hardware::VideoAdapter;
+use effectcraft_project::render_queue::{EncoderChoice, RenderTiming};
+use serde_json::{Value, json};
+
+pub(super) fn adapter(spec: &str) -> Result<VideoAdapter, String> {
+    if !matches!(spec.split_once('='), Some(("nvenc-probe" | "qsv-probe" | "amf-probe" | "vaapi-probe" | "mf-probe" | "vt-probe", _))) {
+        return Err("expected a single hardware API-probe=ABSOLUTE_PATH".into());
+    }
+    spec.parse()
+}
+
+pub(super) fn report(timing: &RenderTiming, elapsed: f64, decoded: u64, seeks: u64) -> Result<(), String> {
+    let movie = timing.movie.as_deref().ok_or("missing movie evidence")?;
+    if timing.frames == 0
+        || timing.reused_frames != 0
+        || timing.gpu_fallback_frames != 0
+        || !matches!(movie.choice, EncoderChoice::LiveProbeAccepted | EncoderChoice::PreparedSettingsAccepted)
+        || movie.probe.is_none()
+    {
+        return Err(format!("refusing fallback, reuse or missing live evidence: {}", timing.encoder));
+    }
+    let row = json!({
+        "frames":timing.frames, "render_call_s":elapsed, "encoder":timing.encoder, "renderer":timing.renderer,
+        "choice":movie.choice, "probe":movie.probe, "decoded":decoded, "seeks":seeks, "decoded_per_output":decoded as f64 / timing.frames as f64
+    });
+    println!("{row}");
+    Ok(())
+}
+
+struct Trial<'a> {
+    project: &'a str,
+    comp: &'a str,
+    format: &'a str,
+    bitrate: &'a str,
+    directory: &'a Path,
+}
+
+impl Trial<'_> {
+    fn export(&self, api: &str, name: &str) -> Result<Value, String> {
+        let path = self.directory.join(format!("{name}.mp4"));
+        let output = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            .args(["--probe", api, self.project, self.comp])
+            .arg(&path)
+            .args([self.format, self.bitrate])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(format!("{name} failed: {}", String::from_utf8_lossy(&output.stderr)));
+        }
+        let mut row: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("{name} invalid receipt: {e}"))?;
+        let bytes = path.metadata().map_err(|e| e.to_string())?.len();
+        if bytes == 0 {
+            return Err(format!("{name} produced an empty file"));
+        }
+        row["file_bytes"] = json!(bytes);
+        row["run"] = json!(name);
+        Ok(row)
+    }
+}
+
+fn compare(solo: [&Value; 2], pair: [&Value; 2], wall: f64) -> Result<f64, String> {
+    let frames = solo[0]["frames"].as_u64().filter(|&n| n > 0).ok_or("empty control")?;
+    let seconds = |row: &Value| row["render_call_s"].as_f64().filter(|&s| s > 0.0).ok_or("invalid duration");
+    for i in 0..2 {
+        if solo[i]["frames"] != frames || pair[i]["frames"] != frames || solo[i]["renderer"] != pair[i]["renderer"] || solo[i]["probe"] != pair[i]["probe"] {
+            return Err("frame count, renderer or probe changed between arms".into());
+        }
+    }
+    // Pair wall encloses both render calls, so their sum must exceed it
+    // to establish overlap. This cannot establish physical engine identity.
+    if wall <= 0.0 || seconds(pair[0])? + seconds(pair[1])? <= wall {
+        return Err("no demonstrated overlap between export calls".into());
+    }
+    Ok(2.0 * seconds(solo[0])?.min(seconds(solo[1])?) / wall)
+}
+
+pub(super) fn run(args: &[String]) -> Result<(), String> {
+    let [a, b, project, comp, format, bitrate, directory] = args else {
+        return Err("usage: hardware_export --pair API-probe=PATH API-probe=PATH PROJECT COMP h264|hevc KBPS NEW_DIRECTORY".into());
+    };
+    adapter(a)?;
+    adapter(b)?;
+    if !matches!(format.as_str(), "h264" | "hevc") || !matches!(bitrate.parse::<u32>(), Ok(1..)) {
+        return Err("expected h264 or hevc and positive kbps".into());
+    }
+    let directory = Path::new(directory);
+    std::fs::create_dir(directory).map_err(|e| format!("need a fresh output directory: {e}"))?;
+    let trial = Trial { project, comp, format, bitrate, directory };
+    let mut ratios = Vec::new();
+    for i in 0..5 {
+        let [first, second] = if i % 2 == 0 { [a, b] } else { [b, a] };
+        let controls = || -> Result<_, String> { Ok([trial.export(first, &format!("{i}-solo-1"))?, trial.export(second, &format!("{i}-solo-2"))?]) };
+        let concurrent = || -> Result<_, String> {
+            let start = Instant::now();
+            let rows = std::thread::scope(|scope| {
+                let left = std::thread::Builder::new().spawn_scoped(scope, || trial.export(first, &format!("{i}-pair-1"))).map_err(|e| e.to_string())?;
+                let right = trial.export(second, &format!("{i}-pair-2"));
+                Ok::<_, String>([left.join().map_err(|_| "export worker panicked")??, right?])
+            })?;
+            Ok((rows, start.elapsed().as_secs_f64()))
+        };
+        let (solo, (pair, wall)) = if i % 2 == 0 {
+            (controls()?, concurrent()?)
+        } else {
+            let runs = concurrent()?;
+            (controls()?, runs)
+        };
+        let ratio = compare(solo.each_ref(), pair.each_ref(), wall)?;
+        ratios.push(ratio);
+        println!("{}", json!({"round":i, "a_first":i%2==0, "controls":solo, "pair":pair, "pair_wall_s":wall, "throughput_vs_best_single":ratio}));
+    }
+    ratios.sort_by(f64::total_cmp);
+    println!("{}", json!({"median_throughput_vs_best_single":ratios[2], "quality_verified":false, "engine_count_verified":false}));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slower_provider_cannot_inflate_the_gain_or_hide_missing_work() {
+        let fast = json!({"frames":60, "render_call_s":2.0, "renderer":"cpu", "probe":{"checked_packets":3}});
+        let mut slow = fast.clone();
+        slow["render_call_s"] = json!(9.0);
+        let both = [&fast, &slow];
+        assert!(compare(both, both, 9.5).unwrap() < 1.0);
+        assert!(compare(both, both, 11.0).is_err());
+        let mut short = fast.clone();
+        short["frames"] = json!(59);
+        assert!(compare(both, [&short, &slow], 9.5).is_err());
+    }
+}

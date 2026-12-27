@@ -78,10 +78,13 @@ headerless TSV on stdin. Commit and SHA-256 fields use full lowercase hex.
 
 ```text
 software-bd aom-av1 HEAD RT8_MANIFEST_SHA256 < rt8.tsv
+software-bd ffmpeg-aom-rt8 HEAD PIPE_MANIFEST_SHA256 < pipe.tsv
+software-bd ffmpeg-shm-rt8 HEAD SHM_MANIFEST_SHA256 < shm.tsv
 software-bd aom-av1-rt10 HEAD RT10_MANIFEST_SHA256 < rt10.tsv
 software-bd aom-av1-rt10-loop HEAD LOOP_MANIFEST_SHA256 < loop.tsv
 software-bd aom-av1-good6 HEAD GOOD6_MANIFEST_SHA256 < good6.tsv
 software-bd kvazaar HEAD MANIFEST_SHA256 < hevc.tsv
+software-bd ffmpeg-x265 HEAD MANIFEST_SHA256 < hevc-pipe.tsv
 ```
 
 Each positive row has 16 tab-separated fields in this order.
@@ -90,7 +93,13 @@ Each positive row has 16 tab-separated fields in this order.
 head  manifest_sha256  scene  case_sha256  encoder  verified  kbps  video_bytes  psnr_y  psnr_u  psnr_v  us1  us2  us3  us4  us5
 ```
 
-Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and `kvazaar`.
+Run each [FFmpeg transport](ffmpeg.md) separately. Pin the executable for that
+transport and the libraries it loads for the full sweep. Never mix pipe and
+shared-memory rows, including refusal controls.
+
+Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and one of `kvazaar` and `ffmpeg-x265`.
+The 8-bit HEVC pipe needs paired target lists and at least half-span overlap.
+Use a separate native-depth reference for `ffmpeg-x265-10`.
 The helper ID must match the selected recipe, including refusals. Run the
 AV1 comparisons on the same pinned executable and common cases.
 Never choose the fastest recipe separately at each rate. A build can
@@ -130,9 +139,9 @@ head  manifest_sha256  scene  case_sha256  route  verified  kbps  video_bytes  w
 
 Integrate median time and bytes at equal quality for each of five
 metrics with all AV1 pairing and overlap rules. For each of `title`
-and `cards`, look for at least 1.3× speed or 10% fewer bytes at matched
-VMAF. If neither scene reaches either threshold on a complete corpus,
-kill the hypothesis. A slower and larger result on any metric also
+and `cards`, require at least 1.3× speed at matched VMAF. If either
+scene misses on a complete corpus, kill the speed hypothesis regardless
+of byte savings. A slower and larger result on any metric also
 kills it. Both graphics scenes must qualify with no positive BD-rate
 or slowdown anywhere, including local fitted penalties, to emit
 `CONTROL` (exit 0). Otherwise hold.
@@ -249,12 +258,22 @@ head  manifest_sha256  scene  case_sha256  route  verified  kbps  video_bytes  w
 ```
 
 Use the same ten scene labels and six-field candidate refusal rows as
-above. The three 4K labels denote 3840×2160 UHD. Both routes need the
+above. When either route is `craft-av1` or a listed AV1 recipe, the two
+requested kbps lists must match within each scene, including direct
+`ffmpeg-aom-rt8` versus `ffmpeg-shm-rt8` comparisons. Measured payload
+sizes may differ. Each of the five metrics needs four points per side in
+the shared interval, covering at least half of each side’s measured span.
+Use the actual route IDs. Two arbitrary labels give the scorer no codec
+information.
+
+The three 4K labels denote 3840×2160 UHD. Both routes need the
 same immutable pre-encode reference path, dimensions and frame count
 within each scene. Use regular files containing tightly packed, opaque,
 even-sized, 8-bit I420 with limited-range BT.709 colour. Decode into
-presentation order with no frame-rate conversion. Paths are relative to
-the working directory or absolute. The tool checks exact file lengths.
+presentation order with no frame-rate conversion. Check the presentation
+timestamps, time base and duration against the source grid before removing
+the container. Equal-length I420 files carry no timing evidence. Paths are
+relative to the working directory or absolute. The tool checks exact file lengths.
 The experimenter still attests to alignment, hashes, declared video
 bytes, route, colour and decode correctness. Include the exact tool
 builds, filter settings and reference digests in the manifest. Run only

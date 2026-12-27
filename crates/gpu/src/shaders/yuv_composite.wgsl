@@ -28,31 +28,50 @@ fn composite420(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             var cb = 0.0;
             var cr = 0.0;
+            var mean = vec3<f32>(0.0);
             var n = 0u;
             // Match yuv420's raster order and rounding before subsampling.
             for (var j = 0u; j < 4u; j++) {
                 let lane = i + (j % 2u);
                 let x = x0 + lane;
                 let y = y0 + j / 2u;
-                if (!SEMIPLANAR && (x >= Y.size.x || y >= Y.size.y)) {
+                let inside = x < Y.size.x && y < Y.size.y;
+                if (!inside && !has(MEAN_COLOUR)) {
                     continue;
                 }
-                let c = rgb_over(canvas_pixel(vec2<u32>(x, y)), x, y);
+                // VP9 repeats the *quantized* edge colour. Clamp the
+                // coordinate before sampling and before looking up dither.
+                let pos = min(vec2<u32>(x, y), Y.size.xy - vec2<u32>(1u));
+                let c = rgb_over(canvas_pixel(pos), pos.x, pos.y);
                 let l = luma(c);
-                let packed_y = code(16.0 + 219.0 * l) << (bits * lane);
-                if (j < 2u) {
-                    top |= packed_y;
-                } else {
-                    bottom |= packed_y;
+                if (inside) {
+                    let packed_y = code(16.0 + 219.0 * l) << (bits * lane);
+                    if (j < 2u) {
+                        top |= packed_y;
+                    } else {
+                        bottom |= packed_y;
+                    }
                 }
-                cb += (c.z - l) / 1.8556;
-                cr += (c.x - l) / 1.5748;
-                n += 1u;
+                if (has(MEAN_COLOUR)) {
+                    mean += c / 4.0;
+                } else {
+                    cb += (c.z - l) / 1.8556;
+                    cr += (c.x - l) / 1.5748;
+                    n += 1u;
+                }
             }
-            // Planar edge cells average the 1, 2 or 4 real pixels only.
-            let inv = select(select(0.25, 0.5, n == 2u), 1.0, n == 1u);
-            let u = code(128.0 + 224.0 * cb * inv);
-            let v = code(128.0 + 224.0 * cr * inv);
+            if (has(MEAN_COLOUR)) {
+                let l = luma(mean);
+                cb = 224.0 * ((mean.z - l) / 1.8556);
+                cr = 224.0 * ((mean.x - l) / 1.5748);
+            } else {
+                // Ordinary edge cells average the 1, 2 or 4 real pixels only.
+                let inv = select(select(0.25, 0.5, n == 2u), 1.0, n == 1u);
+                cb = 224.0 * cb * inv;
+                cr = 224.0 * cr * inv;
+            }
+            let u = code(128.0 + cb);
+            let v = code(128.0 + cr);
             if (SEMIPLANAR) {
                 u_word |= (u | (v << bits)) << (bits * i);
             } else {

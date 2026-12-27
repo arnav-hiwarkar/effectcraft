@@ -22,10 +22,21 @@ def sequence(packet):
     return data[:data[1] + 2]
 
 
-def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False, bands=False, samples=None):
+def settings(log, preset, vq):
+    configs = re.findall(rb"preset / tune / pred struct\s*:\s*(\d+) / ([^/\n]+) / low delay", log)
+    if [p for p, _ in configs] != [str(preset).encode()] * 2:
+        raise ValueError(f"missing or changed trial/live preset or prediction structure {configs!r}")
+    if vq:
+        if any(t.strip().lower() not in (b"vq", b"visual quality", b"0") for _, t in configs):
+            raise ValueError(f"trial or live VQ tune overridden {configs!r}")
+        if re.search(rb"(?:error|warn|ignor|forc|disabl|unsupported).*?(?:tune|variance)|(?:tune|variance).*?(?:ignor|forc|disabl|unsupported)", log, re.I):
+            raise ValueError("tune or variance boost override in SVT diagnostics")
+
+
+def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False, bands=False, samples=None, vq=False):
     pixels = width * height
     stride = pixels * 3 // 2
-    hello = struct.pack("<4s9I", b"SVT1", preset, width, height, 30000, 1001, frames, 1500, 8, 1)
+    hello = struct.pack("<4s9I", b"SVQ1" if vq else b"SVT1", preset, width, height, 30000, 1001, frames, 1500, 8, 1)
     host, child = socket.socketpair()
     with host, child, tempfile.TemporaryFile(dir="/dev/shm") as ring, tempfile.TemporaryFile() as log:
         ring.truncate(slots * stride)
@@ -99,8 +110,7 @@ def encode(exe, slots, width, height, frames, preset, pattern=None, reuse=False,
                     assert host.recv(1) == b"" and proc.wait(timeout=5) == 0
                     break
             log.seek(0)
-            settings = re.findall(rb"preset / tune / pred struct\s*:\s*(\d+) / [^/]+ / low delay", log.read())
-            assert settings == [str(preset).encode()] * 2, settings
+            settings(log.read(), preset, vq)
             if bands and reuse:
                 assert slots * stride < uploaded < frames * stride
             if samples is not None:
@@ -138,12 +148,20 @@ def decoded(data, width, height, frames, pattern=None):
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("the live checks require Python assertions")
-    for case in [(320, 180, 18, p) for p in (4, 6, 8, 10)] + [(3840, 2160, 3, 10)]:
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--vq"):
+        sys.exit("usage: check_wire.py ROTATING RETAINED [--vq]")
+    vq = len(sys.argv) == 4
+    presets = (8, 10) if vq else (4, 6, 8, 10)
+    for case in [(320, 180, 18, p) for p in presets] + [(3840, 2160, 3, 10)]:
         w, h, count, rung = case
-        rotating, _ = encode(sys.argv[1], 2, *case)
-        retained, _ = encode(sys.argv[2], count, *case)
+        rotating, _ = encode(sys.argv[1], 2, *case, vq=vq)
+        retained, _ = encode(sys.argv[2], count, *case, vq=vq)
         assert decoded(rotating, w, h, count) == decoded(retained, w, h, count)
         print(f"P{rung} {w}x{h} {count} frames, headers, keys, colour and decoded planes agree", flush=True)
+
+    if vq:
+        print("SVQ1 VQ requested and logged. Verify effective variance boost and worker affinity separately.")
+        sys.exit(0)
 
     # Simulate the Rust producer with explicit immutable source identities.
     # Cut on a key and return to A on the last frame after overwriting both slots.

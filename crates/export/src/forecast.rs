@@ -94,7 +94,8 @@ impl Movie {
         let remaining = (p.total - p.done) as f64 + pending_frames.unwrap_or(0) as f64;
         let predicted_wall_seconds = elapsed + remaining * seconds_per_frame;
         if predicted_wall_seconds.is_finite() {
-            self.receipt.forecast = Some(WallForecast { frames_done: p.done, elapsed_seconds: elapsed, seconds_per_frame, pending_frames, predicted_wall_seconds });
+            self.receipt.forecast =
+                Some(WallForecast { frames_done: p.done, elapsed_seconds: elapsed, seconds_per_frame, pending_frames, predicted_wall_seconds });
         }
     }
 

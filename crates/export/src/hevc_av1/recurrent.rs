@@ -27,9 +27,8 @@ impl GopCache {
     /// background, spend at most two more exact comparisons per input.
     pub(super) fn recurrent(&self, p: &Planes<u16>, probe: Probe) -> Option<&CachedFrame> {
         let (last, older) = self.frames.split_last()?;
-        let mut candidates = older.iter().rev().filter(|f| {
-            f.probe == probe && !f.same_picture(last) && f.changes.as_ref().is_none_or(|changes| changes.possible(p))
-        });
+        let mut candidates =
+            older.iter().rev().filter(|f| f.probe == probe && !f.same_picture(last) && f.changes.as_ref().is_none_or(|changes| changes.possible(p)));
         let first = candidates.next()?;
         if first.matches(p) {
             return Some(first);

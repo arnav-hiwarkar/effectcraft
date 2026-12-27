@@ -129,7 +129,9 @@ impl RateWindow {
         if !(1..=240).contains(&n) {
             return;
         }
-        if self.sizes.len() == n && let Some(old) = self.sizes.pop_front() {
+        if self.sizes.len() == n
+            && let Some(old) = self.sizes.pop_front()
+        {
             self.bytes -= old as u128;
         }
         self.sizes.push_back(size);

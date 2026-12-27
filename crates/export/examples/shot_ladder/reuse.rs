@@ -142,7 +142,9 @@ pub(super) fn sweep(
     }
     eprintln!(
         "sweep reuse_budget={budget} hits={hits} trial_encodes={encoded} trials_saved={saved} compared_bytes={} peak_retained_bytes={} sweep_ms={}",
-        cache.compared, cache.peak, start.elapsed().as_millis()
+        cache.compared,
+        cache.peak,
+        start.elapsed().as_millis()
     );
     Ok(owners)
 }

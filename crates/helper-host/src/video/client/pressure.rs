@@ -92,7 +92,14 @@ impl Observed {
         }
         Ok(Some(format!(
             "AMF/QSV helper reported {} inputs, {} reads ahead, {} writes ready, {} dependent waits, {} spare refusals, write waits {} ns, host slot waits {} ({} ns)",
-            self.replies, q.ahead, q.ready, q.dependent, q.fallback, q.wait_ns, self.slot_waits, self.slot_time.as_nanos()
+            self.replies,
+            q.ahead,
+            q.ready,
+            q.dependent,
+            q.fallback,
+            q.wait_ns,
+            self.slot_waits,
+            self.slot_time.as_nanos()
         )))
     }
 

@@ -59,8 +59,7 @@ pub(super) struct CqEvidence {
 
 impl CqEvidence {
     fn responds_to(&self, target: u8) -> bool {
-        if self.comparison_quality != (if target < 26 { 49 } else { 4 })
-            || !self.requested.iter().chain(&self.comparison).all(|n| (3..=4_194_304).contains(n))
+        if self.comparison_quality != (if target < 26 { 49 } else { 4 }) || !self.requested.iter().chain(&self.comparison).all(|n| (3..=4_194_304).contains(n))
         {
             return false;
         }
@@ -136,6 +135,7 @@ pub(super) fn claims_bridge(json: &str) -> bool {
             "probe_inputs",
             "b1_probe",
             "surface_patch_v1",
+            "planar_repeat_v1",
             "live_probe",
             "requested_mode",
             "nvenc_trial",
@@ -251,7 +251,7 @@ impl Opened {
 
     // Compare the entire request against the operator's launch setting.
     // A self-consistent CBR echo cannot stand in for a VBR request.
-    pub(super) fn matches_mf_rate(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams) -> bool {
+    pub(super) fn matches_bridge_rate(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams, depth: u8) -> bool {
         let Some(bridge) = self.bridge.as_ref() else { return false };
         let expected = match requested {
             None => "VBR",
@@ -259,7 +259,15 @@ impl Opened {
             Some(mode) if mode == "cbr" => "CBR",
             _ => return false,
         };
-        bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps) == Some(expected)
+        // Held VAAPI has a separate duration check after open, but its
+        // requested rate must still agree with the launch environment.
+        bridge.bitrate_request(&p.device, &p.profile, depth, p.bitrate_kbps) == Some(expected)
+    }
+
+    /// An old helper can lack a probe. A contradictory live claim from
+    /// the selected device is instead a protocol failure.
+    pub fn reported_live_probe(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|b| b.live_probe.is_some())
     }
 
     /// Return the requested rate mode and number of validated probe packets.
@@ -269,6 +277,7 @@ impl Opened {
         let bridge = self.bridge.as_ref()?;
         // Compact and cloned probes have separate input contracts.
         if bridge.mf_b_pts.is_some()
+            || bridge.requested_mode.is_some()
             || bridge.b1_probe.is_some()
             || bridge.mf_compact.is_some()
             || bridge.nvenc_tail.is_some()
@@ -332,9 +341,10 @@ impl Opened {
     /// repeats also need their own negotiated capability on the live job.
     pub fn held_mf_surface(&self) -> bool {
         self.surface
-            && self.bridge.as_ref().is_some_and(|bridge| {
-                bridge.provider.eq_ignore_ascii_case("mf") && bridge.mf_compact.as_ref().is_some_and(|probe| probe.hold_frames.is_some())
-            })
+            && self
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.provider.eq_ignore_ascii_case("mf") && bridge.mf_compact.as_ref().is_some_and(|probe| probe.hold_frames.is_some()))
     }
 
     /// A finite movie hold requires an exact count and explicit selection.
@@ -615,23 +625,15 @@ mod tests {
         });
         let accepts = |r| {
             let Ok(bridge) = serde_json::from_value(r) else { return false };
-            let opened = Opened {
-                bridge: Some(bridge),
-                job: 1,
-                surface: true,
-                codec_config: vec![],
-                delay: 8,
-                reorder: 0,
-                hardware: true,
-                vt_quality_permille: None,
-            };
+            let opened =
+                Opened { bridge: Some(bridge), job: 1, surface: true, codec_config: vec![], delay: 8, reorder: 0, hardware: true, vt_quality_permille: None };
             opened.confirmed_mode("VAAPI", &p, 10, mode, Some(22))
         };
         assert!(accepts(receipt.clone()));
         for (key, value) in [
             ("probe_inputs", json!(11)),
             ("requested_mode", json!("surface-std4-cqp")),
-            ("requested_vaapi", json!([2, 4, 4*bytes, "p010le", false])),
+            ("requested_vaapi", json!([2, 4, 4 * bytes, "p010le", false])),
             ("profile", json!("main")),
             ("bit_depth", json!(8)),
         ] {
@@ -683,10 +685,7 @@ mod tests {
             hardware: true,
             vt_quality_permille: None,
         };
-        for (path, array) in [
-            ("/requested_rate/nvenc_cq", json!([18,30000])),
-            ("/nvenc_cq_probe", json!([49,[101,15,100],[450,21,443]])),
-        ] {
+        for (path, array) in [("/requested_rate/nvenc_cq", json!([18, 30000])), ("/nvenc_cq_probe", json!([49, [101, 15, 100], [450, 21, 443]]))] {
             let mut changed = receipt.clone();
             *changed.pointer_mut(path).unwrap() = array;
             assert!(serde_json::from_value::<super::super::BridgeReceipt>(changed).is_err());
@@ -706,9 +705,9 @@ mod tests {
             ("/probe_inputs", json!(null)),
             ("/nvenc_cq_probe", json!(null)),
             ("/nvenc_cq_probe/comparison_quality", json!(4)),
-            ("/nvenc_cq_probe/requested", json!([101,15,100])),
-            ("/nvenc_cq_probe/requested", json!([60,10,50])),
-            ("/nvenc_cq_probe/requested", json!([500,0,500])),
+            ("/nvenc_cq_probe/requested", json!([101, 15, 100])),
+            ("/nvenc_cq_probe/requested", json!([60, 10, 50])),
+            ("/nvenc_cq_probe/requested", json!([500, 0, 500])),
         ] {
             let mut changed = receipt.clone();
             *changed.pointer_mut(path).unwrap() = value;
@@ -861,8 +860,8 @@ mod tests {
             vt_quality_permille: None,
         };
         let mut full = session(&receipt);
-        assert!(full.matches_mf_rate(None, &params));
-        assert!(!full.matches_mf_rate(Some("cbr".as_ref()), &params));
+        assert!(full.matches_bridge_rate(None, &params, 8));
+        assert!(!full.matches_bridge_rate(Some("cbr".as_ref()), &params, 8));
         assert!(full.confirmed_probe("MF", &params, 8).is_some());
         assert!(full.take_mf_b1_probe(&params).is_none());
         let mut paired = receipt.clone();
@@ -873,7 +872,7 @@ mod tests {
         paired["d3d11va_verified_frames"] = json!(4);
         let reordered = |value: &serde_json::Value| Opened { reorder: 1, ..session(value) };
         assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
-        paired["b1_probe"] = json!([[0,-1,"AQ=="],[2,0,"Ag=="],[1,1,"Aw=="],[3,2,"BA=="]]);
+        paired["b1_probe"] = json!([[0, -1, "AQ=="], [2, 0, "Ag=="], [1, 1, "Aw=="], [3, 2, "BA=="]]);
         let mut opened = reordered(&paired);
         assert!(opened.take_mf_b1_probe(&params).is_some());
         assert!(opened.b1_requested());
@@ -895,8 +894,8 @@ mod tests {
             assert!(reordered(&bad).take_mf_b1_probe(&params).is_none());
         }
         paired["requested_rate"] = json!({"mode":"cbr","average_kbps":4000,"peak_kbps":4000,"buffer_kbits":4000,"driver_readback":false});
-        assert!(reordered(&paired).matches_mf_rate(Some("cbr".as_ref()), &params));
-        assert!(!reordered(&paired).matches_mf_rate(None, &params));
+        assert!(reordered(&paired).matches_bridge_rate(Some("cbr".as_ref()), &params, 8));
+        assert!(!reordered(&paired).matches_bridge_rate(None, &params, 8));
         assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
@@ -965,10 +964,9 @@ mod tests {
         assert!(opened.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(Some("temporal".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(None, &params, 10));
-        for (name, depth, count, evidence) in [
-            ("lookahead3", 3, 8, "repeatable_slice_length_change"),
-            ("temporal-lookahead", 2, 10, "independent_aq_and_future_slice_changes"),
-        ] {
+        for (name, depth, count, evidence) in
+            [("lookahead3", 3, 8, "repeatable_slice_length_change"), ("temporal-lookahead", 2, 10, "independent_aq_and_future_slice_changes")]
+        {
             let mut value = receipt.clone();
             value["nvenc_trial"]["requested"] = json!(name);
             assert!(!session(value.clone(), 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));
@@ -1043,6 +1041,12 @@ mod tests {
         };
         assert_eq!(opened.confirmed_probe("QSV", &params, 10), Some(("VBR", 4)));
         assert!(opened.confirmed_probe("QSV", &params, 8).is_none());
+        assert!(opened.matches_bridge_rate(None, &params, 10));
+        assert!(!opened.matches_bridge_rate(Some("cbr".as_ref()), &params, 10));
+        let mut tuned = receipt.clone();
+        tuned["requested_mode"] = json!("lp7-vbr");
+        opened.bridge = Some(serde_json::from_value(tuned).unwrap());
+        assert!(opened.confirmed_probe("QSV", &params, 10).is_none());
         for (field, value) in [
             ("codec", json!("h264")),
             ("rate", json!([30, 1])),

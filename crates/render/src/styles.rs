@@ -1114,10 +1114,7 @@ mod tests {
         let width = effectcraft_raster::MAX_PADDED_SIDE - 2;
         let mut content = Buf { img: Image::new(width, 3), offset: [0.0; 2], scale: 1.0 };
         content.img.set(width / 2, 1, [1.0; 4]);
-        let styles = Styles {
-            stroke: Some(Stroke { mode: BlendMode::Normal, color: [1.0; 3], size: 12.0, opacity: 1.0, position: 0 }),
-            ..Styles::default()
-        };
+        let styles = Styles { stroke: Some(Stroke { mode: BlendMode::Normal, color: [1.0; 3], size: 12.0, opacity: 1.0, position: 0 }), ..Styles::default() };
         let pad = reach(&styles).ceil() as u32 + 2;
         let buf = content.padded(pad);
         assert!(buf.offset[0] < f64::from(pad));

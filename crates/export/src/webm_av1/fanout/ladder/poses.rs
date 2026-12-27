@@ -116,7 +116,9 @@ impl Poses {
                 LadderInput::Widened(words, _) => planes(words)?,
             };
             sum.checked_add(size_of::<Scaled>() + 2 * size_of::<usize>())?.checked_add(payload)
-        }) else { return };
+        }) else {
+            return;
+        };
         let used: usize = self.saved.iter().map(|s| s.bytes).sum();
         let Some(grant) = Reservation::admit(bytes, Some(self.budget.saturating_sub(used))) else { return };
         self.saved.push(Saved { frame: owner, files, leader: Arc::clone(leader), scales: followers, bytes, _grant: grant });

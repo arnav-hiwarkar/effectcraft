@@ -8,14 +8,15 @@ use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
 use super::disk_cache::Frame8;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
-use super::frames::{blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside};
+use super::frames::{
+    blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside,
+};
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
     Arc, AutoKey, AutoPick, AutoTicket, BlendMode, Buf, Comp, EffectCtx, EffectEnv, EvalCtx, Footage, FootageKind, FrameBlend, FrameRate, GroupKind, Image,
-    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, styles, text, three_d,
-    vec2,
+    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, styles, text, three_d, vec2,
 };
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::LayerId;
@@ -161,9 +162,7 @@ pub(super) fn local_blur_stack(layer: &Layer) -> bool {
     effects.children.iter().all(|node| {
         let Node::Group(group) = node else { return false };
         let GroupKind::Effect { effect } = &group.kind else { return false };
-        let number = |name, lo, hi| {
-            group.get(name).is_some_and(|p| matches!(p.value, Value::Scalar(n) if (lo..=hi).contains(&n)))
-        };
+        let number = |name, lo, hi| group.get(name).is_some_and(|p| matches!(p.value, Value::Scalar(n) if (lo..=hi).contains(&n)));
         let known = match effect.as_str() {
             "ec.blur.gaussian" => group.children.len() == 3 && number("blurriness", 0.0, 30000.0),
             "ec.blur.fastbox" => group.children.len() == 4 && number("radius", 0.0, 3000.0) && number("iterations", 1.0, 50.0),
@@ -355,6 +354,7 @@ impl<'a> Renderer<'a> {
             profile: None,
             accel: None,
             gpu_export: false,
+            gpu_cover_union: false,
             clip: None,
             part: None,
             compact: None,
@@ -1081,25 +1081,40 @@ impl<'a> Renderer<'a> {
         to: effectcraft_raster::Pack,
         consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
     ) -> Result<T, Vec<u8>> {
-        Err(match self.project.comp(comp_id) {
-            Some(comp) if self.output_as_drawn() => {
-                let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
-                match self.clip {
-                    None => {
-                        let canvas = self.drawn(comp_id, comp, t, (w, h));
-                        if self.pipe.levels == Some(255.0)
-                            && let Some(result) = canvas.byte_rows(to).as_ref().and_then(consume)
-                        {
-                            return Ok(result);
-                        }
-                        canvas.pack(to)
+        self.comp_frame_cpu_packed_with_image(comp_id, t, to, consume, |_| None)
+    }
+
+    /// As [`Self::comp_frame_cpu_packed_with`], also offer the final float image
+    /// when packing would otherwise materialize all its bytes. Never expand
+    /// a byte canvas for this callback. A refusal packs the same draw.
+    pub fn comp_frame_cpu_packed_with_image<T>(
+        &self,
+        comp_id: ItemId,
+        t: Tick,
+        to: effectcraft_raster::Pack,
+        consume: impl FnOnce(&crate::ByteRows<'_>) -> Option<T>,
+        image: impl FnOnce(&Image) -> Option<T>,
+    ) -> Result<T, Vec<u8>> {
+        if let Some(comp) = self.project.comp(comp_id)
+            && self.output_as_drawn()
+        {
+            let (w, h) = frame_size(comp.width, comp.height, self.opts.scale);
+            match self.clip {
+                None => {
+                    let canvas = self.drawn(comp_id, comp, t, (w, h));
+                    if self.pipe.levels == Some(255.0)
+                        && let Some(result) = canvas.byte_rows(to).as_ref().and_then(consume)
+                    {
+                        return Ok(result);
                     }
-                    Some(c) if c.within(w, h) => self.drawn(comp_id, comp, t, (w, h)).pack_part(c, to),
-                    Some(_) => self.comp_frame_cpu(comp_id, t).packed(to),
+                    return canvas.pack_with_image(to, image);
                 }
+                Some(c) if c.within(w, h) => return Err(self.drawn(comp_id, comp, t, (w, h)).pack_part(c, to)),
+                Some(_) => {}
             }
-            _ => self.comp_frame_cpu(comp_id, t).packed(to),
-        })
+        }
+        let img = self.comp_frame_cpu(comp_id, t);
+        image(&img).ok_or_else(|| img.packed(to))
     }
 
     /// A Normal, effect-free adjustment mixes the canvas with itself. Only elide
@@ -1156,16 +1171,45 @@ impl<'a> Renderer<'a> {
             })
     }
 
-    /// Which visible layers must draw on a blank CPU export canvas. Keep the cheap
-    /// coincident case by default. Only try other unions on explicit opt-in.
-    fn required_solids(&self, ctx: &EvalCtx, visible: &[&Layer], canvas: &Canvas) -> Option<u64> {
-        if self.job.is_none()
+    /// Visible layers for a fresh GPU canvas, before damage history or uploads.
+    /// Keep ordinary visibility for previews and nested or collapsed draws.
+    pub fn gpu_draw_layers(&self, ctx: &EvalCtx<'a>, size: (u32, u32)) -> Vec<&'a Layer> {
+        let mut visible = self.visible_layers(ctx);
+        if self.gpu_export && self.depth == 0 {
+            if self.profile.is_none() && self.reads.is_none() && visible.iter().any(|l| l.switches.adjustment) && self.identity_adjustments(ctx, &visible) {
+                visible.retain(|l| !l.switches.adjustment);
+            }
+            self.retain_solid_writers(ctx, &mut visible, size, Backend::Gpu);
+        }
+        visible
+    }
+
+    /// Remove fully overwritten draws from a blank canvas. Return whether
+    /// the original bottom layer remains first for CPU depth rounding.
+    fn retain_solid_writers(&self, ctx: &EvalCtx, visible: &mut Vec<&Layer>, size: (u32, u32), backend: Backend) -> bool {
+        let Some(mut writers) = self.required_solids(ctx, visible, size, backend) else { return true };
+        log::trace!(target: "effectcraft_cover", "{backend:?} writers={} visible={}", writers.count_ones(), visible.len());
+        let first = writers & 1 != 0;
+        visible.retain(|_| {
+            let keep = writers & 1 != 0;
+            writers >>= 1;
+            keep
+        });
+        first
+    }
+
+    /// Static opaque solids only. The CPU keeps its strict export and opt-in
+    /// union policy. GPU export is selected independently of strict media checks.
+    fn required_solids(&self, ctx: &EvalCtx, visible: &[&Layer], (width, height): (u32, u32), backend: Backend) -> Option<u64> {
+        let gpu = backend == Backend::Gpu;
+        // Every half-pixel centre must survive the shader's f32 translation.
+        if self.opts.backend != backend
+            || (gpu && (self.collapse3d.is_some() || width.max(height) > 1 << 23))
+            || (!gpu && (self.job.is_none() || self.vector_failure.is_none() || self.accel.is_some()))
             || !(2..=MAX_SOLID_LAYERS).contains(&visible.len())
             || ctx.comp.layers.len() > MAX_SOLID_LAYERS
-            || self.vector_failure.is_none_or(|failure| failure.get().is_some())
+            || self.vector_failure.is_some_and(|failure| failure.get().is_some())
             || !self.top
-            || self.opts.backend != Backend::Cpu
-            || self.accel.is_some()
             || self.profile.is_some()
             || self.reads.is_some()
             || self.partial.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
@@ -1185,8 +1229,8 @@ impl<'a> Renderer<'a> {
         if has_effects(front) {
             return None;
         }
-        let blurred = below.iter().any(has_effects);
-        // Only the unfiltered front solid can prove full coverage here.
+        let last_blur = below.iter().rposition(has_effects);
+        let blurred = last_blur.is_some();
         let mut rects = [color::PxRect { x0: 0, y0: 0, x1: 0, y1: 0 }; MAX_SOLID_LAYERS];
         let mut count = 0;
         let mut coincident = true;
@@ -1198,19 +1242,19 @@ impl<'a> Renderer<'a> {
                 || h == 0
                 || x < 0.0
                 || y < 0.0
-                || x + f64::from(w) > f64::from(canvas.width)
-                || y + f64::from(h) > f64::from(canvas.height)
+                || x + f64::from(w) > f64::from(width)
+                || y + f64::from(h) > f64::from(height)
             {
                 return false;
             }
-            if blurred {
-                return !std::ptr::eq(layer, *front) || (x == 0.0 && y == 0.0 && w == canvas.width && h == canvas.height);
+            if blurred && !gpu {
+                return !std::ptr::eq(layer, *front) || (x == 0.0 && y == 0.0 && w == width && h == height);
             }
             // aligned_solids proved integral translations, and both ends fit above.
             let (x0, y0) = (x as u32, y as u32);
             let rect = color::PxRect { x0, y0, x1: x0 + w, y1: y0 + h };
             if coincident && count > 0 && rect != rects[0] {
-                if std::env::var_os("EFFECTCRAFT_TESSERA_GRAPH").is_none_or(|v| v != "1") {
+                if !(gpu && self.gpu_cover_union) && std::env::var_os("EFFECTCRAFT_TESSERA_GRAPH").is_none_or(|v| v != "1") {
                     return false;
                 }
                 coincident = false;
@@ -1231,6 +1275,13 @@ impl<'a> Renderer<'a> {
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return None;
         }
+        if gpu && let Some(i) = last_blur {
+            // The entire prefix, including every blur halo, is one potential
+            // full-frame writer. Only the plain panels above it may hide it.
+            rects[i] = color::PxRect { x0: 0, y0: 0, x1: width, y1: height };
+            let writers = solid_writers(&rects[i..count]);
+            return (writers & 1 == 0).then_some(writers << i);
+        }
         Some(if blurred || coincident { 1u64 << (visible.len() - 1) } else { solid_writers(&rects[..count]) })
     }
 
@@ -1250,17 +1301,15 @@ impl<'a> Renderer<'a> {
             // A spatial adjustment has already consumed and rounded the canvas.
             return self.draw_visible(ctx, canvas, &visible[end..], false, false);
         }
-        if blank && let Some(mut writers) = self.required_solids(ctx, &visible, canvas) {
-            // Only the original bottom layer may skip first-layer rounding.
-            blank = writers & 1 != 0;
-            visible.retain(|_| {
-                let keep = writers & 1 != 0;
-                writers >>= 1;
-                keep
-            });
-        }
         let size = (canvas.width, canvas.height);
+        let candidates = visible.len();
+        if blank {
+            blank = self.retain_solid_writers(ctx, &mut visible, size, Backend::Cpu);
+        }
         let hidden = self.covered_below(ctx, &visible, size);
+        log::trace!(target: "effectcraft_cover",
+            "cpu_cover job={:?} comp={} tick={} candidates={candidates} overwritten={} solid={hidden}",
+            self.job, ctx.comp_id.0, ctx.time.0, candidates - visible.len());
         let (below, visible) = visible.split_at(hidden);
         self.read_hidden(ctx, below);
         if blank_start && self.draw_over_footage(ctx, canvas, visible) {
@@ -1285,6 +1334,7 @@ impl<'a> Renderer<'a> {
         if !own.is_opaque(self.clip) {
             return false;
         }
+        log::trace!(target: "effectcraft_cover", "cpu_footage job={:?} comp={} tick={} hidden={hidden}", self.job, ctx.comp_id.0, ctx.time.0);
         self.read_hidden(ctx, below);
         *canvas = own;
         self.draw_visible(ctx, canvas, above, false, false);

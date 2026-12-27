@@ -46,6 +46,10 @@ fn screen_control(helper: &str) -> Option<&'static str> {
     }
 }
 
+fn av1_recipe(name: &str) -> bool {
+    matches!(name, "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" | "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6") || screen_control(name).is_some()
+}
+
 impl<'a> Run<'a> {
     fn parse(args: &'a [String]) -> Result<Self, &'static str> {
         let (mode, baseline, helper, head, manifest) = match args {
@@ -53,10 +57,9 @@ impl<'a> Run<'a> {
             [helper, head, manifest] if helper == "kvazaar-intra" => (Mode::Intra, "craft-hevc-intra", helper, head, manifest),
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
-                    "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
-                    name if screen_control(name).is_some() => "craft-av1",
-                    "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
-                    _ => return Err("expected a supported libaom or Kvazaar recipe"),
+                    name if av1_recipe(name) => "craft-av1",
+                    "ffmpeg-x265" | "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
+                    _ => return Err("expected a supported software encoder recipe"),
                 };
                 (Mode::Promotion, baseline, helper, head, manifest)
             }
@@ -71,11 +74,12 @@ impl<'a> Run<'a> {
                 (Mode::Quality, baseline.as_str(), helper, head, manifest)
             }
             _ => {
-                return Err(
-                    "usage: software-bd (RECIPE|--screen-control RECIPE|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv",
-                );
+                return Err("usage: software-bd (RECIPE|--screen-control RECIPE|--quality BASE CANDIDATE) HEAD MANIFEST_SHA256 < results.tsv");
             }
         };
+        if [baseline, helper.as_str()].contains(&"ffmpeg-x265-10") {
+            return Err("Main10 requires a native-depth quality reference");
+        }
         if (baseline == "craft-hevc-holds") != (helper == "kvazaar-holds") || baseline == "kvazaar-holds" || helper == "craft-hevc-holds" {
             return Err("expected craft-hevc-holds and kvazaar-holds for the fixed-QP comparison");
         }
@@ -127,9 +131,13 @@ fn positive(s: &str) -> Result<u64, &'static str> {
 
 impl Corpus {
     fn new(run: &Run<'_>) -> Self {
-        let paired = (run.mode == Mode::Promotion && run.baseline == "craft-av1")
+        // Quality-only runs name both routes explicitly. An AV1 recipe can
+        // appear on either side, including a direct pipe versus shared test.
+        let av1 = [run.baseline, run.helper].into_iter().any(|name| name == "craft-av1" || av1_recipe(name));
+        let paired = av1
             || matches!(run.mode, Mode::Intra | Mode::ScreenControl)
-            || matches!(run.helper, "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
+            || run.baseline == "ffmpeg-x265"
+            || matches!(run.helper, "ffmpeg-x265" | "kvazaar-holds" | "kvazaar-screen" | "kvazaar-screen-loop");
         Self { paired, ..Self::default() }
     }
 
@@ -296,7 +304,7 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
                     local_regression = true;
                 }
                 let graphics = matches!(scene, "title" | "cards");
-                if mode == Mode::ScreenControl && *plane == "VMAF" && graphics && (speed.exp() >= 1.3 - EPS || rate <= -10.0 + EPS) {
+                if mode == Mode::ScreenControl && *plane == "VMAF" && graphics && speed.exp() >= 1.3 - EPS {
                     graphics_wins += 1;
                 }
                 let dominated = log_rate > EPS && speed < -EPS;
@@ -340,9 +348,9 @@ fn evaluate(mut corpus: Corpus, mode: Mode) -> Verdict {
         // No promotion verdict from a comparison against another helper.
         if !complete {
             Verdict::Hold
-        } else if graphics_wins == 0 {
+        } else if graphics_wins != 2 {
             Verdict::ScreenMiss
-        } else if !local_regression && graphics_wins == 2 && worst_rate.iter().all(|&v| v <= EPS) && worst_speed.iter().all(|&v| v >= -EPS) {
+        } else if !local_regression && worst_rate.iter().all(|&v| v <= EPS) && worst_speed.iter().all(|&v| v >= -EPS) {
             Verdict::ScreenSignal
         } else {
             Verdict::Hold
@@ -377,7 +385,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Verdict::ScreenMiss) => {
-            eprintln!("KILL neither title nor cards saved 10% bytes or reached 1.3x at matched VMAF");
+            eprintln!("KILL title and cards must each reach 1.3x at matched VMAF");
             ExitCode::from(2)
         }
         Ok(Verdict::ScreenSignal) => {

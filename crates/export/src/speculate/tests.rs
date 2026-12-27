@@ -160,6 +160,25 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     assert_eq!(clipped.timing.reused_frames, clipped.frames);
     assert_eq!(worker.receipt().wasted_frames - waste, partial.frames - clipped.frames);
 
+    // Trim away the original first group. The complete tail now starts at
+    // output zero. Its exact action must still match an independent export.
+    let suffix = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(5) }, ..settings.clone() };
+    let tail = || Job { settings: &suffix, ..job() };
+    let cold = crate::export(&tail(), &mut |_| true).unwrap();
+    let reference = std::fs::read(&path).unwrap();
+    let before_tail = worker.receipt();
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
+    let linked = worker.export(tail(), &mut |_| true).unwrap();
+    assert_eq!(linked.timing.reused_frames, cold.frames);
+    assert_eq!(std::fs::read(&path).unwrap(), reference);
+    assert_eq!(worker.receipt().wasted_frames - before_tail.wasted_frames, partial.frames - cold.frames);
+
+    // A strict subrange cannot borrow a prefix of the same sealed entry.
+    let fragment = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(4) }, ..settings.clone() };
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
+    let miss = worker.export(Job { settings: &fragment, ..job() }, &mut |_| true).unwrap();
+    assert_eq!(miss.timing.reused_frames, 0);
+
     let prior = worker.receipt();
     assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
     let full = worker.export(job(), &mut |_| true).unwrap();

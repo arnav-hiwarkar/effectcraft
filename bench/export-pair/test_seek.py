@@ -1,47 +1,33 @@
-"""Original synthetic counter and packet records for the file-backed census."""
+"""Regression checks for the paired seek_census reader."""
 import json
-from fractions import Fraction
 import unittest
 from unittest.mock import patch
 
-from seek import CASES, counters, demand, suffix, timeline
+import seek
 
 
-class DecoderWork(unittest.TestCase):
-    def test_same_instant_is_not_two_distinct_reads(self):
-        self.assertEqual(demand(("3+3:10", "5+90:20")), (30, 50))
-
-    def test_useful_dual_reads_are_not_redundant_work(self):
-        header = "output,pictures,packets,seeks,hits,misses,evictions,pictures_per_output,packets_per_output,wall_seconds\n"
-        record = "120,240,246,2,0,240,1,2.000000,2.050000,3.25"
-        row = counters(header + record, CASES["dual"])
-        self.assertEqual(row["pictures_per_position"], 1)
-        self.assertGreater(row["packets_per_position"], row["pictures_per_position"])
-        for broken in (record.replace("120,", "119,"), record.replace("2.050000", "2.000000"),
-                       record.replace("3.25", "nan"), record + "\n" + record):
+class SeekTest(unittest.TestCase):
+    def test_count_distant_positions_without_crediting_preroll_as_demand(self):
+        raw = "output,pictures,packets,seeks,hits,misses,evictions,wall_seconds\n120,360,400,2,0,2,0,1.1\n"
+        split = seek.counters(raw, seek.CASES["simultaneous"])
+        trim = seek.counters(raw, seek.CASES["trimmed"])
+        self.assertEqual(split["pictures_per_output"], trim["pictures_per_output"])
+        self.assertEqual(split["pictures_per_position"] * 2, trim["pictures_per_position"])
+        self.assertGreater(split["packets_per_output"], split["pictures_per_output"])
+        for changed in (raw.replace("120,", "119,"), raw.replace("360,", "0,"), raw.replace("1.1", "nan")):
             with self.assertRaises(ValueError):
-                counters(header + broken, CASES["dual"])
+                seek.counters(changed, seek.CASES["linear"])
 
-    def test_one_preroll_is_not_repeated_and_negative_deltas_are_unknown(self):
-        short = dict(positions=30, pictures=210, packets=220)
-        long = dict(positions=120, pictures=300, packets=310)
-        self.assertEqual(suffix(short, long)["pictures_per_added_position"], 1)
-        self.assertIsNone(suffix(short, dict(long, packets=200))["packets_per_added_position"])
+    def test_presentation_order_can_differ_from_packet_order_but_cannot_skip_a_tick(self):
+        def probe(timestamps):
+            data = dict(streams=[dict(avg_frame_rate="30000/1001", time_base="1/30000")],
+                        packets=[dict(pts=t, flags="K" if t == 0 else "") for t in timestamps])
+            with patch("seek.subprocess.check_output", return_value=json.dumps(data)):
+                return seek.probe("movie.mp4")
 
-    def test_presentation_order_and_fractional_cadence_are_required(self):
-        packets = [dict(pts=i * 1001, duration=1001, flags="K" if i == 0 else "_") for i in (0, 2, 1)]
-        stream = dict(time_base="1/30000", avg_frame_rate="30000/1001")
-
-        def probe():
-            data = json.dumps(dict(streams=[stream], packets=packets))
-            with patch("seek.subprocess.check_output", return_value=data):
-                return timeline("synthetic", 3)
-
-        self.assertEqual(probe()[1:], (Fraction(30000, 1001), [0]))
-        packets[2]["pts"] = 2002
-        with self.assertRaises(ValueError):
-            probe()
-
-
-if __name__ == "__main__":
-    unittest.main()
+        _, times, sync = probe([0, 2002, 1001])
+        self.assertLess(times[1], times[2])
+        self.assertEqual(sync, [0])
+        for invalid in ([0, 2002, 1000], [0, 1001, 1001]):
+            with self.assertRaises(ValueError):
+                probe(invalid)

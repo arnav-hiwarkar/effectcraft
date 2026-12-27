@@ -2,6 +2,33 @@
 
 This branch combines work for evaluation. Fork CI and the export regression workflow report on specific revisions. Match their head SHAs to the build before interpreting any result. The performance goals remain 10× for first exports, 50× for unchanged and revised exports, and half the peak resident memory. Measure all three separately.
 
+## Encoder provenance
+
+The default CLI uses stock `craft-video`. The [optional offline build](patches/README-10wh.md#compare-stock-and-patched-encoders)
+records the exact base patch, application revision and executable digest.
+Historical wavefront measurements apply only to their original configurations.
+Keep stock versus stock and stock versus patched comparisons separate.
+The fork regression workflow's manual `compare_codec` option adds an independent
+five-pair screen in `report/codec`. It validates the same-head build receipt and
+reruns the full corpus on one runner. A changed decode still triggers the usual
+hold for separate quality evaluation.
+
+## Editing a software AVC movie
+
+Enable `EFFECTCRAFT_TESSERA_REVISION_INPUTS=1` on both the seed and edited
+export with a persistent cache. This experiment stores verified 8-bit CPU
+4:2:0 pictures for eligible generated scenes. A changed movie starts a fresh
+encoder at frame zero. The label `cached inputs re-encoded` counts pictures
+that skipped drawing and conversion. Only packet replay counts toward
+`reused_frames`. The umbrella TESSERA switch also enables this feature. Set
+the individual switch to zero to isolate other reuse paths.
+
+This can increase disk writes. It declines external footage, nested sources,
+high bit depth, hardware and parallel GOP encoding. Compare a cold export,
+unchanged repeat, two-frame edit and undo against a fresh export of each
+version. A source change or cache purge must never publish a stale movie.
+Timing and peak memory for the integrated path remain unmeasured.
+
 ## Trying the engine
 
 Set `EFFECTCRAFT_TESSERA=1` for a native export to enable the [exact reuse paths](docs/tessera/switch.md).
@@ -199,7 +226,7 @@ Measure fresh exports with repeated and changing footage, shifted spans, fractio
 | ProRes, `2529b6912` | Equal adjacent packed RGBA8 pictures in one multicore batch. | Full byte comparisons after cheap rejects. Backoff can miss repeats. |
 | [Sparse conversion](docs/sparse-convert.md), `98aad6fc2` | Aligned 8-bit chroma cells go directly into the copied destination planes. | Copying the old picture remains. Odd boundaries and other code modes take the existing conversion. |
 | [Deep HEVC](docs/deep-sink.md), `aa3431e17` | Share the immutable Main10 packing result with the CPU GOP cache. | A distinct 1080p picture has 6,220,800 bytes of planar samples. This is a potential copy saving per admission. Sharing itself adds bookkeeping. |
-| [Packed GPU readback](docs/parallel-gop-readback.md), `4b6e38383` | Experiment with `EFFECTCRAFT_GPU_GOP_PLANES=1` on eligible parallel quality-mode exports with the GPU already chosen. | Disabled for persistent reuse and the initial Auto decision. Confirm real multi-worker admission, fallback, range, precision and device loss before relying on it. |
+| [Packed GPU readback](docs/parallel-gop-readback.md), `4b6e38383` | Eligible parallel exports and their GPU probes request packed pictures by default. Set `EFFECTCRAFT_GPU_GOP_PLANES=0` to opt out. | Excludes persistent reuse, deferred devices and selected CPU jobs. Confirm real multi-worker admission, fallback, range, precision and device loss before relying on it. |
 
 The [streaming WebM muxer](WEBM-STREAM.md) from `7462e94cd` sizes each cluster before writing borrowed video, auxiliary alpha and audio bytes. Cluster payload staging is avoided at the cost of more writes. The destination must still propagate failures from any write and the final Segment size patch.
 

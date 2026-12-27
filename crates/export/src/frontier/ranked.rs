@@ -50,9 +50,7 @@ impl Setting {
         match output.format {
             // A runtime choice has no fixed RD point. The audited ladder
             // needs an explicit reference preset before it can price variants.
-            OutputFormat::H264 if output.h264_preset != H264Preset::Auto => {
-                Some(Self::H264 { kbps: output.bitrate_kbps.max(100), preset: output.h264_preset })
-            }
+            OutputFormat::H264 if output.h264_preset != H264Preset::Auto => Some(Self::H264 { kbps: output.bitrate_kbps.max(100), preset: output.h264_preset }),
             OutputFormat::Hevc if output.codec.rate_control == RateControlMode::Quality => Some(Self::Hevc { qp: output.codec.hevc_qp() }),
             OutputFormat::Av1 if output.codec.rate_control == RateControlMode::Quality => Some(Self::Av1 { qindex: output.codec.av1_qindex() }),
             _ => None,

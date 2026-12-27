@@ -45,10 +45,7 @@ fn timecode() {
 
 #[test]
 fn clipped_and_offscreen_glyph_uploads_keep_the_original_box_coordinates() {
-    effect_case(
-        "ec.text.timecode",
-        &[("textSize", n(7.0)), ("textPosition", pt(52.125, 28.5)), ("showBox", Value::Bool(true)), ("displayFormat", e(1))],
-    );
+    effect_case("ec.text.timecode", &[("textSize", n(7.0)), ("textPosition", pt(52.125, 28.5)), ("showBox", Value::Bool(true)), ("displayFormat", e(1))]);
     effect_case("ec.text.timecode", &[("textPosition", pt(-1000.0, -300.5)), ("renderOnOriginal", Value::Bool(false))]);
     effect_case(
         "ec.text.numbers",

@@ -1,4 +1,4 @@
-//! Linux lab sidecar. Only command words and compressed packets cross the
+//! Linux SVT1 and FAV1 sidecars. Only command words and compressed packets cross the
 //! socket. File descriptor 0 gives the child a read-only view of the slots.
 
 mod hold;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use effectcraft_export::{ExportError, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, av1_sample_is_key};
-use effectcraft_software::{Install, Request, pinned_svt_sidecar};
+use effectcraft_software::{Install, Request, pinned_ffmpeg_sidecar, pinned_svt_sidecar};
 
 use super::{POLL, digest, hex};
 use ring::Ring;
@@ -33,11 +33,13 @@ pub(super) enum Preset {
     P10 = 10,
     P8Hold,
     P8Card,
+    Ffmpeg,
 }
 
 impl Preset {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "ffmpeg-shm-rt8" => Some(Self::Ffmpeg),
             "svt-shm-p4" => Some(Self::P4),
             "svt-shm-p6" => Some(Self::P6),
             "svt-shm-p8" => Some(Self::P8),
@@ -51,6 +53,33 @@ impl Preset {
     pub(super) fn static_delivery(self) -> bool {
         matches!(self, Self::P8Hold | Self::P8Card)
     }
+}
+
+fn retryable(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+}
+
+// A poll timeout says nothing about the unsent suffix. Keep the original
+// deadline, and record progress even if the rest of this message fails.
+fn write_message(
+    mut bytes: &[u8],
+    mut check: impl FnMut() -> io::Result<()>,
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    started: &mut bool,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        check()?;
+        match write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                *started = true;
+                bytes = &bytes[n..];
+            }
+            Err(e) if retryable(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 struct Peer<'a> {
@@ -100,17 +129,21 @@ impl<'a> Peer<'a> {
         loop {
             self.check(by)?;
             match self.wire.read(buf) {
-                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) if retryable(&e) => {}
                 result => return result,
             }
         }
+    }
+
+    fn write(&self, bytes: &[u8], by: Instant, started: &mut bool) -> io::Result<()> {
+        write_message(bytes, || self.check(by), |part| (&self.wire).write(part), started)
     }
 
     fn exact(&mut self, mut buf: &mut [u8], by: Instant) -> io::Result<()> {
         while !buf.is_empty() {
             let n = self.read(buf, by)?;
             if n == 0 {
-                return Err(bad("SVT helper closed its socket early"));
+                return Err(bad("AV1 helper closed its socket early"));
             }
             buf = &mut buf[n..];
         }
@@ -126,7 +159,7 @@ impl<'a> Peer<'a> {
     fn payload(&mut self, max: usize, by: Instant) -> io::Result<Vec<u8>> {
         let len = self.word(by)? as usize;
         if !(1..=max).contains(&len) {
-            return Err(bad("invalid SVT payload length"));
+            return Err(bad("invalid AV1 payload length"));
         }
         let mut bytes = vec![0; len];
         self.exact(&mut bytes, by)?;
@@ -135,12 +168,12 @@ impl<'a> Peer<'a> {
 
     fn end(&mut self, by: Instant) -> io::Result<()> {
         if self.read(&mut [0], by)? != 0 {
-            return Err(bad("trailing SVT output"));
+            return Err(bad("trailing AV1 output"));
         }
         loop {
             self.check(by)?;
             if let Some(status) = self.child.try_wait()? {
-                return if status.success() { Ok(()) } else { Err(bad("SVT helper failed at exit")) };
+                return if status.success() { Ok(()) } else { Err(bad("AV1 helper failed at exit")) };
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -156,17 +189,25 @@ pub(super) fn open<'a>(
     stop: Option<&'a AtomicBool>,
     earlier: &str,
 ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
-    let declined = |e: io::Error| HardwareRefusal::Declined(format!("SVT shared input failed to open: {e}"));
+    let ffmpeg = matches!(preset, Preset::Ffmpeg);
+    let route = if ffmpeg { "FFmpeg" } else { "SVT" };
+    let declined = |e: io::Error| HardwareRefusal::Declined(format!("{route} shared input failed to open: {e}"));
     let hold = preset.static_delivery().then(|| hold::Plan::reserve(request)).transpose()?;
     let frames = if hold.is_some() { request.keyint } else { request.frames };
-    let number = if hold.is_some() { Preset::P8 as u32 } else { preset as u32 };
-    let binary = pinned_svt_sidecar(&install, digest).map_err(declined)?;
+    let number = if ffmpeg || hold.is_some() { Preset::P8 as u32 } else { preset as u32 };
+    let binary = if ffmpeg { pinned_ffmpeg_sidecar(&install, digest) } else { pinned_svt_sidecar(&install, digest) }.map_err(declined)?;
     let ring = Ring::new(request.width, request.height, frames).map_err(declined)?;
     let mut peer = Peer::start(binary, &ring, stop).map_err(declined)?;
     // SVT 4's level of parallelism is a level, not a thread count.
-    let level = if request.threads >= 8 && request.width >= 1920 { 2 } else { 1 };
+    let level = if ffmpeg {
+        request.threads
+    } else if request.threads >= 8 && request.width >= 1920 {
+        2
+    } else {
+        1
+    };
     let words = [
-        u32::from_le_bytes(*b"SVT1"),
+        u32::from_le_bytes(if ffmpeg { *b"FAV1" } else { *b"SVT1" }),
         number,
         request.width,
         request.height,
@@ -178,19 +219,19 @@ pub(super) fn open<'a>(
         level,
     ];
     let hello = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
-    peer.check(by).map_err(declined)?;
-    peer.wire.write_all(&hello).map_err(declined)?;
+    // Only live picture commands count towards dispatch.
+    peer.write(&hello, by, &mut false).map_err(declined)?;
     let mut accepted = [0; 40];
     peer.exact(&mut accepted, by).map_err(declined)?;
     if accepted.as_slice() != hello.as_slice() {
-        return Err(declined(bad("SVT open receipt mismatch")));
+        return Err(declined(bad("AV1 open receipt mismatch")));
     }
     // Older sidecars returned the provisional sequence OBU alone. It can
     // differ from in-band headers. Decline before accepting real pictures.
-    let probe = peer.payload(4096, by).map_err(declined)?;
+    let probe = peer.payload(if ffmpeg { 65536 } else { 4096 }, by).map_err(declined)?;
     let sample = probe.strip_prefix(&[0x12, 0]).unwrap_or(&probe);
     if !av1_sample_is_key(sample).map_err(HardwareRefusal::Declined)? {
-        return Err(declined(bad("expected an SVT probe key frame")));
+        return Err(declined(bad("expected an AV1 probe key frame")));
     }
     let (config, _) = r.av1_trial(std::iter::once(sample), false, None).map_err(HardwareRefusal::Declined)?;
     let suffix = match preset {
@@ -198,12 +239,20 @@ pub(super) fn open<'a>(
         Preset::P8Card => "-card",
         _ => "",
     };
-    let description = format!(
-        "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{number}{suffix}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
-        hex(&install.expected_sha256),
-        request.target_kbps,
-    );
-    let job = Job { peer, ring, config, description, den: i64::from(request.fps_den), ready: Vec::new(), ended: false };
+    let description = if ffmpeg {
+        format!(
+            "FFmpeg libaom shared input (experimental, one probe frame), ffmpeg-shm-rt8@sha256:{}, {level} threads, {} kbps CBR requested{earlier}",
+            hex(&install.expected_sha256),
+            request.target_kbps,
+        )
+    } else {
+        format!(
+            "SVT-AV1 4.0.0 shared input (experimental, one probe frame), svt-shm-p{number}{suffix}@sha256:{}, parallelism {level}, {} kbps CBR requested{earlier}",
+            hex(&install.expected_sha256),
+            request.target_kbps,
+        )
+    };
+    let job = Job { peer, ring, ffmpeg, config, description, den: i64::from(request.fps_den), ready: Vec::new(), dispatched: false, ended: false };
     if let Some(plan) = hold {
         return Ok(Box::new(plan.start(job)));
     }
@@ -213,10 +262,12 @@ pub(super) fn open<'a>(
 struct Job<'a> {
     peer: Peer<'a>,
     ring: Ring,
+    ffmpeg: bool,
     config: Vec<u8>,
     description: String,
     den: i64,
     ready: Vec<HardwarePacket>,
+    dispatched: bool,
     ended: bool,
 }
 
@@ -229,7 +280,7 @@ impl Job<'_> {
             0 => self.ring.release(index)?,
             1 => {
                 if self.ready.len() >= ring::WINDOW as usize {
-                    return Err(bad("SVT packets were not collected"));
+                    return Err(bad("AV1 packets were not collected"));
                 }
                 self.ring.packet(index)?;
                 let mut data = self.peer.payload(MAX_PACKET, by)?;
@@ -244,7 +295,7 @@ impl Job<'_> {
                 self.peer.end(by)?;
                 self.ended = true;
             }
-            _ => return Err(bad("invalid SVT message or premature end")),
+            _ => return Err(bad("invalid AV1 message or premature end")),
         }
         Ok(())
     }
@@ -255,24 +306,36 @@ impl Job<'_> {
         if self.peer.stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             ExportError::Cancelled
         } else {
-            ExportError::Encode(format!("SVT shared input failed: {error}"))
+            ExportError::Encode(format!("AV1 shared input failed: {error}"))
         }
     }
 
     fn active(&self) -> Result<(), ExportError> {
-        if self.ended { Err(ExportError::Encode("SVT stream ended".into())) } else { Ok(()) }
+        if self.ended { Err(ExportError::Encode("AV1 stream ended".into())) } else { Ok(()) }
     }
 
     // Full, sparse and retained submissions share backpressure, cancellation,
-    // ordinal submission and drain. A partial write poisons the entire job.
-    fn send(&mut self, prepare: impl FnOnce(&mut Ring) -> io::Result<u32>) -> Result<(), ExportError> {
+    // ordinal submission and drain. A failed command poisons the entire job.
+    fn send(&mut self, ranges: [(usize, usize); 3], prepare: impl FnOnce(&mut Ring) -> io::Result<u32>) -> Result<(), ExportError> {
         self.active()?;
         while self.ring.full() {
             self.event(false).map_err(|e| self.failure(e))?;
         }
-        self.peer.check(Instant::now() + STALL).map_err(|e| self.failure(e))?;
+        let by = Instant::now() + STALL;
+        self.peer.check(by).map_err(|e| self.failure(e))?;
         let index = prepare(&mut self.ring).map_err(|e| self.failure(e))?;
-        self.peer.wire.write_all(&index.to_le_bytes()).map_err(|e| self.failure(e))
+        // SVT1 still receives exactly one ordinal. Only FAV1 gets the
+        // validated changes relative to the released n-2 generation.
+        let mut command = [0; 28];
+        command[..4].copy_from_slice(&index.to_le_bytes());
+        if self.ffmpeg {
+            for (chunk, (start, len)) in command[4..].chunks_exact_mut(8).zip(ranges) {
+                chunk[..4].copy_from_slice(&(start as u32).to_le_bytes());
+                chunk[4..].copy_from_slice(&(len as u32).to_le_bytes());
+            }
+        }
+        let len = if self.ffmpeg { 28 } else { 4 };
+        self.peer.write(&command[..len], by, &mut self.dispatched).map_err(|e| self.failure(e))
     }
 }
 
@@ -283,6 +346,11 @@ impl HardwareJob for Job<'_> {
     fn on_hardware(&self) -> bool {
         false
     }
+    fn no_input_dispatched(&self) -> bool {
+        // FAV1 cannot import a staged slot until it receives a command.
+        // A single accepted byte rules out fallback, even without a reply.
+        self.ffmpeg && !self.dispatched
+    }
     fn codec_config(&self) -> &[u8] {
         &self.config
     }
@@ -290,17 +358,17 @@ impl HardwareJob for Job<'_> {
         0
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
-        self.send(|ring| ring.write(y, u, v))
+        self.send([(0, y.len()), (0, u.len()), (0, v.len())], |ring| ring.write(y, u, v))
     }
     fn retains_planar_pair(&self) -> bool {
         true
     }
     fn repeat_planar(&mut self, source: u64) -> Result<bool, ExportError> {
-        self.send(|ring| ring.reuse(source))?;
+        self.send([(0, 0); 3], |ring| ring.reuse(source))?;
         Ok(true)
     }
     fn patch_planar(&mut self, source: u64, changes: [(usize, &[u8]); 3]) -> Result<bool, ExportError> {
-        self.send(|ring| ring.patch(source, changes))?;
+        self.send(changes.map(|(start, bytes)| (start, bytes.len())), |ring| ring.patch(source, changes))?;
         Ok(true)
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
@@ -312,7 +380,7 @@ impl HardwareJob for Job<'_> {
         // The count sent at open triggers EOS in the child. It can already
         // have exited with the last packet and drain receipt in the socket.
         if !self.ring.submitted_all() {
-            return Err(self.failure(bad("missing SVT input pictures")));
+            return Err(self.failure(bad("missing AV1 input pictures")));
         }
         while !self.ended {
             self.event(true).map_err(|e| self.failure(e))?;
@@ -337,7 +405,171 @@ mod tests {
         let child = Command::new("/bin/true").spawn()?;
         let peer = Peer { child, wire, stop: None };
         let ring = Ring::new(64, 64, frames)?;
-        Ok((Job { peer, ring, config: Vec::new(), description: String::new(), den: 1001, ready: Vec::new(), ended: false }, other))
+        Ok((
+            Job { peer, ring, ffmpeg: false, config: Vec::new(), description: String::new(), den: 1001, ready: Vec::new(), dispatched: false, ended: false },
+            other,
+        ))
+    }
+
+    #[test]
+    fn short_writes_resume_at_the_suffix_and_never_restore_fallback() -> io::Result<()> {
+        use io::ErrorKind::{BrokenPipe, Interrupted, TimedOut, WouldBlock};
+        let command: Vec<_> = (0..28).collect();
+        let mut received = Vec::new();
+        let mut steps = [Ok(1), Err(Interrupted), Ok(4), Err(WouldBlock), Err(TimedOut)].into_iter();
+        let mut started = false;
+        write_message(
+            &command,
+            || Ok(()),
+            |part| {
+                let n = steps.next().unwrap_or(Ok(part.len()))?;
+                received.extend_from_slice(&part[..n]);
+                Ok(n)
+            },
+            &mut started,
+        )?;
+        assert_eq!(received, command);
+        assert!(started);
+
+        for accepted in [0, 1, command.len() - 1] {
+            let (mut job, _peer) = session(1)?;
+            job.ffmpeg = true;
+            let mut checks = 0;
+            let result = write_message(
+                &command,
+                || {
+                    checks += 1;
+                    if checks > 2 { Err(TimedOut.into()) } else { Ok(()) }
+                },
+                |part| {
+                    if accepted > 0 && part.len() == command.len() { Ok(accepted) } else { Err(WouldBlock.into()) }
+                },
+                &mut job.dispatched,
+            );
+            assert_eq!(result.unwrap_err().kind(), TimedOut);
+            assert_eq!(job.no_input_dispatched(), accepted == 0);
+            // A subsequent write error cannot undo previously accepted bytes.
+            let result = write_message(&command, || Ok(()), |_| Err(BrokenPipe.into()), &mut job.dispatched);
+            assert!(result.is_err());
+            assert_eq!(job.no_input_dispatched(), accepted == 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ffmpeg_first_slot_failure_or_closed_socket_allows_only_a_fresh_encoder() -> io::Result<()> {
+        for fail_upload in [true, false] {
+            let (mut job, wire) = session(1)?;
+            job.ffmpeg = true;
+            if fail_upload {
+                job.ring.file = File::open(format!("/proc/self/fd/{}", job.ring.file.as_raw_fd()))?;
+            } else {
+                drop(wire);
+            }
+            assert!(matches!(job.submit(&[90; 4096], &[120; 1024], &[145; 1024]), Err(ExportError::Encode(_))));
+            assert!(job.no_input_dispatched());
+            assert!(job.submit(&[90; 4096], &[120; 1024], &[145; 1024]).is_err());
+            assert!(job.finish().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ffmpeg_fragmented_drain_requires_the_entire_packet_end_and_clean_exit() -> io::Result<()> {
+        use craft_video::av1;
+        let mut encoder = av1::Encoder::new(av1::EncoderConfig::new(64, 64, 30, 1)).unwrap();
+        let picture = av1::Frame { y: &[90; 4096], u: &[120; 1024], v: &[145; 1024], y_stride: 64, uv_stride: 32 };
+        let key = encoder.encode(&picture).unwrap().data;
+        let mut reply: Vec<_> = [0, 0, 1, 0, key.len() as u32 + 2].into_iter().flat_map(u32::to_le_bytes).collect();
+        reply.extend([0x12, 0]);
+        reply.extend_from_slice(&key);
+        let packet_end = reply.len();
+        reply.extend([2u32, 1].into_iter().flat_map(u32::to_le_bytes));
+        let complete = reply.len();
+        reply.push(0);
+        for (len, exit_ok) in [(packet_end - 1, true), (complete - 1, true), (complete + 1, true), (complete, false), (complete, true)] {
+            let (mut job, mut wire) = session(1)?;
+            job.ffmpeg = true;
+            if !exit_ok {
+                job.peer.child.wait()?;
+                job.peer.child = Command::new("/bin/false").spawn()?;
+            }
+            job.submit(&[90; 4096], &[120; 1024], &[145; 1024]).unwrap();
+            assert!(job.take_packets().unwrap().is_empty());
+            wire.set_read_timeout(Some(STALL))?;
+            wire.read_exact(&mut [0; 28])?;
+            // Split a payload across a poll timeout. Exit may precede the final read.
+            wire.write_all(&reply[..23])?;
+            let tail = &reply[23..len];
+            let (result, written) = std::thread::scope(|scope| {
+                let writer = scope.spawn(move || {
+                    if len == complete && exit_ok {
+                        std::thread::sleep(POLL * 2);
+                    }
+                    wire.write_all(tail)
+                });
+                (job.finish(), writer.join().unwrap())
+            });
+            written?;
+            if len == complete && exit_ok {
+                let packets = result.unwrap();
+                assert_eq!(packets.len(), 1);
+                assert!(packets[0].key);
+                assert_eq!(packets[0].data, key);
+            } else {
+                assert!(result.is_err());
+            }
+            assert!(!job.no_input_dispatched());
+            assert!(job.take_packets().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ffmpeg_updates_only_released_slot_ranges_and_requires_a_complete_drain() -> io::Result<()> {
+        let (mut job, mut wire) = session(4)?;
+        job.ffmpeg = true;
+        wire.set_read_timeout(Some(STALL))?;
+        let full = [0, 4096, 0, 1024, 0, 1024];
+        let patch = [63, 3, 1, 1, 0, 0];
+        for (i, ranges) in [full, full, patch, [0; 6]].into_iter().enumerate() {
+            if i < 2 {
+                job.submit(&[95; 4096], &[128; 1024], &[128; 1024]).unwrap();
+            } else {
+                wire.write_all(&0u32.to_le_bytes())?;
+                wire.write_all(&((i - 2) as u32).to_le_bytes())?;
+                if i == 2 {
+                    assert!(job.patch_planar(0, [(63, &[21, 42, 63]), (1, &[200]), (0, &[])]).unwrap());
+                } else {
+                    assert!(job.repeat_planar(1).unwrap());
+                }
+            }
+            for expected in std::iter::once(i as u32).chain(ranges) {
+                let mut buf = [0; 4];
+                wire.read_exact(&mut buf)?;
+                assert_eq!(u32::from_le_bytes(buf), expected);
+            }
+        }
+        drop(wire);
+        assert!(job.finish().is_err());
+        assert!(job.take_packets().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ffmpeg_rejects_a_stale_generation_before_exposing_a_patch() -> io::Result<()> {
+        let (mut job, mut wire) = session(3)?;
+        job.ffmpeg = true;
+        wire.set_read_timeout(Some(STALL))?;
+        for _ in 0..2 {
+            job.submit(&[32; 4096], &[128; 1024], &[128; 1024]).unwrap();
+        }
+        wire.read_exact(&mut [0; 56])?;
+        wire.write_all(&[0; 8])?;
+        assert!(job.patch_planar(1, [(0, &[9]), (0, &[]), (0, &[])]).is_err());
+        drop(job);
+        assert_eq!(wire.read(&mut [0; 1])?, 0);
+        Ok(())
     }
 
     #[test]

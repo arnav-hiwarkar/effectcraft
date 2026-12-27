@@ -1,4 +1,4 @@
-# Exact coverage of opaque CPU solids
+# Exact coverage of opaque solids
 
 ## Hypothesis
 
@@ -47,6 +47,33 @@ source draws to one. Compare the same stack with a one-pixel reveal, an
 opacity change, a filtered cover and a footage-reading effect. Reject on
 any changed pixel or missing error. Count cold builds and time complete
 exports separately. The work model is unmeasured.
+
+## GPU export hypothesis
+
+The GPU walk already checks individual full-frame solids before damage
+planning. In the 960 × 540 hidden scene, the one top solid can hide the
+background and all 20 moving blurs. Removing it leaves no proven cover.
+The reported four-frame CPU comparison gives no GPU timing.
+
+For this additional proof, GPU export uses the same static 8 bpc solid,
+geometry and cache restrictions as the CPU proof. It runs for strict
+and non-strict GPU exports. Only coincident panels run by default. The
+corpus census found fewer than two scenes justifying a larger proof.
+Set `EFFECTCRAFT_TESSERA_GRAPH=1` to measure the union on either backend.
+Trace `effectcraft_cover` for writer and hidden-prefix counts. Animated transforms,
+footage and mixed stacks keep the existing walk. In particular this
+extension cannot skip a moving blur behind several panels. Recompute
+at each sample so a cut can expose a previously hidden source.
+
+Test the remaining case where separate panels together cover an earlier
+draw. Prove the last writers before building layer buffers, uploading or
+retaining a damage prefix. Two abutting panels covering twenty static
+blurred solids could leave two draws out of 22. Treat all content through
+the highest blur as potentially visible over the entire canvas. A single
+uncovered pixel must keep that prefix. A Screen panel must also keep it.
+Compare cold upload counts and packed bytes with the ordinary walk, then
+measure warm frames and reveals separately. Reject stale history or any
+change to pixels, required reads or failure reporting.
 
 ## Counterexamples
 

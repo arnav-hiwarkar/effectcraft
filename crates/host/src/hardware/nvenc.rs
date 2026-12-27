@@ -14,13 +14,7 @@ pub(super) enum Launch {
 }
 
 impl Launch {
-    pub fn choose(
-        adapter: &VideoAdapter,
-        r: &HardwareRequest,
-        scene: Scene,
-        hint: &dyn Fn(Duration) -> u64,
-        by: Instant,
-    ) -> Result<Self, HardwareRefusal> {
+    pub fn choose(adapter: &VideoAdapter, r: &HardwareRequest, scene: Scene, hint: &dyn Fn(Duration) -> u64, by: Instant) -> Result<Self, HardwareRefusal> {
         if adapter.nvenc_auto {
             return scene.select(r).map(Self::Auto);
         }
@@ -275,7 +269,9 @@ mod tests {
             assert!(retry.retry(&error, true).is_none());
             assert!(selection.retry(&error, false).is_none());
         }
-        for error in [VideoError::Stopped, VideoError::DeviceBlocked, VideoError::CachedTimeout, VideoError::Job { code: ErrorCode::Encoder, message: String::new() }] {
+        for error in
+            [VideoError::Stopped, VideoError::DeviceBlocked, VideoError::CachedTimeout, VideoError::Job { code: ErrorCode::Encoder, message: String::new() }]
+        {
             assert!(selection.retry(&error, true).is_none());
         }
     }

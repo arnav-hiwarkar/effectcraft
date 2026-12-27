@@ -18,6 +18,8 @@ pub(crate) mod lease;
 #[cfg(not(target_arch = "wasm32"))]
 mod surface;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod bgra;
 mod damage;
 mod master;
 mod movie8;
@@ -28,6 +30,10 @@ pub use traffic::{PackedPathTraffic, PackedTraffic};
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
     composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 9],
+    #[cfg(not(target_arch = "wasm32"))]
+    materialize_tail: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    bgra: Option<bgra::Control>,
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     master: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -86,6 +92,10 @@ impl YuvPipe {
                 surface: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 composite: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                materialize_tail: std::env::var_os("EFFECTCRAFT_GPU_MATERIALIZE_TAIL").is_some_and(|v| v == "1"),
+                #[cfg(not(target_arch = "wasm32"))]
+                bgra: std::env::var_os("EFFECTCRAFT_GPU_BGRA_FIRST").is_some_and(|v| v == "1").then(bgra::Control::default),
                 master: Default::default(),
                 movie8: Default::default(),
                 pool: Arc::default(),
@@ -201,7 +211,9 @@ enum Target {
     StagedSurface,
     // Tight semiplanar storage that releases its map before delivery.
     #[cfg(not(target_arch = "wasm32"))]
-    TemporarySurface { staged: bool },
+    TemporarySurface {
+        staged: bool,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Compute(u64),
 }
@@ -384,10 +396,17 @@ impl Slot {
 
 impl YuvPipe {
     pub(crate) fn bytes(&self) -> u64 {
-        self.pool.lock().map_or(0, |p| p.bytes())
+        let bytes = self.pool.lock().map_or(0, |p| p.bytes());
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = bytes + self.bgra.as_ref().map_or(0, bgra::Control::bytes);
+        bytes
     }
 
     pub(crate) fn trim(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(control) = &self.bgra {
+            control.trim();
+        }
         if let Ok(mut pool) = self.pool.lock() {
             pool.generation = pool.generation.wrapping_add(1);
             pool.free.clear();
@@ -490,6 +509,8 @@ fn parameters(layout: Layout, bg: [f32; 3], conversion: Conversion) -> [u8; 32] 
 }
 
 struct Dispatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    bgra: Option<bgra::Pass>,
     extent: Layout,
     readers: usize,
 }
@@ -505,16 +526,27 @@ fn record<'e>(
 ) -> &'e mut wgpu::CommandEncoder {
     let g = e.g;
     let view = img.texture.create_view(&Default::default());
+    let readers = dispatch.readers;
+    #[cfg(not(target_arch = "wasm32"))]
+    let readers = readers + usize::from(dispatch.bgra.is_some());
+    let enc = e.record_conversion(img, readers);
+    let source = &view;
+    #[cfg(not(target_arch = "wasm32"))]
+    let source = if let Some(pass) = &dispatch.bgra {
+        pass.record(&g.device, enc, &output.uniform, source);
+        &pass.view
+    } else {
+        source
+    };
     let group = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("yuv420"),
         layout: &yp.bgl,
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: output.uniform.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
             wgpu::BindGroupEntry { binding: 2, resource: output.storage.as_entire_binding() },
         ],
     });
-    let enc = e.record_conversion(img, dispatch.readers);
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
@@ -571,16 +603,13 @@ fn start_for<'a, I: Into<MovieInput>>(
     let layout = Layout::new(ow, oh, conversion.output(), &g.device.limits())?.movie();
     let (size, path) = match target {
         #[cfg(not(target_arch = "wasm32"))]
-        Target::Surface | Target::StagedSurface => {
+        Target::Surface | Target::StagedSurface | Target::TemporarySurface { .. } => {
             if resize.is_none() && layout.composite_groups(true).0 > g.device.limits().max_compute_workgroups_per_dimension {
                 return None;
             }
-            (layout.surface_bytes()?, Path::Surface)
+            let path = if matches!(target, Target::TemporarySurface { .. }) { Path::TemporarySurface } else { Path::Surface };
+            (layout.surface_bytes()?, path)
         }
-        // The resize shader writes tight CbCr even in a temporary slot.
-        // Planar chroma padding would inflate both staging and map traffic.
-        #[cfg(not(target_arch = "wasm32"))]
-        Target::TemporarySurface { .. } => (layout.surface_bytes()?, Path::TemporarySurface),
         _ => (layout.size(), if resize.is_some() { Path::ResizedPlanar } else { Path::Planar }),
     };
     let pixels = u64::from(ow) * u64::from(oh);
@@ -592,10 +621,7 @@ fn start_for<'a, I: Into<MovieInput>>(
     let kernel = MovieKernel {
         path,
         pipe: pipeline,
-        patch: resize.is_none().then_some(damage::Footprint::Yuv420 {
-            codes: conversion.output().codes,
-            interleaved: !matches!(path, Path::Planar),
-        }),
+        patch: resize.is_none().then_some(damage::Footprint::Yuv420 { codes: conversion.output().codes, interleaved: !matches!(path, Path::Planar) }),
         input_size: (w, h),
         layout,
         params: parameters(layout, bg, conversion),
@@ -618,6 +644,8 @@ struct Composite {
     pipeline: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     loads: u64,
+    // Backdrop and matte stay RGBA32F even for a byte foreground.
+    float_inputs: u64,
     bytes_per_load: u64,
 }
 
@@ -670,11 +698,30 @@ fn submit<'a, I: Into<MovieInput>>(
     }
     let reused = cached.is_some();
     let (pipe, extra, read_bytes) = match &composite {
-        Some(c) => (&c.pipeline, Some(c), c.loads * c.bytes_per_load),
+        Some(c) => (&c.pipeline, Some(c), (c.loads - c.float_inputs) * c.bytes_per_load + c.float_inputs * 16),
         None => (pipe, None, loads * 16),
     };
-    // A fused layer contributes more than the canvas. Never stamp it.
-    let frame = if extra.is_none() { crate::damage::Frame::for_canvas(e, &img) } else { None };
+    // Only the native, unresized, byte NV12 path already rounds to RGB8.
+    // Deep exports must retain sub-byte information all the way to P010.
+    #[cfg(not(target_arch = "wasm32"))]
+    let bgra = yp
+        .bgra
+        .as_ref()
+        .filter(|_| matches!(path, Path::Surface | Path::TemporarySurface) && layout.sample == 1 && kernel.patch.is_some() && extra.is_none())
+        .and_then(|control| {
+            let pass = control.prepare(&g.device, (w, h));
+            if pass.is_none() {
+                log::warn!(target: "effectcraft_gpu", "BGRA control declined {w}x{h}, packing from the regular canvas");
+            }
+            pass
+        });
+    #[cfg(not(target_arch = "wasm32"))]
+    let intermediate = if bgra.is_some() { u64::from(w) * u64::from(h) * 4 } else { 0 };
+    #[cfg(target_arch = "wasm32")]
+    let intermediate = 0;
+    let read_bytes = read_bytes + intermediate;
+    // Neither a fused layer nor a BGRA control can inherit a canvas-only stamp.
+    let frame = if extra.is_none() && intermediate == 0 { crate::damage::Frame::for_canvas(e, &img) } else { None };
     let (packed, work) = damage::plan(frame, cached.as_ref(), &kernel);
     let mut staged = 0;
     let mut buffers = if let damage::Work::Hold = work {
@@ -687,7 +734,12 @@ fn submit<'a, I: Into<MovieInput>>(
         let buffers =
             Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
         let bands = work.bands(layout, target);
-        let dispatch = Dispatch { extent, readers: bands.as_ref().map_or(1, Vec::len) };
+        let dispatch = Dispatch {
+            #[cfg(not(target_arch = "wasm32"))]
+            bgra,
+            extent,
+            readers: bands.as_ref().map_or(1, Vec::len),
+        };
         let encoder = record(e, yp, &img, dispatch, &buffers.output, pipe, extra);
         if let Some(staging) = &buffers.staging {
             let all = [(0, size)];
@@ -702,10 +754,15 @@ fn submit<'a, I: Into<MovieInput>>(
     e.submit();
     g.check_health().ok()?;
     let pixels = u64::from(w) * u64::from(h);
+    let (kind, reads) = match &work {
+        damage::Work::Hold => ("hold", 0),
+        damage::Work::Patch(p) => ("patch", p.loads * 16),
+        damage::Work::Full => ("full", read_bytes),
+    };
     match work {
         damage::Work::Hold => yp.held(path, pixels),
         damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads * 16, pixels, staged),
-        damage::Work::Full => yp.submitted(path, size, active, read_bytes, pixels, staged),
+        damage::Work::Full => yp.submitted(path, size + intermediate, active + intermediate, read_bytes, pixels, staged),
     }
     // queue_map installs the queue pin independently of the map callback.
     // The reservation also stays live through the host reader's unmap.
@@ -714,7 +771,7 @@ fn submit<'a, I: Into<MovieInput>>(
     yp.map_requested(path, size);
     let done = g.work_done()?;
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-    log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, map {size} bytes, staged {staged} bytes, reused={reused}");
+    log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, {kind} fused={} bgra_bytes={intermediate} reads={reads} map={size} staged={staged} reused={reused}", extra.is_some());
     Some(Pending { g, pipe: yp, path, map, buffers, slot, layout })
 }
 
@@ -1180,6 +1237,58 @@ mod accel_tests {
             descriptor.required_features = feature;
             let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
             exercise(&crate::Gpu::new(&adapter, device, queue).unwrap());
+        }
+    }
+
+    /// The bounds below are in half-bytes per pixel. One float readback breaks them.
+    #[test]
+    fn packed_exports_read_back_only_their_planes() {
+        use effectcraft_export::render_queue::{Channels, CodecProfile, OutputFormat, OutputModule, RenderSettings, TimeSpan, WebmVideoCodec};
+        let Some(g) = crate::tests::gpu() else { return };
+        let (w, h, frames) = (128, 64, 20);
+        let mut s = scene(w, h);
+        let rate = FrameRate::FPS_30;
+        let comp = s.p.comp_mut(s.cid).expect("the comp");
+        comp.duration = rate.tick_of(frames);
+        // Pictures that change during and after the first batch.
+        comp.layers[0].in_point = rate.tick_of(3);
+        comp.layers[1].in_point = rate.tick_of(18);
+        s.p.settings.gpu_acceleration = true;
+        let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+        for (format, profile, bytes) in [
+            (OutputFormat::H264, CodecProfile::Main, 3),
+            (OutputFormat::Hevc, CodecProfile::Main, 3),
+            (OutputFormat::Hevc, CodecProfile::Main10, 6),
+            (OutputFormat::WebM, CodecProfile::Main, 5),
+            (OutputFormat::Uncompressed, CodecProfile::Main, 8),
+            (OutputFormat::ProRes, CodecProfile::Main, 8),
+        ] {
+            let mut output = OutputModule::for_format(format);
+            output.codec.profile = profile;
+            if format == OutputFormat::WebM {
+                output.webm_codec = WebmVideoCodec::Vp9;
+                output.channels = Channels::Rgba;
+            }
+            let renderer = std::sync::Mutex::new(Some(Backend::Gpu));
+            let job = effectcraft_export::Job {
+                project: &s.p,
+                footage: &Pattern,
+                expr: None,
+                accel: Some(g),
+                comp: s.cid,
+                settings: &settings,
+                output: &output,
+                path: "/out/packed.mp4",
+                sink: Some(&|_, _| ()),
+                nested_switches: true,
+                options: effectcraft_export::JobOptions { renderer: Some(&renderer), ..Default::default() },
+            };
+            let before = g.context().transfer_stats();
+            effectcraft_export::export(&job, &mut |_| true).expect("export");
+            let after = g.context().transfer_stats();
+            let (pictures, read) = (after.readbacks - before.readbacks, after.readback_bytes - before.readback_bytes);
+            assert!((1..=frames as u64).contains(&pictures), "{format:?} {profile:?}: {pictures} readbacks");
+            assert!(2 * read <= bytes * pictures * u64::from(w * h), "{format:?} {profile:?}: {read} bytes in {pictures} readbacks");
         }
     }
 

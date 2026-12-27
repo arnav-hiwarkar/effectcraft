@@ -136,9 +136,9 @@ pub(crate) fn write_diagnostic(sink: Option<&Sink>, path: &str, data: &[u8]) -> 
     Err(io("browser diagnostics need an output sink"))
 }
 
+mod broadcast;
 #[cfg(not(target_arch = "wasm32"))]
 mod movie;
-mod broadcast;
 mod storage;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;

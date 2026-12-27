@@ -33,8 +33,16 @@ impl Format {
 
     fn validate(&self) -> Result<()> {
         let (n, d) = self.fps;
-        if !(64..=8192).contains(&self.w) || !(64..=4320).contains(&self.h) || !self.w.is_multiple_of(2) || !self.h.is_multiple_of(2)
-            || !matches!(self.depth, 8 | 10) || n == 0 || d == 0 || n > 1_000_000 || d > 1_000_000 || n > 240 * d
+        if !(64..=8192).contains(&self.w)
+            || !(64..=4320).contains(&self.h)
+            || !self.w.is_multiple_of(2)
+            || !self.h.is_multiple_of(2)
+            || !matches!(self.depth, 8 | 10)
+            || n == 0
+            || d == 0
+            || n > 1_000_000
+            || d > 1_000_000
+            || n > 240 * d
         {
             return Err("expected even SDR I420, 64x64 to 8192x4320, 8 or 10 bits and a positive rate up to 240 fps".into());
         }
@@ -173,9 +181,7 @@ fn main() -> Result<()> {
         Ok("1") => 1 << 30,
         _ => return Err("EFFECTCRAFT_SHOT_REUSE must be 0 or 1".into()),
     };
-    let owners = reuse::sweep(dir, &mut source, fmt.frame_bytes() as u64, &mut segments, budget, |raw, index, shot| {
-        measure(dir, &fmt, raw, index, shot, qp)
-    })?;
+    let owners = reuse::sweep(dir, &mut source, fmt.frame_bytes() as u64, &mut segments, budget, |raw, index, shot| measure(dir, &fmt, raw, index, shot, qp))?;
     let plan = select(frames, &segments, GUARD)?;
     let joined = dir.join("joined.ivf");
     verify::join(dir, &fmt, &segments, &owners, &plan.trials, frames, &joined)?;

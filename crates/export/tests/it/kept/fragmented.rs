@@ -255,11 +255,11 @@ fn wrong_or_torn_resume_prefixes_never_emit_a_suffix() {
 
     for (prior, length, samples) in [
         (b"initpicturX".as_slice(), 11, 1), // changed picture
-        (b"initpic", 11, 1),               // truncated reader
-        (b"initpicture", 10, 1),           // mid-fragment offset
-        (b"initpicture", 11, 0),           // stale sample count
-        (b"initpicture", 11, 2),           // stale byte count
-        (b"initpictureX", 12, 2),          // replay ended early
+        (b"initpic", 11, 1),                // truncated reader
+        (b"initpicture", 10, 1),            // mid-fragment offset
+        (b"initpicture", 11, 0),            // stale sample count
+        (b"initpicture", 11, 2),            // stale byte count
+        (b"initpictureX", 12, 2),           // replay ended early
     ] {
         let sink = Probe::default();
         assert!(replay(prior, length, samples, &sink).is_err());

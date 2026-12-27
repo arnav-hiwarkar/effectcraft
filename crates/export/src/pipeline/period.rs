@@ -304,15 +304,7 @@ fn moving_shutter(layer: &Layer) -> bool {
 /// solid transforms can change during exposure. Include hidden matte providers.
 /// A stream of unequal shutters with identical centers can otherwise make this
 /// search quadratic. Stop discovering hits when the comparison budget runs out.
-fn same_shutters(
-    job: &Cx<'_>,
-    comp: &Comp,
-    renderer: &effectcraft_render::Renderer<'_>,
-    source: u64,
-    at: u64,
-    k: u64,
-    remaining: &mut u64,
-) -> Option<bool> {
+fn same_shutters(job: &Cx<'_>, comp: &Comp, renderer: &effectcraft_render::Renderer<'_>, source: u64, at: u64, k: u64, remaining: &mut u64) -> Option<bool> {
     for offset in 0..k {
         if !running(job) {
             return None;
@@ -371,9 +363,9 @@ pub(crate) fn master_candidate(job: &Cx<'_>, comp: &Comp, total: u64) -> bool {
     {
         return false;
     }
-    comp.layers.iter().any(|layer| {
-        layer.props.any_prop(&mut |p| p.is_animated()) || layer.in_point > effectcraft_time::Tick::ZERO || layer.out_point < comp.duration
-    })
+    comp.layers
+        .iter()
+        .any(|layer| layer.props.any_prop(&mut |p| p.is_animated()) || layer.in_point > effectcraft_time::Tick::ZERO || layer.out_point < comp.duration)
 }
 
 pub(crate) fn master_hits(job: &Cx<'_>, comp: &Comp, total: u64, room: usize) -> Option<Vec<Hit>> {

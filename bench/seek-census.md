@@ -1,0 +1,68 @@
+# Decoder work per exported picture
+
+Run the standalone `seek_census` example once per process. It opens a real
+video file through MediaPool, builds a timeline at source cadence, and exports
+a software H.264 movie with audio off. It snapshots process-wide GOP counters
+after probing the source and again after Export returns. Other decoding in
+the same process would contaminate the totals.
+
+For a 0.27.1 comparison, use the identical example source in a clean build
+of `2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd` and in the candidate.
+Build each with `cargo build --release --locked -p effectcraft-export --example seek_census`.
+Record the commits, driver and input hashes, codec patches, thread count and
+binary hashes. Use the same constant-rate video with at least 300 frames
+and a single long closed GOP for the distant-position case. Confirm actual
+sync samples before interpreting the results. Each output directory must be new.
+
+```sh
+target/release/examples/seek_census source.mp4 linear 0:120
+target/release/examples/seek_census source.mp4 trimmed 180:120
+target/release/examples/seek_census source.mp4 edits 0:37 180:29 50:54
+target/release/examples/seek_census source.mp4 simultaneous 0+180:120
+```
+
+The first three jobs show one source position per picture. The last shows
+two portions of the same file side by side. Repeat with an intra-only
+source to separate cheap sync resets from costly preroll. Validate each
+export's presentation times and decoded frames against its paired run
+before interpreting wall time.
+
+- `pictures_per_output` counts decoder output, including unwanted pictures.
+- `packets_per_output` counts compressed samples fed, including lookahead.
+  A delayed decoder can emit fewer pictures than samples supplied.
+- `seeks` counts restarts. An intra-only source can restart frequently and
+  still decode about one picture per output.
+- A trimmed job can pay for its first preroll once. Increasing the output
+  duration distinguishes this cost from repeated redecoding. Compare
+  simultaneous reads to the demand for two positions per output.
+
+Use this probe to diagnose source access. It exercises ordinary continuous
+Export. For the separate cut-group experiment, pass interior composition
+times to `effectcraft_export::export_cut_groups_async`. That mode flushes
+one independent AVC encoder per shot, preserves the continuous audio clock,
+and bypasses interval-based packet caches. The configured keyframe interval
+must cover the longest shot. The test
+`irregular_cuts_are_independent_in_display_order_even_after_a_one_frame_ripple`
+checks random access after a one-frame trim at fractional cadence.
+
+## Paired decoder receipts
+
+Run the two builds from separate paths on the same moving constant-rate source.
+
+```sh
+python3 bench/export-pair/seek.py source.mp4 base/seek_census head/seek_census seek.jsonl
+```
+
+The runner alternates arm order across five pairs per case. It records source
+sync positions, input and executable hashes, thread count, raw decoder counts
+and output hashes. It checks presentation cadence, geometry, colour tags and
+every native decoded frame against the first output in that case. A missing
+final `complete` record means the comparison is incomplete. Keep the build
+revisions and patch receipts alongside the JSON lines.
+
+Read `pictures_per_output` beside `pictures_per_position`. The simultaneous
+case needs two distinct source positions per output. A ratio near two per
+output there is consistent with one decode per requested position. Compare
+the trimmed and linear cases before diagnosing a repeated seek. In the
+single-position case below 1.5 pictures per output, deprioritize redundant
+decode work for that source. These ratios do not measure whole-export speed.

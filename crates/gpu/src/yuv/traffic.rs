@@ -55,9 +55,9 @@ pub struct PackedTraffic {
     pub submitted_pixels: u64,
     /// Pixels mapped again without a packing dispatch or staging copy.
     pub held_pixels: u64,
-    /// Logical bytes from RGBA8 or RGBA32F taps including repeated mean-colour edges and transparent filter taps.
+    /// Logical bytes from BGRA8, RGBA8 or RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,
-    /// Includes the padding subset reported in `padding`.
+    /// Includes padding and any intermediate BGRA render attachment writes.
     pub storage_writes: u64,
     pub padding: u64,
     /// Explicit storage-to-staging copy, each direction separately.

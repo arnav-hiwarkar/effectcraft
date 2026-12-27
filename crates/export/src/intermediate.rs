@@ -243,10 +243,7 @@ impl ProResIntermediate {
         let movie = isobmff::open(self.movie.as_ref()).ok()?;
         let [track] = movie.tracks.as_slice() else { return None };
         let [entry] = track.entries.as_slice() else { return None };
-        if track.kind != TrackKind::Video
-            || !track.edits.is_empty()
-            || i64::from(track.timescale) != self.rate.num
-            || track.samples.len() as u64 != self.frames
+        if track.kind != TrackKind::Video || !track.edits.is_empty() || i64::from(track.timescale) != self.rate.num || track.samples.len() as u64 != self.frames
         {
             return None;
         }

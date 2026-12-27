@@ -39,9 +39,10 @@ fn warp_at(gid: vec2<u32>) {
     let seed = P.u[0].z;
     let flags = P.u[0].w;
     let b = P.f[4];
-    var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    // Cropped shutter sums have local storage and absolute sample centres.
-    // All other warps set the origin to zero.
+    // A compact single-pose result reads the full backdrop at u[2].xy.
+    // A cropped shutter sum reads a local backdrop at zero. Both use
+    // absolute sample centres based on u[1].xy.
+    var d = textureLoad(aux, vec2<i32>(x, y) + vec2<i32>(P.u[2].xy), 0);
     let fx = f32(x + i32(P.u[1].x)) + 0.5;
     let fy = f32(y + i32(P.u[1].y)) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
@@ -73,8 +74,12 @@ fn warp_at(gid: vec2<u32>) {
     var s = sample(src, sampling, px, py);
     if ((flags & 1u) != 0u) {
         // A plain weighted sum, colour at zero alpha included (averaging sub-samples must not
-        // drop it).
+        // drop it). u[1].z counts additional equal placements in this
+        // unquantized sum. Keep the rounding of every original addition.
         d = d + s * P.f[3].y;
+        for (var i = 0u; i < P.u[1].z; i++) {
+            d = d + s * P.f[3].y;
+        }
         store_warp(vec2<i32>(x, y), d);
         return;
     }
@@ -108,7 +113,9 @@ fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let mode = P.u[0].x;
-    let d = textureLoad(aux, p, 0);
+    // A compact output reads its backdrop at the absolute destination.
+    // The offset is zero on full-frame blends.
+    let d = textureLoad(aux, p + vec2<i32>(P.u[2].xy), 0);
     // For a cropped shutter sum, u[1] holds its origin and dimensions.
     // Outside its support still run the usual stencil and quantization.
     var s = vec4<f32>(0.0);
@@ -1087,6 +1094,20 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
     store_q(p, px, P.f[4].x, P.f[4].y);
 }
 
+// Bilinear alpha of a white solid, with the same centre convention and
+// interpolation order as sample_bilinear_at_origin, including clipped corners.
+fn adjustment_alpha(p: vec2<i32>) -> f32 {
+    let f = (vec2<f32>(p) + vec2<f32>(0.5) + P.f[1].xy) - vec2<f32>(0.5);
+    let base = floor(f);
+    let t = f - base;
+    let size = vec2<f32>(P.u[0].yz);
+    let a = select(vec2<f32>(0.0), vec2<f32>(1.0), (base >= vec2<f32>(0.0)) & (base < size));
+    let b = select(vec2<f32>(0.0), vec2<f32>(1.0), (base >= vec2<f32>(-1.0)) & (base + vec2<f32>(1.0) < size));
+    let top = a.x * a.y + (b.x * a.y - a.x * a.y) * t.x;
+    let bot = a.x * b.y + (b.x * b.y - a.x * b.y) * t.x;
+    return top + (bot - top) * t.y;
+}
+
 // Adjustment layer finish (Renderer::draw_adjustment): canvas `src` moves toward the adjusted
 // comp `aux` by the footprint's alpha × opacity. The footprint is `data` (RGBA f32 rows of
 // u[0].x pixels); f[0].x = opacity.
@@ -1095,6 +1116,19 @@ fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
     let p = vec2<i32>(gid.xy);
     if (p.x >= dims.x || p.y >= dims.y) {
+        return;
+    }
+    // A zero stride means a virtual white matte. u[1] gives the
+    // adjusted and output origins in the original canvas, respectively.
+    if (P.u[0].x == 0u) {
+        let pos = p + vec2<i32>(P.u[1].zw);
+        let local = pos - vec2<i32>(P.u[1].xy);
+        var color = textureLoad(src, pos, 0);
+        if (all(local >= vec2<i32>(0)) && all(local < vec2<i32>(textureDimensions(aux)))) {
+            let k = adjustment_alpha(pos) * P.f[0].x;
+            color = color + (textureLoad(aux, local, 0) - color) * k;
+        }
+        store_q(p, color, P.f[0].y, P.f[0].z);
         return;
     }
     let c = textureLoad(src, p, 0);

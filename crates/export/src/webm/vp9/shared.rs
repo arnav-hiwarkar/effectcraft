@@ -161,12 +161,12 @@ impl Shared {
                     self.proof = Proof::Probe { packets, last, permit };
                 }
             }
-            Proof::Probe { packets, last: before, mut permit } => {
-                if packets.color == frame.data && packets.alpha == frame.alpha && last().is_some_and(|after| after == before) {
-                    drop(before);
-                    permit.shrink_to(Stage::Encode, packets.color.capacity() + packets.alpha.as_ref().map_or(0, Vec::capacity));
-                    self.proof = Proof::Stable { packets, _permit: permit };
-                }
+            Proof::Probe { packets, last: before, mut permit }
+                if packets.color == frame.data && packets.alpha == frame.alpha && last().is_some_and(|after| after == before) =>
+            {
+                drop(before);
+                permit.shrink_to(Stage::Encode, packets.color.capacity() + packets.alpha.as_ref().map_or(0, Vec::capacity));
+                self.proof = Proof::Stable { packets, _permit: permit };
             }
             _ => {}
         }

@@ -553,11 +553,8 @@ fn text_layer_at(id: &str, ctx: &EffectCtx, b: &Buf, crop: bool) -> Option<(Text
     };
     let op = plan.look.opacity;
     // Omitted samples must really be +0 after opacity multiplication.
-    let window = if crop && op.is_finite() && op.is_sign_positive() {
-        GlyphWindow::clipped(&b.img, &plan.polys, plan.r, &plan.look)
-    } else {
-        GlyphWindow::full(&b.img)
-    };
+    let window =
+        if crop && op.is_finite() && op.is_sign_positive() { GlyphWindow::clipped(&b.img, &plan.polys, plan.r, &plan.look) } else { GlyphWindow::full(&b.img) };
     let (fill, ring) = text_coverage(window, &plan.polys, plan.r, &plan.look);
     let mut coverage = Image::new(window.w as u32, window.h as u32);
     coverage.data.par_iter_mut().enumerate().for_each(|(i, px)| {

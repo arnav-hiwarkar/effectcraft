@@ -52,6 +52,9 @@ impl<F: Default> Slots<F> {
 
 impl Slots {
     pub(super) fn reusable(request: Request, budget: usize) -> io::Result<Self> {
+        if request.provider.surface_depth().is_some() {
+            return Err(invalid("packed FFmpeg input needs the owned picture API"));
+        }
         // Request validation bounds all arithmetic even on 32-bit targets.
         let pixels = (request.width * request.height) as usize;
         let chroma = request.chroma_samples();

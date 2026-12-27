@@ -102,9 +102,14 @@ fn cancellation_at_delivery_drain_preserves_a_complete_alpha_and_sound_preview()
     let settings = RenderSettings { time_span: TimeSpan::Custom { start: RATE.tick_of(74), end: RATE.tick_of(77) }, ..Default::default() };
     let output = OutputModule { format: OutputFormat::Uncompressed, channels: Channels::Rgba, audio: AudioOutput::On, ..Default::default() };
     let delivery = pass(&scene, &settings, &output, &target);
-    let result = block_on(export_adaptive_async(&[&small, &middle], COST, delivery, WINDOW, &Cancellation::default(), &mut |event| {
-        !matches!(event, Event::Progress { index: 2, progress } if progress.done == progress.total)
-    }));
+    let result = block_on(export_adaptive_async(
+        &[&small, &middle],
+        COST,
+        delivery,
+        WINDOW,
+        &Cancellation::default(),
+        &mut |event| !matches!(event, Event::Progress { index: 2, progress } if progress.done == progress.total),
+    ));
     assert!(matches!(result.status, Status::Cancelled), "{result:?}");
     assert!(matches!(result.published.as_slice(), [p] if p.report.path == small));
     assert!(std::fs::metadata(middle).is_err() && std::fs::metadata(target).is_err());
@@ -157,12 +162,10 @@ fn half_rate_proxy_retains_even_motion_but_cannot_predict_an_odd_flash() {
     comp.background = [0.0; 3];
     comp.frame_rate = rate;
     let layer = &mut comp.layers[0];
-    layer.props.prop_mut("transform/position").unwrap().keys = (0..6)
-        .map(|i| Keyframe::new(rate.tick_of(i), Value::Vec3([24.0 + 4.0 * i as f64, 32.0, 0.0])))
-        .collect();
-    layer.props.prop_mut("transform/opacity").unwrap().keys = (0..6)
-        .map(|i| Keyframe::new(rate.tick_of(i), Value::Scalar(if i == 3 { 0.0 } else { 100.0 })))
-        .collect();
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        (0..6).map(|i| Keyframe::new(rate.tick_of(i), Value::Vec3([24.0 + 4.0 * i as f64, 32.0, 0.0]))).collect();
+    layer.props.prop_mut("transform/opacity").unwrap().keys =
+        (0..6).map(|i| Keyframe::new(rate.tick_of(i), Value::Scalar(if i == 3 { 0.0 } else { 100.0 }))).collect();
     let settings = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(6) }, ..Default::default() };
     let output = OutputModule::for_format(OutputFormat::Uncompressed);
     let control = RenderSettings { resolution: 0.5, ..settings.clone() };
@@ -230,7 +233,13 @@ fn matte_loop() -> (Project, ItemId) {
     matte.switches.video = false;
     matte.props.prop_mut("transform/position").unwrap().keys = (0..120)
         .map(|i| {
-            let x = if i == 56 { 108.5 } else if i % 2 == 0 { 64.5 } else { 80.5 };
+            let x = if i == 56 {
+                108.5
+            } else if i % 2 == 0 {
+                64.5
+            } else {
+                80.5
+            };
             Keyframe::new(RATE.tick_of(i), Value::Vec3([x, 48.5, 0.0]))
         })
         .collect();

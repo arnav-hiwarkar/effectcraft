@@ -13,17 +13,8 @@ const U: [u8; 1024] = [120; 1024];
 const V: [u8; 1024] = [145; 1024];
 
 fn session(receipt: bool, remaining: usize) -> io::Result<(Hold<'static>, UnixStream)> {
-    let request = Request {
-        provider: Provider::SvtAv1P10,
-        width: 64,
-        height: 64,
-        frames: 9,
-        keyint: 3,
-        fps_num: 30000,
-        fps_den: 1001,
-        target_kbps: 1000,
-        threads: 1,
-    };
+    let request =
+        Request { provider: Provider::SvtAv1P10, width: 64, height: 64, frames: 9, keyint: 3, fps_num: 30000, fps_den: 1001, target_kbps: 1000, threads: 1 };
     let (job, mut wire) = super::super::tests::session(request.keyint)?;
     let mut cfg = EncoderConfig::new(64, 64, request.fps_num, request.fps_den);
     cfg.keyint = request.keyint;
@@ -159,17 +150,7 @@ fn final_prefix_keeps_every_display_tick_and_decodes_from_its_own_key() -> io::R
 
 #[test]
 fn a_key_heavy_prefix_can_exceed_the_target_even_when_whole_groups_fit() {
-    let request = Request {
-        provider: Provider::SvtAv1P10,
-        width: 64,
-        height: 64,
-        frames: 6,
-        keyint: 3,
-        fps_num: 25,
-        fps_den: 1,
-        target_kbps: 50,
-        threads: 1,
-    };
+    let request = Request { provider: Provider::SvtAv1P10, width: 64, height: 64, frames: 6, keyint: 3, fps_num: 25, fps_den: 1, target_kbps: 50, threads: 1 };
     let packet = |size, tick| HardwarePacket { data: vec![0; size], pts: tick, dts: tick, key: tick == 0 };
     let seed = [packet(600, 0), packet(50, 1), packet(50, 2)];
     assert!(movie_fits(request, &seed));

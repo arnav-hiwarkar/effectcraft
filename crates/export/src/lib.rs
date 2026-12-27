@@ -40,9 +40,12 @@ pub mod cert;
 pub mod content;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod credits;
+mod cuts;
+pub use cuts::export_cut_groups_async;
 mod deep;
 mod egraph;
 mod encode;
+pub mod encoder_helper;
 pub mod exr_out;
 mod forecast;
 pub mod frontier;
@@ -103,7 +106,9 @@ use effectcraft_render::{ExprHost, FootageSource};
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
 pub use encode::fragment::{FragmentStream, FragmentedMp4, ResumingStream};
-pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key};
+pub use hardware::{
+    HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key,
+};
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
@@ -230,7 +235,9 @@ pub struct JobOptions<'a> {
     /// frames whose pictures and output settings are the same are taken from there. Used by
     /// strict jobs that write files. [`export`] and [`export_async`] reuse rate-controlled
     /// streams only as a whole. An edit that changes a picture invalidates that history.
-    /// See [`RenderTiming::reused_frames`].
+    /// With `EFFECTCRAFT_TESSERA_REVISION_INPUTS=1` eligible CPU AVC jobs
+    /// may also keep generated 8-bit pictures for edits. These still pass
+    /// through the encoder and do not count as [`RenderTiming::reused_frames`].
     pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
     /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
     /// files still being encoded (`None`: no limit). Going past it fails the job with no
@@ -426,11 +433,8 @@ async fn export_with_setup(
     // A configured provider may decline later, creating Kept during
     // movie admission. Preserve explicit spill permission across that
     // boundary, but never splice bitrate histories on fallback.
-    cx.rate_reuse = if policy == kept::RateReuse::Groups && job.options.hardware.is_some() && hardware::takes(job.output.format) {
-        kept::RateReuse::Whole
-    } else {
-        policy
-    };
+    cx.rate_reuse =
+        if policy == kept::RateReuse::Groups && job.options.hardware.is_some() && hardware::takes(job.output.format) { kept::RateReuse::Whole } else { policy };
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
     if let Some(a) = job.accel {

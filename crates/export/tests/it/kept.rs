@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use effectcraft_color::Label;
-use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path};
+use effectcraft_export::render_queue::{
+    AudioOutput, Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path,
+};
 use effectcraft_export::{ExportError, Job, JobOptions, export, export_spliced};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_media::MediaPool;
@@ -16,6 +18,9 @@ use effectcraft_time::{FrameRate, Tick};
 use crate::support::{H, W, write_tone};
 
 mod fragmented;
+mod identity;
+mod revision_inputs;
+mod ripple;
 
 const FRAMES: u64 = 26;
 const KEYINT: u32 = 6;
@@ -75,6 +80,7 @@ enum Policy {
     Groups,
     Default,
     Continuous,
+    Stream,
     Even,
 }
 
@@ -106,7 +112,13 @@ fn run_with_settings(
         path,
         sink: None,
         nested_switches: true,
-        options: JobOptions { strict_footage: true, kept: kept.map(|c| &**c), ..Default::default() },
+        options: JobOptions {
+            strict_footage: true,
+            kept: kept.map(|c| &**c),
+            // Cross the streaming threshold with the same small movie.
+            cache_budget: matches!(policy, Policy::Stream).then_some(1),
+            ..Default::default()
+        },
     };
     let mut done = 0;
     let mut progress = |p: &effectcraft_export::Progress| {
@@ -119,10 +131,14 @@ fn run_with_settings(
         Policy::Groups => export_spliced(&job, &mut progress),
         Policy::Default => export(&job, &mut progress),
         Policy::Continuous => block_on(effectcraft_export::export_continuous_async(&job, &mut progress)),
+        Policy::Stream => block_on(effectcraft_export::export_continuous_spill_async(&job, &mut progress)),
         Policy::Even => block_on(effectcraft_export::export_even_groups_async(&job, &mut progress)),
     }
     .unwrap();
     assert_eq!((done, report.frames), (FRAMES, FRAMES));
+    if matches!(policy, Policy::Stream) && report.timing.reused_frames > 0 {
+        assert!(report.timing.encoder.contains("streamed complete video from disk"));
+    }
     if let Some(cache) = kept {
         cache.flush();
     }
@@ -243,6 +259,36 @@ fn default_export_rejects_mixed_histories_even_when_every_group_is_cached() {
 }
 
 #[test]
+fn a_cut_straddling_edit_cannot_borrow_the_old_avc_tail_even_with_an_idr_at_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let square = &mut p.comp_mut(comp).unwrap().layers[0];
+    (square.in_point, square.out_point) = (at(4), at(9));
+    let changed = edited(&p, comp);
+    for interval in [1, KEYINT] {
+        let om = OutputModule { keyframe_interval: interval, audio: AudioOutput::On, ..OutputModule::for_format(OutputFormat::H264) };
+        let cache = DiskCache::open(dir.join(format!("history-{interval}")), 1 << 30).unwrap();
+        let cached = |p: &Project, policy| run_with_policy(dir, (p, comp), &om, Some(&cache), policy);
+        let original = run_with_policy(dir, (&p, comp), &om, None, Policy::Default).0;
+        let fresh = run_with_policy(dir, (&changed, comp), &om, None, Policy::Default).0;
+        assert!(original != fresh);
+        assert!(cached(&p, Policy::Default) == (original.clone(), 0));
+        assert!(cached(&p, Policy::Stream) == (original.clone(), FRAMES));
+        // A visible edit invalidates even the unchanged suffix. Seed with
+        // the buffered writer so the test needs no private spill space.
+        assert!(cached(&changed, Policy::Default) == (fresh.clone(), 0));
+        assert!(cached(&changed, Policy::Stream) == (fresh, FRAMES));
+        assert!(cached(&p, Policy::Continuous) == (original, FRAMES));
+        if interval == 1 {
+            let first = cached(&changed, Policy::Groups);
+            assert_eq!(first.1, 0);
+            assert!(cached(&changed, Policy::Groups) == first);
+        }
+    }
+}
+
+#[test]
 fn continuous_rate_control_never_combines_independently_cached_groups() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -264,6 +310,32 @@ fn continuous_rate_control_never_combines_independently_cached_groups() {
         assert!(whole(&changed, &cache) == (fresh.clone(), edit_hits), "{name}: edit");
         assert!(whole(&changed, &cache) == (fresh, FRAMES), "{name}: repeat edit");
         assert!(whole(&p, &cache) == (original, FRAMES), "{name}: undo");
+    }
+}
+
+/// Six groups on three workers, including a one-frame tail. Compare the
+/// complete mux (AAC, edit list and reordered video samples included).
+#[test]
+fn independent_avc_groups_mux_identically_across_worker_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (p, comp) = project(dir);
+    let export = |threads, om: &OutputModule| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap()
+            .install(|| run_with_policy(dir, (&p, comp), om, None, Policy::Even).0)
+    };
+    for (name, mut om) in modules().into_iter().filter(|(_, om)| om.format == OutputFormat::H264) {
+        om.keyframe_interval = 5;
+        // Exercise multiple slices even though the source is only 48 rows tall.
+        om.resize.enabled = true;
+        om.resize.width = 192;
+        om.resize.height = 144;
+        om.audio = AudioOutput::On;
+        assert!(export(1, &om) == export(3, &om), "{name}: parallel groups changed the MP4");
     }
 }
 
@@ -742,13 +814,7 @@ fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
         mp4.keyframe_interval = KEYINT;
         mp4.codec.rate_control = mode;
         mp4.audio = AudioOutput::Off;
-        let webm = OutputModule {
-            format: OutputFormat::WebM,
-            webm_codec: WebmVideoCodec::Av1,
-            audio: AudioOutput::On,
-            audio_channels: 1,
-            ..mp4.clone()
-        };
+        let webm = OutputModule { format: OutputFormat::WebM, webm_codec: WebmVideoCodec::Av1, audio: AudioOutput::On, audio_channels: 1, ..mp4.clone() };
         // A warm rate-controlled stream is indivisible. On an edit only
         // the quality path can mix hits and a newly encoded middle GOP.
         let hits = if rated(&mp4) { 0 } else { FRAMES - u64::from(KEYINT) };
@@ -872,9 +938,8 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
 fn alternating_files_after_reopen(dir: &Path, project: &mut Project, comp: ItemId) {
     let layers = &mut project.comp_mut(comp).unwrap().layers;
     layers.remove(0);
-    layers[0].props.prop_mut("transform/position").unwrap().keys = (0..FRAMES)
-        .map(|k| Keyframe::new(at(k as i64), Value::Vec3([if k % 2 == 0 { 6.0 } else { 53.0 }, 24.0, 0.0])))
-        .collect();
+    layers[0].props.prop_mut("transform/position").unwrap().keys =
+        (0..FRAMES).map(|k| Keyframe::new(at(k as i64), Value::Vec3([if k % 2 == 0 { 6.0 } else { 53.0 }, 24.0, 0.0]))).collect();
     let output = OutputModule::for_format(OutputFormat::PngSequence);
     let cold = run(dir, (project, comp), &output, None).0;
     assert_ne!(cold[0], cold[1]);

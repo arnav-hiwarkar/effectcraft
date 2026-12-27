@@ -33,6 +33,14 @@ Use Python 3.11 or newer and FFmpeg with ffprobe. The default run alternates ord
 
 The comparison reports median paired job wall ratios and maximum RSS per side. It requires all repeats, stable binary identity, matching geometry and native pixel format, matching decoded hashes for every frame, and motion except in the covered control. Changed compressed outputs require separate quality analysis. The comparison withholds speedups for those cases. One repetition is a screening result only. File equality is stricter than decoded pixel equality. Neither establishes correct presentation timestamps or colour metadata.
 
+The final rows give equal weight to each requested case. For job wall time,
+process wall time and peak RSS, divide baseline by candidate inside each pair,
+take the median per case, then report the geometric mean and the smallest
+ratio with its case. Values above one favour the candidate. The two MiB
+columns separately show maximum peaks. A missing or rejected case withholds
+all aggregates. Runs below five pairs are screens. Keep compressed-only and
+full-corpus summaries separate.
+
 ## Diagnosing a changed Main10 sample
 
 Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.
@@ -65,55 +73,6 @@ The default raw-only set runs 60 and 300 frames at 640×360. Narrow it with `--f
 Receipts identify the binary, requested switch, repeat, load and transition extrema. The runner alternates order and exits unsuccessfully on a broken witness or any changed decoded frame across settings or repetitions. Treat interrupted or failed sets as incomplete. Use `--cpu` for process user plus system milliseconds divided by output frames. It includes startup and project creation, and excludes validation. Never treat a contended run as evidence of speedup. Use this separate same-binary experiment only with its own runner. The two-binary comparator intentionally rejects identical executables.
 
 Both runners accept `--cpu` and report average cores as process CPU seconds divided by process elapsed seconds. The continuous-motion census additionally rejects adjacent duplicate decoded frames, even when both settings produce the same freeze. That rule is specific to these five witnesses. Ordinary projects can contain valid holds.
-
-## File-backed decoder work (unmeasured)
-
-The procedural footage above has no decoder. For real video use the separate
-[seek census example](../seek-census.md) from the integrated fork. Place the
-same example source in each archived tree, including the 0.27.1 baseline.
-Record both source revisions, the example hash and any build repairs alongside
-the receipts. Use distinct compiled example binaries. This runner requires
-Python 3.11+, ffprobe and FFmpeg on Linux.
-
-Prepare two 300-picture versions of the same moving sequence with even
-dimensions, one video sample per picture and constant, zero-origin presentation
-times. One should have a single closed GOP and the other independent frames.
-A sync flag is evidence of container indexing. It alone cannot prove codec
-independence. Check the source encoding configuration separately.
-
-```sh
-python3 -B bench/export-pair/seek.py long.jsonl long-gop.mp4 "$BASE_SEEK" "$HEAD_SEEK"
-python3 -B bench/export-pair/seek.py intra.jsonl all-intra.mp4 "$BASE_SEEK" "$HEAD_SEEK"
-```
-
-Each repetition alternates binary order by case. The runner launches a fresh
-export process for linear playback, trims at frame 180, three discontinuous
-edits and simultaneous positions 180 frames apart. It removes all inherited
-EffectCraft settings. The runner checks packet presentation times with
-rational arithmetic, hashes every decoded AVC frame and requires matching
-output across builds and repeats. Require the final completion record.
-Keep error rows for diagnosis and withhold conclusions on incomplete runs.
-The source is read for hashing before each job, so this is a warm-file
-experiment. The counters describe the export process only. The separate
-validation decoder is outside their scope.
-
-Use the following decision rule for the repeated-decoding hypothesis.
-
-* Report both pictures and compressed packet feeds. Decoder delay or read-ahead
-  can make them differ. Seeks alone cannot establish expensive work.
-* For simultaneous positions, two requested pictures per output are useful.
-  Normalize by distinct requested positions per instant. The 120-picture dual
-  case requests 240 positions. Do not count the second layer as waste.
-* Compare 30 and 120 outputs with the same start. The difference in emitted
-  pictures divided by added requested positions estimates the ongoing cost.
-  A fixed initial preroll cancels. A negative difference is reported as null
-  because scheduling and lookahead can change. This is a difference between
-  separate exports, not a trace of individual decoder calls.
-* Retire the repeated-decoding hypothesis for a regime if sustained work is
-  consistently below 1.5 pictures per requested position. Investigate higher
-  ratios against the all-intra control. A single costly trim can still justify
-  addressing first-picture latency. Neither ratio by itself establishes an
-  export speedup.
 
 ## Supplementary four-binary HEVC screen (unmeasured)
 

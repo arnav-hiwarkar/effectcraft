@@ -76,12 +76,7 @@ fn endpoints(old: &[Draw], now: &[Draw]) -> Change {
 
 impl Frame {
     pub(crate) fn snapshot(self: &Arc<Self>) -> Snapshot {
-        Snapshot {
-            frame: Arc::downgrade(self),
-            stack: self.stack.clone(),
-            size: (self.image.width, self.image.height),
-            levels: self.image.levels,
-        }
+        Snapshot { frame: Arc::downgrade(self), stack: self.stack.clone(), size: (self.image.width, self.image.height), levels: self.image.levels }
     }
 
     pub(crate) fn changed_since(&self, prior: &Snapshot) -> Change {
@@ -174,6 +169,70 @@ fn dirty_tiles(size: (u32, u32), old: &[Draw], now: &[Draw], current: &[u32]) ->
     // pixel. matches[i] identifies every exact counterpart in the old stack.
     let matches: Vec<u32> = now.iter().map(|draw| old.iter().enumerate().fold(0, |bits, (i, prior)| bits | (u32::from(draw.same(prior)) << i))).collect();
     coverage(size, old).into_iter().zip(current).enumerate().filter_map(|(i, (a, &b))| (!held(a, b, &matches)).then_some(i)).collect()
+}
+
+/// Diagnostic only. Count the dependency mask before the sparse/dense
+/// dispatch decision. Never use the pixel scans below to omit work.
+fn census(size: (u32, u32), stack: &[Draw], sources: &[Arc<Buf>], current: &[u32], dirty: Option<&[usize]>) {
+    let (w, h) = size;
+    let cols = w.div_ceil(SIDE);
+    let packs = w.div_ceil(64);
+    let mut packed = vec![false; (packs * h.div_ceil(SIDE)) as usize];
+    // An integer translation with bilinear filtering samples exact texels.
+    // Classify only complete tiles of an opaque top draw. Read the prepared
+    // CPU body so masks, text and styles cannot impersonate a solid.
+    let opaque: Vec<_> = stack
+        .iter()
+        .zip(sources)
+        .map(|(draw, body)| {
+            let p = &draw.plan.params;
+            let [x, y] = [p.f[0][2], p.f[1][2]];
+            let img = &body.img;
+            if draw.plan.depth != 0
+                || p.u[0][1] != 1
+                || p.f[3][0] != 1.0
+                || p.f[0] != [1.0, 0.0, x, 0.0]
+                || p.f[1] != [0.0, 1.0, y, 0.0]
+                || p.f[2] != [0.0, 0.0, 1.0, 0.0]
+                || x.fract() != 0.0
+                || y.fract() != 0.0
+                || !img.data.iter().all(|px| px[3] == 1.0)
+            {
+                return None;
+            }
+            let first = img.data.first()?;
+            Some((x, y, img.width, img.height, img.data.iter().all(|px| px == first)))
+        })
+        .collect();
+    let mut counts = [0usize; 4];
+    let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+    let n = dirty.map_or(current.len(), <[usize]>::len);
+    for i in 0..n {
+        let tile = dirty.map_or(i, |ids| ids[i]);
+        let (x, y) = (tile as u32 % cols, tile as u32 / cols);
+        let group = x / 4;
+        packed[(y * packs + group) as usize] = true;
+        bounds = union(bounds, [group, y, group + 1, y + 1]);
+        let mask = current[tile];
+        let class = if mask == 0 {
+            0
+        } else if let Some((dx, dy, width, height, uniform)) = opaque[(31 - mask.leading_zeros()) as usize]
+            && (x * SIDE) as f32 + dx >= 0.0
+            && (y * SIDE) as f32 + dy >= 0.0
+            && ((x + 1) * SIDE).min(w) as f32 + dx <= width as f32
+            && ((y + 1) * SIDE).min(h) as f32 + dy <= height as f32
+        {
+            if uniform { 1 } else { 2 }
+        } else {
+            3
+        };
+        counts[class] += 1;
+    }
+    let [clear, solid, cover, drawn] = counts;
+    let [x0, y0, x1, y1] = bounds;
+    let rect = x1.saturating_sub(x0) * y1.saturating_sub(y0);
+    let changed = packed.iter().filter(|&&v| v).count();
+    log::trace!(target: "effectcraft_damage", "{w}x{h} layers={} dirty={n}/{} clear={clear} solid={solid} cover={cover} drawn={drawn} packs64x16={changed} rect={rect}", stack.len(), current.len());
 }
 
 fn origin(i: usize, cols: u32) -> [f32; 2] {
@@ -320,7 +379,9 @@ fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sou
     let (w, h) = size;
     let root = r.depth() == 0;
     let levels = r.pipe().levels;
+    let trace = log::log_enabled!(target: "effectcraft_damage", log::Level::Trace);
     if stack.is_empty() {
+        log::trace!(target: "effectcraft_damage", "{w}x{h} empty");
         // The shared transparent image is already exact at every bit depth.
         // Stamp it for this encoder even if no GPU work needs submitting.
         let mut image = e.zeros(w, h);
@@ -349,12 +410,19 @@ fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sou
         && old.stack.len() == stack.len()
         && old.stack.iter().zip(&stack).all(|(a, b)| a.same(b))
     {
+        log::trace!(target: "effectcraft_damage", "{w}x{h} dirty=0/{total} exact hold");
         return Some(Some(old.image.clone()));
     }
     let current = coverage(size, &stack);
     let mut patch = None;
+    if trace && previous.is_none() {
+        census(size, &stack, &sources, &current, None);
+    }
     if let Some(old) = previous {
         let ids = dirty_tiles(size, &old.stack, &stack, &current);
+        if trace {
+            census(size, &stack, &sources, &current, Some(&ids));
+        }
         if ids.is_empty() {
             log::trace!(target: "effectcraft_gpu", "damage: held all {total} groups");
             return Some(Some(old.image.clone()));

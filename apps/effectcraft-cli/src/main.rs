@@ -155,6 +155,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            8-bit. Add @sha256:HEX to the name to pin
                                            the program. Their speed and quality are unmeasured. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
+                                           Linux ffmpeg-aom-rt8@sha256:HEX=/absolute/path/to/ffmpeg uses libaom AV1.
+                                           Linux ffmpeg-shm-rt8@sha256:HEX=/absolute/path/to/effectcraft-ffmpeg
+                                           uses the separate shared-memory encoder. For either FFmpeg route,
+                                           =installed selects the named binary in helpers/ beside this CLI. No PATH search.
                                            Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.
                                            Each bridge receives its own API selection. Probe packets alone cannot
                                            confirm hardware execution. See docs/tessera/hardware.md.
@@ -184,6 +188,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            falls back before dispatch. See timing.encoder for the requested level.
                                            Linux aom-av1-luma-grain@sha256:HEX requests added AV1 luma grain
                                            for clean masters. It changes displayed pixels and keeps all effects.
+                                           For HEVC and AV1, --bitrate selects bitrate mode unless --rate-control
+                                           is explicit. With --rate-control quality use --video-quality, never
+                                           --jpeg-quality. Render quality (--quality best|draft) is independent.
                                            Add -intent to the API name (e.g. vt-intent) to try an uncalibrated
                                            HEVC quality mapping or a guarded bitrate. A video size miss over
                                            5% aborts publication. This does not establish equal image quality.
@@ -1190,6 +1197,9 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         return usage_err("--video-helper requires H.264, HEVC or AV1 output");
     }
     // Refuse settings the general queue parser would clamp or ignore.
+    if args.flag("--jpeg-quality") {
+        return usage_err("--jpeg-quality cannot set video helper quality. Use --rate-control quality and --video-quality for HEVC or AV1");
+    }
     if args.opt("--bitrate").is_some_and(|s| !matches!(s.parse::<u32>(), Ok(50..=500_000))) {
         return usage_err("--video-helper requires an integer bitrate from 50 to 500000 kbps");
     }
@@ -1205,11 +1215,14 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
     if let Some(point) = args.opt("--video-quality")
         && (control != Some(RateControlMode::Quality) || !matches!(point.parse::<u8>(), Ok(1..=100)))
     {
-        return usage_err("--video-quality needs --rate-control quality and an integer from 1 to 100 for HEVC software fallback");
+        return usage_err("--video-quality needs --rate-control quality and an integer from 1 to 100 for HEVC or AV1");
     }
     let adapters = specs.into_iter().map(str::parse::<VideoAdapter>).collect::<Result<Vec<_>, _>>().map_err(Failure::Usage)?;
     let mut encoder = VideoHelperEncoder::from_adapters(adapters).map_err(Failure::Usage)?;
     if !points.is_empty() {
+        if format == Some(OutputFormat::Av1) {
+            return usage_err("--vt-quality-permille requires H.264 or HEVC output");
+        }
         if args.flag("--video-quality") || args.flag("--rate-control") {
             return usage_err("--vt-quality-permille cannot be combined with --video-quality or --rate-control");
         }
@@ -1218,6 +1231,35 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         encoder.vt_quality_permille = Some(q);
     }
     s.exporter = Some(std::sync::Arc::new(HardwareExporter::new(encoder)));
+    Ok(())
+}
+
+fn rate_and_quality_options(args: &Args, p: &mut Value) -> Result<(), Failure> {
+    use effectcraft_engine::project::render_queue::OutputFormat;
+
+    if let Some(q) = args.opt("--quality") {
+        p["renderQuality"] = json!(q);
+    }
+    if let Some(q) = args.num("--video-quality")?.or(args.num("--jpeg-quality")?) {
+        p["quality"] = json!(q);
+    }
+    let format = p["format"].as_str().and_then(OutputFormat::from_name);
+    if let Some(v) = args.num("--bitrate")? {
+        p["bitrate"] = json!(v);
+        // VP9 WebM encodes by quality unless told to target the bitrate (#440).
+        // The format parser decides what is WebM, so its aliases (`vp9`, `webmvp9opus`) count.
+        if format == Some(OutputFormat::WebM) {
+            p["webmBitrate"] = json!(true);
+        }
+    }
+    // A same-format Movie template can carry constant quality. An explicit
+    // bitrate or a raw VT point needs bitrate mode for the software fallback.
+    // A calibrated HEVC quality job can also specify its fallback kbps.
+    if let Some(mode) = args.opt("--rate-control") {
+        p["rateControl"] = json!(mode);
+    } else if matches!(format, Some(OutputFormat::Hevc | OutputFormat::Av1)) && (p["bitrate"].is_number() || args.flag("--vt-quality-permille")) {
+        p["rateControl"] = json!("bitrate");
+    }
     Ok(())
 }
 
@@ -1234,7 +1276,6 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
 /// Return only after drain and final queue status. A private worker also observes
 /// its parent's pipe closing while the normal render loop owns the session.
 fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, Failure> {
-    use effectcraft_engine::project::render_queue::OutputFormat;
     let progress = piped_progress(args);
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
@@ -1292,26 +1333,13 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
         if let Some(r) = args.opt("--resolution").or(args.opt("--scale")) {
             p["resolution"] = r.parse::<f64>().map(|v| json!(v)).unwrap_or(json!(r));
         }
-        for (flag, key) in [("--quality", "quality"), ("--channels", "channels"), ("--prores", "proresProfile"), ("--audio", "audio")] {
-            if let Some(v) = args.opt(flag) {
-                p[key] = json!(v);
-            }
-        }
-        if let Some(v) = args.num("--jpeg-quality")? {
-            p["quality"] = json!(v);
-        }
-        if let Some(v) = args.num("--bitrate")? {
-            p["bitrate"] = json!(v);
-            // VP9 WebM encodes by quality unless told to target the bitrate (#440).
-            // The format parser decides what is WebM, so its aliases (`vp9`, `webmvp9opus`) count.
-            if p["format"].as_str().and_then(OutputFormat::from_name) == Some(OutputFormat::WebM) {
-                p["webmBitrate"] = json!(true);
-            }
-        }
+        rate_and_quality_options(args, &mut p)?;
         for (flag, key) in [
+            ("--channels", "channels"),
+            ("--prores", "proresProfile"),
+            ("--audio", "audio"),
             ("--profile", "profile"),
             ("--level", "level"),
-            ("--rate-control", "rateControl"),
             ("--webm-codec", "webmCodec"),
             ("--opus-app", "opusApplication"),
             ("--exr-compression", "exrCompression"),
@@ -1321,7 +1349,7 @@ fn render_job(args: &Args, disconnected: Option<&AtomicBool>) -> Result<Value, F
                 p[key] = json!(v);
             }
         }
-        for (flag, key) in [("--video-quality", "quality"), ("--keyint", "keyframeInterval"), ("--audio-bitrate", "audioBitrate")] {
+        for (flag, key) in [("--keyint", "keyframeInterval"), ("--audio-bitrate", "audioBitrate")] {
             if let Some(v) = args.num(flag)? {
                 p[key] = json!(v);
             }
@@ -2177,6 +2205,63 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         Args::parse(args.iter().map(|a| a.to_string()).collect())
+    }
+
+    fn helper_args(api: &str, format: &str, options: &[&str]) -> Args {
+        let spec = format!("{api}={}", std::env::temp_dir().join("unused-helper").display());
+        let mut args = vec!["render", "--out", "movie.mp4", "--format", format, "--video-helper", &spec];
+        args.extend_from_slice(options);
+        parse(&args).unwrap()
+    }
+
+    #[test]
+    fn helper_rates_and_render_quality_survive_a_saved_movie_template() {
+        use effectcraft_engine::project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode, RenderQuality};
+        use effectcraft_engine::project::render_templates::{TemplateKind, TemplateSlot};
+
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name":"Main","frameRate":24,"duration":1})).unwrap();
+        let templates = &mut std::sync::Arc::make_mut(&mut s.project).render_templates;
+        let mut saved = OutputModule::for_format(OutputFormat::Hevc);
+        saved.codec.profile = CodecProfile::Main10;
+        saved.codec.rate_control = RateControlMode::Quality;
+        saved.codec.quality = 42;
+        saved.bitrate_kbps = 9000;
+        templates.save_output_module("Saved HEVC", saved.clone());
+        templates.set_default(TemplateKind::OutputModule, TemplateSlot::Movie, "Saved HEVC").unwrap();
+
+        let mut queue = |api, options: &[&str]| {
+            let args = helper_args(api, "hevc", options);
+            video_helpers(&args, &mut s).map_err(Failure::message).unwrap();
+            let mut p = json!({"format":args.opt("--format"),"output":args.opt("--out"),"unqueueExisting":true});
+            rate_and_quality_options(&args, &mut p).map_err(Failure::message).unwrap();
+            s.execute("renderQueue.add", p).unwrap();
+            s.project.render_queue.last().unwrap().clone()
+        };
+        let average = queue("vt-intent", &["--bitrate", "12000"]);
+        assert_eq!(average.output.codec.rate_control, RateControlMode::Bitrate);
+        assert_eq!(average.output.bitrate_kbps, 12000);
+        let raw = queue("vt", &["--vt-quality-permille", "825"]);
+        assert_eq!(raw.output.codec.rate_control, RateControlMode::Bitrate);
+        assert_eq!(raw.output.bitrate_kbps, saved.bitrate_kbps);
+        let fixed = queue("qsv-cqp", &["--quality", "draft", "--bitrate", "12000", "--rate-control", "quality", "--video-quality", "83"]);
+        assert_eq!(fixed.settings.quality, RenderQuality::Draft);
+        assert_eq!(fixed.output.codec.profile, saved.codec.profile);
+        assert_eq!(fixed.output.codec.rate_control, RateControlMode::Quality);
+        assert_eq!(fixed.output.codec.quality, 83);
+        assert_eq!(fixed.output.bitrate_kbps, average.output.bitrate_kbps);
+        assert_eq!(queue("amf-intent", &[]).output.codec, saved.codec);
+    }
+
+    #[test]
+    fn incompatible_quality_controls_are_refused_before_installing_the_exporter() {
+        for args in [
+            helper_args("amf-intent", "hevc", &["--rate-control", "quality", "--jpeg-quality", "95"]),
+            helper_args("vt", "av1", &["--vt-quality-permille", "825"]),
+        ] {
+            let mut s = Session::default();
+            assert!(matches!(video_helpers(&args, &mut s), Err(Failure::Usage(_))));
+        }
     }
 
     #[test]

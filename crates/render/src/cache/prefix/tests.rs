@@ -85,8 +85,7 @@ fn sparse_blur() -> (Project, ItemId) {
     for path in ["effects/#1/repeatEdge", "effects/#2/repeatEdge"] {
         layer.props.prop_mut(path).unwrap().value = Value::Bool(false);
     }
-    layer.props.prop_mut("effects/#2/radius").unwrap().keys =
-        vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.5)), Keyframe::new(t, Value::Scalar(4.25))];
+    layer.props.prop_mut("effects/#2/radius").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.5)), Keyframe::new(t, Value::Scalar(4.25))];
     (p, id)
 }
 
@@ -122,8 +121,7 @@ fn a_moving_solid_can_share_the_static_mask_before_its_first_animated_blur() {
     layer.props.sub_mut("effects").unwrap().children.truncate(1);
     layer.props.prop_mut("effects/#1/blurriness").unwrap().keys =
         vec![Keyframe::new(Tick::ZERO, Value::Scalar(1.5)), Keyframe::new(t + t, Value::Scalar(10.0))];
-    layer.props.prop_mut("transform/rotation").unwrap().keys =
-        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-8.0)), Keyframe::new(t + t, Value::Scalar(17.0))];
+    layer.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(-8.0)), Keyframe::new(t + t, Value::Scalar(17.0))];
     layer.props.prop_mut("transform/scale").unwrap().keys =
         vec![Keyframe::new(Tick::ZERO, Value::Vec3([110.0, 75.0, 100.0])), Keyframe::new(t + t, Value::Vec3([80.0, 130.0, 100.0]))];
     let (cache, plan) = (LayerCache::default(), EffectPlan::default());

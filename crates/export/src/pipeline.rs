@@ -427,6 +427,12 @@ pub(crate) trait Picture: Send + Sync + Sized {
         None
     }
 
+    /// An already materialized float image destined for ordinary undithered
+    /// RGBA8 over a background. Only opaque byte movie inputs can consume it.
+    fn from_byte_image(_input: Self::Packing, _img: &Image, _bg: [f32; 3], _size: (u32, u32)) -> Option<Self> {
+        None
+    }
+
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
         self.patched(&part, rect, w).map(Arc::new)
@@ -435,12 +441,17 @@ pub(crate) trait Picture: Send + Sync + Sized {
     /// This `w`-pixel wide frame with `rect` replaced by the RGBA pixels `part`; `None` for frames
     /// of finer values, which are never drawn in part.
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self>;
+
+    /// Both patches belong to one transition. Do not advance the temporal
+    /// predictor twice or let a single-rectangle prediction survive the split.
+    fn patched_pair(&self, parts: [(PxRect, Vec<u8>); 2], w: u32) -> Option<Self>;
 }
 
 /// What [`Cx::shared`] drew of a frame: all of it, or the RGBA pixels of a rectangle.
 enum Drawn<T> {
     Whole(T),
     Part(PxRect, Vec<u8>),
+    Pair([(PxRect, Vec<u8>); 2]),
 }
 
 /// Write the rows of `part` over the `rect` of a frame `w` pixels wide, `samples` to a pixel.
@@ -467,6 +478,14 @@ impl Picture for Vec<u8> {
     fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         let mut out = self.clone();
         patch(&mut out, part, rect, w, 4);
+        Some(out)
+    }
+
+    fn patched_pair(&self, parts: [(PxRect, Vec<u8>); 2], w: u32) -> Option<Self> {
+        let mut out = self.clone();
+        for (rect, part) in parts {
+            patch(&mut out, &part, rect, w, 4);
+        }
         Some(out)
     }
 }
@@ -588,6 +607,7 @@ fn estimated_plane_window(memory: FrameMemory, caps: Inflight, slots: impl Fn(u6
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
+    pub(crate) cut_groups: Option<crate::cuts::Cuts>,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
     master: master::Master,
     pub(crate) passed_through: std::sync::OnceLock<&'static str>,
@@ -614,6 +634,7 @@ pub(crate) struct Cx<'a> {
     /// once). One per compositor; the job's own (dropped with it) or a Render Queue run's.
     caches: Caches<'a>,
     previews: Option<&'a PreviewCache>,
+    preview_lookups: std::sync::atomic::AtomicU64,
     effect_plan: Option<EffectPlan>,
     /// This job's own ([`Renderer::job`]).
     number: u64,
@@ -648,6 +669,8 @@ pub(crate) struct Cx<'a> {
     pub(crate) raw_mov_vfr: Option<std::sync::OnceLock<u64>>,
     pub(crate) splice_replay: bool,
     sparse_tiles: bool,
+    split_damage: bool,
+    damage_census: bool,
     clip_crop: bool,
     cpu_sink: bool,
     main10_geometry: bool,
@@ -877,6 +900,7 @@ impl<'a> Cx<'a> {
             object_matte_warning: std::sync::Once::new(),
             caches,
             previews: job.options.kept.and_then(|cache| cache.previews.as_ref()),
+            preview_lookups: Default::default(),
             effect_plan: (!cfg!(target_arch = "wasm32") && job.options.strict_footage && frame_times.is_none() && crate::switch::Exact::EffectPlan.on())
                 .then(EffectPlan::default),
             number: JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -889,6 +913,8 @@ impl<'a> Cx<'a> {
             free: Default::default(),
             gop_holds: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
+            split_damage: crate::switch::Exact::SplitDamage.on(),
+            damage_census: std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1"),
             clip_crop: job.output.crop.enabled && crate::switch::Exact::Crop.allowed(),
             retained_gop_picture: Mutex::default(),
             card_movers: Default::default(),
@@ -923,6 +949,7 @@ impl<'a> Cx<'a> {
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
+            cut_groups: None,
             intermediate: None,
             master: Default::default(),
             passed_through: Default::default(),
@@ -1013,6 +1040,27 @@ impl<'a> Cx<'a> {
         self.replay_written.fetch_add(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn describe_reuse(&self, label: &mut String, frames: u64, reused_frames: u64) {
+        if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
+            if reused_frames == frames {
+                label.push_str(", complete cached software video reused");
+            } else if reused_frames < frames {
+                label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
+            label.push_str(", streamed complete video from disk");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(kept) = self.kept.get() {
+            let hits = kept.input_hits.load(std::sync::atomic::Ordering::Relaxed);
+            if hits > 0 {
+                label.push_str(&format!(", {hits} cached inputs re-encoded"));
+            }
+        }
+    }
+
     /// Where the job's time went, for the render log and the [`crate::Report`].
     pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
         let reused_frames = self.kept.get().map_or(0, |k| k.reused.load(std::sync::atomic::Ordering::Relaxed));
@@ -1021,7 +1069,8 @@ impl<'a> Cx<'a> {
             loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.repeat_miss.get().copied(),
         });
-        let movie_replay = matches!(self.job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::WebM);
+        let movie_replay =
+            matches!(self.job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::WebM);
         let packet_replay = self.replay_plan.get().filter(|_| movie_replay).map(|&planned_frames| PacketReplay {
             planned_frames,
             muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
@@ -1046,6 +1095,10 @@ impl<'a> Cx<'a> {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                let previews = self.preview_lookups.load(std::sync::atomic::Ordering::Relaxed);
+                if previews > 0 {
+                    label.push_str(&format!(", {previews} exact CPU preview lookup hits"));
+                }
                 if self.job.output.format == OutputFormat::ProRes {
                     label.push_str(", ");
                     label.push_str(&self.master_description());
@@ -1056,17 +1109,7 @@ impl<'a> Cx<'a> {
                 if frames > 0 && self.job.options.fragmented_mp4.is_some() {
                     label.push_str(", fragmented MP4");
                 }
-                if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
-                    if reused_frames == frames {
-                        label.push_str(", complete cached software video reused");
-                    } else if reused_frames < frames {
-                        label.push_str(&format!(", cached software groups reused for {reused_frames} of {frames} frames"));
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
-                    label.push_str(", streamed complete video from disk");
-                }
+                self.describe_reuse(&mut label, frames, reused_frames);
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
                 } else if self.output.format == OutputFormat::H264
@@ -1119,7 +1162,9 @@ impl<'a> Cx<'a> {
                 if repeats > 0 {
                     label.push_str(&format!(", {repeats} files reused within this sequence"));
                 }
-                if self.job.output.format == OutputFormat::PngSequence && let Some(planned) = self.replay_plan.get() {
+                if self.job.output.format == OutputFormat::PngSequence
+                    && let Some(planned) = self.replay_plan.get()
+                {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
                     label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
                 }
@@ -1343,18 +1388,33 @@ impl<'a> Cx<'a> {
         {
             return None;
         }
-        let hit = cache.get(r, self.job.comp, t)?;
+        let hit = cache.get_for_export(r, self.job.comp, t)?;
+        // An individual draw may still need its own packing or region fallback.
+        // Keep this count separate from completed frames and packet replays.
+        self.preview_lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         log::debug!(target: "effectcraft_export", "Reused CPU preview at tick {}", t.0);
         Some(hit)
     }
 
-    /// Both live previews and freshly composited frames can supply row pairs
-    /// directly, with full packed bytes on refusal.
-    fn packed_with<T>(&self, r: &Renderer, t: Tick, to: Pack, consume: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>) -> Result<T, Vec<u8>> {
+    /// Gate deferred byte draws separately. If the renderer already
+    /// produced a float image, use the same bounded conversion as Input::pack.
+    fn packed_with<T>(
+        &self,
+        r: &Renderer,
+        t: Tick,
+        to: Pack,
+        rows: impl FnOnce(&effectcraft_render::ByteRows<'_>) -> Option<T>,
+        image: impl FnOnce(&Image, [f32; 3]) -> Option<T>,
+    ) -> Result<T, Vec<u8>> {
+        let bg = match to {
+            Pack::Over(bg) if r.opts.backend == Backend::Cpu && self.project.settings.bit_depth == BitDepth::Bpc8 => Some(bg),
+            _ => None,
+        };
+        let consume = |pair: &effectcraft_render::ByteRows<'_>| if self.cpu_rows() && bg.is_some() { rows(pair) } else { None };
         if let Some(hit) = self.preview(r, t) {
             return hit.packed_with(to, consume);
         }
-        r.comp_frame_cpu_packed_with(self.job.comp, t, to, consume)
+        r.comp_frame_cpu_packed_with_image(self.job.comp, t, to, consume, |img| image(img, bg?))
     }
 
     fn packed_region(&self, r: &Renderer, t: Tick, rect: PxRect, to: Pack) -> Vec<u8> {
@@ -1615,7 +1675,7 @@ impl<'a> Cx<'a> {
             let draw = |k, _| {
                 let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                 self.drawn_noting(k, renderer, |r| {
-                    self.packed_with(r, t, to, |rows| if self.cpu_rows() { self.pack_rows::<T>(input, rows, size) } else { None })
+                    self.packed_with(r, t, to, |rows| self.pack_rows::<T>(input, rows, size), |img, bg| T::from_byte_image(input, img, bg, size))
                 })
             };
             let px = self.render_frames(vec![first], draw, |_, px| px.unwrap_or_else(|bytes| T::from_bytes(input, bytes, size))).pop()?;
@@ -1689,41 +1749,70 @@ impl<'a> Cx<'a> {
         {
             r.prepare_effects(self.job.comp, &[a, b]);
         }
-        let damage = |i: usize| -> Damage {
-            let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return Damage::Whole };
-            let Some(first) = run.first() else { return Damage::Nothing };
+        let split = (self.split_damage || self.damage_census) && crop.is_none() && w.is_multiple_of(2) && h.is_multiple_of(2) && T::crop_patches(input);
+        let damage = |i: usize| {
+            let (Some((key, run)), Some(r)) = (runs.get(i), renderer) else { return (Damage::Whole, None) };
+            let Some(first) = run.first() else { return (Damage::Nothing, None) };
             if i == 0 && before.is_none() {
-                return Damage::Whole;
+                return (Damage::Whole, None);
             }
             if i == 0 && key.is_some() && before.as_ref().is_some_and(|b| b.key == *key) {
-                return Damage::Nothing;
+                return (Damage::Nothing, None);
             }
             // (frames may be left out: files that exist already)
             if i > 0 && runs[i - 1].1.last().is_none_or(|k| k + 1 != *first) {
-                return Damage::Whole;
+                return (Damage::Whole, None);
             }
-            let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return Damage::Whole };
+            let (Some(then), Some(now)) = (time(first - 1), time(*first)) else { return (Damage::Whole, None) };
+            if split {
+                let effectcraft_render::cache::DamageRegions { damage, pair, footprints } = r.damage_regions(self.job.comp, then, now, &held.rects);
+                if self.damage_census {
+                    let area = |r: PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+                    let box_px = match damage {
+                        Damage::Whole => u64::from(w) * u64::from(h),
+                        Damage::Nothing => 0,
+                        Damage::Rect(rect) => area(rect),
+                    };
+                    let planned_px = pair.map_or(box_px, |[a, b]| area(a) + area(b));
+                    if log::log_enabled!(target: "effectcraft_export", log::Level::Debug) {
+                        let rects = footprints.map(|list| list.into_iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect::<Vec<_>>());
+                        log::debug!(target: "effectcraft_export", "split_census job={} frame={first} box_px={box_px} planned_px={planned_px} size={w}x{h} rects={rects:?}", self.number);
+                    }
+                }
+                let pair = pair.filter(|_| self.split_damage);
+                // A proved split can recover a transition beyond the usual
+                // whole-frame cutoff. It still inherits the previous picture.
+                if pair.is_some() && damage == Damage::Whole {
+                    return (Damage::Rect(PxRect { x0: 0, y0: 0, x1: w, y1: h }), pair);
+                }
+                return (damage, pair);
+            }
             let changed = r.damage(self.job.comp, then, now, &held.rects);
-            crop.map_or(changed, |view| view.damage(changed))
+            (crop.map_or(changed, |view| view.damage(changed)), None)
         };
-        let new: Vec<Damage> = if renderer.is_some() {
+        let new: Vec<_> = if renderer.is_some() {
             self.render_frames((0..runs.len() as u64).collect(), |i, _| damage(i as usize), |_, d| d)
         } else {
             let goes_on = |i: usize| i == 0 && runs[0].0.is_some() && before.as_ref().is_some_and(|b| b.key == runs[0].0);
-            (0..runs.len()).map(|i| if goes_on(i) { Damage::Nothing } else { Damage::Whole }).collect()
+            (0..runs.len()).map(|i| (if goes_on(i) { Damage::Nothing } else { Damage::Whole }, None)).collect()
         };
         if renderer.is_some() && runs.len() > 1 {
-            looks().found(new.iter().any(|d| *d != Damage::Whole));
+            looks().found(new.iter().any(|(d, _)| *d != Damage::Whole));
         }
         // What to draw: each run's first frame, or the part of it that is new.
-        let draw: Vec<(u64, Damage)> =
-            runs.iter().zip(&new).filter(|(_, d)| **d != Damage::Nothing).filter_map(|((_, run), d)| Some((*run.first()?, *d))).collect();
+        let draw: Vec<_> =
+            runs.iter().zip(&new).filter(|(_, (d, _))| *d != Damage::Nothing).filter_map(|((_, run), plan)| Some((*run.first()?, plan))).collect();
         let ks_new: Vec<u64> = draw.iter().map(|(k, _)| *k).collect();
         let drawn: Vec<Option<Drawn<T>>> = if let (Some(r), Some(on)) = (&plain, self.choice().map(|c| c.renderer)) {
             self.draw_nested(comp, &ks_new);
             // (parts and whole frames side by side: one after the other would leave cores idle)
-            let part_of = |k: u64| draw.iter().find_map(|(first, d)| if let Damage::Rect(rect) = d { (*first == k).then_some(*rect) } else { None });
-            let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Result<T, Vec<u8>>| {
+            let part_of = |k: u64| {
+                draw.iter().find_map(|(first, (d, pair))| match d {
+                    Damage::Rect(rect) if *first == k => Some((*rect, *pair)),
+                    _ => None,
+                })
+            };
+            let logged = |k: u64, draw: &dyn Fn(&Renderer) -> Drawn<Result<T, Vec<u8>>>| {
                 let Some(log) = self.kept.get().map(|k| k.log()) else { return draw(r) };
                 let px = {
                     let mut own = self.renderer_on(on);
@@ -1733,37 +1822,48 @@ impl<'a> Cx<'a> {
                 self.note_reads(k, Some(log));
                 px
             };
+            // Reuse the frame pool and its work stealing. Under a credit cap,
+            // keep only one compositor live per admitted frame.
+            let parallel = self.split_damage && split && self.inflight().renders(true).is_none();
             let pixels = |k: u64, on| match part_of(k) {
-                Some(rect) => {
+                Some((rect, pair)) => {
                     let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                     let t = time(k)?;
                     let source = crop.map_or(rect, |view| view.canvas(rect));
-                    Some(logged(k, &|r| Err(self.packed_region(r, t, source, self.pack(comp, channels)))))
+                    Some(logged(k, &|r| {
+                        let pack = self.pack(comp, channels);
+                        let Some([a, b]) = pair else { return Drawn::Part(rect, self.packed_region(r, t, source, pack)) };
+                        let area = |r: PxRect| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0);
+                        log::debug!(target: "effectcraft_export", "split_damage frame={k} box_px={} drawn_px={} parallel={parallel}", area(rect), area(a) + area(b));
+                        let draw = |rect| (rect, self.packed_region(r, t, rect, pack));
+                        let (left, right) = if parallel { rayon::join(|| draw(a), || draw(b)) } else { (draw(a), draw(b)) };
+                        Drawn::Pair([left, right])
+                    }))
                 }
                 None => Some(match time(k) {
                     Some(t) => {
                         let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
                         logged(k, &|r| {
                             if let Some(view) = crop {
-                                return Err(self.packed_region(r, t, view.source, self.pack(comp, channels)));
+                                return Drawn::Whole(Err(self.packed_region(r, t, view.source, self.pack(comp, channels))));
                             }
-                            self.packed_with(r, t, self.pack(comp, channels), |rows| {
-                                if self.cpu_rows() && channels == Channels::Rgb && on == crate::JobRenderer::Cpu {
-                                    self.pack_rows::<T>(input, rows, (w, h))
-                                } else {
-                                    None
-                                }
-                            })
+                            Drawn::Whole(self.packed_with(
+                                r,
+                                t,
+                                self.pack(comp, channels),
+                                |rows| self.pack_rows::<T>(input, rows, (w, h)),
+                                |img, bg| T::from_byte_image(input, img, bg, (w, h)),
+                            ))
                         })
                     }
-                    None => Err(self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h)),
+                    None => Drawn::Whole(Err(self.pixels(&self.frame_on(comp, k, on), comp, channels, w, h))),
                 }),
             };
-            let drawn = self.render_frames(ks_new, pixels, |k, px| {
-                Some(match (px?, part_of(k)) {
-                    (Ok(picture), _) => Drawn::Whole(picture),
-                    (Err(bytes), Some(rect)) => Drawn::Part(rect, bytes),
-                    (Err(bytes), None) => Drawn::Whole(T::from_bytes(input, bytes, (w, h))),
+            let drawn = self.render_frames(ks_new, pixels, |_, px| {
+                Some(match px? {
+                    Drawn::Whole(frame) => Drawn::Whole(frame.unwrap_or_else(|bytes| T::from_bytes(input, bytes, (w, h)))),
+                    Drawn::Part(rect, bytes) => Drawn::Part(rect, bytes),
+                    Drawn::Pair(parts) => Drawn::Pair(parts),
                 })
             });
             self.phases.add(Stage::Render, t);
@@ -1777,10 +1877,14 @@ impl<'a> Cx<'a> {
         let (mut last, files) = before.map(|b| (b.picture, b.files)).unzip();
         let mut files = files.flatten();
         let mut out = Vec::with_capacity(ks.len());
-        for ((_, run), new) in runs.iter().zip(&new) {
+        for ((_, run), (new, _)) in runs.iter().zip(&new) {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
+                    (Some(Drawn::Pair(parts)), Some(last)) => {
+                        history = T::History::default();
+                        last.patched_pair(parts, w).map(Arc::new)
+                    }
                     (Some(Drawn::Part(rect, part)), Some(last)) => run.first().and_then(|&k| last.patch_frame(part, rect, (w, h), k, &mut history)),
                     _ => None,
                 };
@@ -2156,11 +2260,7 @@ impl<'a> Cx<'a> {
     /// Keep field weaving and dependency accounting common to both output paths.
     async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Sample {
         let (img, clipped) = self.render_region(comp, i, on).await;
-        if clipped {
-            Sample::Cropped { img, visible: self.visible_size(comp) }
-        } else {
-            Sample::Full(img)
-        }
+        if clipped { Sample::Cropped { img, visible: self.visible_size(comp) } } else { Sample::Full(img) }
     }
 
     /// Return the woven source and whether the crop is already applied.
@@ -2307,10 +2407,13 @@ impl<'a> Cx<'a> {
         }
         let r = self.renderer_on(on);
         let accel = r.active_accel()?;
-        if let PlaneSource::Surface(format) = source
-            && let Some(surface) = accel.comp_frame_surface(&r, self.job.comp, t, comp.background, format)
-        {
-            return Some(PendingPicture::Mapped(surface));
+        if let PlaneSource::Surface(format) = source {
+            if let Some(surface) = accel.comp_frame_surface(&r, self.job.comp, t, comp.background, format) {
+                return Some(PendingPicture::Mapped(surface));
+            }
+            if let Some(bytes) = accel.comp_frame_surface_copy(&r, self.job.comp, t, comp.background, format) {
+                return Some(PendingPicture::SurfaceCopy(bytes));
+            }
         }
         // Unsupported layout or a held lease at the credit limit. Keep
         // the GPU planar path before considering a full float readback.
@@ -2577,10 +2680,18 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
-    /// Decide before Auto can measure any frames. Its retained RGBA samples must not become a
-    /// prefix of a packed run.
+    /// Select the handoff before Auto probes. Both the probe and the rest
+    /// of the group then use draw_gop's same per-renderer conversion.
     pub(crate) fn gpu_gop_planes(&self) -> bool {
-        self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu) && std::env::var("EFFECTCRAFT_GPU_GOP_PLANES").is_ok_and(|v| v == "1")
+        self.gpu_gop_planes_for(std::env::var_os("EFFECTCRAFT_GPU_GOP_PLANES").as_deref())
+    }
+
+    fn gpu_gop_planes_for(&self, setting: Option<&std::ffi::OsStr>) -> bool {
+        setting.is_none_or(|s| s == "1")
+            && self.job.options.kept.is_none()
+            && !self.deferred()
+            && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu)
+            && self.job.accel.is_some_and(|a| a.available())
     }
 
     /// Keep this experiment to generated 2D artwork. In particular no file reads to repeat or
@@ -2702,9 +2813,7 @@ impl<'a> Cx<'a> {
     /// The mux may have consumed the original log. Require the saved copy
     /// to show the resized reference has no external or untracked inputs.
     fn exact_reads(&self, files: Option<&ReadFiles>) -> bool {
-        !self.output.resize.enabled
-            || self.kept.get().is_none()
-            || files.is_some_and(|f| f.is_complete() && f.is_empty() && !f.is_partial() && !f.is_unkeyed())
+        !self.output.resize.enabled || self.kept.get().is_none() || files.is_some_and(|f| f.is_complete() && f.is_empty() && !f.is_partial() && !f.is_unkeyed())
     }
 
     /// `draw` with the CPU `renderer`, noting what frame `k` was drawn from in a job that keeps
@@ -2749,15 +2858,21 @@ impl<'a> Cx<'a> {
     /// will patch the resulting planes. Return ordinary RGBA on refusal
     /// so the caller retains its usual conversion scheduling.
     fn reference_420(&self, renderer: &Renderer<'_>, comp: &Comp, t: Tick, to: Yuv420) -> Result<Frame420, Vec<u8>> {
-        self.packed_with(renderer, t, Pack::Over(comp.background), |rows| {
-            if !self.cpu_rows() {
-                return None;
-            }
-            match self.pack_rows::<Pixels>(Input::Yuv420(to), rows, (comp.width, comp.height))? {
+        self.packed_with(
+            renderer,
+            t,
+            Pack::Over(comp.background),
+            |rows| match self.pack_rows::<Pixels>(Input::Yuv420(to), rows, (comp.width, comp.height))? {
                 Pixels::Yuv420(_, planes) => Some(planes),
                 _ => None,
-            }
-        })
+            },
+            |img, bg| {
+                if to.dither || (img.width, img.height) != (comp.width, comp.height) {
+                    return None;
+                }
+                to.over_movie_fitted(img, bg, comp.width, comp.height)
+            },
+        )
     }
 
     /// Native references keep the same packed CPU path as shared().
@@ -2873,11 +2988,7 @@ impl<'a> Cx<'a> {
             return None;
         }
         let drawn = batch.draw.clone();
-        let pictures = if batch.draw.is_empty() {
-            Vec::new()
-        } else {
-            self.draw_gop(comp, batch.draw, (Channels::Rgb, w, h), Input::Yuv420(to), false).await
-        };
+        let pictures = if batch.draw.is_empty() { Vec::new() } else { self.draw_gop(comp, batch.draw, (Channels::Rgb, w, h), Input::Yuv420(to), false).await };
         if !self.can_hold() {
             return None;
         }
@@ -2987,13 +3098,15 @@ impl<'a> Cx<'a> {
             && let Some((renderer, None)) = self.byte_renderer(comp, w, h, false)
         {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
-            return self.drawn_noting(k, &renderer, |r| {
-                if let Some(hit) = self.preview(r, t) {
-                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| self.pack_rows::<Pixels>(input, rows, size));
-                    return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
-                }
-                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| self.pack_rows::<Pixels>(input, rows, size))
-            }).map_err(Sample::Full);
+            return self
+                .drawn_noting(k, &renderer, |r| {
+                    if let Some(hit) = self.preview(r, t) {
+                        let pixels = hit.packed_with(Pack::Over(comp.background), |rows| self.pack_rows::<Pixels>(input, rows, size));
+                        return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
+                    }
+                    r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| self.pack_rows::<Pixels>(input, rows, size))
+                })
+                .map_err(Sample::Full);
         }
         Err(effectcraft_render::passes::block_on(self.render_sample(comp, k, on)))
     }
@@ -3098,6 +3211,8 @@ impl<'a> Cx<'a> {
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
+        // After a CPU win the following groups can use CPU-only holds and tiles.
+        let packed = packed && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu);
         if self.exact_holds
             && !packed
             && let Some(to) = self.exact_input(comp, (channels, w, h), input)
@@ -4567,9 +4682,8 @@ mod tests {
         let rate = FrameRate::FPS_25;
         let mut comp = Comp::new(16, 8, rate, Tick::from_seconds_f64(1.0));
         let mut card = build::layer(&mut project, &comp, "Indexed", LayerSource::Shape, (16, 8), None);
-        card.props.prop_mut("transform/opacity").unwrap().keys = [0, 4, 8, 12]
-            .map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0 - k as f64)))
-            .to_vec();
+        card.props.prop_mut("transform/opacity").unwrap().keys =
+            [0, 4, 8, 12].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0 - k as f64))).to_vec();
         comp.layers.push(card);
         let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
         let dir = tempfile::tempdir().unwrap();
@@ -4591,6 +4705,11 @@ mod tests {
                 options: crate::JobOptions { renderer: Some(&gpu), kept, strict_footage: true, ..Default::default() },
             };
             let cx = Cx::new(&job);
+            let packed = cx.gpu_gop_planes_for(None);
+            assert_eq!(packed, kept.is_none());
+            assert!(!cx.gpu_gop_planes_for(Some("0".as_ref())));
+            // Also exercise persistent-cache exclusion when the scheduler
+            // supplies a packed request despite the early exclusion.
             let input = Input::Yuv420(Yuv420::default());
             let pictures = block_on(cx.gop_frames(cx.comp().unwrap(), vec![0, 4, 8, 12], (Channels::Rgb, 16, 8), input, true));
             let y: Vec<_> = pictures
@@ -4607,6 +4726,29 @@ mod tests {
             } else {
                 assert_eq!(device.requests.load(Ordering::Relaxed), 4);
                 assert_eq!(y, [64, 235, 16, 76]);
+
+                // Start undecided without mutating process-wide environment.
+                // Either timing winner is valid. Only its prefix may survive.
+                let auto = Cx::new(&job);
+                *auto.choice.lock().unwrap() = None;
+                let packed = auto.gpu_gop_planes_for(None);
+                device.requests.store(0, Ordering::Relaxed);
+                let frames = block_on(auto.gop_frames(auto.comp().unwrap(), vec![0, 4, 8, 12], (Channels::Rgb, 16, 8), input, packed));
+                assert!(device.requests.load(Ordering::Relaxed) > 0, "Auto never tried packed GPU planes");
+                let y: Vec<_> = frames
+                    .into_iter()
+                    .map(|p| match p {
+                        Pixels::Yuv420(_, Frame420::Bits8(p)) => p.y[0],
+                        _ => panic!("expected eight-bit planes"),
+                    })
+                    .collect();
+                match auto.choice().unwrap().renderer {
+                    crate::JobRenderer::Gpu => assert_eq!(y, [64, 235, 16, 76]),
+                    crate::JobRenderer::Cpu => {
+                        assert_eq!(y, [16; 4]);
+                        assert!(!auto.gpu_gop_planes_for(None));
+                    }
+                }
             }
         }
     }
@@ -4859,10 +5001,21 @@ mod tests {
                 format: SurfaceFormat,
             ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
                 let k = FrameRate::FPS_25.frame_at(t) as u8;
-                if k == 7 {
+                if k == 7 || k == 10 {
                     return None;
                 }
                 Some(Pending420::new(move || Some(effectcraft_render::SurfaceLease { format, size: (16, 8), storage: Box::new(vec![k; 192]) })))
+            }
+            fn comp_frame_surface_copy(
+                &self,
+                _: &Renderer,
+                _: effectcraft_project::ItemId,
+                t: Tick,
+                _: [f32; 3],
+                _: SurfaceFormat,
+            ) -> Option<Pending420<'_, Vec<u8>>> {
+                let k = FrameRate::FPS_25.frame_at(t) as u8;
+                (k == 10).then(|| Pending420::new(move || Some(vec![k; 192])))
             }
             fn comp_frame_resized_surface(
                 &self,
@@ -4984,9 +5137,10 @@ mod tests {
             assert!(held.last_picture(9).is_some());
             let input = Input::Surface { format: SurfaceFormat::Nv12 { dither: false }, lease: true };
             let mut sent = Vec::new();
-            cx.send_planes(comp, &[6, 7, 8, 9], &Held::new(), (16, 8), input, |k, px| {
+            cx.send_planes(comp, &[6, 7, 8, 9, 10, 11], &Held::new(), (16, 8), input, |k, px| {
                 let value = match &*px {
-                    Pixels::Mapped(surface) if k != 7 => surface.bytes()[0],
+                    Pixels::Mapped(surface) if k != 7 && k != 10 => surface.bytes()[0],
+                    Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, bytes) if k == 10 => bytes[0],
                     Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0],
                     _ => panic!("a single surface decline must retain planar acceleration"),
                 };
@@ -4994,7 +5148,7 @@ mod tests {
                 true
             })
             .unwrap();
-            assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9)]);
+            assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11)]);
             maps.high.store(0, Ordering::Relaxed);
         }
 
@@ -5705,10 +5859,8 @@ mod tests {
             layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
             comp.layers.push(layer);
         }
-        comp.layers[0].props.prop_mut("transform/position").unwrap().keys = vec![
-            Keyframe::new(Tick::ZERO, Value::Vec3([5.5, 8.5, 0.0])),
-            Keyframe::new(rate.tick_of(6), Value::Vec3([77.25, 34.0, 0.0])),
-        ];
+        comp.layers[0].props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([5.5, 8.5, 0.0])), Keyframe::new(rate.tick_of(6), Value::Vec3([77.25, 34.0, 0.0]))];
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
             project.settings.bit_depth = depth;
@@ -6506,8 +6658,12 @@ mod tests {
         assert_eq!(stats(), before, "neither path drew a layer");
         let files = cx.kept.get().unwrap().files(0).unwrap();
         assert!(files.is_empty() && files.is_complete() && files.since().is_some());
+        let hits = cx.preview_lookups.load(Ordering::Relaxed);
+        assert!(hits >= 2);
+        assert!(cx.timing(1.0, 1).encoder.contains("exact CPU preview"));
         drop(live);
         assert_eq!(cx.frame(comp, 0).data, expected.data);
+        assert_eq!(cx.preview_lookups.load(Ordering::Relaxed), hits);
         assert!(stats().misses > before.misses, "a cold frame renders normally");
     }
 
@@ -6813,11 +6969,11 @@ mod tests {
             *p = [i as f32 - 90.5, -0.0, f32::from_bits(0x7fc0_0000 + i as u32), (i % 5) as f32 / 4.0];
         }
         for (top, left, bottom, right, reuse) in [
-            (0, 0, 1, 0, true),   // truncate only
-            (1, 0, 1, 0, true),   // overlapping contiguous rows
-            (0, 1, 0, 1, true),   // overlap within a row
-            (1, 0, 0, 1, true),   // different strides
-            (3, 4, 4, 2, false),  // retaining the source would waste space
+            (0, 0, 1, 0, true),  // truncate only
+            (1, 0, 1, 0, true),  // overlapping contiguous rows
+            (0, 1, 0, 1, true),  // overlap within a row
+            (1, 0, 0, 1, true),  // different strides
+            (3, 4, 4, 2, false), // retaining the source would waste space
             (-1, 2, 3, -2, false),
             (1, -2, -1, 2, false),
             (0, 17, 0, 0, false),

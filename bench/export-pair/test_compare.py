@@ -1,13 +1,13 @@
 """Checks for false speedups caused by incomplete pairs or silent output changes."""
 import unittest
 
-from compare import SMOKE, summarize
+from compare import SMOKE, aggregate, summarize
 
 
 class Pairs(unittest.TestCase):
     def setUp(self):
         self.case = SMOKE[0]
-        self.base = dict(case=self.case, rep=0, threads=4, wall_s=1.0, video={"pix_fmt": "rgb24"},
+        self.base = dict(case=self.case, rep=0, threads=4, wall_s=1.0, process_s=1.2, max_rss_kib=100, video={"pix_fmt": "rgb24"},
                          frames_sha256=list("abcd"), file_sha256="abc", binary="base", sha256="x")
         self.head = dict(self.base, binary="stock", sha256="y", wall_s=0.01)
 
@@ -26,6 +26,22 @@ class Pairs(unittest.TestCase):
     def test_disappearing_motion_cannot_win_even_if_both_binaries_agree(self):
         rows = [dict(x, frames_sha256=["x"] * 4) for x in (self.base, self.head)]
         self.assertEqual(self.verdict(*rows), ("STATIC_OUTPUT", None))
+
+    def test_worst_case_and_equal_case_weight_survive_a_large_win(self):
+        other = SMOKE[1]
+        slow = dict(self.head, wall_s=4, max_rss_kib=50)
+        rows = [(self.case, "FILE_MATCH", [[self.base], [self.head]]),
+                (other, "PIXEL_MATCH", [[self.base], [slow]])]
+        summary = aggregate(rows)
+        self.assertAlmostEqual(summary["wall_s"][0], 5)
+        self.assertEqual(summary["wall_s"][1:], (other, 0.25))
+        self.assertEqual(summary["max_rss_kib"][1], self.case)
+        self.assertFalse(aggregate(rows + [(SMOKE[2], "INCOMPLETE", None)]))
+
+    def test_bad_metrics_cannot_improve_the_score(self):
+        for changes in (dict(process_s=float("nan")), dict(max_rss_kib=-1), dict(threads=0)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.verdict(self.base, dict(self.head, **changes))
 
     def test_require_distinct_complete_process_pairs(self):
         self.assertEqual(self.verdict(self.base), ("INCOMPLETE", None))

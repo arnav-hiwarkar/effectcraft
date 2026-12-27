@@ -116,13 +116,7 @@ impl RepeatFile {
         Some(slots.into_iter().map(|slot| slot.map(|i| files[i].data.as_slice())).collect())
     }
 
-    fn prepare(
-        files: &mut Vec<File>,
-        stream: &Stream<'_, '_>,
-        frames: &[u64],
-        candidates: &HashMap<u64, Piece>,
-        same_job: bool,
-    ) -> Option<Vec<Option<usize>>> {
+    fn prepare(files: &mut Vec<File>, stream: &Stream<'_, '_>, frames: &[u64], candidates: &HashMap<u64, Piece>, same_job: bool) -> Option<Vec<Option<usize>>> {
         let mut slots = Vec::with_capacity(frames.len());
         let mut checked = [None; MAX_RECURRING_FILES];
         for &k in frames {

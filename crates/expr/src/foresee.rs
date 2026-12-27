@@ -48,8 +48,7 @@ fn key(resolver: &Resolver) -> Key {
 /// Whether reading `p` evaluates no expression. A separated Position reads its X, Y and Z.
 pub(crate) fn plain(l: &Layer, p: &Property) -> bool {
     let axes = ["positionX", "positionY", "positionZ"];
-    !p.has_expression()
-        && (p.match_id != "position" || l.transform().is_none_or(|tr| axes.iter().all(|axis| tr.get(axis).is_none_or(|p| !p.has_expression()))))
+    !p.has_expression() && (p.match_id != "position" || l.transform().is_none_or(|tr| axes.iter().all(|axis| tr.get(axis).is_none_or(|p| !p.has_expression()))))
 }
 
 /// Whether answering `req` at the expression's own time evaluates no other expression.

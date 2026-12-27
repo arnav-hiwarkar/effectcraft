@@ -10,10 +10,17 @@ use super::{Input, Open, Region, Result, Surface, invalid};
 
 const HOLD_BLOCK: usize = 64 << 10;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retained {
+    Planar,
+    Surface,
+}
+
 pub(super) struct Picture {
     pub bytes: Vec<u8>,
     chroma: Vec<u8>,
-    retained: bool,
+    retained: Option<Retained>,
+    pub(super) planar_repeat: bool,
 }
 
 impl Picture {
@@ -30,7 +37,7 @@ impl Picture {
                 plane.fill(code);
             }
         }
-        Self { bytes, chroma: Vec::new(), retained: false }
+        Self { bytes, chroma: Vec::new(), retained: None, planar_repeat: false }
     }
 
     /// Give adaptive encoders motion during the B probe. Write only
@@ -69,7 +76,7 @@ impl Picture {
                     }
                     offset += expected.len() as u64;
                 }
-                self.retained = true;
+                self.retained = Some(Retained::Surface);
                 return Ok(slot.out);
             }
         };
@@ -100,27 +107,27 @@ impl Picture {
                 offset += raw.len() as u64;
             }
         }
-        self.retained = false;
+        self.retained = None;
         Ok(slot.out)
     }
 
     pub fn read(&mut self, file: &File, plan: &Open, index: usize, input: Input<'_>) -> Result<Region> {
-        let retained = std::mem::take(&mut self.retained);
+        let retained = self.retained.take();
         match input {
             Input::Repeat { previous, frame } => {
                 // The writer returns the exact input allocation after each
                 // successful pipe write. The exchange slot may be overwritten.
-                if !retained || previous.checked_add(1) != Some(frame) {
+                if retained.is_none() || previous.checked_add(1) != Some(frame) {
                     return Err(invalid("no matching retained surface"));
                 }
                 let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
-                self.retained = true;
+                self.retained = retained;
                 Ok(slot.out)
             }
             Input::Patch { previous, frame, spans } => {
                 // Only the previous pipe allocation is a baseline. The new
                 // exchange slot may still contain unrelated planar bytes.
-                if !retained || previous.checked_add(1) != Some(frame) || !(1..=128).contains(&spans.len()) {
+                if retained != Some(Retained::Surface) || previous.checked_add(1) != Some(frame) || !(1..=128).contains(&spans.len()) {
                     return Err(invalid("invalid surface patch source or span count"));
                 }
                 let slot = plan.slots.get(index).ok_or_else(|| invalid("unknown slot"))?;
@@ -138,7 +145,7 @@ impl Picture {
                         return Err(invalid("surface patch has nonzero P010LE padding"));
                     }
                 }
-                self.retained = true;
+                self.retained = Some(Retained::Surface);
                 Ok(slot.out)
             }
             Input::Planar(planes) => {
@@ -150,6 +157,9 @@ impl Picture {
                 self.chroma.resize(uv.len(), 0);
                 file.read_exact_at(&mut self.chroma, slot.input.offset + y.len() as u64)?;
                 pack(y, &self.chroma, uv, plan.bit_depth == 10)?;
+                // Only the successfully validated, pipe-ready allocation
+                // may be repeated. Neither exchange slot is a baseline.
+                self.retained = self.planar_repeat.then_some(Retained::Planar);
                 Ok(slot.out)
             }
             Input::Surface(layout) => {
@@ -166,7 +176,7 @@ impl Picture {
                         return Err(invalid("expected high-aligned P010LE samples"));
                     }
                 }
-                self.retained = true;
+                self.retained = Some(Retained::Surface);
                 Ok(slot.out)
             }
         }
@@ -347,6 +357,16 @@ mod tests {
             picture.read(&file, &plan, 0, Input::Planar(&planes))?;
             assert_ne!(picture.bytes, oracle.bytes);
             assert!(picture.read(&file, &plan, slot, repeat()).is_err());
+            picture.planar_repeat = true;
+            file.write_all_at(&planar, 0)?;
+            picture.read(&file, &plan, 0, Input::Planar(&planes))?;
+            // Neither slot is needed to reproduce the packed Y and UV.
+            file.write_all_at(&[0, 0], 0)?;
+            picture.read(&file, &plan, 0, repeat())?;
+            picture.read(&file, &plan, slot, Input::Repeat { previous: 1, frame: 2 })?;
+            assert_eq!(picture.bytes, oracle.bytes);
+            let wrong_origin = Input::Patch { previous: 2, frame: 3, spans: &spans };
+            assert!(picture.read(&file, &plan, slot, wrong_origin).is_err());
             picture.read(&file, &plan, slot, Input::Surface(layout))?;
             assert_eq!(picture.bytes, oracle.bytes);
             assert!(picture.read(&file, &plan, slot, Input::Surface(wrong)).is_err());

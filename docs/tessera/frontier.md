@@ -188,6 +188,17 @@ load stable. The profile checks project identity, settings, span and rate.
 Only total encoder work is timed. The split across GOPs serves the additive
 work budget. No per-GOP timing inference is used to switch presets.
 
+The explicit `calibrate_shared_async` variant keeps the first complete
+reference set until all three presets have been encoded and decoded. It
+requires exactly two movies of input hits in `profile.shared_frames`.
+The other trials start their own encoder histories and write separate
+private movies. Forecast overhead includes at least the first trial’s wall
+time less measured encoding, because the input set dies with calibration.
+This floor is an estimate. Compare actual end-to-end calibration time and
+peak memory with independent trials. Keep sharing experimental until the
+mutation gate passes and a three-output run reaches 1.3× with at most 1.5×
+single-export peak memory and no incomplete publications.
+
 Calibration is optional and expensive. Charge `profile.elapsed` even when
 all candidates miss. For calibration cost C, direct wall time D and tuned
 wall time T including audit, savings require D > T and more than C / (D − T)

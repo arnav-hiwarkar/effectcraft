@@ -257,9 +257,9 @@ impl<'a> Producer<'a> {
         // Missing evidence keeps the ordinary checks and the solid fast path.
         let search_job = search_job.filter(|_| {
             translation.is_some()
-                || content.as_ref().is_none_or(|timeline| {
-                    !timeline.segments().iter().any(|s| s.classes.contains(Class::Footage) || s.classes.contains(Class::Noise))
-                })
+                || content
+                    .as_ref()
+                    .is_none_or(|timeline| !timeline.segments().iter().any(|s| s.classes.contains(Class::Footage) || s.classes.contains(Class::Noise)))
         });
         let saliency = search_job.filter(|_| std::env::var("EFFECTCRAFT_SALIENCY_ROI").as_deref() == Ok("1")).and_then(crate::cert::saliency::Plan::new);
         let pair_content = content.filter(|_| pairs);

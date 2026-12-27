@@ -94,7 +94,8 @@ vt_sweep /absolute/path/to/helper '{"codec":"hevc","profile":"main10","bit_depth
 The example holds the peak fixed while crossing QP ceilings 30, 26, 22
 and 18 with 100%, 110%, 120%, 125%, 135% and 150% of measured bytes.
 It rounds to whole kbps inside the window and drops duplicate rates.
-A peak below the largest requested average invalidates the sweep. Keep the
+The upper endpoint is also capped by the peak and the helper's representable
+average. The sweep refuses a window with no feasible whole kbps. Keep the
 original bitrate and quality trials as separate controls.
 
 Both sides require the nominal payload
@@ -104,6 +105,24 @@ that hard window and ±5% of the nominal payload. This intentionally rejects
 a static title that underspends and a noisy tail that exceeds the ceiling.
 A fractional cadence is compared before rounding. Each side counts delivered
 samples through the delayed tail. A helper total alone cannot pass.
+
+Before launching a calibrated helper, the host intersects the software
+byte range with the offline average tolerance, rounding inward to whole
+bytes. It rejects an impossible payload under the one-second peak. For
+example, 60 frames at 30000/1001 fps, a 3,003,000-byte software reference
+and an offline average of 12,000 kbps require at least 3,003,000 bytes.
+A 12,000 kbps peak allows only 3,000,000 bytes in two windows of 30
+picture starts. A 12,012 kbps peak permits that minimum exactly. Passing
+preflight says nothing about how a real encoder will distribute those bytes.
+
+For guarded averages and scalar trials, the host checks every delivered
+sample on the decode timeline, including packets delayed until flush.
+It enforces the requested [hard peak](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_dataratelimits)
+over sliding one-second windows and stops if even the most favorable
+remaining payload could no longer pass. A size miss is a calibration
+failure. After dispatch it ends the export. The diagnostic includes
+observed sample count and bytes, the reference and applicable rate controls.
+Average-mode trials retain ordinary exchange sizing.
 
 The helper checks hardware, profile, closed GOP, zero reorder, key interval,
 cadence, Rec. 709 properties, average, one-second limit, `RealTime=false`,
@@ -247,6 +266,33 @@ or device. The sweep checks inputs and generates trials only. It cannot
 measure or select a winner. Reject software fallback, compare successful
 points against the original planes, and refine around the best measured
 match. A nonmonotonic response can defeat a binary search.
+
+Scalar sweeps and quality-mode `vt-intent` set `quality_first: true`.
+This launch-only option requires a peak, a matched payload and scalar
+quality with zero bitrate. It requests and verifies both `RealTime=false`
+and `PrioritizeEncodingSpeedOverQuality=false` at preparation, after the
+first submission and at drain. The host checks both flags in the open and
+flush receipts. Omit the option on a manual row for the original scalar
+control. Neither trial enables reordering.
+
+For a separate native Mac experiment, add `"lookahead_frames":4` or
+`"spatial_qp":true` to the scalar sweep reference above. Use one change
+at a time, then the combination. Keep `EFFECTCRAFT_VT_ASYNC_DEPTH=4`
+for the controls and trials. Lookahead requires a fixed queue depth at
+least as large as the window (1–8), quality below 1000, and at least two
+more pictures than the window because the first IDR is forced out. The
+helper sets the frame delay cap to the same window before requesting
+[lookahead](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_suggestedlookaheadframecount).
+Use `"spatial_qp":false` to disable adaptation for a paired control and
+`true` to allow the encoder's [default spatial QP adaptation](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_spatialadaptiveqplevel).
+Omit either key to leave that setting untouched. A rejected property or
+different readback disqualifies the trial. Matching readback proves only
+the settings. The encoder still chooses how much analysis to use.
+
+Compare against the scalar control on identical planes at equal video
+bytes and against the patched software ladder. Keep hardware experimental
+if it recovers less than 0.3 dB, slows by over 15%, or loses over 15%
+BD-rate to software. Record failed and fallback trials separately.
 
 Rebuild the standalone helper for exact quality rows and quality-mode
 `vt-intent`. Before advertising or reusing a disposable probe, the helper

@@ -47,7 +47,7 @@ fn constant_segment(keys: &[Keyframe], start: Tick, end: Tick) -> bool {
 /// With fixed activity and properties, the remaining inputs to Walk::layer
 /// must also be independent of time. In particular, a LUT may change on disk
 /// during the walk even when its path is static.
-fn fixed_source(layer: &Layer, compare_previous: bool) -> bool {
+pub(super) fn fixed_source(layer: &Layer, compare_previous: bool) -> bool {
     if !matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
         || layer.auto_orient != AutoOrient::Off
         || time_dependent(layer, true)
@@ -67,6 +67,10 @@ fn fixed_source(layer: &Layer, compare_previous: bool) -> bool {
 }
 
 impl Renderer<'_> {
+    pub(super) fn key_uses_shutter(&self, comp: &effectcraft_project::Comp, blurred: bool) -> bool {
+        self.opts.motion_blur && blurred && comp.layers.iter().any(|l| l.switches.motion_blur || mask_motion_blur(l, true))
+    }
+
     /// A key of the picture `comp` shows at `t`: two times with the same key render the same
     /// pixels with this renderer's project and options. `None`: not known (render the frame).
     pub fn held_key(&self, comp: ItemId, t: Tick) -> Option<u64> {
@@ -159,7 +163,7 @@ impl<'r, 'a> Walk<'r, 'a> {
     pub fn comp<H: KeyState>(&mut self, h: &mut H, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<()> {
         let now = self.layers::<H>(ctx, blurred, depth)?;
         now.hash(h);
-        let blur = self.r.opts.motion_blur && blurred && ctx.comp.layers.iter().any(|l| l.switches.motion_blur || mask_motion_blur(l, true));
+        let blur = self.r.key_uses_shutter(ctx.comp, blurred);
         if blur && (depth > 0 || !self.still_around::<H>(ctx, now, blurred)?) {
             self.reads_times(h, ctx.time);
         }

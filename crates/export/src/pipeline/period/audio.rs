@@ -84,11 +84,8 @@ fn cold_hevc_seeks_cross_replayed_groups_and_the_fresh_tail() {
     comp.layers.truncate(1);
     let layer = &mut comp.layers[0];
     (layer.in_point, layer.out_point) = comp.work_area;
-    layer.props.prop_mut("transform/position").unwrap().keys = centers
-        .iter()
-        .enumerate()
-        .map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
-        .collect();
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        centers.iter().enumerate().map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0]))).collect();
 
     assert_seeks(&project, id, centers.len(), false, |i, image| {
         let center = centers[i];
@@ -645,11 +642,7 @@ fn cold_replay(format: OutputFormat) {
     let samples = |bytes: &[u8]| {
         let movie = open(bytes).unwrap();
         let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
-        track
-            .samples
-            .iter()
-            .map(|s| (s.pts, s.dts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec()))
-            .collect::<Vec<_>>()
+        track.samples.iter().map(|s| (s.pts, s.dts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec())).collect::<Vec<_>>()
     };
     let original = samples(&reference);
     let k = GROUP as usize;
@@ -704,11 +697,8 @@ fn first_webm_replays_motion_with_fresh_opus_or_paired_alpha_bytes() {
         }
         let layer = &mut comp.layers[0];
         (layer.in_point, layer.out_point) = comp.work_area;
-        layer.props.prop_mut("transform/position").unwrap().keys = centers
-            .iter()
-            .enumerate()
-            .map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0])))
-            .collect();
+        layer.props.prop_mut("transform/position").unwrap().keys =
+            centers.iter().enumerate().map(|(i, &x)| Keyframe::new(RATE.tick_of(i as i64 + 1), Value::Vec3([f64::from(x), 24.0, 0.0]))).collect();
         let mut output = OutputModule::for_format(OutputFormat::WebM);
         output.channels = if alpha { Channels::Rgba } else { Channels::Rgb };
         output.keyframe_interval = GROUP;
@@ -818,11 +808,8 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
         let bytes = std::fs::read(&path).unwrap();
         let movie = open(bytes.as_slice()).unwrap();
         let [track] = movie.tracks.as_slice() else { panic!("expected video only") };
-        let samples = track
-            .samples
-            .iter()
-            .map(|s| (s.pts, s.dts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec()))
-            .collect::<Vec<_>>();
+        let samples =
+            track.samples.iter().map(|s| (s.pts, s.dts, s.duration, s.is_sync, bytes[s.offset as usize..][..s.size as usize].to_vec())).collect::<Vec<_>>();
         (samples, effectcraft_media::probe(&path).unwrap())
     };
     let (fresh, reference) = export(false);

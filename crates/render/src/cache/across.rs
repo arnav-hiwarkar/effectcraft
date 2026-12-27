@@ -93,13 +93,72 @@ pub struct FrameKeys {
     /// The whole content of the comp ([`comp_content_key`]).
     whole: OnceLock<u128>,
     parts: RwLock<HashMap<Part, u128>>,
+    activity: Option<Activity>,
+}
+
+/// In a static generated composition the set of active layers determines
+/// the entire walk, including which off-screen parents and mattes it visits.
+/// Each slot holds an ordinary frame key, never a substitute for one.
+struct Activity {
+    cuts: Vec<Tick>,
+    slots: Vec<OnceLock<Option<u128>>>,
+}
+
+impl Renderer<'_> {
+    /// Boundaries at which a static generated layer stack can change.
+    /// Callers still establish snapshot, renderer and source identity.
+    pub(crate) fn static_activity_cuts(&self, id: ItemId) -> Option<Vec<Tick>> {
+        // An attached device can incorporate the previous frame's clipped
+        // layer key. The shutter can also reach across an activity boundary.
+        if self.accel.is_some() {
+            return None;
+        }
+        let comp = self.project.comp(id)?;
+        if comp.layers.len() > 4096 || self.key_uses_shutter(comp, self.comp_motion_blur(&self.ctx(id, comp, Tick::ZERO))) {
+            return None;
+        }
+        let mut cuts = Vec::with_capacity(2 * comp.layers.len());
+        for layer in &comp.layers {
+            if !super::held::fixed_source(layer, false) || looks_elsewhere(layer) || layer.props.any_prop(&mut |p| !p.keys.is_empty() || p.has_expression()) {
+                return None;
+            }
+            cuts.extend([layer.in_point, layer.out_point]);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        Some(cuts)
+    }
+}
+
+impl Activity {
+    fn new(r: &Renderer, id: ItemId, samples: u64) -> Option<Self> {
+        if samples < 16 {
+            return None;
+        }
+        let cuts = r.static_activity_cuts(id)?;
+        if cuts.len() as u64 >= samples / 2 {
+            return None;
+        }
+        let slots = (0..=cuts.len()).map(|_| OnceLock::new()).collect();
+        Some(Self { cuts, slots })
+    }
 }
 
 impl FrameKeys {
     /// For frames of `comp` by `r`, or a renderer with the same project and options.
     pub fn new(r: &Renderer, comp: ItemId) -> FrameKeys {
         let (base, comps, stable_inputs) = Self::base(r, comp).map_or_else(Default::default, |(base, comps, stable)| (Some(base), comps, stable));
-        FrameKeys { comp, base, comps, stable_inputs, whole: OnceLock::new(), parts: RwLock::default() }
+        FrameKeys { comp, base, comps, stable_inputs, whole: OnceLock::new(), parts: RwLock::default(), activity: None }
+    }
+
+    /// For an export that will request many keys from this same renderer.
+    /// Keep all file and packet validity checks independent of this memo.
+    pub fn for_export(r: &Renderer, comp: ItemId, samples: u64) -> Self {
+        let mut keys = Self::new(r, comp);
+        if keys.stable_inputs {
+            keys.activity = Activity::new(r, comp, samples);
+        }
+        keys
     }
 
     /// Whether a second frame-key walk within this unchanged job can skip
@@ -302,6 +361,15 @@ impl Renderer<'_> {
         if comp != keys.comp || self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
             return None;
         }
+        if let Some(activity) = &keys.activity {
+            // is_active_at includes the in point and excludes the out point.
+            let index = activity.cuts.partition_point(|&cut| cut <= t);
+            return *activity.slots[index].get_or_init(|| self.walk_frame_key(comp, t, keys));
+        }
+        self.walk_frame_key(comp, t, keys)
+    }
+
+    fn walk_frame_key(&self, comp: ItemId, t: Tick, keys: &FrameKeys) -> Option<u128> {
         let base = keys.base?;
         let ctx = self.ctx(comp, self.project.comp(comp)?, t);
         let mut h = WideHasher::start();

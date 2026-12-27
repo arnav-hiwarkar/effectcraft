@@ -3,7 +3,10 @@
 
 mod poses;
 
-use super::*;
+use super::{
+    Av1Muxes, Broadcast, Channels, Comp, Cx, IndexedParallelIterator, Input, MovieSetup, MovieTracks, OutputFormat, Packet, ParallelIterator, Report, Result,
+    SampleEntry, Stage, State, VideoEncoder, Write, WriteSample, Writer, WriterOptions, check_movie_stop, enc, fragment, mux_err, period_packets,
+};
 use crate::hevc_av1::Hevc;
 use effectcraft_project::render_queue::RateControlMode;
 
@@ -73,10 +76,11 @@ fn hold_edges(layer: &effectcraft_project::Layer, edges: &mut Vec<effectcraft_ti
     use effectcraft_time::Tick;
 
     let transform = layer.transform()?;
-    if layer.stretch != 100.0 || layer.props.any_prop(&mut |p| {
-        p.expr.is_some()
-            || (p.is_animated() && !["position", "opacity"].iter().any(|id| transform.get(id).is_some_and(|v| std::ptr::eq(v, p))))
-    }) {
+    if layer.stretch != 100.0
+        || layer.props.any_prop(&mut |p| {
+            p.expr.is_some() || (p.is_animated() && !["position", "opacity"].iter().any(|id| transform.get(id).is_some_and(|v| std::ptr::eq(v, p))))
+        })
+    {
         return None;
     }
     for name in ["position", "opacity"] {

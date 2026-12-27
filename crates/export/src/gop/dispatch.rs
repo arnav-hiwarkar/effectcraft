@@ -17,11 +17,12 @@ pub(super) struct Dispatch {
     unassigned: u64,
     end: u64,
     interval: u64,
+    cuts: Option<crate::cuts::Cuts>,
 }
 
 impl Dispatch {
-    pub(super) fn new(start: u64, end: u64, interval: u64, count: usize) -> Self {
-        Self { cursor: vec![None; count], idle: (0..count).collect(), unassigned: start, end, interval }
+    pub(super) fn new(start: u64, end: u64, interval: u64, count: usize, cuts: Option<crate::cuts::Cuts>) -> Self {
+        Self { cursor: vec![None; count], idle: (0..count).collect(), unassigned: start, end, interval, cuts }
     }
 
     pub(super) fn head(&mut self, k: u64) -> Result<usize> {
@@ -60,7 +61,10 @@ impl Dispatch {
         let pos = self.idle.iter().position(|&i| i == worker).ok_or_else(incomplete)?;
         self.idle.remove(pos);
         let index = self.unassigned;
-        self.unassigned = index.saturating_add(self.interval).min(self.end);
+        self.unassigned = match &self.cuts {
+            Some(cuts) => cuts.after(index).ok_or_else(incomplete)?.min(self.end),
+            None => index.saturating_add(self.interval).min(self.end),
+        };
         self.cursor[worker] = Some(index);
         Ok(Some(index))
     }
@@ -70,7 +74,7 @@ impl Dispatch {
             return Err(incomplete());
         }
         let next = index + 1;
-        if next == self.end || next.is_multiple_of(self.interval) {
+        if crate::cuts::Cuts::finished(self.cuts.as_ref(), next, self.end, self.interval) {
             self.cursor[worker] = None;
             self.idle.push_back(worker);
         } else {

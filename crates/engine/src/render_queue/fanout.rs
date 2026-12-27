@@ -281,12 +281,11 @@ impl History {
         let frames = item.settings.frame_count(comp);
         // The continuous exporter reads rated streams whole and independent
         // samples or closed groups at their own boundaries. VP9 with alpha
-        // stores two packets per picture. AVC interval one is not replayable.
+        // stores two packets per picture. Even all-IDR AVC is one history.
         let output = &item.output;
         let packets = match output.format {
-            OutputFormat::H264 if output.keyint(item.settings.rate(comp).as_f64()) > 1 => 1,
             OutputFormat::WebM if output.webm_codec == WebmVideoCodec::Vp9 && output.channels == Channels::Rgba => 2,
-            OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM | OutputFormat::ProRes => 1,
+            OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM | OutputFormat::ProRes => 1,
             _ => return None,
         };
         // A temporary packet cache would disqualify this job from the image

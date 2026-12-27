@@ -88,14 +88,8 @@ mod tests {
         let mut output = Image::filled(6, 1, [0.25, 0.125, 0.0, 1.0]);
         output.set(2, 0, [1.0, 0.5, 0.25, 1.0]);
         output.set(3, 0, [1.0, 0.5, 0.25, 1.0]);
-        let error = |image: &Image| {
-            source
-                .data
-                .iter()
-                .zip(image.data.chunks_exact(2))
-                .map(|(p, taps)| (p[0] - 0.5 * (taps[0][0] + taps[1][0])).abs())
-                .sum::<f32>()
-        };
+        let error =
+            |image: &Image| source.data.iter().zip(image.data.chunks_exact(2)).map(|(p, taps)| (p[0] - 0.5 * (taps[0][0] + taps[1][0])).abs()).sum::<f32>();
         let before = error(&output);
         refine(&source, &mut output);
         assert!(error(&output) < before);

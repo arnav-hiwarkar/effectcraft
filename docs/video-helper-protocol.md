@@ -139,15 +139,24 @@ extension transfers bytes through the exchange file. It carries no GPU handle.
 
 An entry that also advertises `"repeat_surface":true` accepts
 `{"op":"encode.repeat_surface","job":1,"frame":1,"slot":1,"previous":0}`.
-Reuse the immediately preceding input of this job, which must itself have
-been a surface, repeat or surface patch. Reject frame zero, a stale predecessor, a planar
-predecessor or an invalid slot. Read no bytes from the slot. Encode a fresh
+Reuse the immediately preceding input of this job, normally a surface,
+repeat or surface patch. Reject frame zero, a stale predecessor, an
+unnegotiated planar predecessor or an invalid slot. Read no bytes from
+the slot. Encode a fresh
 picture with the next timestamp and normal packet, delay and output credit
 rules. A helper may retain one immutable input independently of the exchange
 slot. Release that reference before filling another picture or ending the job.
 Without this capability the host sends each picture in full.
 
-A tuned AMF or QSV session may also return `"surface_patch_v1":true` in
+An AMF or QSV session may return `"planar_repeat_v1":true` in
+`encode.opened` alongside negotiated surface repeat support. This permits
+`encode.repeat_surface` immediately after a validated `encode.frame`.
+Retain the packed NV12 or P010LE bytes that reached the pipe writer.
+Each repeat advances the ordinal and preserves the planar origin.
+Neither that input nor its repeats can serve as a surface patch base.
+Without this extension every planar upload invalidates repeat eligibility.
+
+An AMF or QSV session may independently return `"surface_patch_v1":true` in
 `encode.opened`. This requires the negotiated surface format and repeat
 support. For example, `{"op":"encode.surface_patch","job":1,"frame":2,"slot":0,"previous":1,"spans":[[0,4096],[8192,12288]]}`
 requests a fresh encode from the preceding retained surface with two byte
@@ -158,7 +167,7 @@ these bytes. Every other byte of the exchange slot may be stale. Require
 opened picture length. Enforce P010 padding on changed words. Use the
 same predecessor, slot, deadline and output rules as for a repeat. A
 successful patch becomes the next retained surface. A planar request
-breaks the chain. Bad input or a short read ends the job, including when
+breaks the patch chain. Bad input or a short read ends the job, including when
 an earlier span was already applied.
 
 A tuned AMF/QSV provider can return a slot while its writer still owns
@@ -307,6 +316,16 @@ dedicated to that export can instead be stopped immediately, dropping the whole 
   the helper and configured encoder executable paths, sizes and modification times, render
   node and optional `EFFECTCRAFT_HW_DRIVER_REVISION`. Change that revision after a driver
   upgrade when the bridge advertises only “operator installation”, or retry in Settings.
+  A bridge that contradicts the launched VBR, CBR or B-frame request, or reports a
+  live probe inconsistent with the requested session, counts toward that
+  device's limit. An absent legacy probe declines the live trial without a
+  strike. The process bridge defaults to zero reordering. An explicit B1
+  trial implies one reordered picture. A conflicting `EFFECTCRAFT_HW_BFRAMES`
+  setting, changed reorder depth or reordered session without VBR and a
+  key interval of at least three disqualifies the open before movie input.
+  Bitrate intent requires the same forced-IDR evidence as a live
+  probe. These receipts describe the helper's observations and requests.
+  They cannot certify hardware execution or effective driver controls.
 - **Repeated unsupported probes.** Named adapters still run a fresh child and hello.
   After a clean `unsupported` open refusal and successful cancellation and close, the host
   skips another identical open for five seconds. This saves the exchange reservation and

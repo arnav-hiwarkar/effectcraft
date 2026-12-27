@@ -1,7 +1,7 @@
 //! Already flattened byte inputs. Do not composite again or dither by position.
+use super::WriteError;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::native;
-use super::WriteError;
 use crate::yuv::{BLOCK, luma_chroma};
 
 /// Convert two equal even-width RGBA8 rows to Y and interleaved CbCr, ignoring

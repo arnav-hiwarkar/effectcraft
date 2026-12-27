@@ -13,15 +13,7 @@ use crate::{EvalCtx, Renderer};
 
 pub(super) enum ScreenMatte {
     Full(Arc<Vec<f32>>),
-    Window {
-        x: usize,
-        y: usize,
-        width: usize,
-        height: usize,
-        values: Arc<Vec<f32>>,
-        outside: f32,
-        expanded: OnceLock<Arc<Vec<f32>>>,
-    },
+    Window { x: usize, y: usize, width: usize, height: usize, values: Arc<Vec<f32>>, outside: f32, expanded: OnceLock<Arc<Vec<f32>>> },
 }
 
 impl ScreenMatte {
@@ -55,11 +47,9 @@ impl ScreenMatte {
     pub(super) fn window(&self, out: (u32, u32)) -> Matte3d {
         match self {
             Self::Full(values) => Matte3d { values: values.clone(), rect: [0, 0, out.0, out.1], inverted: false },
-            Self::Window { x, y, width, height, values, outside, .. } => Matte3d {
-                values: values.clone(),
-                rect: [*x as u32, *y as u32, *width as u32, *height as u32],
-                inverted: *outside == 1.0,
-            },
+            Self::Window { x, y, width, height, values, outside, .. } => {
+                Matte3d { values: values.clone(), rect: [*x as u32, *y as u32, *width as u32, *height as u32], inverted: *outside == 1.0 }
+            }
         }
     }
 
@@ -199,12 +189,9 @@ fn projected_mattes_match_the_full_rgba_run_at_absolute_shutter_positions() {
 
     let out = (193, 83);
     let stride = out.0 as usize;
-    for (centre, size, travel) in [
-        ([130.25, 31.75, 0.0], (17, 9), 240.0),
-        ([1.25, 81.0, 0.0], (17, 9), 0.0),
-        ([-120.0, 60.0, 0.0], (17, 9), 0.0),
-        ([96.5, 41.5, 0.0], out, 0.0),
-    ] {
+    for (centre, size, travel) in
+        [([130.25, 31.75, 0.0], (17, 9), 240.0), ([1.25, 81.0, 0.0], (17, 9), 0.0), ([-120.0, 60.0, 0.0], (17, 9), 0.0), ([96.5, 41.5, 0.0], out, 0.0)]
+    {
         let (mut p, cid, comp) = setup_sized(out.0, out.1);
         let mut provider = solid3(&mut p, &comp, [0.25, 0.9, 0.4], size.0, size.1, centre);
         provider.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);

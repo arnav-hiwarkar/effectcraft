@@ -183,7 +183,7 @@ impl Gpu {
                 consumer.validate(pipe, cancel)?;
                 let params = super::parameters(layout, bg, super::Conversion::Rgb8(consumer.conversion));
                 let buffers = Buffers::prepare(&g.device, layout.size(), params, cached, target).map_err(PackedError::Device)?;
-                let dispatch = super::Dispatch { extent: layout, readers: 1 };
+                let dispatch = super::Dispatch { extent: layout, readers: 1, bgra: None };
                 let enc = super::record(&mut e, pipe, &img, dispatch, &buffers.output, &pipe.pipe, None);
                 let result = consumer.record(enc, &buffers);
                 let done = Arc::new(AtomicBool::new(false));

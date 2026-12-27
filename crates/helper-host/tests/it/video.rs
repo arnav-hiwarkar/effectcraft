@@ -14,7 +14,8 @@ use effectcraft_helper_host::blocklist;
 use effectcraft_helper_host::protocol::HELPER_ARG;
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Options, Picture, VideoError, VideoHelper};
 use effectcraft_helper_host::video::wire::{
-    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, MAX_LINE, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply, VideoRequest,
+    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, MAX_LINE, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply,
+    VideoRequest,
 };
 
 use super::check;
@@ -77,7 +78,7 @@ impl Fake {
     }
 
     fn paired(&self) -> bool {
-        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch")
+        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch" | "planar_repeat")
     }
 
     fn read_byte(&mut self, at: u64) -> u8 {
@@ -110,13 +111,8 @@ impl Fake {
         };
         let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
-            "vt_capped" => vec![EncodeCaps {
-                min_size: [WIDTH, HEIGHT],
-                max_size: [WIDTH, HEIGHT],
-                rate_control: vec!["vt_quality_permille".into()],
-                ..caps
-            }],
-            "nv12" | "vt_sparse" | "patch" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
+            "vt_capped" => vec![EncodeCaps { min_size: [WIDTH, HEIGHT], max_size: [WIDTH, HEIGHT], rate_control: vec!["vt_quality_permille".into()], ..caps }],
+            "nv12" | "vt_sparse" | "patch" | "planar_repeat" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
                 vec![EncodeCaps {
@@ -158,7 +154,7 @@ impl Fake {
             ("vt:0", "VideoToolbox")
         } else if self.is("vt_sparse") {
             ("videotoolbox:0", "VideoToolbox")
-        } else if self.is("patch") {
+        } else if self.is("patch") || self.is("planar_repeat") {
             ("qsv", "qsv")
         } else if self.scenario.starts_with("drain_") {
             ("nvenc", "nvenc")
@@ -239,7 +235,10 @@ impl Fake {
         if self.is("surface_refused") {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::DeviceLost, message: "surface lost".into() });
         }
-        let valid = matches!((self.scenario.as_str(), layout), ("nv12" | "vt_sparse" | "patch", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le));
+        let valid = matches!(
+            (self.scenario.as_str(), layout),
+            ("nv12" | "vt_sparse" | "patch" | "planar_repeat", SurfaceLayout::Nv12) | ("p010le", SurfaceLayout::P010le)
+        );
         let input = self.slots.get(slot as usize).map(|s| s.input);
         let Some(bytes) = input.filter(|_| valid).and_then(|region| self.read_input(region)) else {
             return say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Encoder, message: "bad surface request".into() });
@@ -423,14 +422,18 @@ impl Fake {
                 self.slots = open.slots;
                 capped_receipt(open.job, false);
             }
-            VideoRequest::EncodeOpen(open) if self.is("patch") => {
+            VideoRequest::EncodeOpen(open) if self.is("patch") || self.is("planar_repeat") => {
                 self.slots = open.slots;
-                let reply = serde_json::json!({
+                let mut reply = serde_json::json!({
                     "op":"encode.opened","job":open.job,"codec_config":"AQID","delay":1,"reorder":0,"hardware":true,
                     "provider":"qsv","profile":"high","bit_depth":8,"probe_frames":4,"requested_mode":"lp7-vbr","surface_patch_v1":true,
                     "live_probe":{"kind":"forced_idr","codec":"h264","width":open.width,"height":open.height,"rate":open.rate,"keyint":30,"checked_packets":3},
                     "requested_rate":{"mode":"vbr","average_kbps":5000,"peak_kbps":10000,"buffer_kbits":10000,"driver_readback":false}
                 });
+                if self.is("planar_repeat") {
+                    reply.as_object_mut().unwrap().remove("requested_mode");
+                    reply["planar_repeat_v1"] = serde_json::json!(true);
+                }
                 let mut out = std::io::stdout().lock();
                 let _ = writeln!(out, "{MAGIC}{reply}");
                 let _ = out.flush();
@@ -604,8 +607,7 @@ fn vt_delayed_packets(h: &mut VideoHelper, job: u64) -> Result<bool, VideoError>
         h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
     }
     let packets = h.finish(job)?;
-    Ok(packets.len() == 6
-        && packets.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.dts == p.pts && p.key == (i == 0) && p.data == expected(i as u8)))
+    Ok(packets.len() == 6 && packets.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.dts == p.pts && p.key == (i == 0) && p.data == expected(i as u8)))
 }
 
 fn bounded_jobs(h: &mut VideoHelper) -> Result<bool, VideoError> {
@@ -763,6 +765,32 @@ fn patched_surfaces(h: &mut VideoHelper) -> Result<bool, VideoError> {
         && output.iter().zip(expected).enumerate().all(|(i, (p, data))| p.pts == i as i64 && &p.data == data))
 }
 
+fn planar_repeats(h: &mut VideoHelper) -> Result<bool, VideoError> {
+    let p = EncodeParams { device: "qsv".into(), ..params() };
+    let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
+    if !h.supports_planar_repeat(job) || !h.supports_surface_patch(job) || h.repeat_planar(job, 0)? {
+        return Ok(false);
+    }
+    let (y, u, v) = picture(0);
+    let full = vec![77; y.len() + u.len() + v.len()];
+    h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+    if h.repeat_surface(job)? || h.repeat_planar(job, 1)? || !h.repeat_planar(job, 0)? || !h.repeat_planar(job, 1)? {
+        return Ok(false);
+    }
+    if h.submit_surface_changes(job, 2, &full, &full)?.is_some() {
+        return Ok(false);
+    }
+    h.submit_surface(job, &full)?;
+    if h.repeat_planar(job, 3)? || !h.repeat_surface(job)? {
+        return Ok(false);
+    }
+    let (y, u, v) = picture(5);
+    h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
+    let want = [expected(0), expected(0), expected(0), full.clone(), full, expected(5)];
+    let output = h.finish(job)?;
+    Ok(output.len() == want.len() && output.iter().zip(want).enumerate().all(|(i, (p, data))| p.pts == i as i64 && p.data == data))
+}
+
 fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
     let mut p = if ten { main10_params() } else { params() };
     let pixels = (p.width * p.height) as usize;
@@ -815,7 +843,7 @@ fn mixed_surfaces(h: &mut VideoHelper, ten: bool) -> Result<bool, VideoError> {
                 h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
                 want.push(expected(frame));
             }
-            if h.repeat_surface(job)? {
+            if h.repeat_surface(job)? || h.repeat_planar(job, u64::from(frame))? {
                 return Ok(false);
             }
         } else {
@@ -1058,12 +1086,36 @@ fn check_probe_refusals(exe: &Path) -> bool {
     all
 }
 
+fn check_bridge_admission(exe: &Path) -> Result<bool, VideoError> {
+    blocklist::clear();
+    let mut nvenc = command(exe, "drain_reuse");
+    nvenc.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr").env_remove("EFFECTCRAFT_HW_BFRAMES");
+    let mut first = named(nvenc)?;
+    let mut qsv = command(exe, "patch");
+    qsv.env("EFFECTCRAFT_HW_RATE", "vbr").env_remove("EFFECTCRAFT_HW_BFRAMES");
+    let mut second = named(qsv)?;
+    let a = EncodeParams { device: "nvenc".into(), ..params() };
+    let b = EncodeParams { device: "qsv".into(), ..params() };
+    let job = first.open_encoder_bounded(&a, u64::MAX)?.job;
+    if !matches!(second.open_encoder_bounded(&b, u64::MAX), Err(VideoError::EngineBusy)) {
+        return Ok(false);
+    }
+    first.cancel(job)?;
+    second.open_encoder_bounded(&b, u64::MAX)?;
+    if !matches!(first.open_encoder_bounded(&a, u64::MAX), Err(VideoError::EngineBusy)) {
+        return Ok(false);
+    }
+    drop(second);
+    first.open_encoder_bounded(&a, u64::MAX)?;
+    Ok(true)
+}
+
 fn check_retired_slots(exe: &Path) -> bool {
     blocklist::clear();
     let slots = 2 * (u64::from(WIDTH * HEIGHT) * 3 / 2 + (1 << 20));
     let run = |scenario: &str, budget| -> Result<Vec<EncodedPacket>, VideoError> {
         let mut cmd = command(exe, scenario);
-        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL");
+        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr").env_remove("EFFECTCRAFT_HW_BFRAMES");
         let mut h = named(cmd)?;
         let p = EncodeParams { device: "nvenc".into(), ..params() };
         let job = h.open_encoder_bounded(&p, budget)?.job;
@@ -1104,6 +1156,8 @@ pub fn run_checks(exe: &Path) -> bool {
     let mut all = check_probe_isolation(exe);
     all &= check_malformed_probes(exe);
     all &= check_probe_refusals(exe);
+    let admission = check_bridge_admission(exe);
+    all &= check("video: bridge APIs share one session until cancellation or teardown", admission == Ok(true), &admission);
     all &= check_retired_slots(exe);
 
     // A job: more frames than fit in flight, so the helper's pace sets ours.
@@ -1141,6 +1195,8 @@ pub fn run_checks(exe: &Path) -> bool {
     }
     let patch = start(exe, "patch", 5_000).map(|mut h| patched_surfaces(&mut h));
     all &= check("video: sparse two-slot updates survive a pulse, repeat, full replacement and drain", matches!(patch, Ok(Ok(true))), &patch);
+    let planes = start(exe, "planar_repeat", 5_000).map(|mut h| planar_repeats(&mut h));
+    all &= check("video: negotiated planar repeats preserve generation and reject surface patches", matches!(planes, Ok(Ok(true))), &planes);
     let refusal = start(exe, "surface_refused", 5_000).map(|mut h| surface_refusal(&mut h));
     all &= check("video: a surface refusal ends the correct job and leaves the helper usable", matches!(refusal, Ok(Ok(true))), &refusal);
 

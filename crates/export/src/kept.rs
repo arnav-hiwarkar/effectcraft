@@ -29,6 +29,12 @@ use rayon::prelude::*;
 
 use crate::{Cx, Job, JobRenderer};
 
+pub(crate) mod anchors;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod inputs;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use inputs::Inputs;
 mod merkle;
 #[cfg(not(target_arch = "wasm32"))]
 mod segment;
@@ -112,6 +118,9 @@ pub(crate) struct Kept<'a> {
     room: AtomicU64,
     /// Frames taken from an earlier export.
     pub reused: AtomicU64,
+    /// Rendered inputs only. Each still passes through the encoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub input_hits: AtomicU64,
     /// By output frame, until its piece is put away.
     reads: Mutex<HashMap<u64, ReadFiles>>,
     /// The keys of what this job put away.
@@ -167,6 +176,8 @@ impl<'a> Kept<'a> {
             started: SystemTime::now(),
             room: AtomicU64::new(if private && job.sink.is_none() { 0 } else { cache.limit_bytes() / 4 }),
             reused: AtomicU64::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            input_hits: AtomicU64::new(0),
             reads: Mutex::default(),
             done: Mutex::default(),
         })
@@ -340,8 +351,14 @@ impl StreamPlan {
         Self { grid: Grid::Every(keyint.into()), placed: false, per_frame: 1, total, even: Some(TrackClock { step, delay }) }
     }
 
-    fn reusable(self) -> bool {
-        !matches!(self.grid, Grid::Every(0) | Grid::Cuts(0 | 1))
+    fn reusable(self, whole: bool) -> bool {
+        match self.grid {
+            Grid::Every(0) | Grid::Cuts(0) => false,
+            // Adjacent IDRs from different encoders can repeat an ID. A
+            // complete capture keeps the encoder's own order and rate state.
+            Grid::Cuts(1) => whole,
+            _ => true,
+        }
     }
 
     /// Read a batch of independent samples together, but only one group at a time.
@@ -386,7 +403,11 @@ fn only_reusable_streams_request_a_description_and_rate_control_binds_the_piece_
             nested_switches: true,
             options: crate::JobOptions { strict_footage: true, kept: enabled.then_some(&*cache), ..Default::default() },
         };
-        let cx = Cx::new(&job);
+        let mut cx = Cx::new(&job);
+        if format == OutputFormat::H264 && interval == 1 {
+            // Exercise the consecutive-IDR veto specifically in splice mode.
+            cx.rate_reuse = RateReuse::Groups;
+        }
         let comp = cx.comp().unwrap();
         let plan = StreamPlan::mp4(&output, output.keyint(25.0), 25);
         let mut described = false;
@@ -646,6 +667,7 @@ pub(crate) struct Stream<'c, 'a> {
     cx: &'c Cx<'a>,
     kept: &'c Kept<'a>,
     comp: &'c Comp,
+    anchors: Option<anchors::Anchors>,
     grid: Grid,
     /// Packets of a frame (an alpha stream beside the colour).
     per_frame: usize,
@@ -723,9 +745,9 @@ fn recurring_preflight_checks_every_distinct_file_and_declines_holes_or_stale_in
 impl<'c, 'a> Stream<'c, 'a> {
     /// Ask the encoder for its initial description only when the job can keep this stream.
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
-        let kept = cx.kept.get().filter(|_| plan.reusable())?;
         let StreamPlan { grid, placed, per_frame, total, even } = plan;
         let whole = placed && cx.rate_reuse != RateReuse::Groups;
+        let kept = cx.kept.get().filter(|_| plan.reusable(whole))?;
         let about = describe();
         // Where it is written and the sound beside it change no picture.
         let module = OutputModule {
@@ -775,7 +797,31 @@ impl<'c, 'a> Stream<'c, 'a> {
             && cx.frame_times.is_none()
             && crate::switch::Exact::SequenceRepeats.on();
         let sequence_generation = repeat.then(|| kept.cache.drop_generation());
-        Some(Stream { cx, kept, comp, grid, per_frame, total, key, placed, whole, even, sequence_generation, keys: OnceLock::new(), open: Mutex::default() })
+        let anchors = if matches!(grid, Grid::Every(1..)) && !placed && even.is_none() {
+            anchors::Anchors::new(cx.job, comp, total)
+        } else {
+            None
+        };
+        Some(Stream {
+            cx,
+            kept,
+            comp,
+            anchors,
+            grid,
+            per_frame,
+            total,
+            key,
+            placed,
+            whole,
+            even,
+            sequence_generation,
+            keys: OnceLock::new(),
+            open: Mutex::default(),
+        })
+    }
+
+    fn frame_keys(&self, on: JobRenderer) -> FrameKeys {
+        FrameKeys::for_export(&self.cx.renderer_on(on), self.cx.job.comp, self.total)
     }
 
     fn frame_key(&self, keys: &FrameKeys, on: JobRenderer, k: u64) -> Option<u128> {
@@ -835,15 +881,22 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Number of pictures promised by this capture, including a short tail.
     /// A cut in the middle cannot turn a prefix into a reusable segment.
-    fn capture_frames(&self, start: u64) -> Option<u64> {
+    pub(crate) fn capture_frames(&self, start: u64) -> Option<u64> {
         if self.whole {
             return (start == 0 && self.history_fits()).then_some(self.total);
         }
         let Grid::Every(interval) = self.grid else { return None };
-        if !self.independent() || !start.is_multiple_of(interval) {
+        if !self.independent() {
             return None;
         }
-        let frames = self.total.checked_sub(start)?.min(interval);
+        let frames = if let Some(cuts) = &self.anchors {
+            cuts.end(start, interval)?.checked_sub(start)?
+        } else {
+            if !start.is_multiple_of(interval) {
+                return None;
+            }
+            self.total.checked_sub(start)?.min(interval)
+        };
         (1..=MAX_HISTORY_PACKETS / self.per_frame as u64).contains(&frames).then_some(frames)
     }
 
@@ -864,7 +917,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn independent_action(&self, frames: Range<u64>) -> Option<u128> {
         let on = self.cx.choice()?.renderer;
-        merkle::Fixed::new(self, on)?.index(&frames)?;
+        merkle::Fixed::new(self, on)?;
         let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
         self.piece_key(frames, &keys, on)
     }
@@ -879,7 +932,13 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
         let fixed = merkle::Fixed::new(self, on);
         if let Some(fixed) = fixed {
-            fixed.index(&frames)?;
+            if self.anchors.is_some() {
+                if self.capture_frames(frames.start)? != frames.end.checked_sub(frames.start)? {
+                    return None;
+                }
+            } else {
+                fixed.index(&frames)?;
+            }
         }
         let count = frames.end - frames.start;
         let start = frames.start;
@@ -896,7 +955,9 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Read once, before choosing a renderer or sending any samples to the muxer.
     /// A full set of hits from different encodes could still splice rate histories.
-    fn history(&self) -> Option<(Piece, History)> {
+    fn history(&self, clock: Option<TrackClock>) -> Option<(Piece, History)> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = clock;
         if !self.history_fits() || !self.kept.cache.has_encoded() {
             return None;
         }
@@ -905,7 +966,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             None => vec![JobRenderer::Cpu, JobRenderer::Gpu],
         };
         choices.into_iter().find_map(|on| {
-            let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+            let keys = self.frame_keys(on);
             let key = self.piece_key(0..self.total, &keys, on)?;
             let piece = Piece::Kept { start: 0, end: self.total, key };
             #[cfg(not(target_arch = "wasm32"))]
@@ -915,11 +976,31 @@ impl<'c, 'a> Stream<'c, 'a> {
                 // regular payload cap. It is still safe to index that movie.
                 if bytes > self.buffer_limit() as u64 {
                     let cursor = self.kept.cache.open_history(key, bytes, self.total as usize, self.cx.job.options.stop)?;
+                    self.preflight_movie(clock?, cursor.timings())?;
+                    if !self.kept.replay_valid_revision() {
+                        return None;
+                    }
                     self.cx.decide_as_kept(on);
                     return Some((piece, History::File(Box::new(cursor))));
                 }
             }
             let read = self.schedule(std::iter::once(Some(piece))).pop()??;
+            #[cfg(not(target_arch = "wasm32"))]
+            let unit = if let Some(clock) = clock {
+                let (unit, sources) = self.kept.cache.get_encoded_with_sources(read.key, read.bytes, read.packets, MAX_PIECE)?;
+                if unit.packets.iter().any(|p| p.data.is_empty()) {
+                    return None;
+                }
+                self.preflight_movie(clock, unit.packets.iter().map(|p| (p.key, p.offset, p.after)))?;
+                if !self.kept.replay_valid_revision() {
+                    return None;
+                }
+                lock(&self.kept.segments).retain(sources)?;
+                unit
+            } else {
+                self.read(read)?
+            };
+            #[cfg(target_arch = "wasm32")]
             let unit = self.read(read)?;
             self.cx.decide_as_kept(on);
             Some((piece, History::Memory(unit)))
@@ -934,7 +1015,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             return all;
         }
         let cache = self.kept.cache;
-        if !cache.has_encoded() {
+        if self.anchors.is_none() && !cache.has_encoded() {
             return all;
         }
         // Fixed grids make one membership probe per output unit. Avoid
@@ -950,9 +1031,12 @@ impl<'c, 'a> Stream<'c, 'a> {
             Some(keys) => keys.contains(&key),
             None => cache.contains(Kind::Encoded, key),
         };
+        if let (Some(anchors), Grid::Every(interval)) = (&self.anchors, self.grid) {
+            return anchors.pieces(self, interval, have);
+        }
         let choice = self.cx.choice();
         let on = |on: JobRenderer| {
-            let keys = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+            let keys = self.frame_keys(on);
             let fixed = merkle::Fixed::new(self, on);
             let mut actions = fixed.and_then(|f| f.memo(self, &keys));
             let frames: Vec<Option<u128>> = (0..self.total).into_par_iter().map(|k| self.frame_key(&keys, on, k)).collect();
@@ -961,10 +1045,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 None => self.cut(&frames, &have),
             };
             let holds = |key| cache.holds_encoded(key);
-            let recurring_files = self.sequence_generation.is_some()
-                && on == JobRenderer::Cpu
-                && keys.stable_inputs()
-                && recurring_files(&candidates, holds);
+            let recurring_files = self.sequence_generation.is_some() && on == JobRenderer::Cpu && keys.stable_inputs() && recurring_files(&candidates, holds);
             let pieces = if recurring_files { candidates } else { Self::checked(candidates, holds) };
             let kept: u64 = pieces.iter().filter(|p| matches!(p, Piece::Kept { .. })).map(|p| p.range().end - p.range().start).sum();
             (kept, StreamKeys { on, frames: keys, actions, recurring_files }, pieces)
@@ -991,7 +1072,13 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn with_repeats(&self, pieces: Vec<Piece>, lanes: usize) -> Vec<Piece> {
         let Grid::Every(n) = self.grid else { return pieces };
         // (what a private or staged job stores is not for itself)
-        if !self.independent() || self.total <= n || self.total > MAX_FRAMES || self.cx.job.sink.is_some() || self.cx.job.options.staged_timeline {
+        if self.anchors.is_some()
+            || !self.independent()
+            || self.total <= n
+            || self.total > MAX_FRAMES
+            || self.cx.job.sink.is_some()
+            || self.cx.job.options.staged_timeline
+        {
             return pieces;
         }
         // Do not change the renderer trial batch or turn a parallel GPU
@@ -1004,7 +1091,7 @@ impl<'c, 'a> Stream<'c, 'a> {
         let keys = match self.keys.get().filter(|keys| keys.on == on) {
             Some(keys) => &keys.frames,
             None => {
-                made = FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp);
+                made = self.frame_keys(on);
                 &made
             }
         };
@@ -1367,12 +1454,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             return;
         }
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return };
-        let keys = self.keys.get_or_init(|| StreamKeys {
-            on,
-            frames: FrameKeys::new(&self.cx.renderer_on(on), self.cx.job.comp),
-            actions: None,
-            recurring_files: false,
-        });
+        let keys = self.keys.get_or_init(|| StreamKeys { on, frames: self.frame_keys(on), actions: None, recurring_files: false });
         if keys.on != on {
             return;
         }
@@ -1503,12 +1585,22 @@ pub(crate) struct Runs<'s, 'c, 'a> {
 
 impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub fn new(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize) -> Self {
+        Self::planned(stream, total, ahead, None)
+    }
+
+    /// The initial encoder supplies the same clock used for the MP4 track
+    /// edit. Never infer its reorder delay from the cached first packet.
+    pub fn movie(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize, step: i64, delay: i64) -> Self {
+        Self::planned(stream, total, ahead, Some(TrackClock { step, delay }))
+    }
+
+    fn planned(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize, clock: Option<TrackClock>) -> Self {
         let mut read = VecDeque::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut file = None;
         let make = || vec![Piece::Make { start: 0, end: total }];
         let pieces = match stream {
-            Some(s) if s.whole => match s.history() {
+            Some(s) if s.whole => match s.history(clock) {
                 Some((piece, unit)) => {
                     match unit {
                         History::Memory(unit) => read.push_back(Some(unit)),

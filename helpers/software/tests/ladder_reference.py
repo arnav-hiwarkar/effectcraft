@@ -1,5 +1,6 @@
 """Offline verification of two software-ladder encodes. No codec source or assets."""
 
+import argparse
 import json
 import math
 from pathlib import Path
@@ -59,7 +60,7 @@ def hashes(path):
 
 
 def verify(path, runs, shape, scratch):
-    w, h, num, den, count, _, gop, _ = shape
+    w, h, num, den, count, *_ = shape
     decoded = hashes(path)
     require(len(decoded) == count, "wrong displayed picture count")
     frames = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
@@ -74,7 +75,7 @@ def verify(path, runs, shape, scratch):
         header = stream.read(32)
         require(struct.unpack("<4sHH4sHHIIII", header) == (b"DKIF", 0, 32, b"AV01", w, h, num, den, count, 0), "bad IVF header")
         for start, length, denom in runs:
-            require(start == len(schedule) and start % gop == 0 and length > 0 and start + length <= count, "bad run")
+            require(start == len(schedule) and length > 0 and start + length <= count, "bad run")
             require(denom in (8, 10, 12), "unknown scale")
             part = scratch / "independent.ivf"
             with part.open("wb") as output:
@@ -106,36 +107,78 @@ def quality(path, raw, shape, scratch):
     return scores
 
 
-def compare(directory, binary, program, pin, source, *args):
+def boundaries(cuts, count, limit):
+    require(len(cuts) < 1024 and count > 0, "bad shot count")
+    edges = (0, *cuts, count)
+    shots = [(a, b - a) for a, b in zip(edges, edges[1:])]
+    require(all(length >= 2 for _, length in shots[:-1]) and shots[-1][1] > 0, "invalid editorial cuts")
+    require(not cuts or max(length for _, length in shots) <= limit, "shot exceeds keyframe interval")
+    return shots
+
+
+def schedule(output, screen, control, shots):
+    runs, hints = [], []
+    for line in output.splitlines():
+        tag, first, length, value = line.split("\t")
+        start, frames, value = int(first), int(length), int(value)
+        if screen:
+            require(tag == "classified" and value in (0, 1), "missing classifier receipt")
+            hints.append((start, frames, value))
+            runs.append((start, frames, 8))
+        else:
+            require(tag == "requested", "missing requested scale")
+            runs.append((start, frames, value))
+    require([(start, length) for start, length, _ in runs] == shots, "changed editorial boundaries")
+    if control and not screen:
+        require(all(denom == 8 for _, _, denom in runs), "wrong reference")
+    return runs, hints
+
+
+def check_quality(loss, seams, text):
+    if text:
+        require(max(loss) <= 0, "VMAF drop on text")
+    require(statistics.mean(loss) <= 2 and all(v <= 2 for v in seams.values()), "VMAF or seam regression")
+
+
+def compare(directory, binary, program, pin, source, *args, screen=False, text=False, cuts=()):
     shape = tuple(map(int, args))
-    count = shape[4]
+    shots = boundaries(cuts, shape[4], shape[6])
+    options = ["--cuts", ",".join(map(str, cuts))] if cuts else []
     scores, seconds, sizes = {}, {}, {}
     raw = Path(source).resolve()
-    for mode in ("uniform", "adaptive"):
+    control, candidate = ("screen-control", "screen") if screen else ("uniform", "adaptive")
+    for mode in (control, candidate):
         path = directory / f"{mode}.ivf"
         start = time.monotonic()
-        output = subprocess.check_output([binary, mode, program, pin, raw, path, *args], text=True)
+        output = subprocess.check_output([binary, mode, program, pin, raw, path, *args, *options], text=True)
         seconds[mode] = time.monotonic() - start
         sizes[mode] = path.stat().st_size
-        runs = []
-        for line in output.splitlines():
-            tag, first, length, denom = line.split("\t")
-            require(tag == "requested", "missing requested scale")
-            runs.append((int(first), int(length), int(denom)))
-        if mode == "uniform":
-            require(runs == [(0, count, 8)], "wrong reference")
+        runs, hints = schedule(output, screen, mode == control, shots)
+        if mode == control:
+            baseline = hints
+        elif screen:
+            require(hints == baseline, "changed classifier or segment boundaries")
+            require(any(flag for _, _, flag in hints), "no screen group exercised")
         verify(path, runs, shape, directory)
         scores[mode] = quality(path, raw, shape, directory)
-    loss = [a - b for a, b in zip(scores["uniform"], scores["adaptive"])]
+    loss = [a - b for a, b in zip(scores[control], scores[candidate])]
     seams = {i: max(loss[i - 1:i + 1]) for i, _, _ in runs[1:]}
-    print(json.dumps(dict(runs=runs, seconds=seconds, bytes=sizes, mean_loss=statistics.mean(loss),
-                          worst_frame_loss=max(loss), seam_loss=seams, mixed=len(runs) > 1)))
-    require(statistics.mean(loss) <= 2 and all(v <= 2 for v in seams.values()), "VMAF or seam regression")
-    require(sizes["adaptive"] <= 1.05 * sizes["uniform"], "more than 5% output growth")
-    if len(runs) == 1:
+    print(json.dumps(dict(runs=runs, classified=hints, seconds=seconds, bytes=sizes, mean_loss=statistics.mean(loss),
+                          worst_frame_loss=max(loss), seam_loss=seams, mixed=len({d for _, _, d in runs}) > 1)))
+    check_quality(loss, seams, text)
+    require(sizes[candidate] <= 1.05 * sizes[control], "more than 5% output growth")
+    if screen:
+        print("Single-rate diagnostic only. Run matched VMAF sweeps before claiming speed.", file=sys.stderr)
+    elif len({d for _, _, d in runs}) == 1:
         print("No scale transition exercised. This is a control only.", file=sys.stderr)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cuts", type=lambda s: tuple(map(int, s.split(","))), default=(), help="interior output picture positions")
+    parser.add_argument("--screen", action="store_true", help="pair screen tuning with its segmented control")
+    parser.add_argument("--text", action="store_true", help="reject any frame with a VMAF drop")
+    parser.add_argument("inputs", nargs=12, help="binary program pin source width height num den count kbps gop threads")
+    options = parser.parse_args()
     with tempfile.TemporaryDirectory() as root:
-        compare(Path(root), *sys.argv[1:])
+        compare(Path(root), *options.inputs, screen=options.screen, text=options.text, cuts=options.cuts)
