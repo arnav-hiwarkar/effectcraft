@@ -858,3 +858,41 @@ fn identical_matte_centres_do_not_hide_an_excursion_inside_the_shutter() {
     let tile = r.comp_region(cid, frame, c);
     assert_eq!(tile, after.crop(i64::from(c.x0), i64::from(c.y0), c.x1 - c.x0, c.y1 - c.y0));
 }
+
+#[test]
+fn covered_holds_stop_at_the_cover_cut_and_at_animated_grades() {
+    use effectcraft_project::BitDepth;
+
+    let (mut p, id, mut comp) = setup();
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let mut mover = slide(&mut p, &comp);
+    add_effect_200(&mut p, &mut mover, "ec.blur.gaussian", &[("blurriness", Value::Scalar(3.0))]);
+    let mut cover = solid(&mut p, &comp, [0.25, 0.55, 0.8], 200, 100);
+    cover.out_point = at(3);
+    let mut grade = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    grade.switches.adjustment = true;
+    add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
+    grade.in_point = at(2);
+    comp.layers.extend([grade, cover, mover]);
+    *p.comp_mut(id).unwrap() = comp;
+    let check = |p: &Project, k| {
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.job = Some(1);
+        (r.covered_hold_key(id, at(k)), r.comp_frame_cpu(id, at(k)))
+    };
+    let (key, picture) = check(&p, 0);
+    assert!(key.is_some());
+    assert_eq!(check(&p, 1), (key, picture.clone()));
+    let (graded, changed) = check(&p, 2);
+    assert!(graded.is_some() && graded != key);
+    assert_ne!(picture, changed);
+    assert!(check(&p, 3).0.is_none());
+    let layers = &mut p.comp_mut(id).unwrap().layers;
+    layers[0].props.prop_mut("transform/opacity").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(at(5), Value::Scalar(100.0))];
+    layers[1].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(99.0);
+    assert!(check(&p, 0).0.is_none(), "translucent cover leaks motion");
+    p.comp_mut(id).unwrap().layers[1].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(100.0);
+    assert!(check(&p, 2).0.is_none(), "an animated adjustment must still be evaluated");
+}

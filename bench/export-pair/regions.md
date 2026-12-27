@@ -39,3 +39,25 @@ movies qualify. Keep timing runs separate with all instrumentation disabled.
   skipped after the opaque picture succeeds. `opacity` and `outside` count
   individual early returns. A pass served by the backdrop cache can bypass
   these checks. These totals do not count unique layers or saved wall time.
+
+## Covered pictures and window grades
+
+For an isolated comparison, pass the same new binary twice. The first run
+clears all experiment switches. For the release comparison, stage the same
+driver in the 0.27.1 archive and use that executable first.
+
+```sh
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" hidden 640 360 6 --covered-holds
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" exposed 640 360 6 --covered-holds
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" graded-cover 640 360 6 --covered-holds
+python3 -B bench/export-pair/regions.py "$OUT/head" "$OUT/head" graded-patch 640 360 6 --window-grades
+```
+
+The positive controls fail if the requested proof or window fusion never
+runs. `cover_keys` counts successful key evaluations, which may be repeated
+by different passes. `unique_rgb` counts distinct decoded pictures.
+`window_fused_runs` requires at least two adjustments on one retained
+window. A whole-canvas lookup and a single grade are separate events.
+Use `EFFECTCRAFT_TESSERA_COVERED_HOLDS=1` or
+`EFFECTCRAFT_TESSERA_WINDOW_GRADES=1` individually without the census for
+paired timing. Neither switch is enabled by default.
