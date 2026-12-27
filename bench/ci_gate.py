@@ -403,39 +403,43 @@ def verify_codec(receipt, revision, stock, patched):
 
 
 def prepare_run(profile=None, environment=None):
-    if profile == "codec":
-        require(census.BASE.samefile("dist/head") and census.HEAD.samefile("dist/codec/effectcraft-cli"),
-                "wrong encoder comparison binaries")
-        census.REPORT = Path("report/codec")
-    elif profile:
-        require(all(binary.samefile("dist/head") for binary in (census.BASE, census.HEAD)),
-                "both profile arms must use the head binary")
+    if profile:
         census.REPORT = Path("report") / profile
-        census.export = with_switches(census.export, environment)
     census.REPORT.mkdir()
     run_id = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
     manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
                     generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
-    if profile == "codec":
-        from build_patched_cli import PATCH, DIGEST
-        receipt = read(Path("dist/codec/receipt.json"))
-        require(receipt.get("patches") == [{"name": PATCH.name, "sha256": DIGEST}],
-                "expected only the single codec patch")
-        require(receipt.get("attempt") == run_id, "mixed codec build attempts")
-        stock = census.sha(census.BASE)
-        require(Path("dist/head.sha256").read_text().split()[:1] == [stock], "stock digest changed")
-        verify_codec(receipt, os.environ["GITHUB_SHA"], stock, census.sha(census.HEAD))
-        manifest["codec_experiment"] = receipt
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
         prefix = Path("dist") / ("head" if profile else side)
         if profile:
             ref = "GITHUB_SHA"
         require(prefix.with_suffix(".rev").read_text().strip() == os.environ[ref], "wrong revision")
         require(prefix.with_suffix(".run").read_text().strip() == run_id, "mixed build attempts")
-        manifest[side] = dict(revision=os.environ[ref], sha256=census.sha(binary))
+        # The workflow verifies the build outputs before creating the CLI
+        # links. Bind each actual invocation to the corresponding receipt.
+        patched = profile == "codec" and side == "head"
+        expected = Path("dist/codec/effectcraft-cli") if patched else prefix
+        require(binary.samefile(expected), f"wrong {side} binary")
+        digest = census.sha(binary)
+        if not patched:
+            require(prefix.with_suffix(".sha256").read_text().split()[:1] == [digest], f"{side} stock digest changed")
+        manifest[side] = dict(revision=os.environ[ref], sha256=digest)
         if environment:
             manifest[side]["switches"] = environment("base" if side == "base" else "plain")
+    if not profile:
+        require(not census.BASE.samefile(census.HEAD), "base and head builds are the same file")
+    elif profile == "codec":
+        from build_patched_cli import PATCH, DIGEST
+        receipt = read(Path("dist/codec/receipt.json"))
+        require(receipt.get("patches") == [{"name": PATCH.name, "sha256": DIGEST}],
+                "expected only the single codec patch")
+        require(receipt.get("attempt") == run_id, "mixed codec build attempts")
+        verify_codec(receipt, os.environ["GITHUB_SHA"], manifest["base"]["sha256"], manifest["head"]["sha256"])
+        manifest["codec_experiment"] = receipt
+    for binary in (census.BASE, census.HEAD):
         census.invoke(binary, "--help")
+    if environment:
+        census.export = with_switches(census.export, environment)
     census.save("manifest", manifest)
 
 
