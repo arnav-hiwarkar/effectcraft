@@ -255,12 +255,22 @@ head  manifest_sha256  scene  case_sha256  route  verified  kbps  video_bytes  w
 ```
 
 Use the same ten scene labels and six-field candidate refusal rows as
-above. The three 4K labels denote 3840×2160 UHD. Both routes need the
+above. When either route is `craft-av1` or a listed AV1 recipe, the two
+requested kbps lists must match within each scene, including direct
+`ffmpeg-aom-rt8` versus `ffmpeg-shm-rt8` comparisons. Measured payload
+sizes may differ. Each of the five metrics needs four points per side in
+the shared interval, covering at least half of each side’s measured span.
+Use the actual route IDs. Two arbitrary labels give the scorer no codec
+information.
+
+The three 4K labels denote 3840×2160 UHD. Both routes need the
 same immutable pre-encode reference path, dimensions and frame count
 within each scene. Use regular files containing tightly packed, opaque,
 even-sized, 8-bit I420 with limited-range BT.709 colour. Decode into
-presentation order with no frame-rate conversion. Paths are relative to
-the working directory or absolute. The tool checks exact file lengths.
+presentation order with no frame-rate conversion. Check the presentation
+timestamps, time base and duration against the source grid before removing
+the container. Equal-length I420 files carry no timing evidence. Paths are
+relative to the working directory or absolute. The tool checks exact file lengths.
 The experimenter still attests to alignment, hashes, declared video
 bytes, route, colour and decode correctness. Include the exact tool
 builds, filter settings and reference digests in the manifest. Run only

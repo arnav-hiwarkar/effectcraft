@@ -105,11 +105,8 @@ fn fallback_and_unpaired_measurements_cannot_enter_a_curve() {
     }
 }
 
-#[test]
-fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
-    let args = ["--quality".into(), "base".into(), "trial".into(), "a".repeat(40), "b".repeat(64)];
-    let run = Run::parse(&args).unwrap();
-    let mut corpus = Corpus::default();
+fn quality_experiment(run: &Run<'_>) -> Corpus {
+    let mut corpus = Corpus::new(run);
     for (i, scene) in SCENES.into_iter().enumerate() {
         let prefix = format!("{}\t{}\t{scene}\t{i:064x}", run.head, run.manifest);
         for level in 0..6 {
@@ -118,16 +115,54 @@ fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
                 let size = if scene.ends_with("4k") { "3840\t2160" } else { "128\t128" };
                 let row = format!("{prefix}\t{route}\tverified\t{}\t{}\t{size}\t2\tref\tdecoded", 100 << level, 2000 << level);
                 if scene.ends_with("4k") {
-                    assert!(corpus.add_with(&run, &row.replace(size, "128\t128"), |_, _| panic!("false UHD admitted")).is_err());
+                    assert!(corpus.add_with(run, &row.replace(size, "128\t128"), |_, _| panic!("false UHD admitted")).is_err());
                 }
-                corpus.add_with(&run, &row, |_, _| Ok(vec![30.0 + q, 32.0 + q, 34.0 + q, 80.0 + q, q - 2.0])).unwrap();
-                assert!(corpus.add_with(&run, &row.replace("ref", "other"), |_, _| panic!("changed input admitted")).is_err());
+                corpus.add_with(run, &row, |_, _| Ok(vec![30.0 + q, 32.0 + q, 34.0 + q, 80.0 + q, q - 2.0])).unwrap();
+                assert!(corpus.add_with(run, &row.replace("ref", "other"), |_, _| panic!("changed input admitted")).is_err());
             }
         }
     }
     for (i, scene) in REFUSALS.into_iter().enumerate() {
-        corpus.add(&run, &format!("{}\t{}\t{scene}\t{:064x}\ttrial\tdeclined", run.head, run.manifest, 20 + i)).unwrap();
+        corpus.add(run, &format!("{}\t{}\t{scene}\t{:064x}\t{}\tdeclined", run.head, run.manifest, 20 + i, run.helper)).unwrap();
     }
+    corpus
+}
+
+#[test]
+fn av1_quality_only_requires_matching_requests_and_perceptual_coverage() {
+    for (base, candidate) in
+        [("craft-av1", "ffmpeg-shm-rt8"), ("ffmpeg-aom-rt8", "ffmpeg-shm-rt8"), ("aom-av1-rt10-screen", "trial"), ("base", "ffmpeg-aom-rt8")]
+    {
+        let args = ["--quality".into(), base.into(), candidate.into(), "a".repeat(40), "b".repeat(64)];
+        let run = Run::parse(&args).unwrap();
+        let mut corpus = quality_experiment(&run);
+        // Ordering and achieved payloads can differ. Requested targets must match.
+        let points = &mut corpus.scenes.get_mut("moving").unwrap().candidate;
+        for point in points.iter_mut() {
+            point.bytes /= 2;
+        }
+        points.reverse();
+        assert_eq!(evaluate(corpus.clone(), run.mode), Verdict::Pass);
+
+        let mut shifted = corpus.clone();
+        shifted.scenes.get_mut("moving").unwrap().candidate[2].target += 1;
+        assert_eq!(evaluate(shifted, run.mode), Verdict::Hold);
+
+        let mut missing = corpus.clone();
+        missing.scenes.get_mut("moving").unwrap().candidate.remove(2);
+        assert_eq!(evaluate(missing, run.mode), Verdict::Hold);
+
+        // Five common VMAF knots remain, all at the bottom of one ladder.
+        corpus.scenes.get_mut("moving").unwrap().candidate[0].quality[3] = 98.0;
+        assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
+    }
+}
+
+#[test]
+fn a_single_perceptual_regression_vetoes_equal_psnr_without_timing_claims() {
+    let args = ["--quality".into(), "base".into(), "trial".into(), "a".repeat(40), "b".repeat(64)];
+    let run = Run::parse(&args).unwrap();
+    let mut corpus = quality_experiment(&run);
     assert_eq!(evaluate(corpus.clone(), run.mode), Verdict::Pass);
     for index in [3, 4] {
         let mut worse = corpus.clone();
