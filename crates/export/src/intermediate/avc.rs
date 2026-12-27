@@ -165,7 +165,17 @@ impl AvcIntermediate {
         allow_bridge: bool,
         progress: &mut dyn FnMut(&Progress) -> bool,
     ) -> Option<Result<Report>> {
-        let (plan, _) = Self::prepare(job, |item| sources.get(&item))?.finish(allow_bridge)?;
+        let cancelled = || job.options.stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        if cancelled() {
+            return Some(Err(ExportError::Cancelled));
+        }
+        let candidate = Self::prepare(job, |item| sources.get(&item)).and_then(|candidate| candidate.finish(allow_bridge));
+        // The source proof can read a whole movie. A stop during that scan
+        // must not turn a declined plan into permission to start FileExporter.
+        if cancelled() {
+            return Some(Err(ExportError::Cancelled));
+        }
+        let (plan, _) = candidate?;
         Some(Self::deliver(job, Some(plan), progress).await)
     }
 

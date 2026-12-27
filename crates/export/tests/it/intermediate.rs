@@ -674,6 +674,28 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     assert!(!report.timing.encoder.contains("passthrough"));
 
     let previous = std::fs::read(&dest).unwrap();
+    // Only a clean decline hands control back to the queue's file exporter.
+    let mut unexpected = |_: &effectcraft_export::Progress| -> bool { panic!("preflight must not start export") };
+    assert!(block_on(AvcIntermediate::try_export_assembly(&changed, &sources, false, &mut unexpected)).is_none());
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    for recipe in [&other, &output] {
+        let mut stopped = job(&p, id, &pool, &settings, recipe, path);
+        stopped.options.stop = Some(&stop);
+        let result = block_on(AvcIntermediate::try_export_assembly(&stopped, &sources, false, &mut unexpected));
+        assert!(matches!(result, Some(Err(ExportError::Cancelled))));
+    }
+    assert_eq!(std::fs::read(&dest).unwrap(), previous);
+
+    let result = block_on(AvcIntermediate::try_export_assembly(&whole, &sources, false, &mut |progress| {
+        if progress.done == progress.total {
+            pool.add_bytes("clip.mp4", Arc::from([0u8]));
+        }
+        true
+    }));
+    assert!(matches!(result, Some(Err(ExportError::Io(_)))));
+    assert_eq!(std::fs::read(&dest).unwrap(), previous);
+    pool.add_bytes("clip.mp4", clip.bytes());
+
     let error = block_on(clip.export(&whole, &mut |progress| {
         if progress.done == progress.total {
             pool.add_bytes("clip.mp4", Arc::from([0u8]));
