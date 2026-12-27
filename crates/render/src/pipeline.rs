@@ -339,6 +339,8 @@ impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
         Renderer {
+            #[cfg(test)]
+            full_canvas_reference: false,
             frame_lookup: None,
             software_preview: false,
             project,
@@ -1296,6 +1298,10 @@ impl<'a> Renderer<'a> {
     fn draw_layers(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, mut blank: bool) {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let mut visible = self.visible_layers(ctx);
+        #[cfg(test)]
+        if self.full_canvas_reference {
+            return self.draw_visible(ctx, canvas, &visible, blank, blank);
+        }
         let blank_start = blank;
         if blank && let Some((background, end)) = self.planned_backdrop(ctx, &visible) {
             *canvas = background;

@@ -81,6 +81,9 @@ pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride, S
 pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
+    /// Differential oracle for uncached CPU frames with solid sources.
+    #[cfg(test)]
+    full_canvas_reference: bool,
     frame_lookup: Option<&'a eval::FrameLookup<'a>>,
     /// Keep exportable previews separate from ordinary mixed CPU/GPU layer buffers.
     software_preview: bool,

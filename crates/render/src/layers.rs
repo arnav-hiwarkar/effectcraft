@@ -924,6 +924,8 @@ impl<'a> Renderer<'a> {
             // Zero times a nonfinite alpha can change even untouched pixels.
             let finite = !layer.preserve_transparency || canvas.data.par_iter().all(|p| p[3].is_finite());
             // (a stencil's transparent pixels act on the canvas too)
+            #[cfg(test)]
+            let finite = finite && !self.full_canvas_reference;
             if finite && !layer.blend_mode.is_stencil() {
                 let crop = match matte {
                     Some(matte) => Some(self.matte_crop(ctx, matte, &pl, buf, size)),
@@ -1717,6 +1719,8 @@ impl<'a> Renderer<'a> {
         let whole = color::PxRect { x0: 0, y0: 0, x1: size.0, y1: size.1 };
         // Effects that read around a pixel need the comp below beyond the layer as well.
         let reach = self.adjustment_reach(ctx, layer);
+        #[cfg(test)]
+        let reach = reach.filter(|_| !self.full_canvas_reference);
         let seen = reach.map_or(whole, |[rx, ry]| {
             let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
             color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
