@@ -75,3 +75,13 @@ class Census(unittest.TestCase):
         report = score("abab", batch(0, 2, [0, 1], 30), batch(2, 4, [2, 3], 50))
         self.assertEqual(report["verdict"], "kill_principal")
         self.assertGreater(report["unlimited_history_batch_share"], report["candidate_batch_share"])
+
+    def test_repeated_trials_and_different_cache_regimes_do_not_promote_a_path(self):
+        from png_corpus import summarize
+
+        cold = dict(score("aa", batch(0, 2, [0], 50)), scene="title", regime="cold", layers=None)
+        warm = dict(cold, scene="grid", regime="iterative")
+        groups = list(summarize([cold, cold, warm]))
+        self.assertTrue(all("held" in group["below_two_observed"] for group in groups))
+        together, = summarize([cold, dict(warm, regime="cold")])
+        self.assertNotIn("held", together["below_two_observed"])
