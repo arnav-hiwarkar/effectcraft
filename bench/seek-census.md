@@ -103,3 +103,25 @@ starts. Ratios consistently near one argue against repeated reconstruction.
 Large ratios warrant a decoder trace. The sum of two process times is not
 a fair speed reference because it includes two renders, encodes and muxes.
 This screen measures software decoder work, not delivery-cache savings.
+
+### Software H.264 cursor retention
+
+The shared MP4 reader recognizes a return from one deep GOP to the next
+sequential picture of a previously visited GOP. It retains one extra decoder
+under the source mutex. The first return still reconstructs its prefix.
+Further alternating requests can resume the two live reference chains.
+The parked decoder releases its emitted pictures. The extra internal
+reference memory is estimated from the last frame, not reserved by the pool.
+
+Eligibility requires full-quality, budgeted H.264 reads, at least 64 packets
+of prefix on each side, a single sample description and forward progress.
+The extra decoder is single-threaded. The normal path handles an unavailable
+decoder, short prefixes, reverse reads or a different access pattern. A draft
+request or withdrawal of the read-ahead budget releases the parked state.
+The current MediaPool budget reaches full-size 8-bit reads. Scaled requests,
+float paths and hardware work need separate evidence.
+
+Compare both decoder work and full export time against the pre-change
+reader. Reject any changed decoded frame, timestamp or colour metadata.
+Require substantial reduction relative to the isolated prefixes before
+crediting cursor retention. No speed estimate follows from the prefix model.
