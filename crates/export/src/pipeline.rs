@@ -106,6 +106,28 @@ pub(crate) fn resolve_gpu_frames(env: Option<&str>, pref: Option<usize>, measure
 /// `auto` (measure, the default).
 pub const RENDERER_ENV: &str = "EFFECTCRAFT_RQ_RENDERER";
 
+fn movie_transfers(start: effectcraft_render::MovieTraffic, end: effectcraft_render::MovieTraffic) -> Option<String> {
+    let t = end.since(start)?;
+    if t == effectcraft_render::MovieTraffic::default() {
+        return None;
+    }
+    Some(format!(
+        ", GPU context including trials and concurrent work, float downloads {} B, packed dispatches {}, held {} px, staged {} B, \
+         {} map requests spanning {} B, view waits {} ns, host copies {} B in {} ns, mapped leases {} B, same-device surfaces {}",
+        t.float_bytes,
+        t.packed_dispatches,
+        t.held_pixels,
+        t.staging_bytes,
+        t.map_requests,
+        t.map_bytes,
+        t.view_wait_ns,
+        t.host_copy_bytes,
+        t.host_copy_ns,
+        t.leased_bytes,
+        t.device_surfaces
+    ))
+}
+
 /// Frames the GPU renders, timed, when a job measures which compositor is faster (after one
 /// untimed warm-up frame each: layer cache misses, uploads, kernel builds).
 const PROBE_FRAMES: usize = 2;
@@ -735,6 +757,7 @@ pub(crate) struct Cx<'a> {
     gpu_frames: Mutex<Option<GpuLimit>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
+    movie_traffic_start: Option<effectcraft_render::MovieTraffic>,
     /// A slow pack or readback reduces lookahead until a single frame is fast again.
     slow_planes: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
@@ -1013,6 +1036,7 @@ impl<'a> Cx<'a> {
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
+            movie_traffic_start: job.accel.and_then(|a| a.movie_traffic()),
             slow_planes: std::sync::atomic::AtomicBool::new(true),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
@@ -1200,7 +1224,20 @@ impl<'a> Cx<'a> {
             audio_seconds: self.phases.measured(Stage::Audio),
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
-            renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
+            renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(
+                || "none was needed".to_string(),
+                |c| {
+                    let mut label = self.describe(&c);
+                    if movie_replay
+                        && let Some(start) = self.movie_traffic_start
+                        && let Some(end) = self.job.accel.and_then(|a| a.movie_traffic())
+                        && let Some(detail) = movie_transfers(start, end)
+                    {
+                        label.push_str(&detail);
+                    }
+                    label
+                },
+            ),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
             group_repeats,
@@ -4924,6 +4961,18 @@ mod tests {
             assert!(observed.is_none());
             assert!(kept.self_contained(0));
         }
+    }
+
+    #[test]
+    fn movie_transfer_receipt_separates_mapped_leases_from_owned_copies_on_a_warm_device() {
+        use effectcraft_render::MovieTraffic;
+        let start = MovieTraffic { host_copy_bytes: 512, map_bytes: 512, map_requests: 1, ..Default::default() };
+        let end = MovieTraffic { map_requests: 2, map_bytes: 1536, leased_bytes: 1024, ..start };
+        let text = movie_transfers(start, end).unwrap();
+        assert!(text.contains("host copies 0 B") && text.contains("mapped leases 1024 B"));
+        assert!(text.contains("spanning 1024 B"));
+        assert!(movie_transfers(end, end).is_none());
+        assert!(movie_transfers(end, start).is_none());
     }
 
     /// A resumed sequence can start with one or two missing frames. Once emitted, their

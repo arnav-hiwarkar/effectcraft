@@ -366,6 +366,20 @@ a different producer, for example decode write 1.5, warp read and byte
 canvas write 5.5, canvas read and final plane write 5.5, encoder read
 1.5. This branch cannot establish that budget or a cold 10× gain.
 
+## Interpret the GPU interval
+
+The movie renderer receipt subtracts counters captured at export context
+creation from those at reporting. It includes Auto trials, even if CPU
+won, and other work on the same GPU context. Isolate the export for
+attribution. Unchanged or regressing snapshots yield no transfer line.
+
+Float downloads include intermediate layers. Packed staging and owned host
+copies each count payload once. A map request can be abandoned or expose a
+lease without copying. Same-device surfaces count producer frames including
+holds and abandoned tickets. They do not prove encoder import. View waits
+and host copy durations sum across frames and can overlap. Do not add them
+to each other or to sender elapsed time to estimate wall savings.
+
 ## Screen sender cost before native import
 
 After an accepted hardware flush, look for `host nv12 surface preparation`
