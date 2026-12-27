@@ -368,8 +368,14 @@ def prepare_run(profile=None, environment=None):
     manifest = dict(run=run_id, gate=Path("bench/gate.rev").read_text().strip(),
                     generator=os.environ["GENERATOR"], census=os.environ["CENSUS"])
     if profile == "codec":
+        from build_patched_cli import PATCH, DIGEST
         receipt = read(Path("dist/codec/receipt.json"))
-        verify_codec(receipt, os.environ["GITHUB_SHA"], census.sha(census.BASE), census.sha(census.HEAD))
+        require(receipt.get("patches") == [{"name": PATCH.name, "sha256": DIGEST}],
+                "expected only the single codec patch")
+        require(receipt.get("attempt") == run_id, "mixed codec build attempts")
+        stock = census.sha(census.BASE)
+        require(Path("dist/head.sha256").read_text().split()[:1] == [stock], "stock digest changed")
+        verify_codec(receipt, os.environ["GITHUB_SHA"], stock, census.sha(census.HEAD))
         manifest["codec_experiment"] = receipt
     for side, binary, ref in (("base", census.BASE, "BASE_SHA"), ("head", census.HEAD, "GITHUB_SHA")):
         prefix = Path("dist") / ("head" if profile else side)
