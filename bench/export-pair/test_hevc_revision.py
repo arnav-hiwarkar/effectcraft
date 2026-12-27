@@ -1,7 +1,9 @@
 """Original synthetic picture identities. No codec or media fixtures required."""
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
-from hevc_revision import EDITS, LENGTH, SEED, verify
+from hevc_revision import EDITS, LENGTH, SEED, verify, verify_join
 
 
 def hashes(shots):
@@ -17,6 +19,13 @@ class RevisionOracle(unittest.TestCase):
         replay[index] = original[index]
         with self.assertRaisesRegex(ValueError, f"frame {index} differs"):
             verify(shots, original, fresh, replay)
+
+    def test_shared_mux_error_is_visible_against_independent_decode(self):
+        joined = hashes(SEED)
+        joined[LENGTH] = joined[LENGTH - 1]
+        with patch("hevc_revision.decode", side_effect=[({}, hashes([scene])) for scene in SEED]):
+            with self.assertRaisesRegex(ValueError, "independent shot 1"):
+                verify_join(Path("."), SEED, joined)
 
     def test_matching_arms_cannot_hide_an_ignored_edit_or_truncation(self):
         original = hashes(SEED)

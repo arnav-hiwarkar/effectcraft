@@ -67,6 +67,14 @@ def pictures(movie):
     return frames
 
 
+def verify_join(root, parts, joined):
+    # Both arms use the same muxer. A shared splice error could pass pairwise equality.
+    for i, part in enumerate(parts):
+        _, frames = decode(root / part, SIZE, "hevc", False)
+        if frames != joined[i * LENGTH:(i + 1) * LENGTH]:
+            raise ValueError(f"joined decode differs from independent shot {i}")
+
+
 def verify(shots, original, fresh, replay):
     if not len(original) == len(fresh) == len(replay) == len(shots) * LENGTH:
         raise ValueError("incomplete decode")
@@ -84,19 +92,27 @@ def main(binary):
         root = Path(tmp)
         movie, parts, cold = export(binary, root, SEED, "seed")
         original = pictures(movie)
+        verify_join(root, parts, original)
         seed = [(p, digest(root / p)) for p in parts]
         print(json.dumps(dict(binary=digest(binary), seed=cold,
                               stored_bytes=sum((root / p).stat().st_size for p in parts))), flush=True)
         killed = False
         for name, shots in EDITS.items():
             ratios = []
+            checked = set()
             for rep in range(5):
                 rows, frames = {}, {}
                 for arm in ("full", "reuse")[::(-1 if rep % 2 else 1)]:
-                    movie, _, rows[arm] = export(binary, root, shots, f"{name}-{rep}-{arm}",
-                                                seed if arm == "reuse" else None)
+                    movie, parts, rows[arm] = export(
+                        binary, root, shots, f"{name}-{rep}-{arm}", seed if arm == "reuse" else None)
+                    if arm == "full":
+                        fresh_parts = parts
                     frames[arm] = pictures(movie)
                 verify(shots, original, frames["full"], frames["reuse"])
+                key = rows["full"]["sha256"]
+                if key not in checked:
+                    verify_join(root, fresh_parts, frames["full"])
+                    checked.add(key)
                 ratios.append(rows["full"]["ns"] / rows["reuse"]["ns"])
                 print(json.dumps(dict(edit=name, pair=rep + 1, rows=rows, different_frames=0)), flush=True)
             speed = median(ratios)

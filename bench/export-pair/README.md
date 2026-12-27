@@ -336,9 +336,10 @@ are valid identities only within this process and these frozen settings.
 Five alternating pairs per revision include child startup, lookup, encoding
 and final mux in process wall. Seed cost and retained storage are separate.
 Peak KiB is the largest child RSS, excluding Python. Outside the timer, check
-the sample clock, sync grid, edit footprint and every decoded picture against
-the fresh rebuild. Exit nonzero on any mismatch or either local median below
-1.2×. The global replacement is a no-hit control. Compare only against the
-same segmented rebuild. Encoder restarts, short clips and process overhead
+the sample clock, sync grid, edit footprint, independent shot decodes and every
+decoded picture against the fresh rebuild. Exit nonzero on any mismatch or
+either local median below 1.2×. The global replacement is a no-hit control.
+Compare only against the same segmented rebuild.
+Encoder restarts, short clips and process overhead
 can inflate savings relative to a continuous export. This does not measure
 the app's disk-cache eligibility, a persistent key, or in-movie replay.
