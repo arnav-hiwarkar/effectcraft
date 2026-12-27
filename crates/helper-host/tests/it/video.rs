@@ -762,6 +762,7 @@ fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
     let packets = h.finish(job)?;
     let written = h.backpressure(job).and_then(|line| line.split_once("host input ")?.1.split_whitespace().next()?.parse::<usize>().ok());
     Ok(written.is_some_and(|n| n > 0 && n < 7 * SPARSE_PIXELS * 3 / 2)
+        && h.backpressure(job).is_some_and(|line| line.contains("host nv12 surface preparation 8/10 inputs"))
         && packets.len() == 10
         && packets.iter().enumerate().all(|(i, p)| {
             let marker = match i {

@@ -20,6 +20,7 @@ mod pressure;
 mod probe;
 mod reservation;
 mod sparse;
+mod surface_time;
 mod vt_layout;
 
 use super::check_hello;
@@ -431,6 +432,7 @@ struct JobState {
     /// packet writes, exchange reservation and helper-side work.
     input_bytes: u128,
     input_write_time: Duration,
+    surface_time: Option<surface_time::SurfaceTime>,
 }
 
 pub struct VideoHelper<'a> {
@@ -870,6 +872,7 @@ impl<'a> VideoHelper<'a> {
                 held: 0,
                 input_bytes: 0,
                 input_write_time: Duration::ZERO,
+                surface_time: (hardware && surface).then(surface_time::SurfaceTime::default),
             },
         );
         self.undispatched = Some(job);
@@ -980,6 +983,7 @@ impl<'a> VideoHelper<'a> {
         // before its IOSurface can be reused by proof. Never wait just to
         // obtain that proof. Slot pressure may already have delivered it.
         let start = Instant::now();
+        let surface_work = matches!(input, Input::Surface(_) | Input::Patch { .. });
         let mut proven = false;
         let input = match input {
             Input::Surface(bytes) => {
@@ -1003,24 +1007,28 @@ impl<'a> VideoHelper<'a> {
         let upload = !matches!(input, Input::Repeat(_));
         let dependent = matches!(input, Input::Repeat(_) | Input::Patch { .. });
         let sent = self.write_picture(job, frame, slot, input).and_then(|(request, written)| {
+            let elapsed = start.elapsed();
             if (upload || proven)
                 && let Some(st) = self.state.get_mut(&job)
             {
-                st.input_write_time = st.input_write_time.saturating_add(start.elapsed());
+                st.input_write_time = st.input_write_time.saturating_add(elapsed);
                 if upload {
                     st.input_bytes += u128::from(written);
                     st.elided_bytes += u128::from(st.picture.len - written);
                 }
             }
             self.undispatched = None;
-            self.send(&request, self.opts.frame_timeout)
+            self.send(&request, self.opts.frame_timeout).map(|()| (written, elapsed))
         });
         if matches!(sent, Err(VideoError::Request(_))) {
             // A local failure precedes dispatch. A pipe failure stops the helper instead.
             self.jobs.abandon_frame(job);
         }
-        sent?;
+        let (written, elapsed) = sent?;
         if let Some(st) = self.state.get_mut(&job) {
+            if let Some(timer) = &mut st.surface_time {
+                timer.record(start, surface_work, written, elapsed);
+            }
             if surface && st.repeat_surface && !st.sparse.is_empty() {
                 st.retained_slot = Some(slot as usize);
             }
@@ -1044,7 +1052,7 @@ impl<'a> VideoHelper<'a> {
         Ok(st.packets.drain(..).collect())
     }
 
-    /// Helper-reported waits, only for this job's accepted flush reply.
+    /// Helper-reported waits and host surface timing for this job's accepted flush reply.
     pub fn backpressure(&self, job: u64) -> Option<&str> {
         self.last_pressure.as_ref().filter(|(id, _)| *id == job).map(|(_, summary)| summary.as_str())
     }
@@ -1351,23 +1359,33 @@ impl<'a> VideoHelper<'a> {
                     }
                     if let Verdict::Flushed { job } = &verdict
                         && let Some(st) = self.state.get(job)
-                        && let Some(observed) = &st.pressure
                     {
-                        self.last_pressure = match observed.summary(&receipt, st.delay, st.picture.len) {
-                            Ok(summary) => summary.map(|mut text| {
-                                if !st.sparse.is_empty() {
-                                    text.push_str(&format!(
-                                        ", host input {} B written, {} B reused in slots ({} ns), {} proven VT repeats",
-                                        st.input_bytes,
-                                        st.elided_bytes,
-                                        st.input_write_time.as_nanos(),
-                                        st.proven_repeats
-                                    ));
-                                }
-                                (*job, text)
-                            }),
-                            Err(why) => return Err(self.broke(why.into())),
-                        };
+                        let flush = Instant::now();
+                        let mut summary = None;
+                        if let Some(observed) = &st.pressure {
+                            summary = match observed.summary(&receipt, st.delay, st.picture.len) {
+                                Ok(summary) => summary,
+                                Err(why) => return Err(self.broke(why.into())),
+                            };
+                        }
+                        if let Some(text) = &mut summary
+                            && !st.sparse.is_empty()
+                        {
+                            text.push_str(&format!(
+                                ", host input {} B written, {} B reused in slots ({} ns), {} proven VT repeats",
+                                st.input_bytes,
+                                st.elided_bytes,
+                                st.input_write_time.as_nanos(),
+                                st.proven_repeats
+                            ));
+                        }
+                        if let Some(host) = st.surface_time.as_ref().and_then(|timer| timer.summary(st.picture.surface_layout().name(), flush)) {
+                            match &mut summary {
+                                Some(text) => text.push_str(&format!(", {host}")),
+                                None => summary = Some(host),
+                            }
+                        }
+                        self.last_pressure = summary.map(|text| (*job, text));
                     }
                     return Ok(Some(verdict));
                 }
