@@ -1,0 +1,112 @@
+diff --git a/crates/video/src/av1/encode/decide.rs b/crates/video/src/av1/encode/decide.rs
+index c8c9c5d..7843557 100644
+--- a/crates/video/src/av1/encode/decide.rs
++++ b/crates/video/src/av1/encode/decide.rs
+@@ -970,9 +970,13 @@ impl<'a> Decider<'a> {
+         let TxScratch { res, coef, levels, deq, resid, recon } = sc;
+         let (res, coef, levels) = (&mut res[..nn], &mut coef[..nn], &mut levels[..nn]);
+         levels.fill(0);
+-        let zero_dist = self.sse(p, x, y, n, pred);
+         let ssd: u64 = pred[..nn].chunks_exact(n).enumerate().map(|(i, pred)| row_ssd(&src.row(y + i)[x..x + n], pred)).sum();
+-        if ssd <= self.quiet[intra as usize] {
++        // Quietness covers padding, distortion counts only visible pixels.
++        let (w, h) = self.g.visible(p);
++        let zero_dist = if x + n <= w && y + n <= h { ssd as f64 } else { self.sse(p, x, y, n, pred) };
++        // Even perfect reconstruction cannot beat the zero candidate
++        // when the cheapest nonempty scan already costs as much.
++        if ssd <= self.quiet[intra as usize] || self.lambda * MIN_CODED_BITS >= zero_dist + self.lambda {
+             return (TxEval { nonzero: false, dist: zero_dist, bits: 1.0 }, false);
+         }
+         for (i, (res, pred)) in res.chunks_exact_mut(n).zip(pred.chunks_exact(n)).enumerate() {
+@@ -1146,6 +1150,9 @@ fn satd4(src: &[u16], ss: usize, pred: &[u16], ps: usize) -> u32 {
+     m.iter().flatten().map(|v| v.unsigned_abs()).sum::<u32>() / 2
+ }
+
++// EOB at position one (3 bits) and one unit magnitude (2.5).
++const MIN_CODED_BITS: f64 = 5.5;
++
+ /// Rough coefficient coding cost in bits.
+ fn estimate_bits(levels: &[i32], tx_sz: usize) -> f64 {
+     let scan = scan_for(tx_sz);
+@@ -1241,6 +1248,23 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn nonempty_scan_rate_floor_is_attainable() {
++        for log2 in 2..=5 {
++            let tx = tx_size_for(log2);
++            let mut levels = vec![0; 1 << (2 * log2)];
++            for &pos in scan_for(tx) {
++                levels[pos as usize] = -1;
++                let bits = estimate_bits(&levels, tx);
++                assert!(bits >= MIN_CODED_BITS);
++                if pos == 0 {
++                    assert_eq!(bits, MIN_CODED_BITS);
++                }
++                levels[pos as usize] = 0;
++            }
++        }
++    }
++
+     /// Residuals of just the quiet energy, all of it in one coefficient, have no level.
+     #[test]
+     fn quiet_blocks_have_no_levels() {
+diff --git a/crates/video/src/hevc/encode/transform.rs b/crates/video/src/hevc/encode/transform.rs
+index 7b6a678..13ac0a9 100644
+--- a/crates/video/src/hevc/encode/transform.rs
++++ b/crates/video/src/hevc/encode/transform.rs
+@@ -45,6 +45,13 @@ fn dot(a: &[i16], b: &[i16]) -> i32 {
+ fn forward_dct<const N: usize>(r: &[i32], c: &mut [i32], shift1: u32, shift2: u32) {
+     let basis = &BASIS[N.trailing_zeros() as usize - 3];
+     let (r1, r2) = (1i32 << (shift1 - 1), 1i32 << (shift2 - 1));
++    // Constant residual: every AC basis sums to zero. Both DC passes
++    // multiply by 64*N, exactly cancelled by the second shift.
++    if r[1..N * N].iter().all(|&v| v == r[0]) {
++        c[0] = (64 * N as i32 * r[0] + r1) >> shift1;
++        c[1..N * N].fill(0);
++        return;
++    }
+     let mut tmp = [[0i16; 32]; 32];
+     for (y, row) in r.chunks(N).take(N).enumerate() {
+         // Even basis functions are symmetric, odd ones antisymmetric.
+@@ -75,6 +82,13 @@ fn inverse_dct<const N: usize>(d: &mut [i32], bd_shift: u32) {
+             (w, h) = (w.max(x + 1), y + 1);
+         }
+     }
++    // Reuse the extent scan. For DC only, both basis vectors are
++    // constant 64. Keep the two signed rounding steps separate.
++    if (w, h) == (1, 1) {
++        let column = (64 * d[0] + 64) >> 7;
++        d.fill((64 * column + (1 << (bd_shift - 1))) >> bd_shift);
++        return;
++    }
+     let (w8, h8) = (w.next_multiple_of(8), h.next_multiple_of(8));
+     let mut tmp = [[0i16; 32]; 32];
+     for x in 0..w {
+@@ -336,6 +350,25 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn dc_and_last_ac_match_matrix_form() {
++        for n in [8, 16, 32] {
++            for bd in [8, 10] {
++                for dc in [-32768, -129, -1, 1, 127, 32767] {
++                    for corner in [0, -63] {
++                        let mut got = vec![0; n * n];
++                        got[0] = dc;
++                        got[n * n - 1] = corner;
++                        let mut want = got.clone();
++                        inverse(&mut got, n, false, bd);
++                        inverse_ref(&mut want, n, false, bd);
++                        assert_eq!(got, want);
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn inverse_matches_matrix_form() {
+         let mut seed = 7u32;
