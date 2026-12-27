@@ -54,16 +54,28 @@ fn pair<const N: usize, const PREMULTIPLIED: bool>(
         return Err(WriteError::InvalidChromaPlane);
     }
 
-    // A submitted span may still have clear islands between marks. Probe
+    // A submitted span may still have solid islands between marks. Probe
     // coarsely so a dense row keeps one continuous matrix dispatch.
     const RUN: usize = 4 * BLOCK;
     let mut start = 0;
     if PREMULTIPLIED {
-        let mut background = None;
+        // Keep the clear cell even when a solid mark interrupts the background.
+        let mut cells = [None; 2];
         for (i, (top, bottom)) in a.as_chunks::<RUN>().0.iter().zip(b.as_chunks::<RUN>().0).enumerate() {
-            // Alpha alone cannot prove this: even RGB under zero alpha
-            // contributes to Pack::Over. Check both rows of every cell.
-            if top[0] != [0; 4] || bottom[0] != [0; 4] || top != &[[0; 4]; RUN] || bottom != &[[0; 4]; RUN] {
+            let pixel = top[0];
+            if pixel != top[1] || pixel != bottom[0] {
+                continue;
+            }
+            let clear = pixel == [0; 4];
+            // Equality at a one-pixel shift proves every top pixel matches
+            // the first, without constructing a repeated colour buffer.
+            // Compare all four bytes, including RGB under zero alpha.
+            let uniform = if clear {
+                top == &[[0; 4]; RUN] && bottom == &[[0; 4]; RUN]
+            } else {
+                top[1..] == top[..RUN - 1] && top == bottom
+            };
+            if !uniform {
                 continue;
             }
             let x = i * RUN;
@@ -72,10 +84,16 @@ fn pair<const N: usize, const PREMULTIPLIED: bool>(
             }
             // Use the same 2×2 conversion as a short tail. This includes
             // RGB8 rounding, non-finite backgrounds and P010 alignment.
-            let (luma, chroma) = *background.get_or_insert_with(|| {
-                blocks::<2, N>(&top[..2], &bottom[..2], &mut yt[x..x + 2], &mut yb[x..x + 2], &mut uv[x..x + 2], &flatten, &code);
-                (yt[x], [uv[x], uv[x + 1]])
-            });
+            let slot = &mut cells[usize::from(!clear)];
+            let (luma, chroma) = match *slot {
+                Some((key, cell)) if key == pixel => cell,
+                _ => {
+                    blocks::<2, N>(&top[..2], &bottom[..2], &mut yt[x..x + 2], &mut yb[x..x + 2], &mut uv[x..x + 2], &flatten, &code);
+                    let cell = (yt[x], [uv[x], uv[x + 1]]);
+                    *slot = Some((pixel, cell));
+                    cell
+                }
+            };
             start = x + RUN;
             yt[x..start].fill(luma);
             yb[x..start].fill(luma);
@@ -139,22 +157,49 @@ fn blocks<const B: usize, const N: usize>(
 mod tests {
     use super::*;
 
+    fn compare<const N: usize>(rows: [&[[u8; 4]]; 2], bg: [f32; 3], code: impl Fn(f32) -> [u8; N]) -> Result<(), WriteError> {
+        let width = rows[0].len();
+        let [mut a, mut b, mut uv]: [_; 3] = std::array::from_fn(|_| vec![[0xa5; N]; width]);
+        rgba8_pair_over(rows, [&mut a, &mut b], &mut uv, bg, &code)?;
+        let mut packed = [rows[0].to_vec(), rows[1].to_vec()];
+        for row in &mut packed {
+            crate::Pack::Over(bg).convert(row);
+        }
+        let [mut y0, mut y1, mut chroma]: [_; 3] = std::array::from_fn(|_| vec![[0; N]; width]);
+        rgba8_pair([&packed[0], &packed[1]], [&mut y0, &mut y1], &mut chroma, code)?;
+        assert_eq!([a, b, uv], [y0, y1, chroma]);
+        Ok(())
+    }
+
+    #[test]
+    fn uniform_colours_do_not_share_codes_across_alpha_changes_or_hide_late_edits() -> Result<(), WriteError> {
+        let opaque = [166, 168, 0, 255];
+        let tint = [65, 23, 17, 94];
+        let colours = [opaque, tint, tint, [65, 23, 17, 213], [0; 4], opaque, [11, 0, 0, 0], tint];
+        let mut top = [[0; 4]; 514];
+        for (run, colour) in top.chunks_exact_mut(64).zip(colours) {
+            run.fill(colour);
+        }
+        let mut bottom = top;
+        for edited in [false, true] {
+            if edited {
+                // An identical pair of rows can still contain a colour change.
+                top[127][0] = 1;
+                bottom[127] = top[127];
+                // The very last alpha in just one row invalidates the cell.
+                bottom[511][3] = 255;
+            }
+            for bg in [[0.37, 0.04, 0.86], [f32::NAN, 1.2, f32::INFINITY]] {
+                compare([&top, &bottom], bg, |v| [crate::whole(v + 0.5) as u8])?;
+                compare([&top, &bottom], bg, super::super::p010)?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn clear_runs_preserve_every_mixed_cell_and_the_last_pair() -> Result<(), WriteError> {
         const W: usize = 514;
-        fn compare<const N: usize>(rows: [&[[u8; 4]]; 2], bg: [f32; 3], code: impl Fn(f32) -> [u8; N]) -> Result<(), WriteError> {
-            let [mut a, mut b, mut uv] = [[[0xa5; N]; W]; 3];
-            rgba8_pair_over(rows, [&mut a, &mut b], &mut uv, bg, &code)?;
-            let mut packed = [rows[0].to_vec(), rows[1].to_vec()];
-            for row in &mut packed {
-                crate::Pack::Over(bg).convert(row);
-            }
-            let [mut y0, mut y1, mut chroma] = [[[0; N]; W]; 3];
-            rgba8_pair([&packed[0], &packed[1]], [&mut y0, &mut y1], &mut chroma, code)?;
-            assert_eq!([a, b, uv], [y0, y1, chroma]);
-            Ok(())
-        }
-
         // Offset the input slices independently of the output chroma grid.
         let mut top = [[0; 4]; W + 1];
         let mut bottom = top;
