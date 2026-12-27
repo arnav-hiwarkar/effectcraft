@@ -1,20 +1,44 @@
 //! Recurrent inputs inside a single closed group. Sharing a retained input
 //! does not imply matching references, packet bytes or display positions.
 
-use super::{CachedFrame, GopCache, Planes, still};
+use super::{CachedFrame, Frame420, GopCache, Planes, hold, still};
 
 /// A rejection filter only. Sample the edges and interior of each plane
 /// without a full hash or a second pass over all unchanged samples.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Probe([[u16; 3]; 3]);
+pub(super) struct Probe([[u16; 5]; 3]);
+
+// For even heights the midpoint is on the left border. Also visit two
+// interior samples away from the usual uniform margins of HD/UHD frames.
+fn offsets(len: usize) -> [usize; 5] {
+    let last = len.saturating_sub(1);
+    let inner = last / 11 * 4;
+    [0, inner, last - inner, len / 2, last]
+}
 
 impl Probe {
     pub(super) fn read(p: &Planes<u16>) -> Self {
         Self([&p.y, &p.u, &p.v].map(|plane| {
-            let at = |i| plane.get(i).copied().unwrap_or_default();
-            [at(0), at(plane.len() / 2), at(plane.len().saturating_sub(1))]
+            offsets(plane.len()).map(|i| plane.get(i).copied().unwrap_or_default())
         }))
     }
+}
+
+/// With no stored probe, stop at the first difference. Look at both
+/// chroma planes before scanning an entire unchanged luma plane.
+pub(super) fn possible<T: Copy + Into<u16>>(a: [&[T]; 3], b: [&[u16]; 3]) -> bool {
+    a.into_iter().zip(b).all(|(x, y)| {
+        x.len() == y.len() && (x.is_empty() || offsets(x.len()).into_iter().all(|i| x[i].into() == y[i]))
+    })
+}
+
+pub(super) fn same_main(frame: &Frame420, words: &Planes<u16>) -> bool {
+    let Frame420::Bits8(p) = frame else { return false };
+    possible([&p.y, &p.u, &p.v], [&words.y, &words.u, &words.v]) && hold::same(frame, words)
+}
+
+pub(super) fn same_deep(a: &Planes<u16>, b: &Planes<u16>) -> bool {
+    possible([&a.y, &a.u, &a.v], [&b.y, &b.u, &b.v]) && a == b
 }
 
 impl GopCache {
@@ -59,6 +83,28 @@ mod tests {
 
     fn input(y: u16) -> Planes<u16> {
         Planes { y: vec![y; 64 * 32], u: vec![512; 32 * 16], v: vec![512; 32 * 16] }
+    }
+
+    #[test]
+    fn interior_chroma_rejects_before_luma_but_a_collision_still_needs_every_word() {
+        let bytes = Planes { y: vec![96u8; 2048], u: vec![128; 512], v: vec![128; 512] };
+        let flat = Planes { y: vec![96u16; 2048], u: vec![128; 512], v: vec![128; 512] };
+        let candidate = |q: &Planes<u16>| possible([&bytes.y, &bytes.u, &bytes.v], [&q.y, &q.u, &q.v]);
+        let mut changed = flat.clone();
+        for row in changed.v.chunks_exact_mut(32).skip(3).take(10) {
+            row[4..28].fill(384);
+        }
+        assert!(!candidate(&changed));
+        assert!(Probe::read(&flat) != Probe::read(&changed));
+        changed.v.clone_from(&flat.v);
+        changed.v[510] ^= 1;
+        assert!(candidate(&changed));
+        assert!(Probe::read(&flat) == Probe::read(&changed));
+        let frame = Frame420::Bits8(bytes);
+        assert!(!same_main(&frame, &changed));
+        assert!(!same_deep(&flat, &changed));
+        assert!(same_main(&frame, &flat));
+        assert!(same_deep(&flat, &flat.clone()));
     }
 
     #[test]

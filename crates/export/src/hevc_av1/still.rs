@@ -9,7 +9,7 @@ use craft_video::hevc::{Encoder, RateControl, decode::params};
 use effectcraft_raster::yuv::{Frame420, Planes};
 use effectcraft_render::memory::MemoryHolder;
 
-use super::{ExportError, Packet, Pixels, Region, Result, enc_err, encode_hevc};
+use super::{ExportError, Packet, Pixels, Region, Result, enc_err, encode_hevc, recurrent};
 use crate::reuse::Reservation;
 
 /// A weak owner prevents address recycling without holding the sample storage.
@@ -44,9 +44,9 @@ impl Source {
     // byte-derived conversion or a dangling address as a Main10 witness.
     fn matches_deep(&self, p: &Planes<u16>) -> bool {
         match self {
-            Self::Deep(w) => w.upgrade().is_some_and(|old| old.as_ref() == p),
-            Self::Packed(w) => w.upgrade().is_some_and(|old| matches!(old.as_ref(), Frame420::Bits10(q) if q == p)),
-            Self::Serial(w) => w.upgrade().is_some_and(|old| matches!(old.as_ref(), Pixels::Yuv420(_, Frame420::Bits10(q)) if q == p)),
+            Self::Deep(w) => w.upgrade().is_some_and(|old| recurrent::same_deep(&old, p)),
+            Self::Packed(w) => w.upgrade().is_some_and(|old| matches!(old.as_ref(), Frame420::Bits10(q) if recurrent::same_deep(q, p))),
+            Self::Serial(w) => w.upgrade().is_some_and(|old| matches!(old.as_ref(), Pixels::Yuv420(_, Frame420::Bits10(q)) if recurrent::same_deep(q, p))),
         }
     }
 }
@@ -117,7 +117,7 @@ impl Still {
         self.shown != 0
             && self.shown < keyint
             && last.and_then(|i| i.checked_add(1)) == Some(index)
-            && (self.repeated(source) || super::hold::same(frame, words))
+            && (self.repeated(source) || recurrent::same_main(frame, words))
     }
 
     /// With no group cache to populate we can return before widening. Only
@@ -240,10 +240,12 @@ enum Reference<'a> {
 
 impl Reference<'_> {
     fn matches(&self, reconstruction: &[Vec<u16>; 3]) -> bool {
-        match self {
-            Self::Input(p) => p.y == reconstruction[0] && p.u == reconstruction[1] && p.v == reconstruction[2],
-            Self::Copy(saved, _grant) => saved == reconstruction,
-        }
+        let before: [&[u16]; 3] = match self {
+            Self::Input(p) => [&p.y, &p.u, &p.v],
+            Self::Copy(saved, _grant) => saved.each_ref().map(Vec::as_slice),
+        };
+        let after = reconstruction.each_ref().map(Vec::as_slice);
+        recurrent::possible(before, after) && before == after
     }
 }
 
