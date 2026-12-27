@@ -187,6 +187,10 @@ impl<'a> Movie<'a> {
 }
 
 impl HardwareVideo for Movie<'_> {
+    fn requires_hardware_api(&self) -> bool {
+        self.encoder.requires_hardware_api()
+    }
+
     fn accepts_odd_av1(&self) -> bool {
         self.encoder.accepts_odd_av1()
     }

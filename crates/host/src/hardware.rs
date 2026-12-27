@@ -378,6 +378,7 @@ impl std::str::FromStr for VideoAdapter {
 pub struct VideoHelperEncoder {
     // Set only by the trusted installed-fleet loader.
     automatic_history: bool,
+    require_api: bool,
     adapters: Vec<VideoAdapter>,
     pub options: Options,
     /// Restrict helper admission to direct imports from the render device.
@@ -417,6 +418,7 @@ impl VideoHelperEncoder {
         Self {
             adapters,
             automatic_history: false,
+            require_api: false,
             require_device_surface: std::env::var_os("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE").is_some_and(|v| v == "1"),
             options: Options { load_timeout, ..Options::default() },
             start_timeout: Duration::from_secs(30),
@@ -438,6 +440,10 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    fn requires_hardware_api(&self) -> bool {
+        self.require_api
+    }
+
     fn prefer_complete_history(&self) -> bool {
         self.automatic_history && self.fallback_history && !self.require_device_surface
     }
@@ -654,6 +660,9 @@ impl VideoHelperEncoder {
         }
         if adapter.movie_hold {
             job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
+        }
+        if self.require_api {
+            job.description.push_str(", hardware API required by operator");
         }
         if adapter.calibration.is_some() {
             job.description.push_str(", automatic selection with installed BD-rate calibration");
@@ -1237,6 +1246,17 @@ impl HardwareExporter {
         (auto_screen || self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto)).then_some(auto_screen)
     }
 
+    /// Require a named live hardware API probe. A bridge may lack independent
+    /// confirmation of physical execution, which stays visible in the log.
+    pub fn required(mut hardware: VideoHelperEncoder) -> Result<Self, String> {
+        if hardware.adapters.is_empty() || hardware.adapters.iter().any(|a| !a.probe || a.provider.is_none()) {
+            return Err("hardware encoding requires a named live probe adapter".into());
+        }
+        hardware.require_api = true;
+        hardware.fallback_history = false;
+        Ok(Self::new(hardware))
+    }
+
     pub fn new(hardware: VideoHelperEncoder) -> Self {
         Self { files: FileExporter::default(), hardware, automatic: false }
     }
@@ -1285,6 +1305,9 @@ impl Exporter for HardwareExporter {
         self.files.fanout_with(job, followers, Some(&movie), progress)
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
+        if self.hardware.require_api && (job.staged_timeline || !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc)) {
+            return Box::pin(async { Err("hardware encoding requires a final H.264 or HEVC movie".into()) });
+        }
         // Automatic selection must not replace an explicit request for
         // independent groups with a continuous hardware rate history.
         if self.automatic

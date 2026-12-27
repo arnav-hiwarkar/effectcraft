@@ -2353,6 +2353,7 @@ async fn write_movie_stream<'a>(
             .await?;
         if let Err(ExportError::Encode(why)) = &pending
             && using_external
+            && !job.options.hardware.is_some_and(|hook| hook.requires_hardware_api())
             && gops.first().no_input_dispatched()
         {
             check_movie_stop(job)?;

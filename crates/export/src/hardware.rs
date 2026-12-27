@@ -258,6 +258,11 @@ pub enum HardwareRefusal {
 }
 
 pub trait HardwareVideo: Send + Sync {
+    /// A strict operator request must never open the built-in encoder.
+    fn requires_hardware_api(&self) -> bool {
+        false
+    }
+
     /// Only automatic selection may prefer an already complete built-in
     /// movie before opening a provider. Requires fallback_history permission.
     /// Explicit choices always open first.
@@ -726,6 +731,9 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
         let suffix = std::cell::OnceCell::new();
         let tail = |budget| *suffix.get_or_init(|| cx.movie_tail(request.frames, budget));
         let job = hook.open_with_scene_hints(&request, cx.job.options.stop, &one_picture, &tail, &|| *screen_graphics)?;
+        if hook.requires_hardware_api() && !job.uses_hardware_api() {
+            return Err(HardwareRefusal::Declined("provider did not confirm a hardware API".into()));
+        }
         let mut hardware = Hardware::new(job, &request, codes, cx.project.settings.bit_depth).map_err(HardwareRefusal::Declined)?;
         hardware.lease_surface = hardware.job.accepts_surface()
             && hardware.job.uses_hardware_api()
@@ -739,6 +747,7 @@ pub(crate) fn open<'a>(cx: &Cx<'a>, w: u32, h: u32, rate: FrameRate, codes: Code
     }
     match opened {
         Ok(hardware) => Ok(Some(hardware)),
+        Err(HardwareRefusal::Declined(why)) if hook.requires_hardware_api() => Err(ExportError::Encode(format!("hardware encoding required: {why}"))),
         Err(HardwareRefusal::Declined(why)) => {
             // No provider survived open and no source was drawn. Never arm
             // this on a later submit failure, even before its first send.
