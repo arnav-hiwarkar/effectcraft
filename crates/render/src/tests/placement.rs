@@ -342,6 +342,44 @@ fn only_a_full_plain_cover_can_hide_generated_blur_margins() {
 }
 
 #[test]
+fn a_panel_seam_controls_both_precomp_demand_and_the_entire_blur_halo() {
+    let (mut project, id, comp) = setup();
+    project.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut inner = comp.clone();
+    inner.layers.push(solid(&mut project, &comp, [0.8, 0.2, 0.6], 200, 100));
+    let item = project.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
+    let nested = build::layer(&mut project, &comp, "Nested", LayerSource::Comp { item }, (200, 100), None);
+    let mut blur = solid(&mut project, &comp, [0.2, 0.9, 0.4], 40, 24);
+    add_effect(&mut project, &mut blur, "ec.blur.gaussian", [40.0, 24.0], &[("blurriness", Value::Scalar(6.0))]);
+    let mut left = solid(&mut project, &comp, [0.3; 3], 100, 100);
+    left.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
+    let right = solid(&mut project, &comp, [0.6; 3], 102, 100);
+    let mut badge = solid(&mut project, &comp, [0.7; 3], 40, 30);
+    badge.props.prop_mut("transform/position").unwrap().value = Value::Vec3([40.0, 40.0, 0.0]);
+    // A lower opaque base already hides one layer. That cut alone still
+    // leaves the nested picture and blur live.
+    let base = solid(&mut project, &comp, [0.5; 3], 200, 100);
+    let bottom = solid(&mut project, &comp, [0.1; 3], 20, 20);
+    project.comp_mut(id).unwrap().layers.extend([badge, right, left, blur, nested, base, bottom]);
+    let times = [Tick::ZERO, comp.frame_duration()];
+    // With a gap, summed area still exceeds the canvas. Only the union
+    // distinguishes it from an overlap. Fractional edges need the warp.
+    for (x, opacity, hidden) in [(151.0, 100.0, 4), (150.0, 100.0, 4), (152.0, 100.0, 1), (150.5, 100.0, 1), (151.0, 99.0, 1)] {
+        let panel = &mut project.comp_mut(id).unwrap().layers[1];
+        panel.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+        panel.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        let cache = crate::LayerCache::default();
+        let failure = Default::default();
+        let mut r = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        (r.job, r.cache, r.vector_failure) = (Some(1), Some(&cache), Some(&failure));
+        let ctx = r.ctx(id, project.comp(id).unwrap(), Tick::ZERO);
+        assert_eq!(r.covered_below(&ctx, &r.visible_layers(&ctx), (200, 100)), hidden);
+        assert_eq!(r.shared_nested(id, &times).is_empty(), hidden > 1);
+        assert_eq!(r.comp_frame_cpu(id, Tick::ZERO), every_layer_drawn(&project, id, Tick::ZERO));
+    }
+}
+
+#[test]
 fn an_opaque_solid_cannot_hide_a_required_movie_failure() {
     use effectcraft_project::{Footage, FootageKind};
     let (mut p, cid, comp) = setup();

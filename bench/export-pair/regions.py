@@ -215,10 +215,10 @@ def main():
         shots = inspect(decoded(head, hashes, w, h), rows, args.cuts)
         if identities != [digest(exe) for exe in (args.base, args.candidate)]:
             raise ValueError("binary changed during census")
-        if args.scene == "pre-covered" and (not culls["nested_covered"] or culls["nested_warm_calls"]):
+        if args.scene in ("pre-covered", "pre-panels") and (not culls["nested_covered"] or culls["nested_warm_calls"]):
             raise ValueError("hidden precomp was warmed or the proof never ran")
-        if args.scene == "pre-translucent" and (culls["nested_covered"] or not culls["nested_warm_calls"]):
-            raise ValueError("translucent panel must retain nested demand")
+        if args.scene in ("pre-translucent", "pre-seam") and (culls["nested_covered"] or not culls["nested_warm_calls"]):
+            raise ValueError("a visible precomp must retain nested demand")
         if args.scene == "pre-reveal" and n >= 6 and (not culls["nested_covered"] or not culls["nested_warm_calls"]):
             raise ValueError("missing covered samples or reveal")
         if args.scene in ("pre-blur", "pre-echo") and w >= 640 and h >= 360 and not culls["nested_reductions"]:
