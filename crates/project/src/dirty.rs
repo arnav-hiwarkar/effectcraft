@@ -48,6 +48,7 @@ impl Project {
         let mut touched = Vec::new();
         let mut nested = Vec::new();
         let mut old_indices = None;
+        let mut renumbered = std::collections::HashMap::new();
         for l in new_c.layers.iter().filter(|l| !quiet.contains(&l.id)) {
             let LayerSource::Comp { item } = l.source else { continue };
             let indices = old_indices.get_or_insert_with(|| old_c.layer_indices());
@@ -55,8 +56,18 @@ impl Project {
                 continue;
             }
             // (an unchanged `Arc` says nothing of the comps nested in it: walk it anyway)
-            let (Some(n), Some(_)) = (self.comp_arc(item), old.comp_arc(item)) else { continue };
-            let inner = self.dirty_spans_at(old, item, heard, nested_outside, depth + 1, seen);
+            let (Some(n), Some(previous)) = (self.comp_arc(item), old.comp_arc(item)) else { continue };
+            // Inserting a hidden layer changes object IDs even before its in
+            // point. Only the numbered consumer sees that change. Keep the
+            // child's ordinary spans available for its other instances.
+            let inner = if !Arc::ptr_eq(&n, &previous)
+                && l.reads_layer_numbers()
+                && *renumbered.entry(item).or_insert_with(|| n.layers.iter().map(|l| l.id).ne(previous.layers.iter().map(|l| l.id)))
+            {
+                None
+            } else {
+                self.dirty_spans_at(old, item, heard, nested_outside, depth + 1, seen)
+            };
             if inner.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }

@@ -86,6 +86,7 @@ fn a_hidden_layer_renumbers_the_object_selected_by_an_id_matte() {
     let preview = |p: &Project, id| crate::disk_cache::frame_key(comp_content_key(p, id), 0, 1000, 0);
     let matte_key = preview(&p, outer);
     let plain_key = preview(&p, inner);
+    let original = p.clone();
 
     // Reuse the same solid item. Only the layer stack changes.
     let comp = p.comp(inner).unwrap().clone();
@@ -98,6 +99,12 @@ fn a_hidden_layer_renumbers_the_object_selected_by_an_id_matte() {
     assert_ne!(before.0, after.0);
     assert_ne!(preview(&p, outer), matte_key, "the old viewer frame would show the wrong object");
     assert_eq!(preview(&p, inner), plain_key, "the source alone draws no hidden pixels");
+    let heard = p.heard_layers().union(&original.heard_layers());
+    assert_eq!(p.dirty_spans(&original, inner, &heard, false), Some(vec![]));
+    for (old, new) in [(&original, &p), (&p, &original)] {
+        let spans = new.dirty_spans(old, outer, &heard, false);
+        assert!(spans.is_none_or(|ranges| ranges.iter().any(|&(a, b)| a <= Tick::ZERO && b >= Tick::ZERO)), "stale matte carried through edit");
+    }
     p.comp_mut(inner).unwrap().layers.remove(0);
     assert_eq!(preview(&p, outer), matte_key);
     assert_eq!(key(&p, outer), Some(before.0));

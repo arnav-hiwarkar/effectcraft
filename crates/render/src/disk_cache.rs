@@ -3162,7 +3162,7 @@ fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: e
                 for layer in &c.layers {
                     if let effectcraft_project::LayerSource::Comp { item } = layer.source
                         && !quiet.contains(&layer.id)
-                        && crate::cache::reads_layer_numbers(layer)
+                        && layer.reads_layer_numbers()
                     {
                         numbered.insert(item);
                     }

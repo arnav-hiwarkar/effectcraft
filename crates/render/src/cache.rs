@@ -44,7 +44,6 @@ mod nested;
 mod prefix;
 
 pub use across::FrameKeys;
-pub(crate) use across::reads_layer_numbers;
 pub(crate) use damage::pointwise;
 pub use damage::pointwise_effect;
 pub use damage::{Damage, DamageRegions, DrawnRects};
