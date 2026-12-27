@@ -122,6 +122,43 @@ fn fused_resize_matches_cpu_filters_then_surface_over() {
 }
 
 #[test]
+fn half_scale_bicubic_keeps_every_shared_tap_and_rejects_near_half_shortcuts() {
+    let Some(gpu) = crate::tests::gpu() else { return };
+    let g = gpu.context();
+    let format = Format::P010Le;
+    let resize = SurfaceResize { size: (36, 36), quality: ResizeQuality::High };
+    // Place one green impulse per 12x12 tile. For the inner output cell,
+    // each tile challenges a different position in the shared 6x6 footprint.
+    // The last two cases have just one exact half-scale axis.
+    for (w, h) in [(72, 72), (71, 72), (72, 71)] {
+        let mut img = Image::filled(w, h, [0.125, 0.125, 0.125, 1.0]);
+        for j in 0..6 {
+            for i in 0..6 {
+                img.set(12 * i + 3 + i, 12 * j + 3 + j, [0.0, 1.0, 0.125, 1.0]);
+            }
+        }
+        let expected = codes(&reference(&img.resize_bicubic(36, 36), format), format);
+        let actual = codes(&packed(g, &img, format, resize), format);
+        assert_eq!(actual.len(), expected.len());
+        let exact = (w, h) == (72, 72);
+        let tolerance = u16::from(!g.software || !exact);
+        for (n, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+            assert!(a.abs_diff(b) <= tolerance, "{w}x{h} sample {n} got {a}, expected {b}");
+        }
+        if exact {
+            // Even the weakest corner coefficient must survive quantization.
+            let flat = expected[5 * 36 + 5];
+            for j in 0..6 {
+                for i in 0..6 {
+                    let origin: usize = (6 * j + 2) * 36 + 6 * i + 2;
+                    assert!([0, 1, 36, 37].iter().any(|&k| actual[origin + k] != flat), "missing tap {i},{j}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn fused_resize_preserves_deep_ramp_across_uhd_row() {
     let Some(gpu) = crate::tests::gpu() else { return };
     let mut img = Image::new(3840, 8);
