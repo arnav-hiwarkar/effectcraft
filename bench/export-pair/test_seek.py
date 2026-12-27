@@ -7,6 +7,55 @@ import seek
 
 
 class SeekTest(unittest.TestCase):
+    def test_generated_zero_demand_cannot_pass_as_a_file_backed_run(self):
+        raw = ("output,pictures,packets,seeks,hits,misses,evictions,wall_seconds,scene,mode\n"
+               "48,0,0,0,0,0,0,0.2,alpha,generated\n")
+        spans = seek.SCENE_CASES["alpha-control"]
+        row = seek.counters(raw, spans, "alpha", True)
+        self.assertEqual(row["pictures_per_output"], 0)
+        self.assertIsNone(row["pictures_per_position"])
+        with self.assertRaises(ValueError):
+            seek.counters(raw, spans, "odd", True)
+        with self.assertRaises(ValueError):
+            seek.counters(raw.replace("generated", "overlay"), spans, "alpha")
+        with self.assertRaises(ValueError):
+            seek.counters(raw.replace("48,0", "48,1"), spans, "alpha", True)
+
+    def test_trim_cost_and_two_positions_do_not_imply_a_seek_storm(self):
+        for positions in [1, 2]:
+            short = dict(requested_positions=12 * positions, pictures=190, packets=192, seeks=2)
+            long = dict(requested_positions=48 * positions, pictures=190 + 36 * positions,
+                        packets=192 + 36 * positions, seeks=2)
+            long.update(seek.marginal(short, long))
+            self.assertGreater(long["pictures"] / 48, 4)
+            self.assertEqual(seek.decision([dict(head=long)] * 2)["verdict"], "kill_repeated_picture_work")
+            self.assertEqual(seek.regime(dict(long, seeks_per_added_position=1)), "near_unit_pictures_only")
+
+    def test_closure_needs_repeatable_restart_excess_and_lower_absolute_work(self):
+        short = dict(requested_positions=12, pictures=180, packets=181, seeks=1)
+
+        def trial(pictures, seeks):
+            row = dict(requested_positions=48, pictures=pictures, packets=pictures + 1, seeks=seeks)
+            return dict(row, **seek.marginal(short, row))
+
+        storm, clean = trial(540, 32), trial(216, 1)
+        pair = dict(base=storm, head=clean)
+        self.assertEqual(seek.decision([pair, pair])["verdict"], "seek_storm_closed")
+        self.assertEqual(seek.decision([dict(base=storm, head=storm)] * 2)["verdict"], "seek_storm_persists")
+        self.assertEqual(seek.decision([pair])["verdict"], "inconclusive")
+        self.assertEqual(seek.decision([pair, dict(base=storm, head=storm)])["verdict"], "inconclusive")
+        self.assertEqual(seek.regime(trial(540, 1)), "excess_without_frequent_seeks")
+        self.assertEqual(seek.regime(trial(170, 1)), "inconclusive")
+        # A different cold preroll can cancel the entire incremental saving.
+        self.assertNotEqual(seek.decision([dict(base=storm, head=dict(clean, pictures=600))] * 2)["verdict"],
+                            "seek_storm_closed")
+
+    def test_changed_prefix_and_invisible_source_invalidate_scene_comparisons(self):
+        with self.assertRaises(ValueError):
+            seek.check_overlay(["a", "b", "c"], ["a", "x"], ["x", "y", "z"])
+        with self.assertRaises(ValueError):
+            seek.check_overlay(["a", "b", "c"], ["a", "b"], ["a", "b", "c"])
+
     def test_long_gop_work_compares_against_both_cold_prefixes(self):
         left = dict(requested_positions=24, pictures=594, packets=596)
         right = dict(requested_positions=24, pictures=594, packets=598)

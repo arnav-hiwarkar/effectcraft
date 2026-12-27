@@ -141,3 +141,74 @@ Read `pictures_per_output` for emitted pictures. Legacy `decoded` and
 instrumented source decoders in that process. Zero on generated artwork
 does not establish hardware decoding. A counter reset or draft output
 invalidates a trial. These counts do not establish encoder quality parity.
+
+## Scene census and seek-storm decisions
+
+Use the same driver on each revision. Alongside the example, copy
+`bench/export-pair/src/scenes.rs` to the same relative path in each archive.
+It shares the existing benchmark artwork, including the tree's attributed
+intro. Record any difference in the demo source. The runner rejects output
+mismatches between arms. Run on a host with room for a full uncompressed
+movie in the results directory. A 48-frame RGB intro alone needs about
+285 MiB before container overhead.
+
+```sh
+# One build can screen for avoidable work.
+python3 -B bench/export-pair/seek.py source.mp4 head/seek_census head.jsonl --scenes
+# Two builds are required to credit closure.
+python3 -B bench/export-pair/seek.py source.mp4 base/seek_census head/seek_census pair.jsonl --scenes
+# Inspect one job's CSV and the exported movie separately.
+head/seek_census source.mp4 new-directory --scene moving 180:48
+```
+
+Use zero-based moving CFR material at 24000/1001 fps or higher. Keep the
+300-frame minimum and the sync, motion and cadence requirements above.
+The ordinary timeline cases still run, including the two simultaneous
+positions. Each additional scene runs in three fresh processes per arm
+and repeat. First export 48 frames of generated artwork alone. Then
+export 12 and 48 frames with a real MediaPool video layer at 35% opacity
+starting at source frame 180. The source supplies the output clock for
+all three jobs. The overlay is centred at its native size. The timings
+include writing uncompressed MOV, so compare decoder work within a scene.
+These overlays are deliberately different workloads from a stock intro
+or a synthetic frame callback.
+
+| Class | Artwork | Output |
+| --- | --- | --- |
+| demo | Repository intro | 1920×1080 RGB |
+| title | Moving text | 640×360 RGB |
+| moving | 40 moving cards | 640×360 RGB |
+| heavy | 40 motion-blurred cards with track mattes | 640×360 RGB |
+| alpha | Moving cards without the background | 640×360 RGBA |
+| odd | Moving cards on an odd grid | 641×359 RGB |
+
+Each trial records emitted pictures per output, packet feeds, seeks,
+cache counters, source demand and wall time. A generated control requires
+zero pictures, feeds and seeks. Its per-position ratios are null.
+A file overlay requires positive pictures and feeds, must change the
+generated output and must match the short raw prefix. The alpha plane must
+vary. The existing timeline, native frame hash and metadata comparisons
+apply across all repetitions. Only use receipts ending in `complete: true`.
+
+The final `decisions` use the long minus short counter deltas per added
+source position. The following thresholds are screening heuristics.
+At least two repeats must agree in each arm used for a conclusion.
+Negative deltas, mixed trials and borderline work are inconclusive.
+
+- `kill_repeated_picture_work` means 0.9–1.1 emitted pictures per added
+  position. There is no sustained repeated-picture win here. If the
+  regime is `near_unit_pictures_only`, inspect packet lookahead and restart
+  overhead separately. Otherwise profile rendering, packing and encoding.
+- `seek_storm_candidate` requires at least 1.5 pictures and 1.5 feeds per
+  added position plus at least 0.1 restarts per added position. Trace cursor
+  resets and compare the separate long-GOP controls before attributing cause.
+  High decoder work alone gives `excess_without_frequent_seeks`.
+- `seek_storm_closed` requires a candidate baseline and near-unit head
+  for both pictures and feeds, below 0.1 restarts per added position.
+  Every paired long job must also reduce total pictures, feeds and seeks.
+  A candidate on both arms gives `seek_storm_persists`.
+
+These labels cover sustained decoder work on the measured span. They
+cannot settle initial preroll, hardware decoder coverage, audio seeks,
+10-bit delivery, or whole-export speed. The optional `--long-gop` run
+retains its independent-prefix comparison and has no marginal verdict.
