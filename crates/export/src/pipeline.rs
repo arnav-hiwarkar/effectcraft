@@ -1743,6 +1743,9 @@ impl<'a> Cx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
+        if self.damage_census && self.damage_bands {
+            log::debug!(target: "effectcraft_export", "cpu_band_batch job={} frames={ks:?}", self.number);
+        }
         let (plain, crop) = self.shared_renderer(comp, w, h, T::crop_patches(input)).unzip();
         let crop = crop.flatten();
         if crop.is_none()

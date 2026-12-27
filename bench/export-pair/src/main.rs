@@ -51,9 +51,15 @@ fn effect(p: &mut Project, l: &mut Layer, id: &str, param: &str, value: f64, (w,
 }
 
 fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
-    if name == "demo" {
+    let demo_name = match name {
+        "demo" => Some(demo::MAIN_COMP),
+        "demo-lower" => Some("Lower Third"),
+        "demo-3d" => Some(demo::SHOWCASE_3D),
+        _ => None,
+    };
+    if let Some(target) = demo_name {
         let p = demo::demo_project();
-        let id = p.items.values().find(|i| i.name == demo::MAIN_COMP).unwrap().id;
+        let id = p.items.values().find(|i| i.name == target && p.comp(i.id).is_some()).expect("missing demo composition").id;
         return (p, id);
     }
     let mut p = Project::default();
