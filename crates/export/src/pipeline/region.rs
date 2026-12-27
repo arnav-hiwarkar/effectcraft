@@ -601,7 +601,7 @@ fn split_damage_erases_the_old_pose_and_matches_full_planes_across_batches() {
     let after = packed(1);
     let parts = [a, b].map(|rect| (rect, r.comp_region_packed(id, rate.tick_of(1), rect, Pack::Straight)));
     assert_ne!(before, after);
-    assert_eq!(before.patched_pair(parts, w).unwrap(), after);
+    assert_eq!(before.patched_parts(parts.into(), w).unwrap(), after);
 
     for codes in [Codes420::Eight, Codes420::EightMean, Codes420::Ten] {
         let input = Input::Yuv420(codes.into());
@@ -618,4 +618,43 @@ fn split_damage_erases_the_old_pose_and_matches_full_planes_across_batches() {
             assert_eq!(frame.planes(bits, w, h).unwrap(), expected.planes(bits, w, h).unwrap(), "{codes:?} frame {k}");
         }
     }
+}
+
+#[test]
+fn four_moving_rows_patch_the_previous_picture_as_one_transition() {
+    let mut project = Project::default();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let rate = FrameRate::FPS_25;
+    let (w, h) = (768, 512);
+    let mut comp = Comp::new(w, h, rate, rate.tick_of(10));
+    let solid = Solid { width: 24, height: 18, color: [0.2, 0.7, 1.0], pixel_aspect: 1.0 };
+    let item = project.add_item("Ink", Label::Red, None, ItemKind::Solid(solid));
+    for i in 0..40 {
+        let x = 40.5 + f64::from(i % 10) * 64.0;
+        let y = 45.0 + f64::from(i / 10) * 110.0;
+        let mut bar = build::layer(&mut project, &comp, "Bar", LayerSource::Solid { item }, (24, 18), None);
+        bar.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([x, y, 0.0])), Keyframe::new(rate.tick_of(1), Value::Vec3([x + 5.0, y + 1.0, 0.0]))];
+        comp.layers.push(bar);
+    }
+    let id = project.add_item("Rows", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings::default();
+    let output = OutputModule::for_format(OutputFormat::Hevc);
+    let mut job = job(&project, id, &settings, &output);
+    job.options.strict_footage = true;
+    let mut cx = Cx::new(&job);
+    cx.exact_holds = false;
+    cx.sparse_tiles = false;
+    cx.split_damage = false;
+    cx.damage_bands = true;
+    let comp = cx.comp().unwrap();
+    let r = cx.part_renderer(comp, w, h).unwrap();
+    let plan = r.damage_regions(id, Tick::ZERO, rate.tick_of(1), &DrawnRects::default());
+    assert!(plan.pair.is_none());
+    assert_eq!(r.damage_bands(id, &plan).unwrap().len(), 4);
+    let input = Input::Yuv420(Codes420::Eight.into());
+    let frames = block_on(cx.movie_frames(comp, vec![0, 1], &Held::new(), (Channels::Rgb, w, h), input));
+    let expected = input.pack(&cx, comp, &cx.frame(comp, 1), Channels::Rgb, w, h);
+    assert_ne!(frames[0].planes(8, w, h).unwrap(), frames[1].planes(8, w, h).unwrap());
+    assert_eq!(frames[1].planes(8, w, h).unwrap(), expected.planes(8, w, h).unwrap());
 }
