@@ -947,17 +947,19 @@ impl<'a> Cx<'a> {
     }
 
     fn with_sink_setting(job: &'a Job<'a>, sink: Option<bool>) -> Cx<'a> {
-        Self::configured(job, sink, job.options.caches)
+        let project = render_project(job.project, job.settings, job.options.project_snapshot);
+        Self::configured(job, sink, job.options.caches, project)
     }
 
     // Dropping a context forgets job-local cache entries. A speculative
     // software lookup must never retire entries in the real export's caches.
-    pub(crate) fn history_candidate(job: &'a Job<'a>) -> Cx<'a> {
-        Self::configured(job, std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map(|v| v == "1"), None)
+    pub(crate) fn history_candidate(&self) -> Cx<'a> {
+        // Expression specialization checks the exact composition address.
+        // Resolving queue overrides twice could detach the two compositions.
+        Self::configured(self.job, std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map(|v| v == "1"), None, Arc::clone(&self.project))
     }
 
-    fn configured(job: &'a Job<'a>, sink: Option<bool>, run_caches: Option<crate::JobCaches<'a>>) -> Cx<'a> {
-        let project = render_project(job.project, job.settings, job.options.project_snapshot);
+    fn configured(job: &'a Job<'a>, sink: Option<bool>, run_caches: Option<crate::JobCaches<'a>>, project: Arc<Project>) -> Cx<'a> {
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
         let resize = job.output.resize;
         // The native Main10 writer can apply geometry in the final float-to-code
@@ -4275,7 +4277,17 @@ mod tests {
             drop(cx);
             let mut other = (*source).clone();
             other.settings.bit_depth = BitDepth::Bpc32;
-            let derived = Job { project: &other, ..job };
+            let changed = RenderSettings { motion_blur: false, ..best.clone() };
+            let mut blurred = other.clone();
+            blurred.comp_mut(main).unwrap().enable_motion_blur = true;
+            let overridden = Job { project: &blurred, settings: &changed, ..job };
+            {
+                let live = Cx::new(&overridden);
+                let candidate = live.history_candidate();
+                assert!(!live.comp().unwrap().enable_motion_blur);
+                assert!(std::ptr::eq(live.comp().unwrap(), candidate.comp().unwrap()));
+            }
+            let derived = Job { project: &other, settings: &best, ..overridden };
             let other_cx = Cx::new(&derived);
             assert!(!Arc::ptr_eq(&other_cx.project, &source));
             assert_eq!(*other_cx.project, other, "an inherited owner must never override the job's actual project");

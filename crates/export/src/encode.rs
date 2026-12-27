@@ -1999,7 +1999,7 @@ fn preferred_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) ->
     {
         return None;
     }
-    let mut trial = Cx::history_candidate(job.job);
+    let mut trial = job.history_candidate();
     trial.rate_reuse = job.rate_reuse;
     if let Some(host) = job.job.expr {
         let plan = crate::ExportPlan::resolve(comp, job.settings, job.output, job.project.settings.bit_depth);
