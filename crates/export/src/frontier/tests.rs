@@ -366,7 +366,8 @@ fn autotune_publishes_only_the_winning_preset_after_actual_decode() -> std::io::
 
 #[test]
 fn measured_profiles_stay_private_and_cannot_cross_rate_or_expiry() -> std::io::Result<()> {
-    use super::ranked::{Setting, calibration::calibrate_async, export_autotuned_async};
+    use super::ranked::calibration::{calibrate_async, calibrate_shared_async};
+    use super::ranked::{Setting, export_autotuned_async};
 
     let dir = tempfile::tempdir()?;
     let mut project = Project::default();
@@ -396,6 +397,21 @@ fn measured_profiles_stay_private_and_cannot_cross_rate_or_expiry() -> std::io::
     let margin = Duration::from_millis(1);
     let audit = super::Audit { cache_bytes: 1 << 20, max_error: &[255] };
     let profile = block_on(calibrate_async(&source, Class::Background, audit.cache_bytes, WINDOW, &cancel)).unwrap();
+    let shared = block_on(calibrate_shared_async(&source, Class::Background, audit.cache_bytes, WINDOW, &cancel)).unwrap();
+    assert_eq!(profile.shared_frames, 0);
+    assert_eq!(shared.shared_frames, 2 * settings.frame_count(project.comp(id).unwrap()));
+    let variants = [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality].map(|preset| OutputModule { h264_preset: preset, ..output.clone() });
+    for variant in &variants {
+        let candidate = job(variant);
+        let setting = Setting::H264 { kbps: variant.bitrate_kbps, preset: variant.h264_preset };
+        let request = || Request { index: 1, job: &candidate, setting, published: &[], remaining: WINDOW };
+        let original = profile.forecast(request(), WINDOW, margin, audit.max_error).unwrap();
+        let reused = shared.forecast(request(), WINDOW, margin, audit.max_error).unwrap();
+        let a = &original.curves[0].alternatives[0];
+        let b = &reused.curves[0].alternatives[0];
+        assert_eq!(a.estimated_gop_bits, b.estimated_gop_bits);
+        assert_eq!(a.estimated_distortion, b.estimated_distortion);
+    }
     assert!(dir.path().read_dir()?.next().is_none());
     for (module, valid_for) in [(&changed, WINDOW), (&output, Duration::ZERO)] {
         let candidate = job(module);

@@ -26,6 +26,9 @@ pub struct Profile<'a> {
     trials: Vec<Trial>,
     /// Cost of all trials, separate from any later export deadline.
     pub elapsed: Duration,
+    /// Encoder inputs actually consumed from an earlier trial of this profile.
+    pub shared_frames: u64,
+    cold_overhead: Duration,
 }
 
 impl Profile<'_> {
@@ -69,7 +72,8 @@ impl Profile<'_> {
             curves.push(ShotCurve { frames: start..cap.end, alternatives: vec![point] });
             start = cap.end;
         }
-        let overhead = trial.wall.saturating_sub(Duration::from_micros(work)).max(Duration::from_micros(1));
+        // A later delivery starts without the private calibration cache.
+        let overhead = trial.wall.saturating_sub(Duration::from_micros(work)).max(self.cold_overhead).max(Duration::from_micros(1));
         Some(Forecast { setting: trial.setting, issued, expires, curves, overhead, margin })
     }
 }
@@ -84,6 +88,30 @@ pub async fn calibrate_async<'a>(
     cache_bytes: usize,
     budget: Duration,
     cancel: &Cancellation,
+) -> Result<Profile<'a>, Status> {
+    calibrate(source, class, cache_bytes, budget, cancel, false).await
+}
+
+/// Opt in to one complete set of encoder inputs for the three independent
+/// preset encodes and decode audits. Require full hits on both later trials.
+/// Keep the first trial's non-encode cost as a floor in cold forecasts.
+pub async fn calibrate_shared_async<'a>(
+    source: &'a Job<'a>,
+    class: Class,
+    cache_bytes: usize,
+    budget: Duration,
+    cancel: &Cancellation,
+) -> Result<Profile<'a>, Status> {
+    calibrate(source, class, cache_bytes, budget, cancel, true).await
+}
+
+async fn calibrate<'a>(
+    source: &'a Job<'a>,
+    class: Class,
+    cache_bytes: usize,
+    budget: Duration,
+    cancel: &Cancellation,
+    share: bool,
 ) -> Result<Profile<'a>, Status> {
     let started = Instant::now();
     let mut run = Run { start: started, budget, cancel, notify: &mut |_| true };
@@ -118,10 +146,16 @@ pub async fn calibrate_async<'a>(
     let limits = vec![u8::MAX; groups.len()];
     let destination = fresh_path(source.path).map_err(Status::Failed)?;
     let mut trials = Vec::new();
+    let mut retained = None;
+    let mut shared_frames = 0;
+    let mut cold_overhead = Duration::ZERO;
     for preset in [H264Preset::Speed, H264Preset::Balanced, H264Preset::Quality] {
         run.remaining(source)?;
         let before = Instant::now();
-        let pictures = Pictures::new(source, cache_bytes, true).ok_or_else(unsupported)?;
+        let pictures = match retained.take() {
+            Some(pictures) => pictures,
+            None => Pictures::new(source, cache_bytes, true).ok_or_else(unsupported)?,
+        };
         let scratch = Stage::new(&destination).map_err(Status::Failed)?;
         let output = OutputModule { h264_preset: preset, ..source.output.clone() };
         let options = JobOptions {
@@ -139,13 +173,25 @@ pub async fn calibrate_async<'a>(
             Review { floors: &floors, groups: &groups, budget: Budget { max_bits: u64::MAX, max_encode_us: u64::MAX }, limits: &limits, previous: None };
         let receipt = run.export(trials.len(), pass, &target, None, Some(super::super::Sharing::Across(&pictures)), Some(review)).await?;
         let encode = receipt.report.timing.encode_seconds.ok_or_else(unsupported)?;
+        let wall = before.elapsed();
+        let encode_us = (encode * 1_000_000.0).ceil() as u64;
+        if share {
+            if trials.is_empty() {
+                cold_overhead = wall.saturating_sub(Duration::from_micros(encode_us));
+            } else if receipt.shared_frames != plan.frames() {
+                return Err(Status::Failed(invalid("incomplete shared calibration inputs")));
+            }
+            shared_frames += receipt.shared_frames;
+            retained = Some(pictures);
+        }
         trials.push(Trial {
             setting: Setting::read(&output).ok_or_else(unsupported)?,
             samples: receipt.observations,
-            wall: before.elapsed(),
-            encode_us: (encode * 1_000_000.0).ceil() as u64,
+            wall,
+            encode_us,
         });
     }
     run.remaining(source)?;
-    Ok(Profile { source, started, groups, trials, elapsed: started.elapsed() })
+    drop(retained);
+    Ok(Profile { source, started, groups, trials, elapsed: started.elapsed(), shared_frames, cold_overhead })
 }
