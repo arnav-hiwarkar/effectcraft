@@ -167,8 +167,12 @@ impl AvcIntermediate {
                 return false;
             }
             let LayerSource::Footage { item } = layer.source else { return true };
-            layer.switches.video
-                || layer.switches.solo
+            // A plain WAV gets the default video switch too. It has no image
+            // to cover a cut. Keep the stricter picture proof for this case.
+            if layer.switches.video {
+                return !crate::cert::soundtrack(job, layer);
+            }
+            layer.switches.solo
                 || !job
                     .project
                     .item(item)

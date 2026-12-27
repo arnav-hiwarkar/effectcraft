@@ -372,7 +372,10 @@ fn render(path: &Path, sr: u32, splice: bool, format: OutputFormat) -> (Vec<Vec<
 }
 
 fn audio_track(path: &Path, sr: u32) -> (Vec<Vec<u8>>, Vec<f32>) {
-    let samples = boundary(1 + FRAMES as i64, sr) - boundary(1, sr);
+    read_audio_track(path, sr, boundary(1 + FRAMES as i64, sr) - boundary(1, sr))
+}
+
+fn read_audio_track(path: &Path, sr: u32, samples: i64) -> (Vec<Vec<u8>>, Vec<f32>) {
     let bytes = std::fs::read(path).unwrap();
     let movie = open(bytes.as_slice()).unwrap();
     let track = movie.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap();
@@ -452,17 +455,7 @@ fn repeated_pictures_keep_one_gapless_aac_track() {
         assert!(fresh == pcm, "decoded waveform changed at {sr} Hz");
         for frame in (u64::from(GROUP)..FRAMES).step_by(GROUP as usize) {
             let seam = boundary(1 + frame as i64, sr);
-            let error = |shift: i64| {
-                (seam - 256..seam + 256)
-                    .map(|i| {
-                        let actual = pcm[2 * (i - boundary(1, sr)) as usize];
-                        (actual - wave(i + shift, sr)).powi(2)
-                    })
-                    .sum::<f32>()
-            };
-            let energy = (seam - 256..seam + 256).map(|i| wave(i, sr).powi(2)).sum::<f32>();
-            let best = (-4_i64..=4).min_by(|&a, &b| error(a).total_cmp(&error(b))).unwrap();
-            assert!(best.abs() <= 1 && error(best) < energy / 4.0, "bad seam at frame {frame}, {sr} Hz, offset {best}");
+            assert_sweep(&pcm, sr, boundary(1, sr), seam);
         }
     }
 }
@@ -822,4 +815,19 @@ fn eleven_pose_loop_replays_after_a_full_phase_rotation_and_seeks_into_the_tail(
     }
 }
 
+fn assert_sweep(pcm: &[f32], sr: u32, origin: i64, seam: i64) {
+    let error = |shift: i64| {
+        (seam - 256..seam + 256)
+            .map(|i| {
+                let actual = pcm[2 * (i - origin) as usize];
+                (actual - wave(i + shift, sr)).powi(2)
+            })
+            .sum::<f32>()
+    };
+    let energy = (seam - 256..seam + 256).map(|i| wave(i, sr).powi(2)).sum::<f32>();
+    let best = (-4_i64..=4).min_by(|&a, &b| error(a).total_cmp(&error(b))).unwrap();
+    assert!(best.abs() <= 1 && error(best) < energy / 4.0, "bad seam at sample {seam}, {sr} Hz, offset {best}");
+}
+
 mod matte;
+mod mixed;

@@ -928,7 +928,7 @@ fn fixed_shape(group: &PropGroup, depth: usize, remaining: &mut usize) -> bool {
 // adjustment, matte or solo switch can still affect other pixels. Require
 // ordinary unconnected layers on both sides of this exception. Sound stays
 // on the destination timeline and is never part of the packet dictionary.
-fn soundtrack(job: &Job<'_>, layer: &Layer) -> bool {
+pub(crate) fn soundtrack(job: &Job<'_>, layer: &Layer) -> bool {
     let LayerSource::Footage { item } = layer.source else { return false };
     let Some(source) = job.project.item(item) else { return false };
     source.proxy.is_none()

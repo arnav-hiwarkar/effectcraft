@@ -2495,6 +2495,10 @@ async fn write_movie_stream<'a>(
                 }
                 Ok(())
             })?;
+            // Packet metadata accounts for audio *before* each copied sample.
+            // At a window boundary the last sample also completes a mix. A
+            // fresh run has no cached first packet to trigger that mix for us.
+            audio_after(&mut audio, &mut mux, end, &mut cursor)?;
             st.advance(end - i - advanced)?;
             i = end;
             continue;
