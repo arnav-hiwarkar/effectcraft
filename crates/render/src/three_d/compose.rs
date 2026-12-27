@@ -162,12 +162,12 @@ fn buf_bounds(buf: &Buf) -> [f64; 4] {
     [-buf.offset[0] / s, -buf.offset[1] / s, (buf.img.width as f64 - buf.offset[0]) / s, (buf.img.height as f64 - buf.offset[1]) / s]
 }
 
-/// Equal projections suffice for unlit samples. A camera moving with a plane
-/// can keep that projection fixed while the plane moves through a shadow.
+/// A camera moving with a plane can keep the texture lookup fixed while the
+/// plane moves through a shadow. Only the shaded case can reuse that shadow.
 #[derive(Clone, Copy)]
 enum Repeat {
     Never,
-    Unlit,
+    Texel,
     Shaded,
 }
 
@@ -175,8 +175,10 @@ fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
     let [first, rest @ ..] = geos else { return Repeat::Never };
     if rest.is_empty()
         || rest.iter().any(|g| {
+            // Only perspective uses depth for near-plane rejection. Orthographic
+            // depth can vary because sorting takes the first contributing sample.
             g.cam.ortho != first.cam.ortho
-                || g.depth.map(f64::to_bits) != first.depth.map(f64::to_bits)
+                || (!g.cam.ortho && g.depth.map(f64::to_bits) != first.depth.map(f64::to_bits))
                 || g.hinv.0.map(|row| row.map(f64::to_bits)) != first.hinv.0.map(|row| row.map(f64::to_bits))
         })
     {
@@ -188,7 +190,7 @@ fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
         let v = if g.cam.ortho { g.cam.forward() } else { g.cam.eye };
         (g.world.0.map(|row| row.map(f64::to_bits)), [v.x, v.y, v.z].map(f64::to_bits))
     };
-    if !accepts_lights || rest.iter().all(|g| shading(g) == shading(first)) { Repeat::Shaded } else { Repeat::Unlit }
+    if !accepts_lights || rest.iter().all(|g| shading(g) == shading(first)) { Repeat::Shaded } else { Repeat::Texel }
 }
 
 /// Inverse-map an output pixel centre onto a plane: (u, v, camera depth).
@@ -792,12 +794,7 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    let repeat = match it.repeat {
-        Repeat::Never => false,
-        Repeat::Unlit => lights.is_empty(),
-        Repeat::Shaded => true,
-    };
-    if repeat {
+    if !matches!(it.repeat, Repeat::Never) {
         let g = it.geos.first()?;
         let (u, v, z) = unproject(g, sx, sy)?;
         let t = it.texel(u, v);
@@ -805,11 +802,21 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
             return None;
         }
         depth = Some(z);
-        let px = shade_texel(it, g, u, v, t, lights, shadows);
-        // Repeat additions for surviving geometries only. Multiplication rounds differently.
-        for _ in 0..it.geos.len() {
-            for c in 0..4 {
-                acc[c] += px[c];
+        if matches!(it.repeat, Repeat::Texel) && !lights.is_empty() {
+            // Same filtered texel, different world positions or viewer directions.
+            for sample in &it.geos {
+                let px = shade_texel(it, sample, u, v, t, lights, shadows);
+                for c in 0..4 {
+                    acc[c] += px[c];
+                }
+            }
+        } else {
+            let px = shade_texel(it, g, u, v, t, lights, shadows);
+            // Repeat additions for surviving geometries only. Multiplication rounds differently.
+            for _ in 0..it.geos.len() {
+                for c in 0..4 {
+                    acc[c] += px[c];
+                }
             }
         }
     } else {
@@ -1353,10 +1360,67 @@ mod coverage_tests {
         g.cam.eye += delta;
         g.cam.view = g.cam.view * Mat4::translate(-delta);
         recv.repeat = shutter_repeat(&recv.geos, recv.mat.accepts_lights);
+        assert!(matches!(recv.repeat, Repeat::Texel));
         let moving = draw(&scene.items);
         assert_ne!(still, moving);
         scene.items[0].repeat = Repeat::Never;
         assert_eq!(moving, draw(&scene.items));
+    }
+
+    #[test]
+    fn orthographic_travel_keeps_first_depth_but_perspective_can_clip_a_sample() {
+        use super::{Mat4, Renderer, Repeat, Shadows, Tick, fragment, gather, geo, shutter_repeat, vec3};
+        use crate::NoFootage;
+        use crate::three_d::tests::{setup_sized, solid3};
+
+        let out = (65, 33);
+        let (mut p, cid, comp) = setup_sized(out.0, out.1);
+        let layer = solid3(&mut p, &comp, [0.7, 0.4, 0.2], 21, 13, [32.5, 16.5, 0.0]);
+        p.comp_mut(cid).unwrap().layers.push(layer);
+        let r = Renderer::new(&p, &NoFootage, Default::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let mut scene = gather(&r, &ctx, &[&ctx.comp.layers[0]], out, true);
+        let it = &mut scene.items[0];
+        let first = it.geos[0];
+        let mut cam = first.cam;
+        cam.ortho = true;
+        cam.zoom = 1.0;
+        it.geos = [0.0, 15.0, 30.0]
+            .map(|z| {
+                let world = Mat4::translate(vec3(0.0, 0.0, z)) * first.world;
+                geo(&cam, world, it.bounds, (65.0, 33.0), 1.0, out, (0.0, 0.0)).unwrap()
+            })
+            .into();
+        it.samples = it.geos.len() + 1;
+        let shadows = Shadows::new(&[], &[]);
+        let read = |it: &super::Item| fragment(it, 32.5, 16.5, &[], &shadows).unwrap();
+        it.repeat = shutter_repeat(&it.geos, it.mat.accepts_lights);
+        assert!(matches!(it.repeat, Repeat::Texel));
+        let ortho = read(it);
+        it.repeat = Repeat::Never;
+        assert_eq!(ortho, read(it));
+        assert!(ortho.0 < it.geos[1].depth[2] && ortho.1[3] < 1.0);
+
+        // Lateral motion moves one lookup outside the texture.
+        let saved = it.geos[1].hinv;
+        it.geos[1].hinv.0[0][2] += 1000.0;
+        it.repeat = shutter_repeat(&it.geos, it.mat.accepts_lights);
+        let shifted = read(it);
+        assert!(shifted.1[3] < ortho.1[3]);
+        it.repeat = Repeat::Never;
+        assert_eq!(shifted, read(it));
+        it.geos[1].hinv = saved;
+
+        // Hold the inverse map fixed to isolate the perspective near-plane test.
+        for g in &mut it.geos {
+            g.cam.ortho = false;
+        }
+        it.geos[0].depth = [0.0, 0.0, -1.0];
+        it.repeat = shutter_repeat(&it.geos, it.mat.accepts_lights);
+        let clipped = read(it);
+        assert!(clipped.0 > ortho.0 && clipped.1[3] < ortho.1[3]);
+        it.repeat = Repeat::Never;
+        assert_eq!(clipped, read(it));
     }
 
     #[test]
