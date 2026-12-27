@@ -498,9 +498,18 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     let report = block_on(clip.export(&mixed, &mut |_| true)).unwrap();
     assert!(report.audio);
     assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    assert_eq!(report.timing.movie.as_ref().unwrap().choice, effectcraft_export::render_queue::EncoderChoice::IntermediateCopy);
     let mixed_bytes = std::fs::read(&dest).unwrap();
     let mixed_movie = open(mixed_bytes.as_slice()).unwrap();
     assert!(mixed_movie.tracks.iter().any(|track| track.kind == craft_media::isobmff::TrackKind::Audio));
+    let video = &mixed_movie.tracks[0];
+    assert_eq!(video.edit_offset, source.tracks[0].edit_offset);
+    assert_eq!(video.samples.len(), source.tracks[0].samples.len());
+    for (i, sample) in video.samples.iter().enumerate() {
+        let input = &source.tracks[0].samples[i];
+        assert_eq!((sample.dts, sample.pts, sample.duration), (input.dts, input.pts, input.duration));
+        assert_eq!(mixed_movie.read_sample(mixed_bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, i).unwrap());
+    }
 
     let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
     let edited = job(&p, id, &pool, &trim, &output, path);
@@ -621,6 +630,7 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
     let swap = job(&edit, swapped_id, &pool, &settings, &output, path.to_str().unwrap());
     let report = block_on(sources[&a].export(&swap, &mut |_| true)).unwrap();
     assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    assert_eq!(report.timing.movie.as_ref().unwrap().choice, effectcraft_export::render_queue::EncoderChoice::IntermediateCopy);
     let swapped_bytes = std::fs::read(&path).unwrap();
     let result = open(swapped_bytes.as_slice()).unwrap();
     for i in 0..12 {

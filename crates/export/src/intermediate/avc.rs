@@ -277,6 +277,40 @@ impl Link {
         Ok(Some(Report { path, bytes, ..Default::default() }))
     }
 
+    /// Only a gapless sequence can use the source sample entry directly.
+    /// A mixed encode must first compare it with the live encoder's entry.
+    pub(crate) fn complete_track(&self, total: u64) -> Option<(SampleEntry, Option<i64>)> {
+        let index = &self.clips.values().next()?.index;
+        let delay = index.edit.checked_neg()?;
+        if delay < 0 || !self.compatible(&index.entry, delay) {
+            return None;
+        }
+        let mut next = 0;
+        for run in &self.copies {
+            if run.at != next {
+                return None;
+            }
+            next = next.checked_add(run.source.len() as u64)?;
+        }
+        (next == total).then(|| (index.entry.clone(), (delay > 0).then_some(delay)))
+    }
+
+    pub(crate) fn packets(&self) -> impl Iterator<Item = Option<WriteSample<'_>>> {
+        self.copies.iter().flat_map(move |run| {
+            let clip = self.clips.get(&run.item);
+            run.source.clone().map(move |i| {
+                let clip = clip?;
+                let sample = clip.index.samples.get(i)?;
+                Some(WriteSample {
+                    data: clip.source.movie.get(sample.bytes.clone())?,
+                    duration: clip.source.rate.den as u32,
+                    composition_offset: sample.offset,
+                    is_sync: sample.sync,
+                })
+            })
+        })
+    }
+
     pub(crate) fn compatible(&self, entry: &SampleEntry, delay: i64) -> bool {
         self.clips.values().all(|clip| {
             let source = &clip.index;
