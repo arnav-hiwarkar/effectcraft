@@ -472,6 +472,43 @@ fn default_camera_layer_matches_comp_camera() {
 }
 
 #[test]
+fn export_holds_stop_at_a_last_sample_camera_cut_and_a_reversed_step() {
+    use effectcraft_keyframe::Keyframe;
+
+    let (mut p, cid, comp) = setup();
+    let at = |k| comp.frame_rate.tick_of(k);
+    let mut cam = camera(&mut p, &comp);
+    cam.in_point = at(6) + Tick(comp.frame_duration().0 / 2);
+    set(&mut cam, "cameraOptions/zoom", Value::Scalar(zoom() * 2.0));
+    let mut card = solid3(&mut p, &comp, [0.4, 0.6, 0.8], 18, 12, [70.0, 50.0, 0.0]);
+    card.switches.motion_blur = true;
+    card.start_time = at(20);
+    card.stretch = -100.0;
+    let step = |k, x| Keyframe::new(at(k), Value::Vec3([x, 50.0, 0.0])).hold();
+    card.props.prop_mut("transform/position").unwrap().keys = vec![step(0, 110.0), step(10, 70.0)];
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.shutter_phase = 0.0;
+    c.shutter_angle = 180.0;
+    c.motion_blur_samples = 4;
+    c.layers.extend([cam, card]);
+
+    let r = Renderer { job: Some(1), ..Renderer::new(&p, &NoFootage, RenderOpts::default()) };
+    let picture = |k| (r.held_key(cid, at(k)).unwrap(), r.comp_frame(cid, at(k)));
+    for cut in [6, 10] {
+        let before = picture(cut - 1);
+        let edge = picture(cut);
+        let after = picture(cut + 1);
+        assert_eq!(before, picture(cut - 2));
+        assert_eq!(after, picture(cut + 2));
+        assert_ne!(before.0, edge.0);
+        assert_ne!(edge.0, after.0);
+        assert_ne!(before.1, edge.1);
+        assert_ne!(edge.1, after.1);
+    }
+}
+
+#[test]
 fn shutter_follows_animated_parent_and_a_camera_starting_mid_exposure() {
     let (mut p, cid, comp) = setup();
     let mut parent = solid3(&mut p, &comp, [0.0; 3], W, H, [100.0, 50.0, 0.0]);

@@ -370,6 +370,27 @@ fn mb_samples(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> usize {
     if r.mb_on(ctx, layer) { if r.opts.draft { 4 } else { ctx.comp.motion_blur_samples.clamp(2, 64) as usize } } else { 1 }
 }
 
+fn shutter_offsets(ctx: &EvalCtx, n: usize) -> impl DoubleEndedIterator<Item = Tick> {
+    let fd = ctx.comp.frame_duration().seconds();
+    let angle = ctx.comp.shutter_angle / 360.0;
+    let phase = ctx.comp.shutter_phase / 360.0;
+    (0..n).map(move |i| Tick::from_seconds_f64((phase + angle * i as f64 / (n - 1) as f64) * fd))
+}
+
+/// All blurred planes use the same monotone sample grid. Include the frame
+/// itself for visibility, buffers, lights, caster transforms and DOF.
+pub(crate) fn shutter_span(r: &Renderer, ctx: &EvalCtx) -> Option<(Tick, Tick)> {
+    let layer = ctx.comp.layers.iter().find(|l| l.switches.three_d && r.mb_on(ctx, l))?;
+    let mut offsets = shutter_offsets(ctx, mb_samples(r, ctx, layer));
+    let (a, b) = (offsets.next()?, offsets.next_back()?);
+    // Shape and text content divide before multiplying by the angle, so
+    // their last sample can round to a different tick from the plane's.
+    let (after, before) = ctx.comp.shutter_margin();
+    let start = ctx.time.0.checked_add(a.min(b).0.min(-before.0))?;
+    let end = ctx.time.0.checked_add(a.max(b).0.max(after.0))?;
+    Some((Tick(start), Tick(end)))
+}
+
 /// Prepare a layer as planes: one per character for per-character 3D text, else one.
 fn prepare_all<'a>(
     r: &Renderer,
@@ -428,12 +449,8 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
     let geos: Vec<Geo> = if n <= 1 {
         geo(&cam, world, bounds, comp, s, out, r.out_offset()).into_iter().collect()
     } else {
-        let fd = ctx.comp.frame_duration().seconds();
-        let angle = ctx.comp.shutter_angle / 360.0;
-        let phase = ctx.comp.shutter_phase / 360.0;
-        let poses = (0..n).map(|i| {
-            let f = phase + angle * i as f64 / (n - 1) as f64;
-            let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
+        let poses = shutter_offsets(ctx, n).map(|offset| {
+            let sub = ctx.at(ctx.time + offset);
             let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
             (c, outer * r.world_matrix(&sub, layer) * local)
         });

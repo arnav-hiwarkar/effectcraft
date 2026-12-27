@@ -232,6 +232,62 @@ impl<'r, 'a> Walk<'r, 'a> {
         Some(())
     }
 
+    /// A short hold between cuts can fit the actual Classic shutter even
+    /// when the generic six-frame envelope contains several different shots.
+    /// Keep the centre key only for the same immutable CPU export job.
+    fn classic_hold(&self, ctx: &EvalCtx) -> bool {
+        let r = self.r;
+        if self.across.is_some()
+            || self.between_frames
+            || r.job.is_none()
+            || r.opts.backend != crate::Backend::Cpu
+            || r.accel.is_some()
+            || r.depth != 0
+            || r.collapse3d.is_some()
+            || r.opts.view.is_some()
+            || r.opts.camera.is_some()
+            || !ctx.property_overrides.is_empty()
+            || !ctx.media_overrides.is_empty()
+            || ctx.comp.renderer != effectcraft_project::Renderer::Classic3D
+            || !ctx.comp.shutter_angle.is_finite()
+            || !ctx.comp.shutter_phase.is_finite()
+            || r.project.item(ctx.comp_id).is_none_or(|item| item.proxy.is_some())
+        {
+            return false;
+        }
+        let Some((start, end)) = crate::three_d::compose::shutter_span(r, ctx) else { return false };
+        ctx.comp.layers.iter().all(|l| {
+            // Include inactive cameras, parents and hidden matte providers.
+            // A layer can enter and leave entirely between two samples.
+            let crosses = |cut| start < cut && cut <= end;
+            if !l.is_3d()
+                || crosses(l.in_point)
+                || crosses(l.out_point)
+                || l.switches.adjustment
+                || l.environment_background
+                || l.layer_styles().is_some()
+                || l.masks().is_some_and(|m| !m.children.is_empty())
+                || l.effects().is_some_and(|fx| !fx.children.is_empty())
+            {
+                return false;
+            }
+            if l.is_camera() || l.is_light() {
+                if !matches!(l.auto_orient, AutoOrient::Off | AutoOrient::TowardsPointOfInterest) {
+                    return false;
+                }
+            } else if !fixed_source(l, false) {
+                return false;
+            }
+            if let LayerSource::Solid { item } = l.source
+                && r.project.item(item).is_none_or(|i| i.proxy.is_some() || !matches!(i.kind, ItemKind::Solid(_)))
+            {
+                return false;
+            }
+            let (from, to) = (l.layer_time(start), l.layer_time(end));
+            !l.props.any_prop(&mut |p| p.has_expression() || !constant_segment(&p.keys, from, to))
+        })
+    }
+
     /// Does nothing in the (outermost) comp move within its shutter's reach of the context time,
     /// where its layers show `now`? Between two keyframes a value that is the same at every step
     /// looked at is the same throughout; keyframes and layer ends inside the reach, expressions
@@ -244,6 +300,9 @@ impl<'r, 'a> Walk<'r, 'a> {
         let (after, before) = ctx.comp.shutter_margin();
         if after.max(before).0 > SHUTTER_REACH * frame {
             return Some(false);
+        }
+        if self.classic_hold(ctx) {
+            return Some(true);
         }
         // Even CPU jobs can have an accelerator attached. The first probe
         // then compares its layer key with one frame before the envelope.
