@@ -18,6 +18,7 @@ use effectcraft_time::{FrameRate, Tick};
 use crate::support::{H, W, write_tone};
 
 mod fragmented;
+mod history_tail;
 mod identity;
 mod revision_inputs;
 mod ripple;
