@@ -266,8 +266,19 @@ mod tests {
             assert!(map.deltas(key(i + 1)).is_none());
             assert!(map.deltas(FrameKey { width: 318, ..key(i) }).is_none());
         }
-        for (i, pic) in [(1, &left), (4, &left), (2, &right)] {
+        for (i, pic) in [(1, &left), (4, &left)] {
             assert!(plan.propose(key(i), pic).unwrap().deltas(key(i)).unwrap().iter().all(|&v| v == 0));
+        }
+        // Reuse one picture across seeks. Only samples with the title on
+        // the right should protect its pixels, even after a rewind.
+        for i in [8, 4, 2, 1, 6, 4, 1] {
+            let map = plan.propose(key(i), &right).unwrap();
+            let d = map.deltas(key(i)).unwrap();
+            if i >= 4 {
+                assert!(d.iter().any(|&v| v < -1));
+            } else {
+                assert!(d.iter().all(|&v| v == 0));
+            }
         }
         assert!(plan.propose(key(10), &left).is_none());
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -320,10 +331,10 @@ mod tests {
         p.v.fill(512);
         assert!(plan.deep(next, &p).unwrap().deltas(next).unwrap().iter().all(|&v| v == 0));
         p.u[0] = 1024;
-        assert!(plan.deep(key, &p).is_none());
+        assert!(plan.propose(key, &Frame420::Bits10(p.clone())).is_none());
         p.u[0] = 512;
         p.v.pop();
-        assert!(plan.deep(key, &p).is_none());
+        assert!(plan.propose(key, &Frame420::Bits10(p)).is_none());
         output.channels = Channels::Alpha;
         assert!(Plan::new(&job(&project, id, &settings, &output)).is_none());
         output.channels = Channels::Rgb;
