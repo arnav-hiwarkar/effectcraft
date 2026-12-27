@@ -237,39 +237,48 @@ fn budget_bucket(wait: Duration) -> u128 {
 }
 
 pub(crate) fn begin_probe(plan: u64, budget: Duration) -> Result<ProbeTicket, ProbeFailure> {
-    let s = lock(state());
-    if let Some(&(at, failure)) = s.refused.get(&plan)
-        && at.elapsed() < RETRY_AFTER
-    {
-        match failure {
-            ProbeFailure::TimedOut(waited) if budget_bucket(budget) > budget_bucket(waited) => {}
-            _ => return Err(failure),
-        }
-    }
-    Ok(ProbeTicket { plan, generation: s.retry_generation })
+    lock(state()).begin_probe(plan, budget, Instant::now())
 }
 
 pub(crate) fn note_timeout(ticket: ProbeTicket, waited: Duration) {
     // An almost exhausted share of startup time says little about a device.
     if waited >= Duration::from_secs(1) {
-        remember(ticket, ProbeFailure::TimedOut(waited));
+        lock(state()).remember(ticket, ProbeFailure::TimedOut(waited), Instant::now());
     }
 }
 
 pub(crate) fn note_refusal(ticket: ProbeTicket) {
-    remember(ticket, ProbeFailure::Unsupported);
+    lock(state()).remember(ticket, ProbeFailure::Unsupported, Instant::now());
 }
 
-fn remember(ticket: ProbeTicket, failure: ProbeFailure) {
-    let mut s = lock(state());
-    // An open can take longer than the interval between two Settings scans.
-    // A late reply from before Retry must not repopulate the cleared cache.
-    if s.retry_generation != ticket.generation {
-        return;
+impl State {
+    fn begin_probe(&self, plan: u64, budget: Duration, now: Instant) -> Result<ProbeTicket, ProbeFailure> {
+        if let Some(&(at, failure)) = self.refused.get(&plan)
+            && now.saturating_duration_since(at) < RETRY_AFTER
+        {
+            match failure {
+                ProbeFailure::TimedOut(waited) if budget_bucket(budget) > budget_bucket(waited) => {}
+                _ => return Err(failure),
+            }
+        }
+        Ok(ProbeTicket { plan, generation: self.retry_generation })
     }
-    s.refused.retain(|_, (at, _)| at.elapsed() < RETRY_AFTER);
-    if s.refused.len() < MAX_REFUSALS {
-        s.refused.entry(ticket.plan).or_insert_with(|| (Instant::now(), failure));
+
+    fn remember(&mut self, ticket: ProbeTicket, failure: ProbeFailure, now: Instant) {
+        // A late reply from before Retry must not repopulate the cleared cache.
+        if self.retry_generation != ticket.generation {
+            return;
+        }
+        self.refused.retain(|_, (at, _)| now.saturating_duration_since(*at) < RETRY_AFTER);
+        if let Some((_, previous)) = self.refused.get_mut(&ticket.plan) {
+            // A longer budget can retry a timeout and get a clean refusal.
+            // Keep the original expiry even when the table is full.
+            if matches!(failure, ProbeFailure::Unsupported) {
+                *previous = failure;
+            }
+        } else if self.refused.len() < MAX_REFUSALS {
+            self.refused.insert(ticket.plan, (now, failure));
+        }
     }
 }
 
@@ -335,6 +344,47 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_after_a_longer_retry_outlasts_competing_timeouts_until_original_expiry() {
+        let mut s = State::default();
+        let start = Instant::now();
+        let short = Duration::from_secs(1);
+        let longer = Duration::from_secs(2);
+        let first = s.begin_probe(7, short, start).unwrap();
+        let competing = s.begin_probe(7, longer, start).unwrap();
+        s.remember(first, ProbeFailure::TimedOut(short), start);
+        assert!(matches!(s.begin_probe(7, short, start), Err(ProbeFailure::TimedOut(_))));
+        let retry = s.begin_probe(7, longer, start).unwrap();
+        let later = start + RETRY_AFTER / 2;
+        s.remember(retry, ProbeFailure::Unsupported, later);
+        assert!(matches!(s.begin_probe(7, longer, later), Err(ProbeFailure::Unsupported)));
+        s.remember(competing, ProbeFailure::TimedOut(longer), later);
+        assert!(matches!(s.begin_probe(7, longer, later), Err(ProbeFailure::Unsupported)));
+        assert!(s.begin_probe(8, longer, later).is_ok());
+        assert!(s.begin_probe(7, short, start + RETRY_AFTER).is_ok());
+    }
+
+    #[test]
+    fn a_full_table_can_upgrade_a_timeout_without_displacing_another_plan() {
+        let mut s = State::default();
+        let now = Instant::now();
+        let short = Duration::from_secs(1);
+        let longer = Duration::from_secs(2);
+        for plan in 0..MAX_REFUSALS as u64 {
+            let ticket = s.begin_probe(plan, short, now).unwrap();
+            s.remember(ticket, ProbeFailure::TimedOut(short), now);
+        }
+        let retry = s.begin_probe(0, longer, now).unwrap();
+        s.remember(retry, ProbeFailure::Unsupported, now);
+        let extra = s.begin_probe(u64::MAX, longer, now).unwrap();
+        s.remember(extra, ProbeFailure::Unsupported, now);
+        assert!(matches!(s.begin_probe(0, longer, now), Err(ProbeFailure::Unsupported)));
+        assert!(s.begin_probe(u64::MAX, longer, now).is_ok());
+        for plan in 1..MAX_REFUSALS as u64 {
+            assert!(matches!(s.begin_probe(plan, short, now), Err(ProbeFailure::TimedOut(_))));
+        }
+    }
+
+    #[test]
     fn effects_are_blocked_after_repeated_crashes() {
         let id = "org.test.blocklist-unit";
         for _ in 1..CRASH_LIMIT {
@@ -345,7 +395,13 @@ mod tests {
         // Exercise both kinds of state with the same retry. Separate tests
         // clearing the process-wide block list could race each other.
         let pending = begin_probe(7, Duration::ZERO).unwrap();
+        let late = begin_probe(8, Duration::ZERO).unwrap();
+        note_refusal(begin_probe(9, Duration::ZERO).unwrap());
+        assert!(matches!(begin_probe(9, Duration::ZERO), Err(ProbeFailure::Unsupported)));
         clear();
+        note_timeout(late, Duration::from_secs(2));
+        assert!(begin_probe(8, Duration::ZERO).is_ok());
+        assert!(begin_probe(9, Duration::ZERO).is_ok());
         assert!(!is_blocked(id));
         note_refusal(pending);
         assert!(begin_probe(7, Duration::ZERO).is_ok());
