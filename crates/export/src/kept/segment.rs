@@ -6,6 +6,8 @@ use effectcraft_project::render_queue::GroupMissStage;
 
 use super::{EncodedPacket, EncodedUnit, HistoryReader, Kept, MAX_FILE, MAX_PIECE, Ordering, Piece, Read, Sources, Stream, TrackClock, lock};
 
+mod hold;
+
 /// Charge retained entries and paths for both replay modes. Bound the
 /// number of snapshots separately.
 const LIST_BUDGET: u64 = 16 << 20;
@@ -13,6 +15,7 @@ const MAX_SNAPSHOTS: usize = 1 << 16;
 
 #[derive(Default)]
 pub(super) struct Proofs {
+    hold: hold::Slot,
     snapshots: Vec<Sources>,
     originals: std::collections::HashMap<u128, effectcraft_render::disk_cache::EntryFiles>,
     charged: u64,
@@ -233,6 +236,9 @@ impl Stream<'_, '_> {
 
     /// All samples are owned before submission, so validate them in one pass.
     pub(super) fn buffered_group(&self, read: Read, repeated: bool) -> Result<EncodedUnit, GroupMissStage> {
+        if self.segment_spill() && self.even.is_none() && self.kept.idle.is_none() && self.keys.get().is_some_and(|keys| keys.frames.stable_inputs()) {
+            return hold::read(self, read, repeated);
+        }
         self.buffered_group_with_proof(read, repeated).map(|(unit, _)| unit)
     }
 
@@ -876,6 +882,69 @@ mod tests {
             assert!(runs.next(3).replay());
             assert!(!stream.kept.replay_valid());
         });
+    }
+
+    #[test]
+    fn repeated_short_groups_use_one_verified_copy_until_a_drop_or_rewrite() {
+        with_frames(18, |stream, _| {
+            let cache = stream.kept.cache;
+            stream.begin(0);
+            for i in 0..3 {
+                stream.kept.note(i, ReadFiles::default());
+                stream.add(&[i as u8 + 1], None, i == 0, 0, i + 1);
+            }
+            stream.finish();
+            cache.flush();
+            let mut runs = Runs::new(Some(stream), 18, 1);
+            let Piece::Kept { key, .. } = runs.pieces[0] else { panic!() };
+            let mut replay = |start| {
+                let packets = &mut runs.next(start).unit.unwrap().packets;
+                // Simulate a consumer taking the bytes. Every subsequent
+                // occurrence must still own a complete, independent unit.
+                let data: Vec<_> = packets.iter_mut().flat_map(|p| std::mem::take(&mut p.data)).collect();
+                assert_eq!(data, [1, 2, 3]);
+            };
+            replay(0);
+            replay(3);
+            let loaded = cache.stats().hits;
+            replay(6);
+            replay(9);
+            assert_eq!(cache.stats().hits, loaded);
+            cache.drop_files(["unrelated"]);
+            cache.flush();
+            replay(12);
+            assert!(cache.stats().hits > loaded);
+            let mut replacement = cache.get_encoded(key).unwrap();
+            replacement.packets[2].key = true;
+            assert!(cache.put_encoded(key, replacement, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(runs.next(15).fresh, "the replacement must pass sync preflight");
+        });
+    }
+
+    #[test]
+    fn a_retained_group_still_needs_its_original_source_and_purge_generation() {
+        for purge in [false, true] {
+            with_stream(|stream, source| {
+                let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
+                capture(stream, Some(files));
+                let read = stream.group_read(stream.pieces()[0]).unwrap();
+                let load = || stream.buffered_group(read, false);
+                let original = load().unwrap();
+                assert_eq!(load().unwrap(), original);
+                let cache = stream.kept.cache;
+                let hits = cache.stats().hits;
+                assert_eq!(load().unwrap(), original);
+                assert_eq!(cache.stats().hits, hits);
+                if purge {
+                    let _ = cache.clear();
+                } else {
+                    fs::write(source, b"changed between repeats").unwrap();
+                }
+                assert!(load().is_err());
+                assert!(!stream.kept.replay_valid());
+            });
+        }
     }
 
     #[test]
