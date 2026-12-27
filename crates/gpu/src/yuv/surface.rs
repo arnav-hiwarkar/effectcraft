@@ -160,30 +160,17 @@ impl crate::Gpu {
         Some(Pending420::new(move || pending.finish()))
     }
 
-    pub(crate) fn start_resized_surface_copy(
+    pub(crate) fn start_surface_copy(
         &self,
         r: &Renderer,
         comp: ItemId,
         t: Tick,
         bg: [f32; 3],
         format: Format,
-        resize: SurfaceResize,
+        resize: Option<SurfaceResize>,
     ) -> Option<Pending420<'_, Vec<u8>>> {
-        let g = &self.ctx;
-        let size = self.surface_source(r, comp, t, bg, Some(resize))?;
-        let mode = conversion(format);
-        let layout = Layout::new(resize.size.0, resize.size.1, mode.output(), &g.device.limits())?.movie();
-        let target = Target::TemporarySurface { staged: Target::movie(&g.device).staged() };
-        // Only retry a pressure decline. A failed compositor walk should
-        // not be repeated just to change how we deliver its bytes.
-        let charge = target.charge(layout.surface_bytes()?)?;
-        let pipe = g.yuv_pipe()?;
-        if pipe.pool.lock().ok()?.can_lease(charge) {
-            return None;
-        }
-        let pipeline = pipe.surface_pipeline(&g.device, Some(resize))?;
-        let packing = Packing { target, pipeline, resize: Some(resize) };
-        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, mode, packing, |e| crate::walk::render(e, r, comp, t))?;
+        let target = Target::TemporarySurface { staged: Target::movie(&self.ctx.device).staged() };
+        let pending = self.pack_surface(r, comp, t, bg, (format, resize), target)?;
         Some(Pending420::new(move || pending.copy_surface()))
     }
 
@@ -206,18 +193,32 @@ impl crate::Gpu {
         format: Format,
         resize: Option<SurfaceResize>,
     ) -> Option<Pending420<'_, SurfaceLease>> {
+        let target = if Target::movie(&self.ctx.device).staged() { Target::StagedSurface } else { Target::Surface };
+        let pending = self.pack_surface(r, comp, t, bg, (format, resize), target)?;
+        Some(Pending420::new(move || pending.lease(format)))
+    }
+
+    fn pack_surface(
+        &self,
+        r: &Renderer,
+        comp: ItemId,
+        t: Tick,
+        bg: [f32; 3],
+        (format, resize): (Format, Option<SurfaceResize>),
+        target: Target,
+    ) -> Option<Pending<'_>> {
         let g = &self.ctx;
         let size = self.surface_source(r, comp, t, bg, resize)?;
-        // Refuse the requested wire geometry before shader creation.
-        // An odd source may still resize to a legal even surface.
         let (w, h) = resize.map_or(size, |r| r.size);
-        Layout::new(w, h, conversion(format).output(), &g.device.limits())?.movie().surface_bytes()?;
+        let bytes = Layout::new(w, h, conversion(format).output(), &g.device.limits())?.movie().surface_bytes()?;
         let pipe = g.yuv_pipe()?;
+        // A temporary map is a pressure escape only. Don't replay a
+        // compositor failure just to change the host delivery format.
+        if matches!(target, Target::TemporarySurface { .. }) && pipe.pool.lock().ok()?.can_lease(target.charge(bytes)?) {
+            return None;
+        }
         let pipeline = pipe.surface_pipeline(&g.device, resize)?;
-        // Devices without primary mapping keep their GPU copy. Borrow the
-        // readback itself instead of allocating and filling three host planes.
-        let target = if Target::movie(&g.device).staged() { Target::StagedSurface } else { Target::Surface };
-        let pending = super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
+        super::start_for(&mut Enc::new(g), pipe, size, bg, conversion(format), Packing { target, pipeline, resize }, |e| {
             let bgra = pipe.bgra.is_some() && resize.is_none() && matches!(format, Format::Nv12 { .. });
             if pipe.bgra.is_some() && !bgra {
                 log::warn!(target: "effectcraft_gpu", "BGRA control requires unresized NV12, keeping the requested surface");
@@ -226,8 +227,7 @@ impl crate::Gpu {
                 return crate::walk::render(e, r, comp, t).map(Into::into);
             }
             composite::render(e, pipe, r, comp, t, size, composite::Output::Surface)
-        })?;
-        Some(Pending420::new(move || pending.lease(format)))
+        })
     }
 }
 
@@ -280,6 +280,37 @@ mod tests {
         assert!(control.bgra.as_ref().unwrap().bytes() > 0);
         control.trim();
         assert_eq!(control.bgra.as_ref().unwrap().bytes(), 0);
+    }
+
+    #[test]
+    fn native_temporary_surface_keeps_pinned_leases_and_tight_chroma() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let pipe = YuvPipe::new(&g.device).unwrap();
+        let pipeline = pipe.surface_pipeline(&g.device, None).unwrap();
+        for (w, format) in [(68, Format::Nv12 { dither: true }), (66, Format::P010Le)] {
+            let size = (w, 34);
+            let old = g.upload_image(&noise(w, 34, 41)).unwrap();
+            let new = g.upload_image(&noise(w, 34, 43)).unwrap();
+            let submit = |target, src: &crate::context::GpuImage| {
+                let packing = Packing { target, pipeline, resize: None };
+                start_for(&mut Enc::new(g), &pipe, size, [0.1; 3], conversion(format), packing, |_| Some(src.clone()))
+            };
+            let first = submit(Target::StagedSurface, &old).unwrap().lease(format).unwrap();
+            let second = submit(Target::StagedSurface, &new).unwrap().lease(format).unwrap();
+            assert_ne!(first.bytes(), second.bytes());
+            assert!(submit(Target::StagedSurface, &new).is_none());
+            let before = *pipe.traffic.lock().unwrap();
+            let copied = submit(Target::TemporarySurface { staged: true }, &new).unwrap().copy_surface().unwrap();
+            assert_eq!(copied, second.bytes());
+            assert_ne!(copied, first.bytes());
+            let after = *pipe.traffic.lock().unwrap();
+            assert_eq!(after.leased_frames, before.leased_frames);
+            assert_eq!(after.temporary_surface.map_bytes - before.temporary_surface.map_bytes, copied.len() as u64);
+            assert_eq!(after.copied_surface_bytes - before.copied_surface_bytes, copied.len() as u64);
+            drop(second);
+            assert_eq!(submit(Target::StagedSurface, &old).unwrap().lease(format).unwrap().bytes(), first.bytes());
+        }
     }
 
     #[test]
