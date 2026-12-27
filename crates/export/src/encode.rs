@@ -95,7 +95,7 @@ pub(crate) struct Packet {
 
 /// Negotiate once per job. Only deep renders going to a 10- or 12-bit encoder bypass
 /// RGBA8. Keep 8-bpc renders byte-compatible even with a Main 10 profile.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Input {
     Rgba8,
     /// 4:2:0 planes, converted on the render threads or by the accelerator.

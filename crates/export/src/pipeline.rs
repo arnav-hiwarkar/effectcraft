@@ -332,7 +332,7 @@ impl Beside {
 
 /// The last picture a frame loop made, for the frames after it: a held pose needs no new one, and
 /// a frame that differs only in a part is that one with the part drawn anew.
-pub(crate) struct Held<T> {
+pub(crate) struct Held<T: Picture> {
     last: Mutex<Option<Last<T>>>,
     rects: DrawnRects,
     looks: Mutex<Looks>,
@@ -366,7 +366,10 @@ enum Proof {
     Tiles(u64, tiles::Mode),
 }
 
-struct Last<T> {
+struct Last<T: Picture> {
+    // A pose key describes the drawing, not its packed representation.
+    // Check this even for ordinary partial redraws without a certificate.
+    layout: (u64, Channels, u32, u32, T::Packing),
     frame: u64,
     /// Ordinary keys and partial redraws never grant either kind of proof.
     proof: Option<Proof>,
@@ -401,7 +404,7 @@ impl GopHold {
     }
 }
 
-impl<T> Held<T> {
+impl<T: Picture> Held<T> {
     #[cfg(test)]
     pub(crate) fn last_picture(&self, frame: u64) -> Option<Arc<T>> {
         let last = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -417,7 +420,7 @@ impl<T> Held<T> {
 /// A finished frame that can take over a part of another one.
 pub(crate) trait Picture: Send + Sync + Sized {
     type History: Default + Send;
-    type Packing: Copy + Send + Sync;
+    type Packing: Copy + Send + Sync + PartialEq;
 
     /// Can a crop be patched directly from independently packed RGBA8?
     fn crop_patches(input: Self::Packing) -> bool;
@@ -1826,7 +1829,8 @@ impl<'a> Cx<'a> {
         }
         let shared = ks.len() - usize::from(carry.is_none());
         log::debug!(target: "effectcraft_export", "certified CPU hold: reference={reference} first={first} last={frame} shared={shared}");
-        Some(Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture, files })
+        let layout = (self.number, Channels::Rgb, comp.width, comp.height, input);
+        Some(Last { layout, frame, proof: Some(Proof::Whole(self.number)), key: None, picture, files })
     }
 
     /// Output frames `ks`, `w` × `h`, drawn only where they share little with the frame before
@@ -1846,12 +1850,14 @@ impl<'a> Cx<'a> {
         if let Some(cache) = self.choice().and_then(|c| self.renderer_on(c.renderer).cache) {
             cache.next_batch();
         }
+        let layout = (self.number, channels, w, h, input);
         let before = held
             .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .filter(|l| !matches!(l.proof, Some(Proof::Tiles(..))) && ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
+            .filter(|l| l.layout == layout && !matches!(l.proof, Some(Proof::Tiles(..))))
+            .filter(|l| ks.first().is_some_and(|&first| l.frame.checked_add(1) == Some(first)));
         if self.damage_census && self.damage_bands {
             log::debug!(target: "effectcraft_export", "cpu_band_batch job={} frames={ks:?}", self.number);
         }
@@ -2069,7 +2075,7 @@ impl<'a> Cx<'a> {
             out.extend(run.iter().filter_map(|_| last.clone()));
         }
         if let (Some(picture), Some(frame), Some((key, _))) = (last, ks.last(), runs.last()) {
-            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { frame: *frame, proof: None, key: *key, picture, files });
+            *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Last { layout, frame: *frame, proof: None, key: *key, picture, files });
         }
         out
     }
@@ -2869,7 +2875,8 @@ impl<'a> Cx<'a> {
         let t = Instant::now();
         self.caches.of(on).next_batch();
         let runs = self.runs(comp, ks);
-        let mut last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let layout = (self.number, Channels::Rgb, w, h, input);
+        let mut last = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().filter(|l| l.layout == layout);
         let mut continued = last
             .as_ref()
             .filter(|l| {
@@ -2907,7 +2914,7 @@ impl<'a> Cx<'a> {
                     return Ok(());
                 }
             }
-            last = Some(Last { picture, key, frame: end, files: None, proof: None });
+            last = Some(Last { layout, picture, key, frame: end, files: None, proof: None });
         }
         *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = last;
         Ok(())
@@ -3173,7 +3180,8 @@ impl<'a> Cx<'a> {
         let files = self.exact_slot_files(carried, &drawn)?;
         self.note_slots(ks, &batch.slots, &files);
         let files = batch.slots.last().and_then(|&slot| files.get(slot).cloned().flatten());
-        let last = Last { frame, proof: Some(Proof::Whole(self.number)), key: None, picture: Arc::clone(out.last()?), files };
+        let layout = (self.number, Channels::Rgb, w, h, Input::Yuv420(to));
+        let last = Last { layout, frame, proof: Some(Proof::Whole(self.number)), key: None, picture: Arc::clone(out.last()?), files };
         *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
         Some(out)
     }
@@ -3578,7 +3586,8 @@ impl<'a> Cx<'a> {
             let tail = held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_if(|b| matches!(b.proof, Some(Proof::Tiles(..))));
             if let Some((mode, out)) = self.timed(Stage::Render, || self.tile_movie(comp, &ks, tail, (channels, w, h), input)) {
                 if let Some((&frame, picture)) = ks.last().zip(out.last()) {
-                    let last = Last { frame, proof: Some(Proof::Tiles(self.number, mode)), key: None, picture: Arc::clone(picture), files: None };
+                    let layout = (self.number, channels, w, h, input);
+                    let last = Last { layout, frame, proof: Some(Proof::Tiles(self.number, mode)), key: None, picture: Arc::clone(picture), files: None };
                     *held.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(last);
                 }
                 return out;
@@ -6607,6 +6616,52 @@ mod tests {
             let Pixels::ByteSurface(_, expected) = expected else { panic!("missing reference") };
             assert_eq!(*actual, expected);
         }
+    }
+
+    #[test]
+    fn ordinary_movie_holds_require_the_same_job_and_packing() {
+        use crate::encode::ByteSurface::{Nv12, P010Le};
+        use effectcraft_color::Label;
+        use effectcraft_project::ItemKind;
+        use effectcraft_project::render_queue::RenderSettings;
+        use effectcraft_render::{NoFootage, passes::block_on};
+        use effectcraft_time::FrameRate;
+
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let mut comp = Comp::new(64, 32, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        comp.background = [0.16, 0.75, 0.25];
+        let id = project.add_item("Hold", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let job = Job {
+            project: &project,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &OutputModule::for_format(OutputFormat::Hevc),
+            path: "hold.mp4",
+            expr: None,
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let held = Held { certify: false, ..Held::new() };
+        let draw = |cx: &Cx, k, mode| {
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            block_on(cx.movie_frames(comp, vec![k], &held, size, Input::ByteSurface(mode))).pop().unwrap()
+        };
+        let cx = Cx::new(&job);
+        let first = draw(&cx, 0, Nv12);
+        assert!(Arc::ptr_eq(&first, &draw(&cx, 1, Nv12)));
+        let ten = draw(&cx, 2, P010Le);
+        let Pixels::ByteSurface(P010Le, bytes) = ten.as_ref() else { panic!("held NV12 crossed a P010 transition") };
+        let comp = cx.comp().unwrap();
+        let rgba = cx.frame(comp, 2).to_rgba8_over(comp.background);
+        let Pixels::ByteSurface(_, reference) = Input::ByteSurface(P010Le).of_rgba8(rgba, comp.width, comp.height) else { panic!() };
+        assert_eq!(bytes, &reference);
+        let next = draw(&Cx::new(&job), 3, P010Le);
+        assert!(!Arc::ptr_eq(&ten, &next));
     }
 
     #[test]
