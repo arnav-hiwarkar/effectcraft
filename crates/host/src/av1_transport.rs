@@ -46,6 +46,13 @@ fn remaining(start: Instant, abort: &AtomicBool) -> io::Result<Duration> {
 struct Process<'a>(&'a mut Child);
 
 impl Process<'_> {
+    fn running(&mut self) -> io::Result<()> {
+        if let Some(status) = self.0.try_wait()? {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, format!("AV1 helper exited before Close with {status}")));
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, abort: &AtomicBool) -> io::Result<()> {
         let start = Instant::now();
         loop {
@@ -122,6 +129,9 @@ pub fn run(
     let mut exchange = Exchange::create()?;
     let file = exchange.try_clone_file()?;
     file.set_len(size as u64)?;
+    // Keep the producer alive until the pipes have been disconnected and the
+    // child reaped. Dropping it may join a producer waiting for shutdown.
+    let mut frames = frames.into_iter();
     active(abort)?;
     let mut child = Command::new(program)
         .arg("--effectcraft-av1-v2")
@@ -139,12 +149,18 @@ pub fn run(
         let result = transfer(request, slots, file, BufReader::new(stdout), stdin, &tx);
         let _ = tx.send(Event::Done(result));
     })?;
-    let result = pump(&events, abort, frames.into_iter(), |message| {
-        if matches!(message, Message::Opened(_)) {
-            exchange.unlink();
-        }
-        consume(message)
-    });
+    let result = pump(
+        &events,
+        abort,
+        || process.running(),
+        &mut frames,
+        |message| {
+            if matches!(message, Message::Opened(_)) {
+                exchange.unlink();
+            }
+            consume(message)
+        },
+    );
     drop(events);
     if let Err(error) = result {
         // Kill before joining a worker that may be blocked in either pipe. A
@@ -166,19 +182,28 @@ pub fn run(
 fn pump(
     events: &Receiver<Event>,
     abort: &AtomicBool,
-    mut frames: impl Iterator<Item = io::Result<Picture>>,
+    mut running: impl FnMut() -> io::Result<()>,
+    frames: &mut impl Iterator<Item = io::Result<Picture>>,
     mut consume: impl FnMut(Message) -> io::Result<()>,
 ) -> io::Result<()> {
+    // The worker cannot send Close while waiting for a callback. Even a
+    // successful exit here is premature. Done, in contrast, may race exit.
+    let mut ready = || {
+        active(abort)?;
+        running()
+    };
     loop {
         match next_event(events, abort)? {
             Event::Input(reply) => {
+                ready()?;
                 let frame = frames.next().transpose()?;
-                active(abort)?;
+                ready()?;
                 reply.send(frame).map_err(disconnected)?;
             }
             Event::Output(message, reply) => {
+                ready()?;
                 consume(message)?;
-                active(abort)?;
+                ready()?;
                 reply.send(()).map_err(disconnected)?;
             }
             Event::Done(result) => return result,
