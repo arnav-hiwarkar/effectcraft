@@ -47,13 +47,12 @@ impl Renderer<'_> {
     /// `size`. Whoever leaves them out calls [`Self::read_hidden`] for them.
     pub fn covered_below(&self, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32)) -> usize {
         let single = self.topmost_cover(ctx, visible, |_, l| self.hides_canvas(ctx, l, size));
-        if single != 0 {
-            return single;
-        }
-        let Some(first) = self.panel_cover(ctx, visible, size) else { return 0 };
-        // Apply the same expression and strict-read barriers as for one
-        // full-frame solid. Both panels stay in the live drawing order.
-        self.topmost_cover(ctx, visible, |i, _| i == first)
+        // A full-sized base can itself sit below the expensive layer.
+        // Only examine the stack still visible after that first cut.
+        let Some(first) = self.panel_cover(ctx, &visible[single..], size) else { return single };
+        // Strict reads can veto the higher cut while the lower one
+        // remains safe. Keep every panel in the live drawing order.
+        self.topmost_cover(ctx, visible, |i, _| i == single + first).max(single)
     }
 
     /// [`Self::covered_below`] for footage without transparency. That its picture is there is not known
