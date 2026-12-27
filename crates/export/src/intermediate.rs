@@ -4,6 +4,7 @@
 
 pub(crate) mod avc;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -29,12 +30,11 @@ struct SampleIndex {
 /// A video-only ProRes MOV and the recipe used to make it. The host owns its
 /// lifetime and can share the bytes with its media pool without a second copy.
 #[derive(Clone)]
-pub struct ProResIntermediate(Movie);
+pub struct ProResIntermediate(Arc<Movie>);
 
-#[derive(Clone)]
 struct Movie {
     movie: Arc<[u8]>,
-    index: Arc<OnceLock<Option<SampleIndex>>>,
+    index: OnceLock<Option<SampleIndex>>,
     output: OutputModule,
     settings: RenderSettings,
     project: ProjectSettings,
@@ -52,7 +52,7 @@ impl ProResIntermediate {
         if job.output.format != OutputFormat::ProRes || crate::wants_audio(&job) || job.sink.is_some() {
             return Err(ExportError::Unsupported("An intermediate requires a video-only ProRes job without another sink".into()));
         }
-        Movie::capture(job, limit, None, progress).await.map(Self)
+        Movie::capture(job, limit, None, progress).await.map(|movie| Self(Arc::new(movie)))
     }
 
     pub fn bytes(&self) -> Arc<[u8]> {
@@ -61,7 +61,8 @@ impl ProResIntermediate {
 
     /// Export an imported intermediate. A strict job with an untouched source
     /// and identical output can preserve the original compressed samples of
-    /// the entire movie, a frame-aligned range or straight cuts of that movie.
+    /// the entire movie, a frame-aligned range or straight cuts across
+    /// independently verified imports of that same movie.
     /// Any miss uses the ordinary export pipeline. The timing receipt identifies
     /// passthrough separately from an encode or a disk-cache hit.
     pub async fn export(&self, job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
@@ -103,7 +104,7 @@ impl Movie {
         let movie = movie.get().filter(|m| m.len() as u64 == report.bytes).ok_or_else(|| io("Missing intermediate movie"))?;
         Ok(Self {
             movie: movie.clone(),
-            index: Arc::default(),
+            index: OnceLock::new(),
             output: capture.output.clone(),
             settings: capture.settings.clone(),
             project: capture.project.settings.clone(),
@@ -154,12 +155,6 @@ impl Movie {
             && job.project.item(job.comp).is_some_and(|item| item.proxy.is_none())
     }
 
-    fn matches_source(&self, job: &Job<'_>, comp: &Comp) -> bool {
-        let Some(layer) = comp.layers.first() else { return false };
-        let LayerSource::Footage { item } = layer.source else { return false };
-        self.matches_item(job, item)
-    }
-
     fn matches_item(&self, job: &Job<'_>, item: ItemId) -> bool {
         let Some(source) = job.project.item(item).filter(|i| i.proxy.is_none()) else { return false };
         let ItemKind::Footage(f) = &source.kind else { return false };
@@ -177,11 +172,6 @@ impl Movie {
             return false;
         }
         job.footage.matches_movie(item, f, &self.movie)
-    }
-
-    fn plain_layers(&self, job: &Job<'_>, comp: &Comp) -> bool {
-        let Some(first) = comp.layers.first() else { return false };
-        comp.layers.iter().all(|layer| layer.source == first.source) && self.plain_footage(job, comp)
     }
 
     fn plain_footage(&self, job: &Job<'_>, comp: &Comp) -> bool {
@@ -308,10 +298,8 @@ impl Movie {
 
     fn remux(&self, cx: &Cx<'_>, path: &str, cuts: &[Range<usize>]) -> Result<Option<u64>> {
         let Some(index) = self.index.get_or_init(|| self.sample_index()) else { return Ok(None) };
-        let mut runs = Vec::with_capacity(cuts.len());
-        for cut in cuts {
-            let Some(samples) = index.payloads.get(cut.clone()) else { return Ok(None) };
-            runs.push(samples);
+        if cuts.iter().any(|cut| index.payloads.get(cut.clone()).is_none()) {
+            return Ok(None);
         }
 
         // The source movie clock may fit its total duration but round the
@@ -321,7 +309,7 @@ impl Movie {
         let mut file = cx.create(path)?;
         let mut mux = Mp4Writer::new(&mut file, opts).map_err(io)?;
         let video = mux.add_track(TrackConfig::new(index.entry.clone(), index.timescale)).map_err(io)?;
-        for sample in runs.into_iter().flatten() {
+        for sample in cuts.iter().flat_map(|cut| &index.payloads[cut.clone()]) {
             if stopped(cx) {
                 return Err(ExportError::Cancelled);
             }
@@ -345,11 +333,19 @@ impl Movie {
     }
 
     pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
-        if !self.matches_recipe(cx.job) || !self.plain_layers(cx.job, comp) {
+        if !self.matches_recipe(cx.job) || !self.plain_footage(cx.job, comp) {
             return Ok(None);
         }
         let Some(cuts) = self.cuts(comp, cx.settings.span(comp), st.total) else { return Ok(None) };
-        if !self.matches_source(cx.job, comp) {
+        // Coalescing adjacent samples can erase an import boundary. Keep
+        // every item's proof separate even when the paths are identical.
+        let mut sources = BTreeSet::new();
+        for layer in &comp.layers {
+            let LayerSource::Footage { item } = layer.source else { return Ok(None) };
+            sources.insert(item);
+        }
+        let unchanged = || sources.iter().all(|&item| self.matches_item(cx.job, item));
+        if !unchanged() {
             return Ok(None);
         }
         let (w, h) = self.size;
@@ -366,7 +362,7 @@ impl Movie {
         if stopped(cx) {
             return Err(ExportError::Cancelled);
         }
-        if !self.matches_source(cx.job, comp) {
+        if !unchanged() {
             return Err(io("Source changed while copying the intermediate"));
         }
         let _ = cx.passed_through.set(if whole { "original MOV bytes" } else { "remuxed original samples" });
