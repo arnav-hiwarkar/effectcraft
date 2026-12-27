@@ -66,12 +66,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("score") {
         return Ok(score()?);
     }
-    let [_, path, pin, recipe, scene, rate]: [String; 6] =
-        std::env::args().collect::<Vec<_>>().try_into().map_err(|_| "expected PATH SHA256 plain|grain|scene|aom|synth clean|noise|i420 KBPS or score")?;
+    let args = std::env::args().collect::<Vec<_>>();
+    let [_, path, pin, recipe, scene, rate, options @ ..] = args.as_slice() else {
+        return Err("expected PATH SHA256 plain|grain|scene|aom|synth clean|noise|i420 KBPS [FRAMES KEYINT] or score".into());
+    };
+    let (frames, keyint) = match options {
+        [] => (18u32, 8u32),
+        [frames, keyint] => (frames.parse()?, keyint.parse()?),
+        _ => return Err("expected both FRAMES and KEYINT".into()),
+    };
+    if !(1..=18).contains(&frames) {
+        return Err("expected 1..18 chart frames".into());
+    }
     let raw = match scene.as_str() {
         "clean" | "noise" => None,
         "i420" => {
-            let mut bytes = vec![0; 640 * 360 * 3 / 2 * 18];
+            let mut bytes = vec![0; 640 * 360 * 3 / 2 * frames as usize];
             let mut input = io::stdin().lock();
             input.read_exact(&mut bytes)?;
             if input.read(&mut [0])? != 0 {
@@ -111,8 +121,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok(bytes)
     };
-    let install = Install { executable: Path::new(&path), expected_sha256: parse(&pin)? };
-    let request = Request { provider, width: 640, height: 360, fps_num: 30, fps_den: 1, frames: 18, target_kbps: rate.parse()?, keyint: 8, threads: 2 };
+    let install = Install { executable: Path::new(path), expected_sha256: parse(pin)? };
+    let request = Request { provider, width: 640, height: 360, fps_num: 30, fps_den: 1, frames, target_kbps: rate.parse()?, keyint, threads: 2 };
     let mut output = io::stdout().lock();
     let mut seed = 1u32;
     let mut last_key = 0;
@@ -142,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |packet| {
             if packet.picture == effectcraft_software::Picture::Av1ShownKey {
                 last_key = packet.index;
-                if matches!(provider, Provider::AomAv1LumaGrain | Provider::SvtAv1SceneGrain(_)) {
+                if provider.requests_film_grain() {
                     eprintln!("key {last_key} {offset}");
                 }
             } else if packet.index - last_key >= request.keyint {
