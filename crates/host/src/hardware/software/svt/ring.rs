@@ -2,13 +2,29 @@
 //! Acknowledgements identify a generation by frame ordinal, never just a slot.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, IoSlice, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 
 use super::bad;
 
 const SLOTS: u32 = 2;
 pub(super) const WINDOW: u32 = 8;
+
+// The three planes occupy one contiguous slot. Keep the caller's slices
+// borrowed through every short write, including a stop inside U or V.
+fn write_planes(file: &mut impl Write, planes: [&[u8]; 3]) -> io::Result<()> {
+    let mut slices = planes.map(IoSlice::new);
+    let mut pending = &mut slices[..];
+    while !pending.is_empty() {
+        match file.write_vectored(pending) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut pending, n),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
 
 pub(super) struct Ring {
     pub file: File,
@@ -64,11 +80,19 @@ impl Ring {
         }
         let index = self.sent;
         let mut offset = u64::from(index % SLOTS) * (n + n / 2) as u64;
-        for ((start, bytes), len) in changes.into_iter().zip(sizes) {
-            if !bytes.is_empty() {
-                self.file.write_all_at(bytes, offset + start as u64)?;
+        if changes.map(|(_, bytes)| bytes.len()) == sizes {
+            // Bounds validation above implies three zero starts. The host is
+            // the only cursor user (the helper reopens the descriptor).
+            // Reposition even after an empty patch or retained ordinal.
+            self.file.seek(SeekFrom::Start(offset))?;
+            write_planes(&mut self.file, changes.map(|(_, bytes)| bytes))?;
+        } else {
+            for ((start, bytes), len) in changes.into_iter().zip(sizes) {
+                if !bytes.is_empty() {
+                    self.file.write_all_at(bytes, offset + start as u64)?;
+                }
+                offset += len as u64;
             }
-            offset += len as u64;
         }
         self.sent += 1;
         Ok(index)
@@ -124,6 +148,66 @@ impl Ring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_upload_resumes_inside_each_plane_after_short_writes() -> io::Result<()> {
+        struct Sink {
+            bytes: Vec<u8>,
+            steps: std::vec::IntoIter<io::Result<usize>>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(bytes)])
+            }
+
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+                let limit = self.steps.next().unwrap_or(Ok(usize::MAX))?;
+                let before = self.bytes.len();
+                self.bytes.extend(bufs.iter().flat_map(|s| s.iter().copied()).take(limit));
+                Ok(self.bytes.len() - before)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let planes: [&[u8]; 3] = [b"abcdefgh", b"ij", b"kl"];
+        let steps = vec![Ok(3), Err(io::ErrorKind::Interrupted.into()), Ok(6), Ok(2)];
+        let mut sink = Sink { bytes: Vec::new(), steps: steps.into_iter() };
+        write_planes(&mut sink, planes)?;
+        assert_eq!(sink.bytes, b"abcdefghijkl");
+        sink.bytes.clear();
+        sink.steps = vec![Ok(8), Ok(0)].into_iter();
+        assert_eq!(write_planes(&mut sink, planes).unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(sink.bytes, planes[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_writes_after_retention_and_sparse_edits_seek_to_the_released_slot() -> io::Result<()> {
+        let mut ring = Ring::new(64, 64, 5)?;
+        for value in [11, 22] {
+            ring.write(&[value; 4096], &[value; 1024], &[value; 1024])?;
+        }
+        ring.release(0)?;
+        ring.reuse(0)?;
+        ring.release(1)?;
+        ring.patch(1, [(4095, &[7]), (0, &[]), (0, &[3])])?;
+        ring.release(2)?;
+        ring.write(&[31; 4096], &[32; 1024], &[33; 1024])?;
+        let mut slots = vec![0; 2 * 6144];
+        ring.file.read_exact_at(&mut slots, 0)?;
+        let mut expected = vec![22; 6144];
+        expected[4095] = 7;
+        expected[5120] = 3;
+        assert_eq!(&slots[6144..], expected);
+        assert!(slots[..4096].iter().all(|&byte| byte == 31));
+        assert!(slots[4096..5120].iter().all(|&byte| byte == 32));
+        assert!(slots[5120..6144].iter().all(|&byte| byte == 33));
+        assert_eq!(ring.file.metadata()?.len(), slots.len() as u64);
+        Ok(())
+    }
 
     #[test]
     fn patches_wait_for_import_and_packet_credits_and_never_touch_the_other_slot() -> io::Result<()> {
