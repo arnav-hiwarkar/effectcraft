@@ -197,6 +197,8 @@ enum Repeat {
     /// Bit i ends a projection run at geometry i. Shading changes use the
     /// same geometry indices and only apply inside a projection run.
     Runs { ends: u64, changes: u64 },
+    /// Two recurring poses. Set bits select the second pose in shutter order.
+    Pair { second: u64 },
 }
 
 fn same_projection(a: &Geo, b: &Geo) -> bool {
@@ -207,23 +209,49 @@ fn same_projection(a: &Geo, b: &Geo) -> bool {
         && a.hinv.0.map(|row| row.map(f64::to_bits)) == b.hinv.0.map(|row| row.map(f64::to_bits))
 }
 
-fn shading_changes(geos: &[Geo], accepts_lights: bool) -> u64 {
-    if !accepts_lights || geos.len() < 2 {
-        return 0;
-    }
+fn same_shading(a: &Geo, b: &Geo) -> bool {
     // Lights, material and shadow casters are fixed for the run. The world
     // matrix also determines the normal. Match CameraState::to_viewer.
     let shading = |g: &Geo| {
         let v = if g.cam.ortho { g.cam.forward() } else { g.cam.eye };
         (g.world.0.map(|row| row.map(f64::to_bits)), [v.x, v.y, v.z].map(f64::to_bits))
     };
+    shading(a) == shading(b)
+}
+
+fn shading_changes(geos: &[Geo], accepts_lights: bool) -> u64 {
+    if !accepts_lights || geos.len() < 2 {
+        return 0;
+    }
     let mut changes = 0;
     for (i, pair) in geos.windows(2).enumerate() {
-        if shading(&pair[0]) != shading(&pair[1]) {
+        if !same_shading(&pair[0], &pair[1]) {
             changes |= 1u64 << (i + 1);
         }
     }
     changes
+}
+
+/// Alternating poses defeat contiguous runs. Stop at the first third pose.
+/// For either pose the first occurrence gives its first possible sort depth,
+/// even if later orthographic samples have different depths.
+fn recurring_pair(geos: &[Geo], accepts_lights: bool) -> Repeat {
+    let [first, rest @ ..] = geos else { return Repeat::Never };
+    if geos.len() < 4 {
+        return Repeat::Never;
+    }
+    let same = |a: &Geo, b: &Geo| same_projection(a, b) && (!accepts_lights || same_shading(a, b));
+    let mut other = None;
+    let mut second = 0u64;
+    for (i, g) in rest.iter().enumerate() {
+        if !same(first, g) {
+            if !same(*other.get_or_insert(g), g) {
+                return Repeat::Never;
+            }
+            second |= 1u64 << (i + 1);
+        }
+    }
+    if second == 0 { Repeat::Never } else { Repeat::Pair { second } }
 }
 
 fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
@@ -237,7 +265,7 @@ fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
     let mut end = 0;
     for (i, run) in geos.chunk_by(same_projection).enumerate() {
         if i >= geos.len() / 2 {
-            return Repeat::Never;
+            return recurring_pair(geos, accepts_lights);
         }
         changes |= shading_changes(run, accepts_lights) << end;
         if run.len() == geos.len() {
@@ -850,17 +878,35 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
+    let sample = |g: &Geo| {
+        let (u, v, z) = unproject(g, sx, sy)?;
+        let t = it.texel(u, v);
+        if t[3] <= 1e-6 {
+            return None;
+        }
+        Some((z, shade_texel(it, g, u, v, t, lights, shadows)))
+    };
     if matches!(it.repeat, Repeat::Never) {
         for g in &it.geos {
-            let Some((u, v, z)) = unproject(g, sx, sy) else { continue };
-            let t = it.texel(u, v);
-            if t[3] <= 1e-6 {
-                continue;
-            }
+            let Some((z, px)) = sample(g) else { continue };
             depth.get_or_insert(z);
-            let px = shade_texel(it, g, u, v, t, lights, shadows);
             for c in 0..4 {
                 acc[c] += px[c];
+            }
+        }
+    } else if let Repeat::Pair { mut second } = it.repeat {
+        // Results live for this pixel and composite only. A moving caster or
+        // changed light on the next frame always gets fresh intersections.
+        let a = sample(it.geos.first()?);
+        let b = sample(it.geos.get(second.trailing_zeros() as usize)?);
+        depth = Some(a.or(b)?.0);
+        for _ in &it.geos {
+            let value = if second & 1 == 0 { a } else { b };
+            second >>= 1;
+            if let Some((_, px)) = value {
+                for c in 0..4 {
+                    acc[c] += px[c];
+                }
             }
         }
     } else {
@@ -1498,6 +1544,31 @@ mod coverage_tests {
         assert_eq!(held, draw(&scene.items));
         scene.items[0].geos[63] = a;
         assert_ne!(held, draw(&scene.items));
+
+        // An alternating camera returns to the same two poses. Move the
+        // caster between composites without changing either receiver pose.
+        let recv = &mut scene.items[0];
+        recv.mat.accepts_shadows = 1;
+        recv.geos = vec![a, shifted, a, shifted, a, shifted];
+        recv.samples = recv.geos.len() + 1;
+        let pair = shutter_repeat(&recv.geos, recv.mat.accepts_lights);
+        assert!(matches!(pair, Repeat::Pair { .. }));
+        recv.repeat = pair;
+        let alternating = draw(&scene.items);
+        scene.items[0].repeat = Repeat::Never;
+        assert_eq!(alternating, draw(&scene.items));
+        let caster = &mut scene.items[1];
+        caster.winv = caster.winv * Mat4::translate(vec3(-100.0, 0.0, 0.0));
+        scene.items[0].repeat = pair;
+        let moved = draw(&scene.items);
+        assert_ne!(alternating, moved);
+        scene.items[0].repeat = Repeat::Never;
+        assert_eq!(moved, draw(&scene.items));
+
+        // Same projection as A, but a different viewer and world position.
+        let recv = &mut scene.items[0];
+        recv.geos[2] = b;
+        assert!(matches!(shutter_repeat(&recv.geos, recv.mat.accepts_lights), Repeat::Never));
     }
 
     #[test]
@@ -1569,6 +1640,16 @@ mod coverage_tests {
         assert!(tail.0 > clipped.0 && tail.1[3] < clipped.1[3]);
         it.repeat = Repeat::Never;
         assert_eq!(tail, read(it));
+
+        // The first recurring pose is always clipped. Only the second one
+        // can set sort depth, including the contribution from sample 63.
+        it.geos = [behind, visible].repeat(32);
+        it.repeat = shutter_repeat(&it.geos, it.mat.accepts_lights);
+        assert!(matches!(it.repeat, Repeat::Pair { .. }));
+        let alternating = read(it);
+        assert!(alternating.1[3] > tail.1[3]);
+        it.repeat = Repeat::Never;
+        assert_eq!(alternating, read(it));
     }
 
     #[test]
