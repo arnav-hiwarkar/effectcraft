@@ -11,7 +11,7 @@ const INSERT: i64 = 450;
 const SHIFT: i64 = 30;
 const END: i64 = 1800;
 
-fn card(project: &mut Project, comp: &mut Comp, index: usize, start: i64, end: i64) {
+pub(super) fn card(project: &mut Project, comp: &mut Comp, index: usize, start: i64, end: i64) {
     let color = [0.1 + index as f32 / 20.0, 0.25, 0.8];
     let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(Solid { color, width: 12, height: 16, pixel_aspect: 1.0 }));
     let mut layer = build::layer(project, comp, "Card", LayerSource::Solid { item }, (12, 16), None);
@@ -37,17 +37,17 @@ fn timeline() -> (Project, ItemId) {
     (project, id)
 }
 
-fn ripple(project: &Project, id: ItemId) -> Project {
+pub(super) fn ripple(project: &Project, id: ItemId, insert: i64, shift: i64) -> Project {
     let mut edited = project.clone();
     let mut comp = edited.comp(id).unwrap().clone();
-    let offset = RATE.tick_of(SHIFT);
+    let offset = RATE.tick_of(shift);
     comp.duration += offset;
-    for layer in comp.layers.iter_mut().filter(|l| l.in_point >= RATE.tick_of(INSERT)) {
+    for layer in comp.layers.iter_mut().filter(|l| l.in_point >= RATE.tick_of(insert)) {
         layer.start_time += offset;
         layer.in_point += offset;
         layer.out_point += offset;
     }
-    card(&mut edited, &mut comp, 13, INSERT, INSERT + SHIFT);
+    card(&mut edited, &mut comp, 13, insert, insert + shift);
     *edited.comp_mut(id).unwrap() = comp;
     edited
 }
@@ -64,7 +64,7 @@ fn keys(project: &Project, id: ItemId) -> Vec<u128> {
 #[test]
 fn ripple_key_census() {
     let (before, id) = timeline();
-    let after = ripple(&before, id);
+    let after = ripple(&before, id, INSERT, SHIFT);
     let original = keys(&before, id);
     let edited = keys(&after, id);
     assert_eq!(original.len(), END as usize);

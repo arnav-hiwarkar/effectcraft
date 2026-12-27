@@ -261,3 +261,52 @@ fn foreign_effect_versions_never_authorize_a_cached_export() {
         assert!(r.frame_key(comp, at(1), &keys).is_none());
     }
 }
+
+#[test]
+fn ripple_trim_slip_and_lengthen_match_fresh_pictures_and_quality_movies() {
+    let rate = FrameRate::FPS_30;
+    let mut project = Project::default();
+    let mut scene = Comp::new(64, 48, rate, rate.tick_of(27));
+    for i in 0..3 {
+        ripple::card(&mut project, &mut scene, i, i as i64 * 9, i as i64 * 9 + 9);
+    }
+    let comp = project.add_item("Cuts", Label::Sandstone, None, ItemKind::Comp(scene.into()));
+    let inserted = ripple::ripple(&project, comp, 9, 3);
+    let mut trimmed = project.clone();
+    trimmed.comp_mut(comp).unwrap().layers[1].in_point += rate.tick_of(1);
+    let mut slipped = project.clone();
+    slipped.comp_mut(comp).unwrap().layers[1].start_time += rate.tick_of(1);
+    let mut longer = project.clone();
+    longer.comp_mut(comp).unwrap().duration += rate.tick_of(3);
+
+    for format in [OutputFormat::PngSequence, OutputFormat::Hevc] {
+        let mut output = OutputModule::for_format(format);
+        output.codec.rate_control = RateControlMode::Quality;
+        output.keyframe_interval = 3;
+        output.audio = AudioOutput::Off;
+        let original = Case {
+            project: project.clone(),
+            comp,
+            output,
+            settings: RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            expression: None,
+        };
+        for (name, edit) in [("ripple", &inserted), ("trim", &trimmed), ("slip", &slipped), ("lengthen", &longer)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let cache = DiskCache::open(root.join("cache"), 64 << 20).unwrap();
+            let before = original.run(root, Some(&cache));
+            let after = Case { project: edit.clone(), ..original.clone() };
+            let actual = after.run(root, Some(&cache));
+            let fresh = after.run(root, None);
+            assert!(fresh.bytes != before.bytes, "{format:?} {name} must change the movie");
+            assert!(actual.bytes == fresh.bytes, "{format:?} {name} reused a wrong picture");
+            let warm = after.run(root, Some(&cache));
+            assert_eq!(warm.hits, fresh.frames, "{format:?} {name} warm control");
+            assert!(warm.bytes == fresh.bytes, "{format:?} {name} wrong repeat");
+            let undo = original.run(root, Some(&cache));
+            assert!(undo.bytes == before.bytes, "{format:?} {name} wrong undo");
+            eprintln!("{format:?} {name} recovered {}/{} frames", actual.hits, fresh.frames);
+        }
+    }
+}
