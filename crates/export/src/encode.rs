@@ -1053,25 +1053,53 @@ impl PackedComparison {
     /// Compare only owned final surfaces with identical packing. A mapped
     /// lease can be reused by allocation identity but is never read here.
     pub(crate) fn equal_surface(&mut self, a: &Pixels, b: &Pixels) -> bool {
-        match (a, b) {
-            (Pixels::ByteSurface(x, a), Pixels::ByteSurface(y, b)) if x == y => self.equal_bytes(a, b),
-            (Pixels::Surface(x, a), Pixels::Surface(y, b)) if x == y => self.equal_bytes(a, b),
-            _ => false,
+        let Some((a, b)) = self.surface_candidate(a, b) else { return false };
+        if a == b {
+            return true;
         }
+        self.decline_dense();
+        false
     }
 
-    fn equal_bytes(&mut self, a: &[u8], b: &[u8]) -> bool {
+    /// A cheap rejection filter only. The consumer must still compare
+    /// every byte, either for equality or to construct exact patch spans.
+    pub(crate) fn surface_candidate<'a>(&mut self, a: &'a Pixels, b: &'a Pixels) -> Option<(&'a [u8], &'a [u8])> {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return None;
+        }
+        let (a, b) = match (a, b) {
+            (Pixels::ByteSurface(x, a), Pixels::ByteSurface(y, b)) if x == y => (a, b),
+            (Pixels::Surface(x, a), Pixels::Surface(y, b)) if x == y => (a, b),
+            _ => return None,
+        };
+        probes_match(a, b, 64).then_some((a.as_slice(), b.as_slice()))
+    }
+
+    pub(crate) fn decline_dense(&mut self) {
+        self.skip = 7;
+    }
+
+    pub(crate) fn equal_planes(&mut self, a: &Frame420, b: &Frame420) -> bool {
+        fn plausible<T: PartialEq>(a: &Planes<T>, b: &Planes<T>, block: usize) -> bool {
+            probes_match(&a.y, &b.y, block) && probes_match(&a.u, &b.u, block) && probes_match(&a.v, &b.v, block)
+        }
         if self.skip > 0 {
             self.skip -= 1;
             return false;
         }
-        if !probes_match(a, b, 64) {
+        let candidate = match (a, b) {
+            (Frame420::Bits8(a), Frame420::Bits8(b)) => plausible(a, b, 64),
+            (Frame420::Bits10(a), Frame420::Bits10(b)) => plausible(a, b, 32),
+            _ => false,
+        };
+        if !candidate {
             return false;
         }
         if a == b {
             return true;
         }
-        self.skip = 7;
+        self.decline_dense();
         false
     }
 }

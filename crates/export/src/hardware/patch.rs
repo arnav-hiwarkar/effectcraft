@@ -1,6 +1,7 @@
 //! Compare the exact bytes consumed by the pipe writer. Never retain a
 //! GPU mapping, oversized allocation or render window as the baseline.
-use super::{Arc, BitDepth, ByteSurface, Frame420, HardwareRequest, Pixels, SurfaceFormat, Weak};
+use super::planar::Identity as Origin;
+use super::{Arc, BitDepth, ByteSurface, Frame420, HardwareRequest, Pixels, SurfaceFormat};
 
 struct Budget {
     #[cfg(not(target_arch = "wasm32"))]
@@ -29,21 +30,6 @@ impl Budget {
             #[cfg(not(target_arch = "wasm32"))]
             _credit: credit,
         })
-    }
-}
-
-enum Origin {
-    Picture(Weak<Pixels>),
-    Held(Weak<Frame420>),
-}
-
-impl Origin {
-    fn same(&self, next: &Self) -> bool {
-        match (self, next) {
-            (Self::Picture(a), Self::Picture(b)) => a.ptr_eq(b),
-            (Self::Held(a), Self::Held(b)) => a.ptr_eq(b),
-            _ => false,
-        }
     }
 }
 
@@ -91,14 +77,15 @@ impl Baseline {
     }
 
     pub(super) fn prepare(&self, pixels: &Arc<Pixels>, depth: u8, render: BitDepth) -> Option<Prepared> {
-        let (frame, origin) = match pixels.as_ref() {
-            Pixels::Yuv420(_, frame) => (frame, Origin::Picture(Arc::downgrade(pixels))),
-            Pixels::Held420(frame) => (frame.as_ref(), Origin::Held(Arc::downgrade(frame))),
+        let frame = match pixels.as_ref() {
+            Pixels::Yuv420(_, frame) => frame,
+            Pixels::Held420(frame) => frame.as_ref(),
             _ => {
                 self.view(pixels)?;
                 return Some(Prepared { picture: Arc::clone(pixels), packing: Packing::Direct, origin: None, _scratch: None });
             }
         };
+        let origin = Origin::any_depth(pixels)?;
         if !frame.fits(self.size.0, self.size.1) || matches!(frame, Frame420::Bits10(_)) != (depth == 10) {
             return None;
         }
