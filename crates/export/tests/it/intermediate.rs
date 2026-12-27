@@ -898,6 +898,14 @@ fn avc_bridge_restarts_after_a_full_interval_and_refuses_changed_pictures() {
     let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(12) }, ..settings };
     let target = job(&p, id, &pool, &trim, &output, path);
     assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Bridge { copied: 4, rendered: 5 });
+    // A partial group has no donor. With one complete group after the
+    // singleton the bridge must sacrifice it, leaving nothing to copy.
+    for (end, expected) in [(6, AvcEligibility::NoWholeGroup), (8, AvcEligibility::NoLegalJoin)] {
+        let short = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(end) }, ..trim.clone() };
+        assert_eq!(AvcIntermediate::census(&job(&p, id, &pool, &short, &output, path), &sources), expected);
+    }
+    let png = OutputModule::for_format(OutputFormat::PngSequence);
+    assert_eq!(AvcIntermediate::census(&job(&p, id, &pool, &trim, &png, path), &sources), AvcEligibility::Unverified);
     assert!(!dest.exists());
     let report = block_on(AvcIntermediate::export_bridged(&target, &sources, &mut |_| true)).unwrap();
     assert!(report.timing.encoder.contains("4 samples copied, 5 re-encoded"));
@@ -930,4 +938,6 @@ fn avc_bridge_restarts_after_a_full_interval_and_refuses_changed_pictures() {
         let report = block_on(AvcIntermediate::export_bridged(&target, &sources, &mut |_| true)).unwrap();
         assert!(!report.timing.encoder.contains("passthrough"));
     }
+    pool.add_bytes("bridge.mp4", Arc::from([0u8]));
+    assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Unverified);
 }
