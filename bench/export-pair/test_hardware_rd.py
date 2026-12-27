@@ -156,8 +156,8 @@ class WindowsComparison(unittest.TestCase):
             Path(command[5]).write_bytes(api.encode())
             label = (f"HEVC, external encoder (hardware execution unverified): {api} "
                      f"(helper reported forced IDR, 3 checked packets, device #1), {mode} request {command[-1]} kbps,")
-            return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=label,
-                                   choice="LiveProbeAccepted", probe={"pair_key": 3}))
+            return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=label, encoder_report=label,
+                                   choice="LiveProbeAccepted", probe={"pair_key": 3, "checked_packets": 3}))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -182,4 +182,22 @@ class WindowsComparison(unittest.TestCase):
             for original, replacement in [("QSV", "D3D12VA"), ("VBR", "CBR"), ("100 kbps", "200 kbps")]:
                 manifest.write_text(text.replace(original, replacement))
                 with self.assertRaises(ValueError):
+                    read_capture(directory, source)
+
+            # A matching display label must not mask a different raw provider,
+            # a prepared-only session or an earlier rejected provider.
+            candidate = json.loads(text.splitlines()[2])["run"]
+            label = candidate["encoder"]
+            other = label.replace("D3D12VA", "QSV")
+            mixed = other + " rejected: " + label
+            fallback = f"HEVC, built-in software encoder (hardware encoding was not used: {label})"
+            for change in (dict(encoder_report=other), dict(probe={"checked_packets": 0}),
+                           dict(choice="PreparedSettingsAccepted"), dict(encoder=mixed, encoder_report=mixed),
+                           dict(encoder=fallback, encoder_report=fallback)):
+                rows = [json.loads(line) for line in text.splitlines()]
+                for record in rows[1:-1]:
+                    if record["arm"] == "head" and record["target"] == 100:
+                        record["run"].update(change)
+                manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                with self.subTest(change=change), self.assertRaises(ValueError):
                     read_capture(directory, source)
