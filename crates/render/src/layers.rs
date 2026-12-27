@@ -678,6 +678,28 @@ impl<'a> Renderer<'a> {
         Some(self.window_placement(ctx, layer, window))
     }
 
+    /// Placement and source dimensions for a white adjustment matte with
+    /// no coverage inputs besides its geometry. Only pointwise stacks can
+    /// consume a cropped backdrop without changing neighbourhoods or seeds.
+    pub fn point_adjustment_placement(&self, ctx: &EvalCtx, layer: &Layer) -> Option<(Placement, (u32, u32))> {
+        if !layer.switches.adjustment
+            || layer.blend_mode != BlendMode::Normal
+            || !self.independent_2d(ctx, layer)
+            || layer.track_matte.is_some()
+            || layer.preserve_transparency
+            || !layer.masks()?.children.is_empty()
+            || layer.layer_styles().is_some()
+            || !self.single_placement(ctx, layer)
+            || layer.props.any_prop(&mut |p| p.has_expression())
+            || !cache::pointwise(layer)
+        {
+            return None;
+        }
+        let grid = self.solid_grid(layer)?;
+        let window = SourceWindow { size: [grid.width, grid.height], offset: [0.0; 2], scale: grid.scale };
+        Some((self.window_placement(ctx, layer, window), (grid.width, grid.height)))
+    }
+
     fn window_placement(&self, ctx: &EvalCtx, layer: &Layer, window: SourceWindow) -> Placement {
         self.placement_at(ctx, layer, window, self.mb_samples(ctx, layer, window))
     }

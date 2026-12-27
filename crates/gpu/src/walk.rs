@@ -725,11 +725,28 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
 /// the layer's blend mode when that isn't Normal. `None` = draw it on the CPU.
 fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage) -> Option<()> {
     let opacity = r.layer_opacity(ctx, layer);
-    let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let (w, h) = (canvas.width, canvas.height);
+    let pipe = r.pipe();
+    if r.gpu_export
+        && let Some(levels) = pipe.levels
+        && pipe.from_blend().is_none()
+        && pipe.to_blend().is_none()
+        && let Some((placement, size)) = r.point_adjustment_placement(ctx, layer)
+        && let Some(patch) = ops::AdjustmentPatch::new((w, h), size, &placement, levels, opacity)
+    {
+        let below = patch.input(e, canvas);
+        let mut fx = crate::effects::GpuFx::new(e, below, [0.0; 2], r.opts.scale, pipe.levels);
+        r.run_effects_on(ctx, layer, true, &mut fx);
+        let (adjusted, offset, scale) = fx.finish()?;
+        if (adjusted.width, adjusted.height) != patch.size || offset != [0.0; 2] || scale != r.opts.scale {
+            return None;
+        }
+        patch.mix(e, canvas, &adjusted);
+        return Some(());
+    }
+    let Some(foot) = r.adjustment_footprint(ctx, layer) else { return Some(()) };
     let matte = place(e, r, ctx, layer, &foot, &e.zeros(w, h), BlendMode::Normal, 1.0, None)?;
     let matte = track_matte(e, r, ctx, layer, matte, None)?;
-    let pipe = r.pipe();
     // Effects run in the working space, not the linear blending space.
     let below = match pipe.from_blend() {
         Some(c) => ops::convert(e, canvas, &c),

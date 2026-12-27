@@ -1094,6 +1094,20 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
     store_q(p, px, P.f[4].x, P.f[4].y);
 }
 
+// Bilinear alpha of a white solid, with the same centre convention and
+// interpolation order as sample_bilinear_at_origin, including clipped corners.
+fn adjustment_alpha(p: vec2<i32>) -> f32 {
+    let f = (vec2<f32>(p) + vec2<f32>(0.5) + P.f[1].xy) - vec2<f32>(0.5);
+    let base = floor(f);
+    let t = f - base;
+    let size = vec2<f32>(P.u[0].yz);
+    let a = select(vec2<f32>(0.0), vec2<f32>(1.0), (base >= vec2<f32>(0.0)) & (base < size));
+    let b = select(vec2<f32>(0.0), vec2<f32>(1.0), (base >= vec2<f32>(-1.0)) & (base + vec2<f32>(1.0) < size));
+    let top = a.x * a.y + (b.x * a.y - a.x * a.y) * t.x;
+    let bot = a.x * b.y + (b.x * b.y - a.x * b.y) * t.x;
+    return top + (bot - top) * t.y;
+}
+
 // Adjustment layer finish (Renderer::draw_adjustment): canvas `src` moves toward the adjusted
 // comp `aux` by the footprint's alpha × opacity. The footprint is `data` (RGBA f32 rows of
 // u[0].x pixels); f[0].x = opacity.
@@ -1102,6 +1116,19 @@ fn adjust_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
     let p = vec2<i32>(gid.xy);
     if (p.x >= dims.x || p.y >= dims.y) {
+        return;
+    }
+    // A zero stride means a virtual white matte. u[1] gives the
+    // adjusted and output origins in the original canvas, respectively.
+    if (P.u[0].x == 0u) {
+        let pos = p + vec2<i32>(P.u[1].zw);
+        let local = pos - vec2<i32>(P.u[1].xy);
+        var color = textureLoad(src, pos, 0);
+        if (all(local >= vec2<i32>(0)) && all(local < vec2<i32>(textureDimensions(aux)))) {
+            let k = adjustment_alpha(pos) * P.f[0].x;
+            color = color + (textureLoad(aux, local, 0) - color) * k;
+        }
+        store_q(p, color, P.f[0].y, P.f[0].z);
         return;
     }
     let c = textureLoad(src, p, 0);

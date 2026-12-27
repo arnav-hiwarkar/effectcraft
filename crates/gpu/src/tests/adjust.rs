@@ -357,3 +357,41 @@ fn original_survives_padding_reuse_and_cpu_fallback() {
         }
     }
 }
+
+/// Exercise the actual export walk against the uncropped GPU walk. A missed
+/// optimisation would leave the same pixels but still upload the white matte.
+#[test]
+fn sparse_adjustments_keep_fractional_edges_and_recheck_changed_effects() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        let mut s = Scene::new(depth);
+        let bg = s.footage(97, 61);
+        s.push(bg);
+        let mut grade = s.solid([0.0; 3], 19, 13);
+        grade.switches.adjustment = true;
+        s.effect(&mut grade, "ec.channel.invert", &[]);
+        let render = |scene: &Scene, export| {
+            let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.gpu_export = export;
+            r.accel = Some(g);
+            let before = g.context().transfer_stats().upload_bytes;
+            let result = g.render(&r, scene.cid, Tick::ZERO).unwrap();
+            (result.data, g.context().transfer_stats().upload_bytes - before)
+        };
+        s.push(grade.clone());
+        for (x, y, opacity) in [(48.5, 30.5, 100.0), (42.125, 19.75, 62.5), (4.25, 2.375, 33.0), (95.125, 57.625, 80.0)] {
+            set(&mut grade, "transform/position", crate::tests::v3(x, y));
+            set(&mut grade, "transform/opacity", n(opacity));
+            s.p.comp_mut(s.cid).unwrap().layers[0] = grade.clone();
+            let (expected, full) = render(&s, false);
+            let (actual, patch) = render(&s, true);
+            assert_eq!(actual, expected, "{depth:?} at {x},{y}");
+            assert!(patch < full, "the virtual footprint still uploaded");
+        }
+        // A spatial effect needs the surrounding pixels even when its own
+        // output rectangle would fit the pointwise budget.
+        s.effect(&mut grade, "ec.blur.gaussian", &[("blurriness", n(6.0))]);
+        s.p.comp_mut(s.cid).unwrap().layers[0] = grade;
+        assert_eq!(render(&s, true), render(&s, false));
+    }
+}

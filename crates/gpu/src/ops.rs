@@ -305,6 +305,73 @@ pub fn channel_mix(e: &mut Enc, canvas: &GpuImage, tmp: &GpuImage, channels: [bo
     out
 }
 
+/// A white, unmasked adjustment solid translated over a pointwise stack.
+/// The same inverse rows and inflated bounds drive the ordinary matte warp.
+pub(crate) struct AdjustmentPatch {
+    origin: [u32; 2],
+    pub size: (u32, u32),
+    params: Params,
+}
+
+impl AdjustmentPatch {
+    pub fn new(dst: (u32, u32), src: (u32, u32), pl: &effectcraft_render::Placement, levels: f32, opacity: f32) -> Option<Self> {
+        let [m] = pl.matrices.as_slice() else { return None };
+        let [[a, b, x], [c, d, y], bottom] = m.0;
+        if pl.sampling != Sampling::Bilinear
+            || [a, b, c, d] != [1.0, 0.0, 0.0, 1.0]
+            || bottom != [0.0, 0.0, 1.0]
+            || !x.is_finite()
+            || !y.is_finite()
+            || !opacity.is_finite()
+            || dst.0.max(dst.1).max(src.0).max(src.1) > 1 << 23
+        {
+            return None;
+        }
+        let opts = WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: pl.seed };
+        let plan = warp_plan(dst, src, m, opts, None, None)?;
+        let [left, top, right, bottom] = plan.params.f[4].map(|v| v as u32);
+        if plan.depth != 0 || left >= right || top >= bottom || right > dst.0 || bottom > dst.1 {
+            return None;
+        }
+        let size = (right - left, bottom - top);
+        // Budget for a crop copy and a possible second copy into the private canvas.
+        if 4 * u64::from(size.0) * u64::from(size.1) >= u64::from(dst.0) * u64::from(dst.1) {
+            return None;
+        }
+        let mut params = Params::default();
+        params.u[0] = [0, src.0, src.1, 0];
+        params.u[1] = [left, top, 0, 0];
+        params.f[0] = [opacity, levels, 1.0 / levels, 0.0];
+        params.f[1] = [plan.params.f[0][2], plan.params.f[1][2], 0.0, 0.0];
+        Some(Self { origin: [left, top], size, params })
+    }
+
+    pub fn input(&self, e: &mut Enc, canvas: &GpuImage) -> GpuImage {
+        let [x, y] = self.origin;
+        e.crop(canvas, i64::from(x), i64::from(y), self.size.0, self.size.1)
+    }
+
+    pub fn mix(mut self, e: &mut Enc, canvas: &mut GpuImage, adjusted: &GpuImage) {
+        let levels = Some(self.params.f[0][1]);
+        let patch = canvas.levels == levels && e.private_canvas(canvas);
+        let (w, h) = if patch {
+            self.params.u[1][2..].copy_from_slice(&self.origin);
+            self.size
+        } else {
+            (canvas.width, canvas.height)
+        };
+        let mut out = e.scratch(w, h);
+        e.pixels("adjust_mix", &self.params, canvas, Some(adjusted), &out, None);
+        if patch {
+            e.copy_into(&out, canvas, self.origin[0], self.origin[1]);
+        } else {
+            out.levels = levels;
+            *canvas = out;
+        }
+        log::trace!(target: "effectcraft_gpu", "adjustment input={:?} output={w}x{h} private={patch}", self.size);
+    }
+}
+
 /// Adjustment layer finish: move `canvas` toward `adjusted` by `matte`'s alpha × `opacity`.
 pub fn adjust_mix(e: &mut Enc, canvas: &GpuImage, adjusted: &GpuImage, matte: &GpuImage, opacity: f32) -> GpuImage {
     let (rows, stride) = e.image_rows(matte);

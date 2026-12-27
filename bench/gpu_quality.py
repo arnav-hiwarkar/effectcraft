@@ -65,6 +65,40 @@ def shutter():
               "log max/mean", error(log))
 
 
+def split_shutter():
+    """Compare continuous quadrature with the product's 16 discrete endpoints."""
+    # Bilinear interpolation of an infinite 1px checker and a vertical hard edge.
+    def sample(x, y):
+        def ramp(z):
+            return abs(z % 2 - 1)
+        a, b = ramp(x), ramp(y)
+        return np.array([a*b + (1-a)*(1-b), min(1., max(0., x))])
+
+    def trial(start, delta):
+        def draw(t):
+            return sample(*(start + delta*t))
+        cuts = {0., 1.}
+        for at, step in zip(start, delta):
+            if step:
+                cuts.update((px-at)/step for px in range(-12, 13) if 0 < (px-at)/step < 1)
+        cuts = sorted(cuts)
+        offsets = [-1/np.sqrt(3), 1/np.sqrt(3)] if delta.all() else [0.]
+        quad = np.zeros(2)
+        for a, b in zip(cuts, cuts[1:]):
+            for offset in offsets:
+                quad += draw((a+b+(b-a)*offset)/2) * ((b-a)/len(offsets))
+        endpoints = np.mean([draw(t) for t in np.linspace(0., 1., 16)], axis=0)
+        return abs(np.rint(255*quad)-np.rint(255*endpoints)).max(), (len(cuts)-1)*len(offsets)
+
+    for length in [1.25, 2., 4., 8.]:
+        for slope in [0., .5, -.75]:
+            delta = np.array([1., slope]) * (length/np.hypot(1., slope))
+            runs = [trial(np.array([i, j])/24, delta) for i in range(24) for j in range(24)]
+            err, taps = zip(*runs)
+            print("split shutter", length, "slope", slope, "worst code delta", max(err),
+                  "taps", min(taps), max(taps))
+
+
 def chroma():
     # Flat opaque RGB and uniform coverage per cell, independent at every draw.
     # Test accumulated rounding in byte planes vs quantising the RGB canvas.
@@ -88,6 +122,7 @@ if __name__ == "__main__":
     parser.add_argument("files", type=Path, nargs="*")
     args = parser.parse_args()
     shutter()
+    split_shutter()
     chroma()
     for path in args.files:
         damage(path)
