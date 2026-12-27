@@ -263,6 +263,22 @@ impl Writer {
         Ok(failed)
     }
 
+    // The mux has consumed its last group. Leave no codec or split-group
+    // backlog attached to a file waiting for the primary to succeed.
+    fn into_trailer(self) -> Trailer {
+        Trailer { file: self.file, stage: self.stage, size_pos: self.size_pos, len: self.len }
+    }
+}
+
+struct Trailer {
+    // Field order matters on abandonment too. Join before unlinking.
+    file: Out<'static>,
+    stage: StagedWebm,
+    size_pos: u64,
+    len: u64,
+}
+
+impl Trailer {
     fn finish(mut self, encoder: String, renderer: &str) -> Result<StagedWebm> {
         let bytes = patch_segment(self.file, self.size_pos, self.len)?;
         let report = self.stage.report.as_mut().ok_or_else(|| io("missing WebM stage"))?;
@@ -336,7 +352,7 @@ impl Av1Muxes for Batch<'_> {
         }
         let mut writers = self.active.drain(..);
         self.copies.finish_with(copies, bytes, || {
-            writers.next().map(|writer| writer.finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4"))
+            writers.next().map(|writer| writer.into_trailer().finish("AV1 shared with MP4, muxed into WebM".into(), "shared with MP4"))
         });
     }
 
