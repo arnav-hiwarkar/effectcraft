@@ -1322,7 +1322,7 @@ impl<'a> Cx<'a> {
                 {
                     label.push_str(", Auto accepted the configured provider's settings");
                 }
-                if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
+                if let Some(png) = self.png.get().filter(|&&png| !matches!(png, crate::sequence_encode::Png::Fast)) {
                     label.push_str(&format!(", {}", png.description()));
                 }
                 if let Some(saved) = self.raw_mov_vfr.as_ref().and_then(|v| v.get()) {

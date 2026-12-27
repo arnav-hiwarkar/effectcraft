@@ -175,7 +175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (format, channels, extension) = match mode.as_str() {
         "rgb" => (OutputFormat::PngSequence, Channels::Rgb, "png"),
         "matte" | "matte16" => (OutputFormat::PngSequence, Channels::Alpha, "png"),
-        "deep" => (OutputFormat::PngSequence, Channels::Rgba, "png"),
+        "rgba" | "deep" => (OutputFormat::PngSequence, Channels::Rgba, "png"),
         "exr" => (OutputFormat::ExrSequence, Channels::Rgba, "exr"),
         "exr-matte" => (OutputFormat::ExrSequence, Channels::Alpha, "exr"),
         "tga" => (OutputFormat::TargaSequence, Channels::Rgba, "tga"),

@@ -135,6 +135,20 @@ does not fit, ordinary cache reads resume. Destination files stay independent.
 
 ## Image sequence controls
 
+For native PNG sequences, leave `EFFECTCRAFT_PNG_LEVEL` unset to keep the default
+encoder and its cache. Digits 0–9 still select the existing compression levels.
+Three experimental presets select LastPNG 0.6.0 with exact sample preservation,
+including RGB under zero alpha. `draft` uses Ultrafast, `balanced` uses Fast and
+`quality` uses Balance. These control compression effort only. The PNG color type,
+bit depth, palette, size and file bytes can change. Each preset has its own cache
+key and appears in the export report. Leave this unset for byte comparisons.
+
+Compare fresh output directories with the same `sequence_probe` binary, first
+unset and then once per preset. Include `rgb title`, `rgb footage`, `matte cut`,
+`deep grain` and `rgba cards`. Check every decoded channel at the requested depth,
+total bytes and whole export wall time. Draft can inflate gradients and quality
+can cost more time on noise. Neither size nor speed is guaranteed.
+
 Use `EFFECTCRAFT_PNG_CYCLE=1` to isolate PNG8 cycles. The proof checks every requested
 frame, including a partial final repetition. A missing or incomplete source record on a
 cached job cancels replay. The encoder description reports planned and written repeats

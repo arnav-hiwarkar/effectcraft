@@ -44,7 +44,14 @@ impl Png {
         match self {
             Self::Fast => String::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Exact(level) => format!("PNG lastpng 0.6.0 exact {level:?}"),
+            Self::Exact(level) => {
+                let tier = match level {
+                    lastpng::Level::Ultrafast => "draft",
+                    lastpng::Level::Fast => "balanced",
+                    _ => "quality",
+                };
+                format!("PNG {tier}, lastpng 0.6.0 exact {level:?}, file bytes may differ")
+            }
             Self::Level(n) => format!("PNG lossless level {n}"),
         }
     }
