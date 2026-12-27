@@ -1,7 +1,5 @@
 //! Synthetic protocol transcripts only. Packet bytes are opaque markers, never AV1 samples.
 
-use std::io::Read;
-
 use effectcraft_engine::raster::yuv::Planes;
 use effectcraft_export::encoder_helper::{Av1Config, Backend, OpenReceipt, PROTOCOL};
 use effectcraft_project::ProjectSettings;
@@ -152,15 +150,16 @@ fn replay(
     for reply in replies {
         reply.write_to(&mut input)?;
     }
-    replay_input(input.as_slice(), frames, consume, file, sent)
+    replay_input(input.as_slice(), frames, consume, file, sent, &AtomicBool::new(false))
 }
 
 fn replay_input(
-    input: impl BufRead + Send,
+    input: impl Read + Send,
     frames: impl Iterator<Item = Picture>,
     consume: impl FnMut(Message) -> io::Result<()>,
     file: &File,
     sent: &mut Vec<u8>,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
     let (req, _) = stream();
     file.set_len(req.exchange_bytes(4)? as u64)?;
@@ -168,7 +167,7 @@ fn replay_input(
     thread::scope(|scope| {
         let (tx, events) = sync_channel(1);
         scope.spawn(move || {
-            let result = transfer(req, 4, file, input, sent, &tx, &AtomicBool::new(false));
+            let result = transfer(req, 4, file, input, sent, &tx, stop);
             let _ = tx.send(Event::Done(result));
         });
         pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames.map(Ok), consume)
@@ -177,12 +176,18 @@ fn replay_input(
 
 #[test]
 fn fragmented_packets_arrive_before_the_next_pull_and_survive_drain() {
-    struct Fragments<'a>(&'a [u8]);
+    struct Fragments<'a> {
+        bytes: &'a [u8],
+        interrupt_eof: bool,
+    }
 
     impl Read for Fragments<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.bytes.is_empty() && std::mem::take(&mut self.interrupt_eof) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let n = buf.len().min(1);
-            self.0.read(&mut buf[..n])
+            self.bytes.read(&mut buf[..n])
         }
     }
 
@@ -212,8 +217,48 @@ fn fragmented_packets_arrive_before_the_next_pull_and_survive_drain() {
         }
         Ok(())
     };
-    replay_input(BufReader::new(Fragments(&wire)), frames, consume, &tempfile::tempfile().unwrap(), &mut Vec::new()).unwrap();
+    let input = Fragments { bytes: &wire, interrupt_eof: true };
+    replay_input(input, frames, consume, &tempfile::tempfile().unwrap(), &mut Vec::new(), &AtomicBool::new(false)).unwrap();
     assert_eq!(retained, expected);
+}
+
+#[test]
+fn a_fragmented_drain_stops_on_shutdown_or_propagates_the_pipe_failure() {
+    struct Tail<'a> {
+        shutdown: Option<&'a AtomicBool>,
+    }
+
+    impl Read for Tail<'_> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if let Some(stop) = self.shutdown.take() {
+                stop.store(true, Ordering::Release);
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    let mut wire = Vec::new();
+    for message in [hello(), stream().1, Message::Frame { slot: 0, pts: 0 }, packet(0)] {
+        message.write_to(&mut wire).unwrap();
+    }
+    wire.pop(); // Lose the last packet byte after the slot has been returned.
+    for shutdown in [false, true] {
+        let stop = AtomicBool::new(false);
+        let input = wire.as_slice().chain(Tail { shutdown: shutdown.then_some(&stop) });
+        let mut sent = Vec::new();
+        let consume = |message| {
+            assert!(matches!(message, Message::Opened(_)), "published a partial packet");
+            Ok(())
+        };
+        let err = replay_input(input, std::iter::once(picture(0)), consume, &tempfile::tempfile().unwrap(), &mut sent, &stop).unwrap_err();
+        assert_eq!(err.kind(), if shutdown { io::ErrorKind::ConnectionAborted } else { io::ErrorKind::ConnectionReset });
+        let mut commands = sent.as_slice();
+        assert!(matches!(Message::read_from(&mut commands).unwrap(), Message::Open { .. }));
+        assert!(matches!(Message::read_from(&mut commands).unwrap(), Message::Frame { .. }));
+        assert_eq!(Message::read_from(&mut commands).unwrap(), Message::Flush);
+        assert!(commands.is_empty(), "sent Close after failed drain");
+    }
 }
 
 #[test]
