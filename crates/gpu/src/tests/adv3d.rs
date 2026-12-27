@@ -224,6 +224,27 @@ fn normal_mapped_quad(back: bool) -> Scene {
 }
 
 #[test]
+fn odd_raster_shares_one_readback_without_counting_either_row_padding() {
+    let Some(g) = gpu() else { return };
+    let mut s = normal_mapped_quad(false);
+    // 296 colour bytes and 148 depth bytes round to different pitches.
+    (s.width, s.height) = (37, 33);
+    let before = g.context().transfer_stats();
+    let frame = g.raster_3d(&s).unwrap();
+    let after = g.context().transfer_stats();
+    assert_eq!(after.readbacks - before.readbacks, 1);
+    let pixels = (s.width * s.height) as usize;
+    assert_eq!(after.readback_bytes - before.readback_bytes, (pixels * 12) as u64);
+    assert_eq!(frame.color.len(), pixels);
+    assert_eq!(frame.depth.len(), pixels);
+    let reference = adv::raster::render(&s);
+    for i in [s.width as usize + 5, pixels / 2, pixels - s.width as usize - 6] {
+        assert!((frame.color[i][0] - reference.color[i][0]).abs() < 2.0 / 255.0);
+        assert!((frame.depth[i] - reference.depth[i]).abs() < 0.01);
+    }
+}
+
+#[test]
 fn gpu_matches_cpu_normal_mapped_back_faces() {
     // Both backends reverse the whole tangent frame on a back face.
     let Some(g) = gpu() else { return };

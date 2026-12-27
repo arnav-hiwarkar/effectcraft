@@ -383,6 +383,14 @@ impl Layout {
         let len = usize::try_from(u64::from(row) * u64::from(h)).map_err(|e| format!("GPU readback host size: {e}"))?;
         Ok(Self { row, stride, size, len })
     }
+
+    pub(crate) fn copy_texture(&self, enc: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, [x, y, w, h]: [u32; 4], buf: &wgpu::Buffer, offset: u64) {
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: buf, layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(self.stride), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
 }
 
 impl Ticket {

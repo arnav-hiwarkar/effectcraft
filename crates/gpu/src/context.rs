@@ -128,7 +128,7 @@ const STALE_FRAMES: u64 = 2;
 const UPLOAD_OWNER: u64 = 0;
 
 /// Readback staging buffers kept for reuse across sizes (bytes).
-const STAGING_BUDGET: u64 = 256 << 20;
+pub(crate) const STAGING_BUDGET: u64 = 256 << 20;
 
 /// Buffers of one size kept for reuse: GPU frames in flight read back at the same size at once,
 /// and each takes one.
@@ -2722,16 +2722,33 @@ impl<'g> Enc<'g> {
         bpp: u32,
         read: impl FnOnce(&[u8], usize, usize, usize) -> Result<R, String>,
     ) -> Option<R> {
-        let [x, y, w, h] = rect;
+        let [_, _, w, h] = rect;
+        let layout =
+            crate::readback::Layout::new(w, h, bpp, self.g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
+        self.read_staged(
+            layout.size,
+            layout.len,
+            1,
+            |enc, buf| layout.copy_texture(enc, texture, rect, buf, 0),
+            |view| read(view, layout.row as usize, layout.stride as usize, h as usize),
+        )
+    }
+
+    /// One map for all copies recorded here. Count the active payload once,
+    /// but allocate and pool the entire pitched span. As for `record`, the
+    /// caller registers any pooled source images with `uses` first.
+    pub(crate) fn read_staged<R>(
+        &mut self,
+        size: u64,
+        payload: usize,
+        copies: usize,
+        record: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer),
+        read: impl FnOnce(&[u8]) -> Result<R, String>,
+    ) -> Option<R> {
         if !self.g.can_wait() {
             return None;
         }
-        let layout =
-            crate::readback::Layout::new(w, h, bpp, self.g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
-        self.g.transfers.count(false, layout.len);
-        let row = layout.row as usize;
-        let padded = layout.stride;
-        let size = layout.size;
+        self.g.transfers.count(false, payload);
         let buf = self.g.staging.lock().ok().and_then(|mut s| s.get_mut(&size).and_then(Vec::pop)).unwrap_or_else(|| {
             self.g.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("readback"),
@@ -2740,13 +2757,9 @@ impl<'g> Enc<'g> {
                 mapped_at_creation: false,
             })
         });
-        self.steps(1).copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
+        record(self.steps(copies), &buf);
         self.submit();
-        let out = self.g.read_mapped(&buf, |view| read(view, row, padded as usize, h as usize)).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
+        let out = self.g.read_mapped(&buf, read).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
         // Keep a few staging buffers per size (frames read back at the same size every time).
         // Layers whose bounds change every frame read back at a new size each time: drop the
         // other sizes once over budget, or mapped host memory grows for the whole render (#2081).

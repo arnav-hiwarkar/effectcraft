@@ -12,6 +12,8 @@
 //!
 //! Wireframe-quality layers draw their outlines here too ([`wireframe`]).
 
+mod readback;
+
 use std::borrow::Cow;
 
 use effectcraft_render::three_d::Dof;
@@ -445,23 +447,10 @@ pub(crate) fn render(g: &GpuContext, s: &Scene) -> Option<Target> {
         }
         None => {
             let (color, zout) = raster_into(&mut e, s)?;
-            (e.read_texture(&color, s.width, s.height, 8)?, e.read_texture(&zout, s.width, s.height, 4)?)
+            return readback::raster(&mut e, &color, &zout, s.width, s.height);
         }
     };
-    if cb.len() != (s.width * s.height * 8) as usize || zb.len() != (s.width * s.height * 4) as usize {
-        return None;
-    }
-    let color = cb.as_chunks::<8>().0.iter().map(|c| [0, 1, 2, 3].map(|k| half_to_f32(u16::from_le_bytes([c[2 * k], c[2 * k + 1]])))).collect();
-    let depth = zb
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| {
-            let z = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            if z < 0.0 { f32::INFINITY } else { z }
-        })
-        .collect();
-    Some(Target { width: s.width, height: s.height, color, depth })
+    readback::tight(s.width, s.height, &cb, &zb)
 }
 
 /// A placeholder target (a pass whose readbacks are in flight).
