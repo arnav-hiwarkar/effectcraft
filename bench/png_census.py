@@ -129,7 +129,11 @@ def analyze(trace, hashes):
         for key in ("renderer", "slot", "parts"):
             modes[f"{key}={b[key]}"] += end - first - cached
         counts["representatives"] += len(reps)
-        modes["no_key=" + b["proof"]] += b["unknown"]
+        reason = "unproven_picture" if b["proof"] == "eligible" else b["proof"]
+        modes["no_key=" + reason] += b["unknown"]
+        if b["slot"] in ("rgba", "matte"):
+            slot = b["slot"]
+            counts[slot + "_miss"] += len(reps) - b[slot]
         counts["keyed_representatives"] += len(reps) - b["unknown"]
         require((draw is not None) == (b["parts"] == "enabled"), "missing or extra damage record")
         if draw is not None:

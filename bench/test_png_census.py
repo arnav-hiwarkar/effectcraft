@@ -85,3 +85,9 @@ class Census(unittest.TestCase):
         self.assertTrue(all("held" in group["below_two_observed"] for group in groups))
         together, = summarize([cold, dict(warm, regime="cold")])
         self.assertNotIn("held", together["below_two_observed"])
+
+    def test_encode_hit_is_still_a_render_request(self):
+        row = batch(0, 2, [0, 1], 60).replace("slot=none", "slot=rgba").replace("rgba=0", "rgba=1")
+        result = score("aa", row)
+        self.assertEqual(result["counts"]["rgba_miss"], result["counts"]["rgba"])
+        self.assertGreater(result["counts"]["repeat_draw_requests"], 0)

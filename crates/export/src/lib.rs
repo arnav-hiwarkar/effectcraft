@@ -845,8 +845,18 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                 "streamed"
             } else if reuse.is_some() {
                 "rgba_slot"
+            } else if c.proof != "eligible" {
+                c.proof
+            } else if cx.deferred() {
+                "deferred"
+            } else if cx.choice().is_some_and(|choice| choice.renderer == JobRenderer::Gpu) && cx.accel.is_some() {
+                "gpu"
+            } else if cx.project.settings.bit_depth != effectcraft_project::BitDepth::Bpc8 {
+                "project_depth"
+            } else if cx.output.resize.enabled {
+                "resize"
             } else {
-                "renderer_or_layout"
+                "crop_or_layout"
             };
             c.slot = if cycle.is_some() {
                 "period"
