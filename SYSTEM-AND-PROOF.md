@@ -13,6 +13,22 @@ five-pair screen in `report/codec`. It validates the same-head build receipt and
 reruns the full corpus on one runner. A changed decode still triggers the usual
 hold for separate quality evaluation.
 
+## Editing a software AVC movie
+
+Enable `EFFECTCRAFT_TESSERA_REVISION_INPUTS=1` on both the seed and edited
+export with a persistent cache. This experiment stores verified 8-bit CPU
+4:2:0 pictures for eligible generated scenes. A changed movie starts a fresh
+encoder at frame zero. The label `cached inputs re-encoded` counts pictures
+that skipped drawing and conversion. Only packet replay counts toward
+`reused_frames`. The umbrella TESSERA switch also enables this feature. Set
+the individual switch to zero to isolate other reuse paths.
+
+This can increase disk writes. It declines external footage, nested sources,
+high bit depth, hardware and parallel GOP encoding. Compare a cold export,
+unchanged repeat, two-frame edit and undo against a fresh export of each
+version. A source change or cache purge must never publish a stale movie.
+Timing and peak memory for the integrated path remain unmeasured.
+
 ## Trying the engine
 
 Set `EFFECTCRAFT_TESSERA=1` for a native export to enable the [exact reuse paths](docs/tessera/switch.md).
