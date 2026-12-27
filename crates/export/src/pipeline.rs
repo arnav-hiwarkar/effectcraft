@@ -1074,6 +1074,13 @@ impl<'a> Cx<'a> {
                 if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
                     label.push_str(", streamed complete video from disk");
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(kept) = self.kept.get() {
+                    let hits = kept.input_hits.load(std::sync::atomic::Ordering::Relaxed);
+                    if hits > 0 {
+                        label.push_str(&format!(", {hits} cached inputs re-encoded"));
+                    }
+                }
                 if let Some(choice) = self.h264_auto.get() {
                     label.push_str(&choice.summary());
                 } else if self.output.format == OutputFormat::H264

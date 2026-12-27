@@ -29,6 +29,8 @@ use rayon::prelude::*;
 
 use crate::{Cx, Job, JobRenderer};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod inputs;
 mod merkle;
 #[cfg(not(target_arch = "wasm32"))]
 mod segment;
@@ -112,6 +114,9 @@ pub(crate) struct Kept<'a> {
     room: AtomicU64,
     /// Frames taken from an earlier export.
     pub reused: AtomicU64,
+    /// Rendered inputs only. Each still passes through the encoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub input_hits: AtomicU64,
     /// By output frame, until its piece is put away.
     reads: Mutex<HashMap<u64, ReadFiles>>,
     /// The keys of what this job put away.
@@ -167,6 +172,8 @@ impl<'a> Kept<'a> {
             started: SystemTime::now(),
             room: AtomicU64::new(if private && job.sink.is_none() { 0 } else { cache.limit_bytes() / 4 }),
             reused: AtomicU64::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            input_hits: AtomicU64::new(0),
             reads: Mutex::default(),
             done: Mutex::default(),
         })
