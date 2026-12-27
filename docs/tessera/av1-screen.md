@@ -62,7 +62,7 @@ and verify frame count, ordering, seek points, colour and audio sync.
 Measure actual video bytes, decoded quality including chroma, encoder time
 including trial, and end-to-end time including publication. Compare at
 matched quality and inspect text edges. Reject any correctness regression.
-Drop the performance hypothesis if titles and cards gain less than 1.3×
-in speed and save less than 10% in bytes. Report the worst scene separately.
+Drop the performance hypothesis if either titles or cards gain less than
+1.3× in speed at equal VMAF. Report byte savings separately.
 If the unaffected critical path alone takes more than 10% of baseline export
 time, search changes alone cannot yield a 10× export in that regime.

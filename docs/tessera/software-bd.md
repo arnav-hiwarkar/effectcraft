@@ -139,9 +139,9 @@ head  manifest_sha256  scene  case_sha256  route  verified  kbps  video_bytes  w
 
 Integrate median time and bytes at equal quality for each of five
 metrics with all AV1 pairing and overlap rules. For each of `title`
-and `cards`, look for at least 1.3× speed or 10% fewer bytes at matched
-VMAF. If neither scene reaches either threshold on a complete corpus,
-kill the hypothesis. A slower and larger result on any metric also
+and `cards`, require at least 1.3× speed at matched VMAF. If either
+scene misses on a complete corpus, kill the speed hypothesis regardless
+of byte savings. A slower and larger result on any metric also
 kills it. Both graphics scenes must qualify with no positive BD-rate
 or slowdown anywhere, including local fitted penalties, to emit
 `CONTROL` (exit 0). Otherwise hold.

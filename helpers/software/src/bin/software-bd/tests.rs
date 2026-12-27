@@ -285,8 +285,13 @@ fn faster_footage_cannot_substitute_for_matched_vmaf_graphics_evidence() {
     for p in &mut corpus.scenes.get_mut("title").unwrap().candidate {
         p.bytes = p.bytes * 9 / 10;
     }
-    assert_eq!(evaluate(corpus.clone(), mode), Verdict::Hold);
+    // A byte saving alone cannot qualify a graphics scene for a speed claim.
+    assert_eq!(evaluate(corpus.clone(), mode), Verdict::ScreenMiss);
     for p in &mut corpus.scenes.get_mut("cards").unwrap().candidate {
+        p.micros = Some(300);
+    }
+    assert_eq!(evaluate(corpus.clone(), mode), Verdict::ScreenMiss);
+    for p in &mut corpus.scenes.get_mut("title").unwrap().candidate {
         p.micros = Some(300);
     }
     assert_eq!(evaluate(corpus.clone(), mode), Verdict::ScreenSignal);
