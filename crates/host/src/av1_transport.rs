@@ -140,7 +140,7 @@ fn send_control(out: &mut impl Write, message: Message, stop: &AtomicBool) -> io
 // Exactly one request at a time. Acknowledgement after the consumer returns prevents
 // the worker allocating the next packet while the previous one is still in transit.
 enum Event {
-    Input { size: (u16, u16), reply: SyncSender<Option<PendingPicture>> },
+    Input { first: Option<Message>, size: (u16, u16), reply: SyncSender<Option<PendingPicture>> },
     Output(Message, SyncSender<()>),
     Done(io::Result<()>),
 }
@@ -256,8 +256,12 @@ fn pump(
     };
     loop {
         match next_event(events, abort)? {
-            Event::Input { size, reply } => {
+            Event::Input { first, size, reply } => {
                 ready()?;
+                if let Some(message) = first {
+                    consume(message)?;
+                    ready()?;
+                }
                 let frame = frames.next().transpose()?;
                 active(abort)?;
                 let frame = frame.map(|picture| PendingPicture::new(picture, size)).transpose()?;
@@ -308,16 +312,13 @@ fn transfer(
     send_control(&mut output, session.open_requested(request, slots)?, stop)?;
     let opened = receive(&mut input, &mut session)?;
     let config = session.receipt().ok_or_else(|| invalid("missing software AV1 receipt"))?.config;
-    deliver(events, opened)?;
+    // Opened and the next due packet each immediately precede an input pull.
+    // One reply acknowledges delivery and supplies the picture (or EOF).
+    let mut first = Some(opened);
 
     loop {
-        // The producer may need the packet callback to free capacity. A slot
-        // echo alone cannot restore picture credit. Short tails still need Flush.
-        while session.packet_due() {
-            receive_progress(&mut input, &mut session, events)?;
-        }
         let (tx, rx) = sync_channel(1);
-        events.send(Event::Input { size: (config.width, config.height), reply: tx }).map_err(disconnected)?;
+        events.send(Event::Input { first: first.take(), size: (config.width, config.height), reply: tx }).map_err(disconnected)?;
         let Some(picture) = rx.recv().map_err(disconnected)? else { break };
         let pts = picture.pts;
         let slot = loop {
@@ -331,6 +332,16 @@ fn transfer(
         file.seek(SeekFrom::Start(range.start as u64))?;
         picture.write_planes(&mut file, range.len(), stop)?;
         send_control(&mut output, session.submit(slot, pts)?, stop)?;
+
+        // A submission can put us at most one packet beyond the declared
+        // delay. Slot echoes do not restore that credit. Leave short tails
+        // for Flush and never request another input while draining.
+        while session.packet_due() {
+            if let packet @ Message::Packet { .. } = receive(&mut input, &mut session)? {
+                first = Some(packet);
+                break;
+            }
+        }
     }
 
     send_control(&mut output, session.flush()?, stop)?;
