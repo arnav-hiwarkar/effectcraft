@@ -2,9 +2,14 @@
 //! length-prefixed samples in decoding order. Keep probe bytes out of
 //! movie rate observations.
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use craft_video::h264::decode::slice::PocState as AvcPoc;
-use craft_video::hevc::decode::{dpb::PocState as HevcPoc, slice::SliceHeader};
+use craft_video::hevc::decode::{
+    dpb::{Dpb, OutputMeta, PocState as HevcPoc},
+    params::Sps,
+    slice::SliceHeader,
+};
 
 use super::{HardwareCodec, HardwareRequest, Headers, Packet, Readback, headers::Slices, next_nal, picture};
 
@@ -86,6 +91,80 @@ impl HardwareRequest {
     }
 }
 
+/// Replay the decoder's reference marking and output decisions with
+/// unit-valued pictures. No pixel buffers or per-GOP history are needed.
+#[derive(Default)]
+struct HevcBuffer {
+    pictures: Dpb<()>,
+    shown: Option<i32>,
+}
+
+impl HevcBuffer {
+    fn push(&mut self, sps: &Sps, slice: &SliceHeader, poc: i32) -> Result<(), String> {
+        let limit = sps.max_dec_pic_buffering as usize;
+        if !(1..=16).contains(&limit) || sps.max_num_reorder > 1 || sps.max_num_reorder as usize >= limit {
+            return Err("invalid HEVC B1 picture buffer limits".into());
+        }
+        let dpb = &mut self.pictures;
+        dpb.max_dec_pic_buffering = limit;
+        dpb.max_num_reorder = sps.max_num_reorder as usize;
+        dpb.max_latency = match sps.max_latency_increase_plus1 {
+            0 => 0,
+            n => n.checked_add(sps.max_num_reorder).ok_or("HEVC B1 latency overflow")? - 1,
+        };
+        let mut out = Vec::new();
+        if slice.nal.is_idr() {
+            // The parser has already forbidden dropping prior output.
+            // At most one picture remains to emit from the old group.
+            dpb.flush(&mut out);
+            out.clear();
+            self.shown = None;
+        } else {
+            // apply_rps uses signed POC arithmetic. Bound derived values
+            // before resolving even the entries marked for later use.
+            let modulus = sps.max_poc_lsb();
+            if poc < 0
+                || slice.st_rps.s0.iter().chain(&slice.st_rps.s1).any(|&(delta, _)| poc.checked_add(delta).is_none())
+                || slice.lt.iter().any(|&(_, _, present, cycles)| present && cycles > (i32::MAX / modulus) as u32)
+            {
+                return Err("HEVC B1 reference picture order overflow".into());
+            }
+            let mut missing = false;
+            dpb.apply_rps(slice, poc, modulus, false, &mut |_| missing = true).map_err(|e| e.to_string())?;
+            if missing {
+                return Err("missing HEVC B1 reference picture".into());
+            }
+            dpb.bump_before_decode(&mut out);
+            if dpb.entries.len() >= limit {
+                return Err("HEVC B1 references leave no room for the next picture".into());
+            }
+            // A full buffer can force an anchor out before its B even
+            // when the POC sequence and composition offsets are legal.
+            if self.shown.is_some_and(|prev| prev >= poc) || out.iter().any(|prev| prev.poc >= poc) {
+                return Err("HEVC B1 coded picture order would move output backward".into());
+            }
+        }
+        let vui = sps.vui.clone().unwrap_or_default();
+        let meta = OutputMeta {
+            pts: i64::from(poc),
+            key: slice.nal.is_idr(),
+            crop: sps.crop_rect(),
+            full_range: vui.full_range,
+            colour_primaries: vui.colour_primaries,
+            transfer_characteristics: vui.transfer_characteristics,
+            matrix_coefficients: vui.matrix_coefficients,
+            sar: vui.sar,
+            bit_depth: sps.bit_depth_luma,
+            draft: false,
+        };
+        dpb.insert((), poc, true, Arc::new(meta), &mut out);
+        if let Some(last) = out.last() {
+            self.shown = Some(last.poc);
+        }
+        Ok(())
+    }
+}
+
 /// POC wraps in the bitstream. Compare the decoder's reconstructed values
 /// in display order without assuming a fixed number of POC units per frame.
 #[derive(Default)]
@@ -93,6 +172,7 @@ struct Order {
     avc: AvcPoc,
     avc_ref_num: u32,
     hevc: HevcPoc,
+    hevc_buffer: HevcBuffer,
     last: Option<i32>,
     future: Option<i32>,
 }
@@ -139,6 +219,7 @@ impl Order {
                     return Err("HEVC B1 picture order overflow".into());
                 }
                 let poc = self.hevc.compute(slice, modulus, slice.nal.is_irap());
+                self.hevc_buffer.push(sps, slice, poc)?;
                 self.hevc.update(slice, poc);
                 Ok(poc)
             }
@@ -238,7 +319,7 @@ impl RateWindow {
 #[cfg(test)]
 mod tests {
     use super::super::{HardwarePacket, Samples};
-    use super::{HardwareCodec, HardwareRequest, Headers, Kind, Order, Output, Packet, RateWindow, Readback, avc_prediction};
+    use super::{HardwareCodec, HardwareRequest, Headers, HevcBuffer, Kind, Order, Output, Packet, RateWindow, Readback, avc_prediction};
 
     #[test]
     fn reordered_movie_requires_the_b_slice_on_the_early_display_tick() {
@@ -334,6 +415,7 @@ mod tests {
         let sps = std::sync::Arc::make_mut(sps);
         sps.log2_max_poc_lsb = 4;
         sps.max_sub_layers_minus1 = 1;
+        let limit = sps.max_dec_pic_buffering as usize;
         let mut order = Order::default();
         r.keyint = 100_000;
         r.frames = 1026;
@@ -357,6 +439,7 @@ mod tests {
             inter.hevc.as_mut().unwrap().poc_lsb = local % 16;
             let poc = order.decode(&headers, if idr { &key } else { &inter }).unwrap();
             assert_eq!(poc, local as i32);
+            assert!(order.hevc_buffer.pictures.entries.len() <= limit);
             let p = samples.one(packet(i64::from(n), idr)).unwrap();
             order.accept(if idr { Kind::Idr } else { Kind::P }, i64::from(p.cto), 1001, poc).unwrap();
         }
@@ -371,6 +454,49 @@ mod tests {
         assert!(samples.one(replay).is_err());
         samples.one(packet(1025, false)).unwrap();
         samples.complete().unwrap();
+    }
+
+    #[test]
+    fn hevc_reference_marking_must_leave_room_to_show_the_b_before_its_anchor() {
+        let (_, headers, data) = pictures(HardwareCodec::Hevc);
+        let mut readback = Readback::default();
+        let key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap().hevc.unwrap();
+        let mut anchor = headers.parse_slices(&data[1], &mut readback, None, true).unwrap().hevc.unwrap();
+        let Headers::Hevc { sps, .. } = headers else { unreachable!() };
+        let mut sps = (*sps).clone();
+        sps.max_num_reorder = 1;
+        let mut b = anchor.clone();
+        b.slice_type = craft_video::hevc::decode::slice::SliceType::B;
+        b.nal.nal_type = 0;
+        anchor.poc_lsb = 2;
+        anchor.st_rps.s0 = vec![(-2, true)];
+        let start = |limit| {
+            let mut config = sps.clone();
+            config.max_dec_pic_buffering = limit;
+            let mut buffer = HevcBuffer::default();
+            buffer.push(&config, &key, 0).unwrap();
+            buffer.push(&config, &anchor, 2).unwrap();
+            (buffer, config)
+        };
+        // B uses only the IDR. Releasing the future anchor as a
+        // reference still leaves it pending for display.
+        let (mut tight, config) = start(2);
+        assert!(tight.push(&config, &b, 1).unwrap_err().contains("backward"));
+        b.st_rps.s1 = vec![(1, true)];
+        let (mut full, config) = start(2);
+        assert!(full.push(&config, &b, 1).unwrap_err().contains("no room"));
+        let (mut ok, config) = start(3);
+        ok.push(&config, &b, 1).unwrap();
+        assert_eq!(ok.shown, Some(1));
+        ok.push(&config, &key, 0).unwrap();
+        // The old B at POC 1 is gone. An unused entry can be absent,
+        // but asking the next anchor to predict from it must fail.
+        let mut stale = anchor.clone();
+        stale.st_rps.s0.insert(0, (-1, false));
+        ok.push(&config, &stale, 2).unwrap();
+        ok.push(&config, &key, 0).unwrap();
+        stale.st_rps.s0[0].1 = true;
+        assert!(ok.push(&config, &stale, 2).unwrap_err().contains("missing"));
     }
 
     #[test]
