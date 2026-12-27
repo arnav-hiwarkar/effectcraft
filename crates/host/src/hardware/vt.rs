@@ -275,6 +275,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_offline_peak_declines_before_any_helper_or_movie_input() -> Result<(), String> {
+        let mut row = calibration();
+        row.as_object_mut().unwrap().remove("vt_quality_permille");
+        row["frames"] = json!(60);
+        row["match_video_bytes"] = json!(3_003_000);
+        row["bitrate_kbps"] = json!(12000);
+        row["max_kbps"] = json!(12000);
+        row["max_frame_qp"] = json!(26);
+        let mut trial = adapter(json!([row]))?;
+        trial.command = Box::new(|| panic!("an impossible matched average started the helper"));
+        let encoder = VideoHelperEncoder::from_adapters(vec![trial])?;
+        assert!(matches!(encoder.open(&request(), None), Err(HardwareRefusal::Declined(why)) if why.contains("one-second limit")));
+        Ok(())
+    }
+
+    #[test]
     fn refusal_happens_before_start_and_cancellation_still_wins() -> Result<(), String> {
         let mut deep = calibration();
         deep["bit_depth"] = json!(10);

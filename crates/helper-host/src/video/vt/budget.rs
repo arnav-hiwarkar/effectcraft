@@ -1,12 +1,36 @@
-//! Exact scalar trials only. Reject an impossible result as soon as the
+//! Exact rate trials. Reject an impossible result as soon as the
 //! copied video samples prove it. Never extrapolate from their average size.
 use std::collections::VecDeque;
 
 use super::Point;
 
 pub(super) struct Budget {
-    reference: Option<(u64, u64)>,
+    target: Option<Target>,
     peak: Option<Peak>,
+}
+
+struct Target {
+    frames: u64,
+    low: u128,
+    high: u128,
+}
+
+impl Target {
+    // Point has validated the cadence, measured payload and bitrate.
+    // Round inward only once. Offline trials must satisfy both the
+    // reference range and the ±5% average at the exact rational duration.
+    fn new(point: &Point) -> Option<Self> {
+        let frames = point.frames?;
+        let reference = u128::from(point.match_video_bytes?);
+        let (low, high) = if point.offline() {
+            let [num, den] = point.rate.map(u128::from);
+            let target = u128::from(point.bitrate_kbps) * 125 * u128::from(frames) * den;
+            ((target * 19).div_ceil(num * 20).max(reference), (target * 21 / (num * 20)).min(reference * 3 / 2))
+        } else {
+            ((reference * 19).div_ceil(20), reference * 21 / 20)
+        };
+        Some(Self { frames, low, high: high.min(u128::from(u64::MAX)) })
+    }
 }
 
 struct Peak {
@@ -27,14 +51,14 @@ impl Budget {
         // At fixed cadence with no reorder, each half-open decode second
         // contains at most ceil(num / den) whole sample starts.
         let peak = point.max_kbps.map(|kbps| Peak { samples: num.div_ceil(den), limit: kbps * 125, sizes: VecDeque::new(), bytes: 0 });
-        Self { reference: point.frames.zip(point.match_video_bytes), peak }
+        Self { target: Target::new(point), peak }
     }
 
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         // Bound the rolling history to 256 KiB of sample lengths, even if
         // a caller supplies a timebase far outside normal video rates.
         if self.peak.as_ref().is_some_and(|peak| peak.samples > 65_536) {
-            return Err("VT quality peak needs more than 65536 samples of history");
+            return Err("VT rate peak needs more than 65536 samples of history");
         }
         self.reachable(0, 0)
     }
@@ -47,7 +71,7 @@ impl Budget {
                 peak.bytes -= u64::from(old);
             }
             if len > u64::from(peak.limit) - peak.bytes {
-                return Err("VT quality exceeded the one-second video byte limit");
+                return Err("VT exceeded the one-second video byte limit");
             }
             peak.bytes += len;
             peak.sizes.push_back(len as u32);
@@ -56,18 +80,21 @@ impl Budget {
     }
 
     fn reachable(&self, frames: u64, bytes: u64) -> Result<(), &'static str> {
-        let Some((count, reference)) = self.reference else { return Ok(()) };
-        let remaining = count.checked_sub(frames).ok_or("VT quality delivered extra pictures")?;
-        let reference = u128::from(reference);
+        let Some(target) = &self.target else { return Ok(()) };
+        if target.low > target.high {
+            return Err("no representable VT payload meets both the reference and average");
+        }
+        let count = target.frames;
+        let remaining = count.checked_sub(frames).ok_or("VT delivered extra pictures")?;
         let bytes = u128::from(bytes);
         // jobs::place rejects empty packets. Debit one byte per owed
         // picture, including pictures delayed until the flush batch.
         let minimum = bytes + u128::from(remaining);
-        if minimum * 20 > reference * 21 {
-            return Err("VT quality cannot fit the remaining pictures in the matched video byte budget");
+        if minimum > target.high {
+            return Err("VT cannot fit the remaining pictures in the matched video byte budget");
         }
-        if remaining == 0 && bytes * 20 < reference * 19 {
-            return Err("VT quality finished below the matched video byte budget");
+        if remaining == 0 && bytes < target.low {
+            return Err("VT finished below the matched video byte budget");
         }
         if let Some(peak) = &self.peak {
             let window = count.min(u64::from(peak.samples));
@@ -76,15 +103,15 @@ impl Budget {
             // must still have room for the other pictures. Once full, each
             // new picture displaces at least one byte from the old window.
             if peak.bytes + window.saturating_sub(frames) > limit {
-                return Err("VT quality cannot fit the first window under the one-second limit");
+                return Err("VT cannot fit the first window under the one-second limit");
             }
             // After the one-byte floor, every group of up to 'window'
             // pictures has at most (limit - window) excess bytes. Even a
             // partial tail is contained in a full window ending at EOF.
             let groups = remaining.div_ceil(window);
             let possible = minimum + u128::from(groups) * u128::from(limit - window);
-            if possible * 20 < reference * 19 {
-                return Err("VT quality cannot reach the matched video byte budget under the one-second limit");
+            if possible < target.low {
+                return Err("VT cannot reach the matched video byte budget under the one-second limit");
             }
         }
         Ok(())
@@ -124,6 +151,51 @@ mod tests {
         point.max_kbps = Some(point.bitrate_kbps);
         point.argument().unwrap();
         assert!(Trial::new(&point).packet_limit().is_none());
+    }
+
+    #[test]
+    fn matched_averages_check_the_shifted_peak_even_when_the_total_fits() {
+        for ceiling in [None, Some(26)] {
+            let mut p = scalar([3, 1], 4, 1000);
+            p.vt_quality_permille = None;
+            p.fallback_kbps = 6;
+            p.bitrate_kbps = 6;
+            p.max_frame_qp = ceiling;
+            p.argument().unwrap();
+            let run = |time, tail| {
+                let mut trial = Trial::new(&p);
+                assert!(trial.packet_limit().is_none());
+                for (index, len) in [10, 500, 490].into_iter().enumerate() {
+                    deliver(&mut trial, Some(index as u64), index as i64, len)?;
+                }
+                deliver(&mut trial, None, time, tail)
+            };
+            assert!(run(3, 10).is_ok());
+            assert!(matches!(run(3, 11), Err(Rejection::Budget(_))));
+            assert!(matches!(run(2, 10), Err(Rejection::Protocol(_))));
+        }
+    }
+
+    #[test]
+    fn offline_fractional_average_intersects_the_software_floor_and_hard_peak() {
+        let mut p = scalar([30000, 1001], 60, 3_003_000);
+        p.vt_quality_permille = None;
+        p.bitrate_kbps = 12000;
+        p.max_frame_qp = Some(24);
+        p.max_kbps = Some(12011);
+        assert!(p.argument().is_err());
+        p.max_kbps = Some(12012);
+        p.argument().unwrap();
+        let mut trial = Trial::new(&p);
+        for i in 0..60 {
+            deliver(&mut trial, Some(i), i as i64 * 1001, 50_050).unwrap();
+        }
+        let mut late = Trial::new(&p);
+        for i in 0..29 {
+            deliver(&mut late, Some(i), i as i64 * 1001, 50_050).unwrap();
+        }
+        // Even a saturated second window cannot replace the missing byte.
+        assert!(matches!(deliver(&mut late, Some(29), 29 * 1001, 50_049), Err(Rejection::Budget(_))));
     }
 
     #[test]

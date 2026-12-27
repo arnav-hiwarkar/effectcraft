@@ -109,11 +109,13 @@ impl Point {
             if target < reference || target * 2 > reference * 3 {
                 return Err("offline VT average must target 1.0 to 1.5 times software video bytes");
             }
-            return Ok(());
+            return budget::Budget::new(self).validate();
         }
         match (self.bitrate_kbps, self.vt_quality_permille) {
             (0, Some(1..=1000)) => budget::Budget::new(self).validate(),
-            (n, None) if n == self.fallback_kbps && n <= i32::MAX as u32 / 1000 => Ok(()),
+            (n, None) if n == self.fallback_kbps && n <= i32::MAX as u32 / 1000 => {
+                if self.frames.is_some() { budget::Budget::new(self).validate() } else { Ok(()) }
+            }
             _ => Err("request the original average or VT quality 1..1000 with zero bitrate"),
         }
     }
@@ -272,12 +274,14 @@ pub(super) struct Trial {
 
 impl Trial {
     pub(super) fn new(point: &Point) -> Self {
-        Self { expected: point.receipt(), budget: point.vt_quality_permille.map(|_| budget::Budget::new(point)), frames: 0, bytes: 0 }
+        let guarded = point.vt_quality_permille.is_some() || point.frames.is_some();
+        Self { expected: point.receipt(), budget: guarded.then(|| budget::Budget::new(point)), frames: 0, bytes: 0 }
     }
 
-    /// Every scalar sample belongs to a rolling second checked by Budget.
-    /// No such proof follows from a requested average or an offline QP.
+    /// Keep the existing scalar-only exchange sizing policy. Guarded
+    /// averages use the normal slots even when the driver misses a peak.
     pub(super) fn packet_limit(&self) -> Option<u64> {
+        self.expected.vt_quality_permille?;
         self.budget.as_ref()?.packet_limit()
     }
 
@@ -306,7 +310,7 @@ impl Trial {
                     if let Some(budget) = &mut self.budget {
                         let time = i128::from(index) * i128::from(self.expected.rate[1]);
                         if i128::from(packet.dts) != time || packet.pts != packet.dts {
-                            return Err(Rejection::Protocol("VT quality sample does not match the calibrated decode timeline"));
+                            return Err(Rejection::Protocol("VT sample does not match the calibrated decode timeline"));
                         }
                         budget.observe(packet.len, self.frames, self.bytes).map_err(Rejection::Budget)?;
                     }
@@ -339,6 +343,12 @@ impl Trial {
         let mut detail = format!("{reason} after {} video bytes in {} samples", self.bytes, self.frames);
         if let Some(q) = self.expected.vt_quality_permille {
             detail.push_str(&format!(", quality {q}/1000"));
+        }
+        if let Some(average) = self.expected.average_bps {
+            detail.push_str(&format!(", average {average} bits per second"));
+        }
+        if let Some(qp) = self.expected.max_frame_qp {
+            detail.push_str(&format!(", maximum frame QP {qp}"));
         }
         if let (Some(frames), Some(bytes)) = (self.expected.frames, self.expected.match_video_bytes) {
             detail.push_str(&format!(", reference {bytes} bytes in {frames} frames"));
@@ -606,8 +616,8 @@ mod tests {
         let run = |prepared: &Value, final_plan: &Value, total: u64| {
             let mut trial = Trial::new(&p);
             trial.observe(&opened(None), &json!({"vt_rate_v1":prepared}).to_string())?;
-            for (frame, len) in [(Some(0), 1000), (None, total - 1000)] {
-                let packets = vec![Packet { offset: 0, len, pts: 0, dts: 0, key: true }];
+            for (frame, len, time) in [(Some(0), 1000, 0), (None, total - 1000, 1)] {
+                let packets = vec![Packet { offset: 0, len, pts: time, dts: time, key: time == 0 }];
                 trial.observe(&Verdict::Packets { job: 1, frame, slot: frame.map(|_| 0), packets }, "")?;
             }
             let done = json!({"vt_frames":2, "vt_video_bytes":total, "vt_rate_v1":final_plan});
@@ -632,7 +642,8 @@ mod tests {
         let deliver = |bytes: u64, receipt: Value| {
             let mut trial = Trial::new(&point(average()));
             for (frame, len) in [(Some(0), 20), (Some(1), 0), (None, bytes - 20)] {
-                let packets = if len == 0 { vec![] } else { vec![Packet { offset: 9, len, pts: 0, dts: 0, key: true }] };
+                let time = if frame.is_none() { 1001 } else { 0 };
+                let packets = if len == 0 { vec![] } else { vec![Packet { offset: 9, len, pts: time, dts: time, key: time == 0 }] };
                 trial.observe(&Verdict::Packets { job: 1, frame, slot: frame.map(|_| 0), packets }, "")?;
             }
             trial.observe(&Verdict::Flushed { job: 1 }, &receipt.to_string())
