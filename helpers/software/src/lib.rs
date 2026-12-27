@@ -412,10 +412,38 @@ fn run<F: InputPicture>(
     let mut receipt = DrainReceipt::new(request, install.expected_sha256, slots.usage);
     process::stream(&binary, &mut receipt, cancelled, slots.free, fill, consume)?;
     process::check_cancel(cancelled)?;
+    receipt.validate(request, install.expected_sha256)?;
     Ok(receipt)
 }
 
 impl DrainReceipt {
+    /// Cross-check the writer, packet reader and settings reader against
+    /// the admitted request before any provisional output can be published.
+    fn validate(&self, request: Request, pin: [u8; 32]) -> io::Result<()> {
+        let frames = request.frames;
+        let bytes = request.plane_bytes().into_iter().sum::<usize>() as u64;
+        let offline = matches!(request.provider, Provider::SvtAv1Offline(_));
+        let limit = if offline { process::WINDOW - 1 } else { process::WINDOW };
+        let ring_ok = self.ring.as_ref().is_none_or(|ring| {
+            let slots = frames.min(2);
+            ring.slots == slots as usize && ring.reuses == frames - slots && ring.capacity_bytes as u64 >= bytes * u64::from(slots)
+        });
+        if self.requested != request
+            || self.executable_sha256 != pin
+            || self.frames_written != frames
+            || self.packets != frames
+            || self.input_bytes != bytes * u64::from(frames)
+            || self.payload_bytes < u64::from(frames)
+            || !(1..=limit.min(frames)).contains(&self.peak_outstanding)
+            || !(1..=self.peak_outstanding).contains(&self.starts_at_first_packet)
+            || self.reported_settings.is_some() != offline
+            || !ring_ok
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent software encoder drain receipt"));
+        }
+        Ok(())
+    }
+
     fn new(request: Request, digest: [u8; 32], ring: Option<RingUsage>) -> Self {
         Self {
             requested: request,
@@ -430,5 +458,50 @@ impl DrainReceipt {
             payload_bytes: 0,
             peak_outstanding: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn receipt_rejects_short_writes_wrong_depth_lost_credits_and_missing_settings() {
+        let request = Request {
+            provider: Provider::FfmpegX265P010,
+            width: 64,
+            height: 64,
+            frames: 60,
+            fps_num: 30,
+            fps_den: 1,
+            keyint: 30,
+            threads: 2,
+            target_kbps: 500,
+        };
+        let mut receipt = DrainReceipt::new(request, [5; 32], None);
+        receipt.frames_written = 60;
+        receipt.input_bytes = 60 * 64 * 64 * 3;
+        receipt.packets = 60;
+        receipt.payload_bytes = 6000;
+        receipt.starts_at_first_packet = 2;
+        receipt.peak_outstanding = 3;
+        assert!(receipt.validate(request, [5; 32]).is_ok());
+        assert!(receipt.validate(request, [4; 32]).is_err());
+        receipt.frames_written -= 1;
+        assert!(receipt.validate(request, [5; 32]).is_err());
+        receipt.frames_written += 1;
+        receipt.input_bytes /= 2;
+        assert!(receipt.validate(request, [5; 32]).is_err());
+        let quality = Request { provider: Provider::SvtAv1Offline(19), target_kbps: 0, keyint: 60, ..request };
+        receipt.requested = quality;
+        assert!(receipt.validate(quality, [5; 32]).is_err());
+        receipt.reported_settings = Some("confirmed".into());
+        receipt.ring = Some(RingUsage { slots: 2, capacity_bytes: 12288, reuses: 58 });
+        assert!(receipt.validate(quality, [5; 32]).is_ok());
+        receipt.ring.as_mut().unwrap().reuses -= 1;
+        assert!(receipt.validate(quality, [5; 32]).is_err());
+        receipt.ring = None;
+        receipt.peak_outstanding = process::WINDOW;
+        assert!(receipt.validate(quality, [5; 32]).is_err());
     }
 }
