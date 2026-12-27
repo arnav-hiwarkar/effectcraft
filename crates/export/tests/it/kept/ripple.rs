@@ -83,6 +83,7 @@ fn ripple_key_census() {
     assert!(edited[start..start + length].iter().all(|key| !stored.contains(key)));
     let aligned = edited[..start].iter().chain(&edited[start + length..]).zip(&original).filter(|(a, b)| a == b).count();
     assert_eq!(hits, aligned, "a different pose matched a cached picture");
+    assert_eq!(hits, original.len(), "a picture lost its key by moving");
     let mut output = OutputModule::for_format(OutputFormat::Hevc);
     output.codec.rate_control = RateControlMode::Quality;
     let group = output.keyint(RATE.as_f64()) as usize;

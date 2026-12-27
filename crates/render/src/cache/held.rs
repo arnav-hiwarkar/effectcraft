@@ -226,10 +226,54 @@ impl<'r, 'a> Walk<'r, 'a> {
         let now = self.layers::<H>(ctx, blurred, depth)?;
         now.hash(h);
         let blur = self.r.key_uses_shutter(ctx.comp, blurred);
-        if blur && (depth > 0 || !self.still_around::<H>(ctx, now, blurred)?) {
+        if blur && (depth > 0 || !(self.still_around::<H>(ctx, now, blurred)? || self.shutter_reads(h, ctx))) {
             self.reads_times(h, ctx.time);
         }
         Some(())
+    }
+
+    /// For keys that hold after an edit: folds in all that the outermost comp's shutter can see
+    /// from the context time, the layers that are on within its reach and what those look at, each
+    /// over all of its own time. Every sample is some way from the context time, so their places
+    /// count from there. `false`, with nothing folded in: the shutter reaches further, or one of
+    /// the layers looks at times of its own.
+    fn shutter_reads(&self, h: &mut impl KeyState, ctx: &EvalCtx<'a>) -> bool {
+        let Some(a) = &self.across else { return false };
+        let frame = ctx.comp.frame_rate.frame_duration().0;
+        let (after, before) = ctx.comp.shutter_margin();
+        if after.max(before).0 > SHUTTER_REACH * frame || !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() {
+            return false;
+        }
+        // (an accelerator compares a layer with one frame earlier too)
+        let reach = (SHUTTER_REACH + 1) * frame;
+        let from_now = |t: Tick| t.0.saturating_sub(ctx.time.0);
+        let near = |l: &&Layer| from_now(l.in_point) <= reach && from_now(l.out_point) > -reach;
+        let seen = looked_at(ctx, ctx.comp.layers.iter().filter(|l| near(l) || l.is_camera() || l.is_light()).collect());
+        let layers: Vec<&Layer> = ctx.comp.layers.iter().filter(|l| seen.contains(&l.id.0)).collect();
+        if layers.iter().any(|l| {
+            l.auto_orient == AutoOrient::AlongPath
+                || l.source.is_model()
+                || may_read_time(l)
+                || time_dependent(l, true)
+                || per_character_expressions(l)
+                || super::across::looks_elsewhere(l)
+        }) {
+            return false;
+        }
+        for l in layers {
+            a.keys.moving(ctx, l).hash(h);
+            (from_now(l.in_point).clamp(-reach, reach), from_now(l.out_point).clamp(-reach, reach)).hash(h);
+            // (a backdrop with nothing to play is the same wherever it starts)
+            let plays = matches!(l.source, LayerSource::Footage { .. } | LayerSource::Comp { .. }) || l.props.any_prop(&mut |p| !p.keys.is_empty());
+            plays.then(|| from_now(l.start_time)).hash(h);
+            if let Some(item) = l.source.item() {
+                a.keys.item(self.r.project, item).hash(h);
+            }
+            if let LayerSource::Comp { item } = l.source {
+                a.keys.content(self.r, item).hash(h);
+            }
+        }
+        true
     }
 
     /// Does nothing in the (outermost) comp move within its shutter's reach of the context time,
@@ -371,7 +415,8 @@ impl<'r, 'a> Walk<'r, 'a> {
                     // Frame blending looks at the times around, and analyses are kept by frame.
                     if crate::frames::frame_blend_mode(ctx, layer) != FrameBlend::Off {
                         self.reads_times(h, ctx.time);
-                    } else if layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
+                    } else if self.across.is_none() && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)) {
+                        // (across edits, the effects that have an analysis are counted as reading the time above)
                         ctx.time.0.hash(h);
                     }
                 }
@@ -408,7 +453,11 @@ impl<'r, 'a> Walk<'r, 'a> {
 /// what they and those look at (parents, mattes, layers picked in effects). Cameras and lights
 /// count throughout: a comp that has any is drawn another way.
 fn seen_layers(ctx: &EvalCtx) -> std::collections::HashSet<u64> {
-    let mut todo: Vec<&Layer> = ctx.comp.layers.iter().filter(|l| l.is_active_at(ctx.time) || l.is_camera() || l.is_light()).collect();
+    looked_at(ctx, ctx.comp.layers.iter().filter(|l| l.is_active_at(ctx.time) || l.is_camera() || l.is_light()).collect())
+}
+
+/// `todo` and all that they look at.
+fn looked_at<'a>(ctx: &EvalCtx<'a>, mut todo: Vec<&'a Layer>) -> std::collections::HashSet<u64> {
     let mut seen: std::collections::HashSet<u64> = todo.iter().map(|l| l.id.0).collect();
     while let Some(l) = todo.pop() {
         let mut read: Vec<u64> = l.referenced_layers().iter().map(|id| id.0).collect();
