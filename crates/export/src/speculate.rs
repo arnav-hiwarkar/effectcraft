@@ -17,7 +17,7 @@ use crate::credits::{self, Pool, Stage};
 use crate::encode::{VideoEncoder, output_codes};
 use crate::hevc_av1::{Av1, Hevc};
 use crate::kept::{Stream, StreamPlan};
-use crate::render_queue::{AudioOutput, OutputFormat, RateControlMode, RenderLog, RenderSettings, TimeSpan};
+use crate::render_queue::{AudioOutput, CodecProfile, OutputFormat, RateControlMode, RenderLog, RenderSettings, TimeSpan};
 use crate::{Cx, ExportError, Job, JobOptions, Progress, Report, Result};
 
 const SPOOL: u64 = 64 << 20;
@@ -230,6 +230,8 @@ impl Drop for Spool {
 
 struct Prepared {
     first_frame: i64,
+    format: OutputFormat,
+    profile: CodecProfile,
     spool: Spool,
     session: Session,
     started: Instant,
@@ -356,7 +358,7 @@ impl Speculator {
             self.receipt.wasted_frames += batch.pending;
             let session = Session { revision, groups: batch.groups.into() };
             *SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Arc::downgrade(&spool.cache), session.clone()));
-            self.ready = Some(Prepared { first_frame, spool, session, started });
+            self.ready = Some(Prepared { first_frame, format: job.output.format, profile: job.output.codec.profile, spool, session, started });
             return Ok(true);
         }
         self.receipt.wasted += cost;
@@ -367,6 +369,13 @@ impl Speculator {
     /// Consume the ticket once. A miss runs the original job unchanged.
     /// Count a hit only after successful publication and actual packet replay.
     pub fn export(&mut self, job: Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+        // Both fields are part of every action. Release an incompatible
+        // spool before constructing a probe encoder or starting fresh work.
+        if let Some(ticket) = &self.ready
+            && (ticket.format != job.output.format || ticket.profile != job.output.codec.profile)
+        {
+            self.discard();
+        }
         let Some(ticket) = self.ready.take() else {
             self.receipt.misses += 1;
             return crate::export(&job, progress);
