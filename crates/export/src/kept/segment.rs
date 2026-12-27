@@ -119,6 +119,36 @@ impl Order {
 }
 
 impl Stream<'_, '_> {
+    /// Continuous AVC may cut early, emit several samples together and
+    /// flush delayed pictures after the last input. A seal alone cannot
+    /// show that the samples cover the track exactly once in display order.
+    pub(super) fn preflight_movie(&self, clock: TrackClock, timings: impl ExactSizeIterator<Item = (bool, i32, u32)>) -> Option<()> {
+        if timings.len() as u64 != self.total || self.per_frame != 1 {
+            return None;
+        }
+        let avc = matches!(self.grid, super::Grid::Cuts(_));
+        let mut order = Order::new(avc.then_some(clock), timings.len())?;
+        let mut flushing = false;
+        for (i, (sync, offset, after)) in timings.enumerate() {
+            if i == 0 && !sync {
+                return None;
+            }
+            let taken = if avc && after == u32::MAX {
+                flushing = true;
+                u32::try_from(self.total).ok()?
+            } else {
+                if flushing {
+                    return None;
+                }
+                after
+            };
+            if !order.takes(i, offset, taken) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     /// No positive planner result is authority to replay. Effects can observe
     /// LUT stamps in the frame walk itself, including inside nested comps.
     pub(super) fn group_read(&self, piece: Piece) -> Option<Read> {
@@ -789,6 +819,54 @@ mod tests {
             proofs.retain(replacement).unwrap();
             assert_eq!(proofs.snapshots.len(), 3, "same path, different stamp");
             assert!(!proofs.valid(cache));
+        });
+    }
+
+    #[test]
+    fn a_sealed_avc_history_must_fill_the_track_before_buffered_or_streamed_delivery() {
+        use crate::kept::RateReuse;
+
+        with_stream(|original, _| {
+            let cache = original.kept.cache;
+            let output = OutputModule { keyframe_interval: 4, ..OutputModule::for_format(OutputFormat::H264) };
+            let job = Job {
+                output: &output,
+                options: JobOptions { strict_footage: true, cache_budget: Some(1), kept: Some(cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let plan = StreamPlan::mp4(&output, 4, 5);
+            let clock = TrackClock { step: 1, delay: 1 };
+            let cx = Cx::new(&job);
+            let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "avc".into()).unwrap();
+            stream.begin(0);
+            // Display positions 0, 3, 1, 2, 4 with a final flush.
+            for (i, (offset, taken)) in [(1, 1), (3, 4), (0, 4), (0, 4), (1, u64::MAX)].into_iter().enumerate() {
+                stream.kept.note(i as u64, ReadFiles::default());
+                stream.add(&[i as u8 + 1], None, i == 0 || i == 4, offset, taken);
+            }
+            stream.finish();
+            cache.flush();
+            let (Piece::Kept { key, .. }, _) = stream.history(Some(clock)).unwrap() else { panic!() };
+            let valid = cache.get_encoded(key).unwrap();
+            let replay = |policy| {
+                let mut cx = Cx::new(&job);
+                cx.rate_reuse = policy;
+                let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "avc".into()).unwrap();
+                let mut runs = Runs::movie(Some(&stream), 5, 1, clock.step, clock.delay);
+                let part = runs.next(0);
+                assert_eq!((part.start, part.end), (0, 5));
+                part.replay()
+            };
+            assert!(replay(RateReuse::Whole) && replay(RateReuse::Spill));
+            for (i, offset, after) in [(2, 1, 4), (2, 0, 3), (3, 0, u32::MAX - 1), (4, 2, u32::MAX)] {
+                let mut unit = valid.clone();
+                unit.packets[i].offset = offset;
+                unit.packets[i].after = after;
+                assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+                cache.flush();
+                assert!(!replay(RateReuse::Whole));
+                assert!(!replay(RateReuse::Spill));
+            }
         });
     }
 

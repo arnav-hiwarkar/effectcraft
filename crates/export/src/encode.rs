@@ -1969,7 +1969,8 @@ async fn movie_attempt<'a>(
     }
     let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
     check_movie_stop(job)?;
-    let mut runs = Runs::new(stream.as_ref(), total, plan.ahead(window.frames));
+    let delay = opening.first()?.media_start().unwrap_or(0);
+    let mut runs = Runs::movie(stream.as_ref(), total, plan.ahead(window.frames), rate.den, delay);
     runs.repeat(opening.lanes());
     let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, opening.first()?.as_ref(), &mut runs)?;
     let replay_parallel = first_run.is_none() && opening.parallel();
