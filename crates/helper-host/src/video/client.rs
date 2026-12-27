@@ -1045,8 +1045,12 @@ impl<'a> VideoHelper<'a> {
             if proven {
                 st.proven_repeats += 1;
             }
-            if dependent && let Some(observed) = &mut st.pressure {
-                observed.dependent_input();
+            if let Some(observed) = &mut st.pressure {
+                if dependent {
+                    observed.dependent_input();
+                } else {
+                    observed.fresh_input(planar);
+                }
             }
             let from_planes = planar || (!upload && st.previous_planar.is_some());
             st.previous_surface = (!from_planes && st.repeat_surface).then_some(frame);
@@ -1373,7 +1377,7 @@ impl<'a> VideoHelper<'a> {
                         let flush = Instant::now();
                         let mut summary = None;
                         if let Some(observed) = &st.pressure {
-                            summary = match observed.summary(&receipt, st.delay, st.picture.len) {
+                            summary = match observed.summary(&receipt, st.delay, st.picture) {
                                 Ok(summary) => summary,
                                 Err(why) => return Err(self.broke(why.into())),
                             };
