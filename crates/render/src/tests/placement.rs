@@ -172,6 +172,25 @@ fn fixed_local_blurs_skip_shutter_keys_but_returning_radii_and_turns_do_not() {
 }
 
 #[test]
+fn gpu_identity_adjustment_stops_being_redundant_after_a_blend_change() {
+    let (mut p, cid, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let background = solid(&mut p, &comp, [0.3; 3], 200, 100);
+    let mut adj = solid(&mut p, &comp, [1.0; 3], 100, 50);
+    adj.switches.adjustment = true;
+    p.comp_mut(cid).unwrap().layers.extend([adj, background]);
+    let draws_adjustment = |p: &Project| {
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts { backend: crate::Backend::Gpu, ..Default::default() });
+        r.gpu_export = true;
+        let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
+        r.gpu_draw_layers(&ctx, (200, 100)).iter().any(|l| l.switches.adjustment)
+    };
+    assert!(!draws_adjustment(&p));
+    p.comp_mut(cid).unwrap().layers[0].blend_mode = BlendMode::Screen;
+    assert!(draws_adjustment(&p));
+}
+
+#[test]
 fn gpu_panels_must_cover_each_pixel_of_an_inset_and_overwrite_its_colour() {
     let (mut p, cid, comp) = setup();
     p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
@@ -193,6 +212,7 @@ fn gpu_panels_must_cover_each_pixel_of_an_inset_and_overwrite_its_colour() {
     p.comp_mut(cid).unwrap().layers.extend([corner, lower, upper, inset, background]);
     let draws = |p: &Project, t, export| {
         let mut r = Renderer::new(p, &NoFootage, RenderOpts { backend: crate::Backend::Gpu, ..Default::default() });
+        r.gpu_cover_union = true;
         r.gpu_export = export;
         let ctx = r.eval_ctx(cid, t).unwrap();
         r.gpu_draw_layers(&ctx, (200, 100)).into_iter().map(|l| l.id).collect::<Vec<_>>()

@@ -202,6 +202,7 @@ fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32))
         None
     };
     let first = if cover.is_some() { solid + footage } else { solid };
+    log::trace!(target: "effectcraft_cover", "GPU visible={} hidden={first} solid={solid}", visible.len());
     r.read_hidden(ctx, &visible[..first]);
     VisibleRun { first, next: first, cover }
 }

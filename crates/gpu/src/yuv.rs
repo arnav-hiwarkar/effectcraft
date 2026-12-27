@@ -28,6 +28,8 @@ pub use traffic::{PackedPathTraffic, PackedTraffic};
 pub(crate) struct YuvPipe {
     #[cfg(not(target_arch = "wasm32"))]
     composite: [std::sync::OnceLock<Option<surface::CompositePipe>>; 9],
+    #[cfg(not(target_arch = "wasm32"))]
+    materialize_tail: bool,
     bgl: wgpu::BindGroupLayout,
     pipe: wgpu::ComputePipeline,
     master: std::sync::OnceLock<Option<wgpu::ComputePipeline>>,
@@ -86,6 +88,8 @@ impl YuvPipe {
                 surface: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 composite: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                materialize_tail: std::env::var_os("EFFECTCRAFT_GPU_MATERIALIZE_TAIL").is_some_and(|v| v == "1"),
                 master: Default::default(),
                 movie8: Default::default(),
                 pool: Arc::default(),
@@ -703,6 +707,11 @@ fn submit<'a, I: Into<MovieInput>>(
     e.submit();
     g.check_health().ok()?;
     let pixels = u64::from(w) * u64::from(h);
+    let (kind, reads) = match &work {
+        damage::Work::Hold => ("hold", 0),
+        damage::Work::Patch(p) => ("patch", p.loads * 16),
+        damage::Work::Full => ("full", read_bytes),
+    };
     match work {
         damage::Work::Hold => yp.held(path, pixels),
         damage::Work::Patch(p) => yp.submitted(path, p.writes, p.active, p.loads * 16, pixels, staged),
@@ -715,7 +724,7 @@ fn submit<'a, I: Into<MovieInput>>(
     yp.map_requested(path, size);
     let done = g.work_done()?;
     *g.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
-    log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, map {size} bytes, staged {staged} bytes, reused={reused}");
+    log::trace!(target: "effectcraft_gpu", "packed readback {path:?} {w}x{h} from {input_size:?}, {kind} fused={} reads={reads} map={size} staged={staged} reused={reused}", extra.is_some());
     Some(Pending { g, pipe: yp, path, map, buffers, slot, layout })
 }
 
