@@ -16,6 +16,30 @@ fn surface(p: &Pixels) -> Option<(SurfaceFormat, &[u8])> {
     }
 }
 
+/// A one-picture window has no room for a reference alongside the next
+/// draw. Screen the complete warm-up with two independent, job-local keys.
+/// This probabilistic check is for Auto only. Never certify frame reuse
+/// from it. Require identical packing and codes, including low P010 bits.
+#[derive(PartialEq, Eq)]
+pub(super) enum Signature {
+    Planar(effectcraft_raster::yuv::Yuv420, [u64; 2]),
+    Surface(SurfaceFormat, [u64; 2]),
+}
+
+pub(super) fn signature(picture: &Pixels, keys: &[std::collections::hash_map::RandomState; 2]) -> Option<Signature> {
+    use std::hash::BuildHasher;
+    if let Some((format, bytes)) = surface(picture) {
+        return Some(Signature::Surface(format, keys.each_ref().map(|key| key.hash_one(bytes))));
+    }
+    let Pixels::Yuv420(mode, planes) = picture else { return None };
+    let hashes = match planes {
+        Frame420::Bits8(p) if mode.codes != Codes420::Ten => keys.each_ref().map(|key| key.hash_one((&p.y, &p.u, &p.v))),
+        Frame420::Bits10(p) if mode.codes == Codes420::Ten => keys.each_ref().map(|key| key.hash_one((&p.y, &p.u, &p.v))),
+        _ => return None,
+    };
+    Some(Signature::Planar(*mode, hashes))
+}
+
 fn close8(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.abs_diff(y) <= 1)
 }
@@ -90,6 +114,12 @@ mod tests {
         assert!(matches(&mapped, &Pixels::ByteSurface(ByteSurface::Nv12, vec![17, 56, 82, 224, 86, 168])));
         let swapped = Pixels::Surface(format, vec![16, 57, 82, 225, 167, 87]);
         assert!(!matches(&mapped, &swapped));
+        let keys = Default::default();
+        let owned = Pixels::ByteSurface(ByteSurface::Nv12, vec![16, 57, 82, 225, 87, 167]);
+        let mark = signature(&mapped, &keys).unwrap();
+        assert!(Some(&mark) == signature(&owned, &keys).as_ref());
+        assert!(Some(&mark) != signature(&swapped, &keys).as_ref());
+        assert!(Some(&mark) != signature(&planar, &keys).as_ref());
         assert!(!matches(&swapped, &planar));
         assert!(!matches(&planar, &Pixels::Surface(format, vec![16, 57, 82, 225, 87])));
     }
@@ -98,6 +128,8 @@ mod tests {
     fn p010_tolerance_is_one_ten_bit_code_even_across_a_byte_boundary() {
         let packed = |v: u16| Pixels::Surface(SurfaceFormat::P010Le, [64, 255, 512, 940, 200, v].into_iter().flat_map(|n| (n << 6).to_le_bytes()).collect());
         let planar = Pixels::Yuv420(Codes420::Ten.into(), Frame420::Bits10(Planes { y: vec![64, 255, 512, 940], u: vec![200], v: vec![511] }));
+        let keys = Default::default();
+        assert!(signature(&packed(511), &keys) != signature(&packed(512), &keys));
         for reference in [planar, packed(511)] {
             assert!(matches(&packed(512), &reference));
             assert!(!matches(&packed(513), &reference));

@@ -95,6 +95,22 @@ allocation, matching device and generation, compatible plane pitches,
 authenticated handle transport, producer completion and explicit encoder
 release before reuse. No such contract exists in v1.
 
+## Auto with a small first movie batch
+
+For packed trials with two pictures available, Auto compares the warm-up
+in encoder code space. Long jobs with a two-picture window also compare
+both timed samples. Each pair is released before the next. The direct
+comparison tolerates one code of rounding per component.
+
+A long job with a one-picture window releases the GPU warm-up before
+drawing the CPU reference. Two independently keyed fingerprints cover
+every packed byte or plane sample. A format change, any detected code
+difference or a missing packed result selects the CPU. This probabilistic
+screen applies only to the warm-up. It never certifies cached output.
+Fingerprinting is outside the throughput comparison and still costs wall
+time. A short movie with only one slot uses the CPU reference immediately.
+An explicit renderer choice bypasses these Auto trials.
+
 ## In-process device completion
 
 `Gpu::submit_device_surface` writes native-size NV12 or P010 to device

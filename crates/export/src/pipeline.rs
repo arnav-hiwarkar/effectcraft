@@ -142,7 +142,22 @@ const PROBE_MIN_JOB: u64 = 12;
 const HOLD_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// Only like-for-like encoder inputs can request a parity comparison.
-type Agreement<'a, I> = Option<&'a dyn Fn(&I, &I) -> bool>;
+struct Agreement<'a, I> {
+    matches: &'a dyn Fn(&I, &I) -> bool,
+    packed: &'a dyn Fn(&I) -> Option<&Pixels>,
+}
+
+impl<I> Agreement<'_, I> {
+    fn sequential(&self, draw: impl Fn(crate::JobRenderer) -> I) -> bool {
+        let keys = Default::default();
+        let mark = |on| {
+            let picture = draw(on);
+            parity::signature((self.packed)(&picture)?, &keys)
+        };
+        let Some(gpu) = mark(crate::JobRenderer::Gpu) else { return false };
+        mark(crate::JobRenderer::Cpu) == Some(gpu)
+    }
+}
 
 /// A two-picture window cannot keep both complete trials. Compare one
 /// pair at a time, including motion after a static opening. Charge only
@@ -2200,7 +2215,7 @@ impl<'a> Cx<'a> {
         ks: Vec<u64>,
         render: impl Fn(u64, crate::JobRenderer) -> I + Sync + Send,
         encode: impl Fn(u64, I) -> T + Sync + Send,
-        agrees: Agreement<'_, I>,
+        agrees: Option<Agreement<'_, I>>,
         draw: impl FnOnce(Vec<u64>, crate::JobRenderer, &dyn Fn(Vec<u64>) -> Vec<T>) -> Vec<T>,
     ) -> Vec<T> {
         use rayon::prelude::*;
@@ -2235,7 +2250,7 @@ impl<'a> Cx<'a> {
     /// faster. Returns
     /// the selected trial's frames. Short packed movie batches only compare
     /// their first picture. A fixed choice needs no trial.
-    fn probe<I: Send>(&self, ks: &[u64], render: &(impl Fn(u64, crate::JobRenderer) -> I + Sync + Send), agrees: Agreement<'_, I>) -> Vec<(u64, I)> {
+    fn probe<I: Send>(&self, ks: &[u64], render: &(impl Fn(u64, crate::JobRenderer) -> I + Sync + Send), agrees: Option<Agreement<'_, I>>) -> Vec<(u64, I)> {
         if self.choice().is_some() {
             return vec![];
         }
@@ -2251,7 +2266,13 @@ impl<'a> Cx<'a> {
         }
         let total = self.comp().map_or(0, |c| self.job.settings.frame_count(c));
         let short = total < PROBE_MIN_JOB;
-        if short && (agrees.is_none() || ks.len() < 2) {
+        if short && agrees.is_some() && ks.len() == 1 {
+            // A third draw to recover the selected picture would exceed the
+            // cost of simply emitting the CPU reference for this short job.
+            self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "single-slot short movie uses CPU reference" });
+            return vec![];
+        }
+        if short && agrees.is_none() {
             self.decide(Choice { renderer: crate::JobRenderer::Gpu, gpu_ms: None, cpu_ms: None, why: "the project's renderer (too few frames to measure)" });
             return vec![];
         }
@@ -2278,11 +2299,15 @@ impl<'a> Cx<'a> {
             let timed: Vec<u64> = (first + 1..total).chain((0..first).rev()).take(PROBE_FRAMES).collect();
             let logged = || self.frame_times.as_ref().map_or(0, |ft| ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
             let log0 = logged();
-            let times = if let Some(compare) = agrees.filter(|_| ks.len() == 2) {
-                paired_probe(first, &timed, |k, on| render(k, on).0, compare)
+            let times = if let Some(compare) = agrees.as_ref().filter(|_| ks.len() == 2) {
+                paired_probe(first, &timed, |k, on| render(k, on).0, compare.matches)
+            } else if agrees.as_ref().is_some_and(|check| !check.sequential(|on| render(first, on).0)) {
+                None
             } else {
                 let measure = |on: crate::JobRenderer| {
-                    drop(render(first, on));
+                    if agrees.is_none() {
+                        drop(render(first, on));
+                    }
                     let t0 = Instant::now();
                     for &k in &timed {
                         drop(render(k, on));
@@ -2296,7 +2321,7 @@ impl<'a> Cx<'a> {
                 v.truncate(log0);
             }
             let Some((gpu_ms, cpu_ms)) = times else {
-                self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "GPU trial differs from CPU output" });
+                self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "GPU trial could not establish CPU parity" });
                 return vec![];
             };
             let gpu_ms = self.job.accel.is_some_and(|a| a.available()).then_some(gpu_ms);
@@ -2339,7 +2364,7 @@ impl<'a> Cx<'a> {
             (crate::JobRenderer::Cpu, "GPU unavailable after warm-up")
         } else if preferred == crate::JobRenderer::Gpu
             && let Some(compare) = agrees
-            && !matches!((gpu.first(), cpu.first()), (Some((g, (x, _))), Some((c, (y, _)))) if g == c && compare(x, y))
+            && !matches!((gpu.first(), cpu.first()), (Some((g, (x, _))), Some((c, (y, _)))) if g == c && (compare.matches)(x, y))
         {
             (crate::JobRenderer::Cpu, "GPU warm-up differs from CPU output")
         } else if short {
@@ -2836,7 +2861,7 @@ impl<'a> Cx<'a> {
         size: (u32, u32),
         source: PlaneSource,
         (planes, fallback): (impl Fn(Pixels) -> T + Sync + Send, impl Fn(u64, Image) -> T + Sync + Send),
-        agrees: impl Fn(&T, &T) -> bool,
+        pixels: fn(&T) -> Option<&Pixels>,
     ) -> Vec<T> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
         let t = Instant::now();
@@ -2860,12 +2885,15 @@ impl<'a> Cx<'a> {
             ks,
             |k, on| finish(k, on, start(k, on)),
             convert,
-            Some(&|gpu, cpu| match (gpu, cpu) {
-                (Ok(g), Ok(c)) => agrees(g, c),
-                // Neither backend produced encoder planes. Both pictures
-                // still need the same CPU conversion outside the trial.
-                (Err(g), Err(c)) => g == c,
-                _ => false,
+            Some(Agreement {
+                packed: &|frame| frame.as_ref().ok().and_then(pixels),
+                matches: &|gpu, cpu| match (gpu, cpu) {
+                    (Ok(g), Ok(c)) => pixels(g).zip(pixels(c)).is_some_and(|(g, c)| parity::matches(g, c)),
+                    // Neither backend produced encoder planes. Both pictures
+                    // still need the same CPU conversion outside the trial.
+                    (Err(g), Err(c)) => g == c,
+                    _ => false,
+                },
             }),
             |mut ks, on, whole| {
                 if on != crate::JobRenderer::Gpu || self.frame_times.is_some() || !self.takes_picture(comp, size, source) {
@@ -3568,11 +3596,7 @@ impl<'a> Cx<'a> {
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
-        if packed
-            && self.keyed_holds
-            && channels == Channels::Rgb
-            && matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. })
-        {
+        if packed && self.keyed_holds && channels == Channels::Rgb && matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. }) {
             self.settle_constant_movie(comp, &ks, HOLD_PROBE_BUDGET);
         }
         // After a CPU win the following groups can use CPU-only holds and tiles.
@@ -3675,9 +3699,7 @@ impl<'a> Cx<'a> {
             files
         });
         for picture in drawn {
-            if interval.is_some()
-                && !matches!(&picture, Pixels::Yuv420(mode, Frame420::Bits8(p)) if input == Input::Yuv420(*mode) && p.fits(size.1, size.2))
-            {
+            if interval.is_some() && !matches!(&picture, Pixels::Yuv420(mode, Frame420::Bits8(p)) if input == Input::Yuv420(*mode) && p.fits(size.1, size.2)) {
                 return None;
             }
             pictures.push(match picture {
@@ -3725,7 +3747,13 @@ impl<'a> Cx<'a> {
             };
             // Independent GOP workers own the queue, but Auto must apply
             // the same sample test as a sequential movie before publishing.
-            let frames = self.render_frames_by(ks, draw, |_, pixels| pixels, Some(&parity::matches), |ks, _, whole| whole(ks));
+            let frames = self.render_frames_by(
+                ks,
+                draw,
+                |_, pixels| pixels,
+                Some(Agreement { matches: &parity::matches, packed: &|p| Some(p) }),
+                |ks, _, whole| whole(ks),
+            );
             self.phases.add(Stage::Render, t);
             frames
         } else {
@@ -3802,7 +3830,7 @@ impl<'a> Cx<'a> {
             // instead of 133 MB of RGBA f32 read back at 4K); everything else renders and converts.
             // Deferred readbacks (a browser worker) keep their pass-based path: no blocking there.
             (Some(source), _) if channels == Channels::Rgb && !self.deferred() => {
-                self.yuv420_frames(comp, ks, (w, h), source, (std::convert::identity, render), parity::matches)
+                self.yuv420_frames(comp, ks, (w, h), source, (std::convert::identity, render), |p| Some(p))
             }
             (_, Input::ProRes(chroma)) if self.can_pack_master(comp, (w, h)) => self.master_frames(comp, ks, (channels, w, h), chroma),
             (_, Input::ProRes(chroma)) if self.use_master_crop() => self.cropped_masters(comp, ks, (channels, w, h), chroma),
@@ -5653,7 +5681,7 @@ mod tests {
                         255
                     },
                 ),
-                |_, _| true,
+                |_| None,
             );
             assert_eq!(out, (0..12).map(|k| if k == 4 { 255 } else { k }).collect::<Vec<_>>());
             assert_eq!(maps.busy.load(Ordering::Relaxed), 0);
@@ -5988,7 +6016,7 @@ mod tests {
             convert(&cx);
             (false, Input::Yuv420(to).pack(&cx, &comp, &img, Channels::Rgb, 16, 8))
         };
-        let out = cx.yuv420_frames(&comp, (0..window).collect(), (16, 8), PlaneSource::Rgb8(to), (|p| (true, p), fallback), |g, c| parity::matches(&g.1, &c.1));
+        let out = cx.yuv420_frames(&comp, (0..window).collect(), (16, 8), PlaneSource::Rgb8(to), (|p| (true, p), fallback), |pair| Some(&pair.1));
         let choice = cx.choice().expect("measured");
         let backend = if choice.renderer == crate::JobRenderer::Cpu { Backend::Cpu } else { Backend::Gpu };
         assert_eq!(*shared.lock().unwrap(), Some(backend));
@@ -6025,6 +6053,37 @@ mod tests {
         let (choice, out) = measured_h264(12, &accel, |_| std::thread::sleep(std::time::Duration::from_millis(10)));
         assert_eq!(choice.renderer, crate::JobRenderer::Cpu, "{choice:?}");
         assert_eq!(out, vec![false; 12]);
+    }
+
+    #[test]
+    fn single_slot_releases_the_picture_before_drawing_the_reference() {
+        let owner = Arc::new(());
+        let check = Agreement { matches: &|_, _| panic!("no pair fits"), packed: &|pair: &(Arc<()>, Pixels)| Some(&pair.1) };
+        let draw = |on, change| {
+            assert_eq!(Arc::strong_count(&owner), 1);
+            let v = if change && on == crate::JobRenderer::Gpu { 129 } else { 128 };
+            let surface = Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, vec![16, 16, 16, 16, 128, v]);
+            (Arc::clone(&owner), surface)
+        };
+        assert!(check.sequential(|on| draw(on, false)));
+        assert!(!check.sequential(|on| draw(on, true)));
+    }
+
+    #[test]
+    fn one_picture_window_requires_matching_packed_warmups_before_timing() {
+        if overridden(&[RENDERER_ENV]) {
+            return;
+        }
+        for (count, last, measured) in [(12, 128, true), (12, 129, false), (1, 128, false)] {
+            let planes = effectcraft_raster::yuv::Planes { y: vec![16; 16 * 8], u: vec![128; 8 * 4], v: vec![last; 8 * 4] };
+            let accel = QuickPlanes { wait: std::time::Duration::ZERO, planes };
+            let (choice, output) = h264_window(count, 1, &accel, |_| {});
+            assert_eq!(choice.gpu_ms.is_some() && choice.cpu_ms.is_some(), measured);
+            if !measured {
+                assert_eq!(choice.renderer, crate::JobRenderer::Cpu);
+                assert_eq!(output, [false]);
+            }
+        }
     }
 
     #[test]
