@@ -156,7 +156,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            the program. Their speed and quality are unmeasured. Software fallback
                                            is possible only before input. Check timing.encoder for the actual choice.
                                            Linux ffmpeg-aom-rt8@sha256:HEX=/absolute/path/to/ffmpeg uses libaom AV1.
-                                           Use =installed for helpers/ffmpeg beside this CLI. No PATH search.
+                                           Linux ffmpeg-shm-rt8@sha256:HEX=/absolute/path/to/effectcraft-ffmpeg
+                                           uses the separate shared-memory encoder. For either FFmpeg route,
+                                           =installed selects the named binary in helpers/ beside this CLI. No PATH search.
                                            Add -probe to vt, nvenc, amf, qsv or vaapi for a live bitrate trial.
                                            Each bridge receives its own API selection. Probe packets alone cannot
                                            confirm hardware execution. See docs/tessera/hardware.md.

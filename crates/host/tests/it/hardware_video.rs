@@ -1591,10 +1591,12 @@ fn an_unusable_software_encoder_leaves_the_built_in_one_to_make_the_movie() {
     let ffmpeg = tools.path().join("ffmpeg");
     std::fs::copy("/bin/true", &ffmpeg).expect("an executable without video output");
     let bad_pin = format!("ffmpeg-aom-rt8@sha256:{}={}", "00".repeat(32), ffmpeg.display());
-    let empty_ivf = {
+    let peer = tools.path().join("effectcraft-ffmpeg");
+    std::fs::copy(&ffmpeg, &peer).unwrap();
+    let (empty_ivf, missing_handshake) = {
         use sha2::{Digest, Sha256};
         let hash = Sha256::digest(std::fs::read(&ffmpeg).unwrap());
-        format!("ffmpeg-aom-rt8@sha256:{hash:x}={}", ffmpeg.display())
+        (format!("ffmpeg-aom-rt8@sha256:{hash:x}={}", ffmpeg.display()), format!("ffmpeg-shm-rt8@sha256:{hash:x}={}", peer.display()))
     };
     for (specs, why) in [
         (vec![&unpinned], "its trial failed"),
@@ -1602,6 +1604,7 @@ fn an_unusable_software_encoder_leaves_the_built_in_one_to_make_the_movie() {
         (vec![&missing, &unpinned], "libaom"),
         (vec![&bad_pin], "pin mismatch"),
         (vec![&empty_ivf], "its trial failed"),
+        (vec![&missing_handshake], "FFmpeg shared input failed to open"),
     ] {
         let (dir, path) = earlier();
         let want = software(&om, dir.path());

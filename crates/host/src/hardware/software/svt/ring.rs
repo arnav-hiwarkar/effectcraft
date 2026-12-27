@@ -35,14 +35,14 @@ impl Ring {
     pub fn write(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> io::Result<u32> {
         let n = self.pixels;
         if self.full() || self.sent >= self.frames || (y.len(), u.len(), v.len()) != (n, n / 4, n / 4) {
-            return Err(bad("unexpected SVT input or plane size"));
+            return Err(bad("unexpected AV1 input or plane size"));
         }
         self.store([(0, y), (0, u), (0, v)])
     }
 
     fn released_generation(&self, source: u64) -> io::Result<()> {
         if self.full() || self.sent >= self.frames || self.sent.checked_sub(SLOTS).map(u64::from) != Some(source) {
-            return Err(bad("unexpected SVT slot generation or missing credit"));
+            return Err(bad("unexpected AV1 slot generation or missing credit"));
         }
         Ok(())
     }
@@ -59,7 +59,7 @@ impl Ring {
         let sizes = [n, n / 4, n / 4];
         for ((start, bytes), len) in changes.into_iter().zip(sizes) {
             if start > len || bytes.len() > len - start {
-                return Err(bad("SVT patch extends outside its plane"));
+                return Err(bad("AV1 patch extends outside its plane"));
             }
         }
         let index = self.sent;
@@ -75,7 +75,7 @@ impl Ring {
     }
 
     // The previous occupant has been imported. No later write has been
-    // made to this slot. Advertise a fresh ordinal on the same SVT1 wire.
+    // made to this slot. Advertise a fresh ordinal on the same wire.
     pub fn reuse(&mut self, source: u64) -> io::Result<u32> {
         self.released_generation(source)?;
         let index = self.sent;
@@ -85,7 +85,7 @@ impl Ring {
 
     pub fn release(&mut self, index: u32) -> io::Result<()> {
         if index != self.consumed || index >= self.sent {
-            return Err(bad("stale or unsolicited SVT slot release"));
+            return Err(bad("stale or unsolicited AV1 slot release"));
         }
         self.consumed += 1;
         Ok(())
@@ -93,7 +93,7 @@ impl Ring {
 
     pub fn packet(&mut self, index: u32) -> io::Result<()> {
         if index != self.packets || index >= self.consumed {
-            return Err(bad("unexpected SVT output timestamp"));
+            return Err(bad("unexpected AV1 output timestamp"));
         }
         self.packets += 1;
         Ok(())

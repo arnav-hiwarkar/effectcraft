@@ -181,6 +181,8 @@ fn intra_screen_cannot_mix_delivery_or_inter_baselines() {
 #[test]
 fn av1_recipes_cannot_share_points_or_lose_a_target() {
     for helper in [
+        "ffmpeg-aom-rt8",
+        "ffmpeg-shm-rt8",
         "aom-av1-rt10",
         "aom-av1-rt10-loop",
         "aom-av1-good6",
