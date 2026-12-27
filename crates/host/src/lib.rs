@@ -18,6 +18,8 @@ pub use effectcraft_script as script;
 
 pub mod app_dirs;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod av1_transport;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod deadline;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hardware;

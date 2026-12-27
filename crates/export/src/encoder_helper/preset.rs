@@ -91,6 +91,7 @@ pub enum QualityControl {
 /// and fixed key-frame offset zero, settings 19/22/40/45/63 yielded
 /// base_q_idx 76/88/160/180/255. Keep the existing minimum of one.
 /// Only Kvazaar needs rescaling to its QP span, pending BD sweeps.
+/// Confirm the installed build and its applied controls independently.
 pub fn quality_control(backend: Backend, host_crf: u8) -> QualityControl {
     let cq = host_crf.min(MAX_CRF);
     let max = u16::from(MAX_CRF);
