@@ -100,6 +100,14 @@ fn geometry(r: &HardwareRequest, coded: (u32, u32), crop: (u32, u32, u32, u32), 
     Ok(())
 }
 
+/// Keep both codecs' parsed picture headers available to the B1 clock.
+/// Only the negotiated codec's field can be populated.
+#[derive(Default)]
+pub(super) struct Slices {
+    pub avc: Option<avc::slice::SliceHeader>,
+    pub hevc: Option<hevc::slice::SliceHeader>,
+}
+
 impl Headers {
     pub(super) fn avc(c: &AvcConfig, sps: avc::params::Sps, r: &HardwareRequest) -> Result<Self, String> {
         if (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc) {
@@ -160,14 +168,18 @@ impl Headers {
         self.parse(rest, output, cqp, false).map(drop)
     }
 
-    pub(super) fn parse(&self, mut rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool) -> Result<Option<hevc::slice::SliceHeader>, String> {
+    pub(super) fn parse(&self, rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool) -> Result<Option<hevc::slice::SliceHeader>, String> {
+        self.parse_slices(rest, output, cqp, keep_prior).map(|s| s.hevc)
+    }
+
+    pub(super) fn parse_slices(&self, mut rest: &[u8], output: &mut Readback, cqp: Option<u8>, keep_prior: bool) -> Result<Slices, String> {
         if cqp.is_some() && !matches!(self, Self::Hevc { .. }) {
             return Err("fixed luma QP requires HEVC".into());
         }
         output.charge(rest.len())?;
         if let Self::Av1 { sequence, geometry } = self {
             obu::validate(sequence, rest)?;
-            return geometry.sample(rest).map(|()| None);
+            return geometry.sample(rest).map(|()| Slices::default());
         }
         // Never allocate a second packet-sized buffer for a slice. Larger headers fail closed.
         let prefix = |bytes: &[u8]| unescape_rbsp(&bytes[..bytes.len().min(256 * 1024)]);
@@ -249,7 +261,7 @@ impl Headers {
                 }
             }
         }
-        Ok(hevc_prev)
+        Ok(Slices { avc: avc_prev, hevc: hevc_prev })
     }
 }
 

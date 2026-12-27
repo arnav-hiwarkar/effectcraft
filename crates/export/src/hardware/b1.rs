@@ -3,9 +3,10 @@
 //! movie rate observations.
 use std::collections::VecDeque;
 
-use craft_video::hevc::decode::slice::SliceHeader;
+use craft_video::h264::decode::slice::PocState as AvcPoc;
+use craft_video::hevc::decode::{dpb::PocState as HevcPoc, slice::SliceHeader};
 
-use super::{HardwareCodec, HardwareRequest, Headers, Packet, Readback, next_nal, picture};
+use super::{HardwareCodec, HardwareRequest, Headers, Packet, Readback, headers::Slices, next_nal, picture};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -68,15 +69,70 @@ impl HardwareRequest {
             return Err("HEVC probe disagrees with the one-frame lead".into());
         }
         let mut output = Readback::default();
-        let expected = [(Kind::Idr, 0), (Kind::P, 2), (Kind::B, 1), (Kind::Idr, 0)];
-        for (i, (data, (want, poc))) in samples.iter().zip(expected).enumerate() {
+        let mut order = Order::default();
+        let expected = [(Kind::Idr, 0, 1), (Kind::P, 2, 2), (Kind::B, 1, 0), (Kind::Idr, 0, 1)];
+        for (i, (data, (want, poc, offset))) in samples.iter().zip(expected).enumerate() {
             if picture(self.codec, data)? != (want == Kind::Idr) {
                 return Err("missing or unexpected IDR in B1 probe".into());
             }
-            let slice = headers.parse(data, &mut output, None, i != 0)?;
-            if kind(data, slice.as_ref())? != want || slice.is_some_and(|s| s.poc_lsb != poc) {
+            let slices = headers.parse_slices(data, &mut output, None, i != 0)?;
+            if kind(data, slices.hevc.as_ref())? != want || slices.hevc.as_ref().is_some_and(|s| s.poc_lsb != poc) {
                 return Err("expected IDR, future P, reordered B and forced IDR in B1 probe".into());
             }
+            let coded = order.decode(&headers, &slices)?;
+            order.accept(want, offset, 1, coded)?;
+        }
+        Ok(())
+    }
+}
+
+/// POC wraps in the bitstream. Compare the decoder's reconstructed values
+/// in display order without assuming a fixed number of POC units per frame.
+#[derive(Default)]
+struct Order {
+    avc: AvcPoc,
+    hevc: HevcPoc,
+    last: Option<i32>,
+    future: Option<i32>,
+}
+
+impl Order {
+    fn decode(&mut self, headers: &Headers, slices: &Slices) -> Result<i32, String> {
+        match headers {
+            Headers::Avc { sps, .. } => {
+                let slice = slices.avc.as_ref().ok_or("missing AVC B1 slice")?;
+                if slice.has_mmco5() {
+                    return Err("unsupported AVC picture order reset within a B1 group".into());
+                }
+                let poc = self.avc.compute(slice, sps);
+                self.avc.update(slice, &poc);
+                Ok(poc.frame())
+            }
+            Headers::Hevc { sps, .. } => {
+                let slice = slices.hevc.as_ref().ok_or("missing HEVC B1 slice")?;
+                let modulus = sps.max_poc_lsb();
+                if self.hevc.prev_tid0_poc > i32::MAX - modulus && !slice.nal.is_irap() {
+                    return Err("HEVC B1 picture order overflow".into());
+                }
+                let poc = self.hevc.compute(slice, modulus, slice.nal.is_irap());
+                self.hevc.update(slice, poc);
+                Ok(poc)
+            }
+            Headers::Av1 { .. } => Err("unexpected AV1 B1 stream".into()),
+        }
+    }
+
+    fn accept(&mut self, kind: Kind, offset: i64, step: i64, poc: i32) -> Result<(), String> {
+        // A future P leaves one earlier presentation tick outstanding,
+        // even if it was the last packet in a submission reply.
+        match (self.future, kind) {
+            (None, Kind::Idr) if offset == step => self.last = Some(poc),
+            (None, Kind::P) if self.last.is_some_and(|last| last < poc) && offset == step => self.last = Some(poc),
+            (None, Kind::P) if self.last.is_some_and(|last| i64::from(poc) - i64::from(last) >= 2) && offset == 2 * step => self.future = Some(poc),
+            (Some(next), Kind::B) if offset == 0 && self.last.is_some_and(|last| last < poc && poc < next) => {
+                self.last = self.future.take();
+            }
+            _ => return Err("B1 coded picture order disagrees with presentation time".into()),
         }
         Ok(())
     }
@@ -86,19 +142,27 @@ impl HardwareRequest {
 pub(super) struct Output {
     b_pictures: u64,
     rate: RateWindow,
+    order: Order,
 }
 
 impl Output {
-    pub(super) fn observe(&mut self, packet: &Packet, slice: Option<&SliceHeader>, rate: [u32; 2]) -> Result<(), String> {
-        let step = i64::from(rate[1]);
-        let offset = i64::from(packet.cto);
-        match kind(&packet.data, slice)? {
-            Kind::Idr if offset == step => {}
-            Kind::P if offset == step || offset == 2 * step => {}
-            Kind::B if offset == 0 => self.b_pictures += 1,
-            _ => return Err("B1 movie slice disagrees with its presentation time".into()),
-        }
+    pub(super) fn movie(&mut self, packet: &Packet, headers: &Headers, slices: &Slices, rate: [u32; 2]) -> Result<(), String> {
+        let poc = self.order.decode(headers, slices)?;
+        self.observe(packet, slices.hevc.as_ref(), rate, poc)
+    }
+
+    fn observe(&mut self, packet: &Packet, slice: Option<&SliceHeader>, rate: [u32; 2], poc: i32) -> Result<(), String> {
+        let prediction = kind(&packet.data, slice)?;
+        self.order.accept(prediction, i64::from(packet.cto), i64::from(rate[1]), poc)?;
+        self.b_pictures += u64::from(prediction == Kind::B);
         self.rate.window(packet.data.len(), rate);
+        Ok(())
+    }
+
+    pub(super) fn drained(&self) -> Result<(), String> {
+        if self.order.future.is_some() {
+            return Err("missing B1 picture after the final future anchor".into());
+        }
         Ok(())
     }
 
@@ -149,21 +213,106 @@ impl RateWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Output, Packet, RateWindow, avc_prediction};
+    use super::super::{HardwarePacket, Samples};
+    use super::{HardwareCodec, HardwareRequest, Kind, Output, Packet, RateWindow, Readback, avc_prediction};
 
     #[test]
     fn reordered_movie_requires_the_b_slice_on_the_early_display_tick() {
         let mut output = Output::default();
         let mut packet = Packet { data: vec![0, 0, 0, 2, 1, 0b1100_0000], key: false, cto: 2002 };
         let rate = [30000, 1001];
-        output.observe(&packet, None, rate).unwrap();
+        output.order.accept(Kind::Idr, 1001, 1001, 0).unwrap();
+        output.observe(&packet, None, rate, 4).unwrap();
+        assert!(output.drained().is_err());
         packet.cto = 0;
-        assert!(output.observe(&packet, None, rate).is_err());
+        assert!(output.observe(&packet, None, rate, 2).is_err());
         packet.data[5] = 0b1010_0000;
-        output.observe(&packet, None, rate).unwrap();
+        for wrong in [0, 4, 6] {
+            assert!(output.observe(&packet, None, rate, wrong).is_err());
+        }
+        output.observe(&packet, None, rate, 2).unwrap();
+        output.drained().unwrap();
         assert_eq!(output.b_pictures, 1);
         packet.cto = 1001;
-        assert!(output.observe(&packet, None, rate).is_err());
+        assert!(output.observe(&packet, None, rate, 6).is_err());
+    }
+
+    #[test]
+    fn short_tails_and_extra_idrs_close_only_after_the_pending_b() {
+        let mut out = Output::default();
+        let step = 1001;
+        out.order.accept(Kind::Idr, step, step, 0).unwrap();
+        out.drained().unwrap();
+        out.order.accept(Kind::P, step, step, 2).unwrap();
+        out.drained().unwrap();
+        assert!(out.order.accept(Kind::P, step * 2, step, 3).is_err());
+        out.order.accept(Kind::P, step * 2, step, 7).unwrap();
+        assert!(out.order.accept(Kind::Idr, step, step, 0).is_err());
+        assert!(out.order.accept(Kind::P, step, step, 8).is_err());
+        assert!(out.drained().is_err());
+        out.order.accept(Kind::B, 0, step, 4).unwrap();
+        assert!(out.order.accept(Kind::P, step, step, 6).is_err());
+        out.order.accept(Kind::Idr, step, step, 0).unwrap();
+        out.order.accept(Kind::P, step * 2, step, 2).unwrap();
+        out.order.accept(Kind::B, 0, step, 1).unwrap();
+        out.drained().unwrap();
+    }
+
+    #[test]
+    fn fresh_timestamps_cannot_hide_a_repeated_coded_picture() {
+        use craft_video::{h264, hevc};
+
+        // Use ordinary I/P tails. The third packet repeats the second
+        // picture under a new, otherwise valid PTS and DTS.
+        for codec in [HardwareCodec::H264, HardwareCodec::Hevc] {
+            let r = HardwareRequest {
+                codec,
+                bit_depth: 8,
+                quality: None,
+                frames: 3,
+                width: 64,
+                height: 64,
+                rate: [30000, 1001],
+                bitrate_kbps: 1000,
+                keyint: 8,
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+            };
+            let (config, data) = if codec == HardwareCodec::H264 {
+                let mut cfg = h264::EncoderConfig::new(64, 64, 30000, 1001);
+                cfg.format = h264::PacketFormat::LengthPrefixed;
+                cfg.color = h264::ColorConfig { primaries: 1, transfer: 1, matrix: 1, full_range: false };
+                cfg.bframes = 0;
+                cfg.slices = 1;
+                cfg.scenecut = false;
+                let mut enc = h264::Encoder::new(cfg).unwrap();
+                let frame = h264::YuvFrame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
+                let mut packets = enc.try_encode(&frame, 0).unwrap();
+                packets.extend(enc.try_encode(&frame, 1001).unwrap());
+                packets.extend(enc.flush());
+                (enc.avcc(), packets.into_iter().map(|p| p.data).collect::<Vec<_>>())
+            } else {
+                let mut cfg = hevc::EncoderConfig::new(64, 64, 30000, 1001);
+                (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (1, 1, 1);
+                let mut enc = hevc::Encoder::new(cfg).unwrap();
+                let frame = hevc::Frame { y: &[64; 4096], u: &[128; 1024], v: &[128; 1024], y_stride: 64, uv_stride: 32 };
+                (enc.hvcc(), vec![enc.encode(&frame).unwrap().data, enc.encode(&frame).unwrap().data])
+            };
+            let (_, headers) = r.configuration(&config, 1, false).unwrap();
+            let mut readback = Readback::default();
+            let mut samples = Samples::new(&r, 1);
+            samples.submitted = r.frames;
+            samples.b1 = Some(Output::default());
+            let mut feed = |i: usize, pts: i64| {
+                let packet = samples.one(HardwarePacket { data: data[i].clone(), key: i == 0, pts, dts: pts - 1001 }).unwrap();
+                let slices = headers.parse_slices(&packet.data, &mut readback, None, i != 0).unwrap();
+                samples.b1.as_mut().unwrap().movie(&packet, &headers, &slices, r.rate)
+            };
+            feed(0, 0).unwrap();
+            feed(1, 1001).unwrap();
+            assert!(feed(1, 2002).unwrap_err().contains("coded picture order"));
+        }
     }
 
     #[test]

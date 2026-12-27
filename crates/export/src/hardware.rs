@@ -965,10 +965,12 @@ impl Hardware<'_> {
                     continue;
                 }
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
-                let slice =
-                    self.headers.parse(&packet.data, &mut self.readback, self.cqp, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
+                let slices = self
+                    .headers
+                    .parse_slices(&packet.data, &mut self.readback, self.cqp, keep_prior)
+                    .map_err(|why| format!("invalid video slice header: {why}"))?;
                 if let Some(b1) = &mut self.samples.b1 {
-                    b1.observe(packet, slice.as_ref(), self.rate)?;
+                    b1.movie(packet, &self.headers, &slices, self.rate)?;
                 } else if self.job.uses_hardware_api() {
                     self.readback.delivery(packet.data.len(), packet.cto, self.samples.reorder, self.rate);
                 }
@@ -1482,6 +1484,9 @@ impl Samples {
     }
 
     fn complete(&self) -> std::result::Result<(), String> {
+        if let Some(b1) = &self.b1 {
+            b1.drained()?;
+        }
         if self.offline.as_ref().is_some_and(|state| !state.complete()) {
             return Err("incomplete offline AV1 movie".into());
         }
