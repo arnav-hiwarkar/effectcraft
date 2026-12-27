@@ -78,7 +78,7 @@ impl Fake {
     }
 
     fn paired(&self) -> bool {
-        matches!(self.scenario.as_str(), "bounded" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch" | "planar_repeat")
+        matches!(self.scenario.as_str(), "bounded" | "wire_limit" | "main10" | "nv12" | "p010le" | "vt_sparse" | "patch" | "planar_repeat")
     }
 
     fn read_byte(&mut self, at: u64) -> u8 {
@@ -111,6 +111,7 @@ impl Fake {
         };
         let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
+            "wire_limit" => vec![EncodeCaps { profiles: vec![wire_limit_profile()], ..caps }],
             "vt_capped" => vec![EncodeCaps { min_size: [WIDTH, HEIGHT], max_size: [WIDTH, HEIGHT], rate_control: vec!["vt_quality_permille".into()], ..caps }],
             "nv12" | "vt_sparse" | "vt_resident" | "patch" | "planar_repeat" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
@@ -603,6 +604,12 @@ fn start(exe: &Path, scenario: &str, frame_timeout_ms: u64) -> Result<VideoHelpe
     VideoHelper::start_with(command(exe, scenario), options(frame_timeout_ms))
 }
 
+// Escaping doubles the profile on the wire. Leave room for the hello and a
+// two-slot open, but not for all eight slot descriptors in a normal open.
+fn wire_limit_profile() -> String {
+    "\\".repeat((MAX_LINE - 640) / 2)
+}
+
 fn params() -> EncodeParams {
     EncodeParams {
         device: "nvenc:0".into(),
@@ -792,7 +799,8 @@ fn resident_vt(exe: &Path) -> Result<bool, VideoError> {
 fn sparse_vt(exe: &Path) -> Result<bool, VideoError> {
     blocklist::clear();
     let mut cmd = command(exe, "vt_sparse");
-    cmd.env("EFFECTCRAFT_VT_SPARSE_INPUT", "1");
+    // Match the fake's one-frame queue so both input slots fit the budget.
+    cmd.env("EFFECTCRAFT_VT_SPARSE_INPUT", "1").env("EFFECTCRAFT_VT_ASYNC_DEPTH", "1");
     let mut h = VideoHelper::start_with(cmd, options(5_000)).map_err(VideoError::Helper)?;
     let p = EncodeParams { device: "videotoolbox:0".into(), width: 1024, height: 768, ..params() };
     let job = h.open_encoder_bounded(&p, 8 << 20)?.job;
@@ -1357,6 +1365,19 @@ pub fn run_checks(exe: &Path) -> bool {
         "video: an oversized encode.open is refused and the helper still works",
         matches!(refused, Some(Some(VideoError::Request(_)))) && matches!(after, Some(Ok(3))),
         &after,
+    );
+    drop(h);
+
+    // The raw strings fit and the helper advertises this exact profile. Only
+    // the serialized request with the full slot table crosses the line limit.
+    let mut h = start(exe, "wire_limit", 20_000).ok();
+    let advertised = EncodeParams { profile: wire_limit_profile(), ..params() };
+    let refused = h.as_mut().and_then(|h| h.open_encoder(&advertised).err());
+    let retry = h.as_mut().map(|h| h.open_encoder_bounded(&advertised, 8 << 20).and_then(|opened| h.cancel(opened.job)));
+    all &= check(
+        "video: an advertised profile overflows encode.open with eight slots but fits with two",
+        matches!(refused, Some(VideoError::Request(_))) && matches!(retry, Some(Ok(()))),
+        (&refused, &retry),
     );
     drop(h);
 
