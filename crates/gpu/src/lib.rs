@@ -466,6 +466,10 @@ impl Accelerator for Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn probe_half_surface(&self, format: effectcraft_raster::yuv::surface::Format, resize: effectcraft_render::SurfaceResize) -> bool {
+        self.admit_half_surface(format, resize).is_some()
+    }
+
     fn comp_frame_resized_surface(
         &self,
         r: &Renderer,

@@ -48,11 +48,6 @@ const AHEAD_MAX_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
 /// at least 1.
 pub(crate) const GPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_GPU_INFLIGHT";
 
-/// Mapped output and the separate fused composition shader remain explicit.
-pub(crate) fn gpu_packing_enabled(name: &str) -> bool {
-    !cfg!(target_arch = "wasm32") && std::env::var_os(name).is_some_and(|value| value == "1")
-}
-
 /// GPU frames in flight from the `EFFECTCRAFT_GPU_INFLIGHT` value: a positive whole number, or
 /// `None` (with a warning when a value was given) when it is unset, 0, negative, not a number
 /// or too large.
@@ -537,13 +532,13 @@ enum PlaneSource {
 }
 
 #[derive(Clone, Copy)]
-enum PlanarResize {
+enum GpuResize {
     Off,
     Half,
     Explicit,
 }
 
-impl PlanarResize {
+impl GpuResize {
     fn setting(value: Option<&std::ffi::OsStr>) -> Self {
         match value {
             _ if cfg!(target_arch = "wasm32") => Self::Off,
@@ -769,8 +764,8 @@ pub(crate) struct Cx<'a> {
     // selected software encoder may admit rows, including after a refusal.
     hevc_rows: std::sync::OnceLock<bool>,
     packed_row_frames: std::sync::atomic::AtomicUsize,
-    gpu_fused_resize: bool,
-    gpu_planar_resize: PlanarResize,
+    gpu_fused_resize: GpuResize,
+    gpu_planar_resize: GpuResize,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -1029,8 +1024,8 @@ impl<'a> Cx<'a> {
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
             keyed_holds: crate::switch::Exact::Holds.allowed(),
-            gpu_planar_resize: PlanarResize::setting(std::env::var_os("EFFECTCRAFT_GPU_PLANAR_RESIZE").as_deref()),
-            gpu_fused_resize: gpu_packing_enabled("EFFECTCRAFT_GPU_FUSED_RESIZE"),
+            gpu_planar_resize: GpuResize::setting(std::env::var_os("EFFECTCRAFT_GPU_PLANAR_RESIZE").as_deref()),
+            gpu_fused_resize: GpuResize::setting(std::env::var_os("EFFECTCRAFT_GPU_FUSED_RESIZE").as_deref()),
             cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
             main10_geometry,
             main10_packs: Default::default(),
@@ -2509,6 +2504,31 @@ impl<'a> Cx<'a> {
             && om.crop.edges(w, h, scale) == (0, 0, 0, 0)
     }
 
+    /// The semiplanar probe uses 24 pixels per row and complete 2x2 cells.
+    /// A resize override alone must never opt other ratios into borrowing.
+    pub(crate) fn surface_lease(&self, size: (u32, u32), bits: u8, setting: Option<&std::ffi::OsStr>) -> bool {
+        match GpuResize::setting(setting) {
+            GpuResize::Off => return false,
+            GpuResize::Explicit => return true,
+            GpuResize::Half => {}
+        }
+        let depth = self.project.settings.bit_depth;
+        let format = match bits {
+            8 => SurfaceFormat::Nv12 { dither: depth != BitDepth::Bpc8 },
+            10 if depth != BitDepth::Bpc8 => SurfaceFormat::P010Le,
+            _ => return false,
+        };
+        let (Some(comp), Some(accel)) = (self.comp(), self.job.accel) else { return false };
+        let scale = self.job.settings.effective_scale(comp);
+        let source = effectcraft_render::frame_size(comp.width, comp.height, scale);
+        self.backend() == crate::JobRenderer::Gpu
+            && size.0.is_multiple_of(8)
+            && GpuResize::Half.allows(source, size)
+            && self
+                .packed_resize(comp, size, PlaneSource::Surface(format))
+                .is_some_and(|pack| pack.surface == Some(format) && accel.available() && accel.probe_half_surface(format, pack.resize))
+    }
+
     /// A resized picture must match the visible frame exactly. A codec-rounded
     /// size is padding, not an instruction to stretch the image.
     fn packed_resize(&self, comp: &Comp, size: (u32, u32), source: PlaneSource) -> Option<ResizePacking> {
@@ -2526,7 +2546,7 @@ impl<'a> Cx<'a> {
         let scale = self.job.settings.effective_scale(comp);
         let (w, h) = effectcraft_render::frame_size(comp.width, comp.height, scale);
         let surface = match source {
-            PlaneSource::Surface(format) if self.gpu_fused_resize => {
+            PlaneSource::Surface(format) if self.gpu_fused_resize.allows((w, h), size) => {
                 let alignment = if format == SurfaceFormat::P010Le { 2 } else { 4 };
                 (size.1.is_multiple_of(2) && size.0.is_multiple_of(alignment)).then_some(format)
             }
@@ -5476,10 +5496,10 @@ mod tests {
         let format = SurfaceFormat::Nv12 { dither: false };
         let input = Input::Surface { format, lease: true };
         let source = cx.plane_source(input).unwrap();
-        cx.gpu_planar_resize = PlanarResize::Off;
-        cx.gpu_fused_resize = false;
+        cx.gpu_planar_resize = GpuResize::Off;
+        cx.gpu_fused_resize = GpuResize::Off;
         assert!(!cx.takes_picture(cx.comp().unwrap(), (8, 4), source));
-        cx.gpu_fused_resize = true;
+        cx.gpu_fused_resize = GpuResize::Explicit;
         let comp = cx.comp().unwrap();
         assert!(!cx.takes_picture(comp, (8, 6), source));
         assert!(!cx.takes_picture(comp, (8, 4), source.planar()));
@@ -5506,8 +5526,8 @@ mod tests {
         })
         .unwrap();
 
-        cx.gpu_fused_resize = false;
-        cx.gpu_planar_resize = PlanarResize::Explicit;
+        cx.gpu_fused_resize = GpuResize::Off;
+        cx.gpu_planar_resize = GpuResize::Explicit;
         let comp = cx.comp().unwrap();
         let input = Input::Yuv420(Codes420::EightMean.into());
         let source = cx.plane_source(input).unwrap();
@@ -5535,13 +5555,17 @@ mod tests {
     fn half_resize_uses_probed_planes_for_partial_words_or_refused_surface_slots() {
         use effectcraft_project::render_queue::RenderSettings;
         use effectcraft_raster::yuv::Planes;
-        struct Device(AtomicUsize);
+        struct Device(AtomicUsize, SurfaceFormat);
         impl effectcraft_render::Accelerator for Device {
             fn name(&self) -> String {
                 "resized planes".into()
             }
             fn comp_frame(&self, _: &Renderer, _: effectcraft_project::ItemId, _: Tick) -> Option<Image> {
                 panic!("unexpected float readback");
+            }
+            fn probe_half_surface(&self, format: SurfaceFormat, resize: SurfaceResize) -> bool {
+                assert_eq!(resize.size, (24, 10), "reject uncovered geometry before probing");
+                self.1 == format
             }
             fn comp_frame_resized_surface(
                 &self,
@@ -5596,9 +5620,12 @@ mod tests {
             }
         }
 
-        for (width, format, attempts) in
-            [(22, SurfaceFormat::Nv12 { dither: true }, 0), (24, SurfaceFormat::Nv12 { dither: true }, 2), (22, SurfaceFormat::P010Le, 2)]
-        {
+        for (width, format, attempts) in [
+            (22, SurfaceFormat::Nv12 { dither: true }, 0),
+            (24, SurfaceFormat::Nv12 { dither: true }, 2),
+            (22, SurfaceFormat::P010Le, 2),
+            (24, SurfaceFormat::P010Le, 2),
+        ] {
             let mut p = Project::default();
             p.settings.gpu_acceleration = true;
             p.settings.bit_depth = BitDepth::Bpc32;
@@ -5607,7 +5634,7 @@ mod tests {
             let mut output = OutputModule::for_format(OutputFormat::Hevc);
             output.resize.enabled = true;
             output.resize.width = width;
-            let device = Device(AtomicUsize::new(0));
+            let device = Device(AtomicUsize::new(0), format);
             let shared = Mutex::new(Some(Backend::Gpu));
             let job = Job {
                 project: &p,
@@ -5623,8 +5650,15 @@ mod tests {
                 options: crate::JobOptions { renderer: Some(&shared), ..Default::default() },
             };
             let mut cx = Cx::new(&job);
-            cx.gpu_planar_resize = PlanarResize::setting(None);
-            cx.gpu_fused_resize = true;
+            cx.gpu_planar_resize = GpuResize::setting(None);
+            let (bits, rejected) = if format == SurfaceFormat::P010Le { (10, 8) } else { (8, 10) };
+            cx.gpu_fused_resize = GpuResize::setting(None);
+            assert_eq!(cx.surface_lease((width, 10), bits, None), width == 24);
+            assert!(!cx.surface_lease((width, 10), rejected, None), "probe rejected this conversion");
+            assert!(!cx.surface_lease((width, 10), bits, Some("0".as_ref())));
+            cx.gpu_fused_resize = GpuResize::Off;
+            assert!(!cx.surface_lease((width, 10), bits, None));
+            cx.gpu_fused_resize = GpuResize::Explicit;
             let comp = cx.comp().unwrap();
             let input = Input::Surface { format, lease: true };
             let size = (width, 10);
@@ -5648,14 +5682,22 @@ mod tests {
             other.resize.lock_aspect = false;
             other.resize.height = 12;
             drop(cx);
+            *shared.lock().unwrap() = Some(Backend::Cpu);
+            let mut cpu = Cx::new(&job);
+            cpu.gpu_fused_resize = GpuResize::Half;
+            assert!(!cpu.surface_lease((width, 10), bits, None));
+            drop(cpu);
+            *shared.lock().unwrap() = Some(Backend::Gpu);
             let other_job = Job { output: &other, ..job };
             let mut other_cx = Cx::new(&other_job);
-            other_cx.gpu_fused_resize = false;
-            other_cx.gpu_planar_resize = PlanarResize::setting(None);
+            other_cx.gpu_fused_resize = GpuResize::Explicit;
+            assert!(!other_cx.surface_lease((width, 12), bits, None));
+            other_cx.gpu_fused_resize = GpuResize::Off;
+            other_cx.gpu_planar_resize = GpuResize::setting(None);
             let other_comp = other_cx.comp().unwrap();
             assert!(!other_cx.takes_picture(other_comp, (width, 12), source.planar()));
             assert!(!other_cx.ladder_resize_compatible(&output), "the second rung uses GPU resize");
-            other_cx.gpu_planar_resize = PlanarResize::setting(Some("0".as_ref()));
+            other_cx.gpu_planar_resize = GpuResize::setting(Some("0".as_ref()));
             assert!(other_cx.ladder_resize_compatible(&output));
         }
     }
