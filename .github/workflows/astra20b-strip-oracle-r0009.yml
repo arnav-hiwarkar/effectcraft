@@ -1,0 +1,31 @@
+name: Adjacent-frame strip benchmark
+on:
+  push:
+    branches: [10wh/astra20b-strip-oracle-r0009]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      EFFECTCRAFT_STRIP_BENCH: '1'
+      RAYON_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Compare pitched 8-bit and 10-bit surfaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          lscpu
+          rustc --version
+          log="$RUNNER_TEMP/strips.log"
+          cargo test --release --locked -p effectcraft-raster --lib 'yuv::surface::tests::' -- --nocapture --test-threads=1 | tee "$log"
+          grep -F 'adjacent_frames_match_full_surface_including_padding' "$log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$log"
+          test "$(grep -Ec 'strip (1918x1080|3840x2160) .* paired=' "$log")" -eq 24
