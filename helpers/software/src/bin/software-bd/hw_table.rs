@@ -61,6 +61,9 @@ type Class = (String, u64, u64, u64);
 struct Group {
     scenes: BTreeMap<String, Scene>,
     keys: BTreeMap<u32, u64>,
+    // Failing one scene excludes the target from installation. Keep it
+    // in the fitted curve so removing a poor point cannot improve it.
+    curve_only: BTreeSet<u32>,
 }
 
 struct Evidence<'a> {
@@ -103,6 +106,7 @@ impl<'a> Evidence<'a> {
         let key = match route {
             "patched-software" if key == "-" => None,
             "hardware" => Some(calibration_key(key)?),
+            "vt-screened" if self.request.api == "VideoToolbox" => Some(calibration_key(key)?),
             _ => return Err("expected patched-software without a key, or hardware with one"),
         };
         if !self.decoded.insert(decoded.into()) {
@@ -110,6 +114,9 @@ impl<'a> Evidence<'a> {
         }
         let class = (codec.to_owned(), positive(width)?, positive(height)?, positive(frames)?);
         let group = self.groups.entry(class).or_default();
+        if route == "hardware" && self.request.api == "VideoToolbox" {
+            group.curve_only.insert(target);
+        }
         if let Some(key) = key
             && *group.keys.entry(target).or_insert(key) != key
         {
@@ -132,6 +139,7 @@ impl<'a> Evidence<'a> {
             let label = format!("{codec} {width}x{height} {frames} frames");
             let required: &[&str] = if (*width, *height) == (3840, 2160) { &UHD } else { &HD };
             let mut eligible: BTreeSet<u32> = group.keys.keys().copied().collect();
+            eligible.retain(|target| !group.curve_only.contains(target));
             let mut cases = BTreeSet::new();
             let mut points = usize::MAX;
             let mut worst = [f64::NEG_INFINITY; METRICS.len()];
@@ -166,7 +174,7 @@ impl<'a> Evidence<'a> {
                 }
             }
             if eligible.is_empty() {
-                return Err(format!("{label}: no bitrate lies inside every compared quality range"));
+                return Err(format!("{label}: no bitrate passes every required screen and compared quality range"));
             }
             let [y, u, v, vmaf] = worst;
             for target in eligible {
@@ -229,7 +237,14 @@ mod tests {
     // The decoded path carries the scores, so an edit changes a picture's
     // quality the same way it changes any other field.
     fn table(edit: impl Fn(&str, bool, u32, &mut Vec<String>)) -> Result<String, String> {
-        let args = ["qsv".into(), "driver-1".into(), "a".repeat(40), "b".repeat(64), "128".into()];
+        table_for("qsv", edit)
+    }
+
+    fn table_for(api: &str, edit: impl Fn(&str, bool, u32, &mut Vec<String>)) -> Result<String, String> {
+        let mut args = vec![api.into(), "driver-1".into(), "a".repeat(40), "b".repeat(64)];
+        if api == "qsv" {
+            args.push("128".into());
+        }
         let mut evidence = Evidence::new(Request::parse(&args)?);
         for (i, scene) in HD.into_iter().enumerate() {
             for level in 0..LEVELS {
@@ -248,6 +263,32 @@ mod tests {
             }
         }
         evidence.table()
+    }
+
+    #[test]
+    fn vt_installs_only_the_same_target_screened_in_every_scene() {
+        let intersect = table_for("VideoToolbox", |scene, hw, level, row| {
+            if hw && (scene != "cards" || level != 2) {
+                row[5] = "vt-screened".into();
+            }
+        })
+        .unwrap();
+        assert!(!intersect.contains(&key(2)));
+        assert!((0..LEVELS).filter(|&n| n != 2).all(|n| intersect.contains(&key(n))));
+
+        let disjoint = table_for("VideoToolbox", |scene, hw, level, row| {
+            if hw && (scene == "cards") == (level == 2) {
+                row[5] = "vt-screened".into();
+            }
+        });
+        assert!(disjoint.is_err());
+        assert!(table_for("VideoToolbox", |_, _, _, _| {}).is_err());
+        assert!(table(|_, hw, _, row| {
+            if hw {
+                row[5] = "vt-screened".into();
+            }
+        })
+        .is_err());
     }
 
     #[test]
@@ -323,7 +364,7 @@ mod tests {
                     "{}\t{}\th264-high\t{scene}\t{i:064x}\t{route}\tverified\t15000\t9000\t1920\t1080\t180\toriginal\tr\t{scene}/{route}\t{key}\t1\t1\t1\t1\t1",
                     args[2], args[3]
                 );
-                single.add(&row, |_, _| Ok(vec![50.0; 3])).unwrap();
+                single.add(&row, |_, _| Ok(vec![50.0; METRICS.len()])).unwrap();
             }
         }
         assert!(single.table().is_err());

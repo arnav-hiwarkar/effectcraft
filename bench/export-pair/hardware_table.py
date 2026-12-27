@@ -76,7 +76,11 @@ def prepare(directory, head, manifest, api, scene, case):
             if type(key) is not int or not 0 <= key < 2**64 or keys != {f"{key:016x}"}:
                 raise ValueError("missing or inconsistent device key")
             key = f"{key:016x}"
-            paired |= screen(*control, result, median(times))["candidate"]
+            # Keep losing points in the fitted curves. Only this target
+            # may carry a passing screen into the cross-scene intersection.
+            if api == "VideoToolbox" and screen(*control, result, median(times))["candidate"]:
+                route = "vt-screened"
+                paired = True
         fields = [head, manifest, codec, scene, case["capture_sha256"], route, "verified", target,
                   result["video_bytes"], *args.size, args.frames, "original", reference, decoded, key, *times]
         if any(any(c in str(value) for c in "\t\r\n") for value in fields):

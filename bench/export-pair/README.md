@@ -230,5 +230,8 @@ Use the printed experiment digest for MANIFEST_SHA256. The handoff checks
 the saved planes and original, requires an unheld score receipt, and
 selects the faster software and slower hardware time from each ABBA block
 to provide five actual times per route. It repeats the VideoToolbox screen
-with these conservative medians. The builder independently checks corpus
+with these conservative medians. Each passing VideoToolbox target uses
+`vt-screened`. All other points remain in the fitted curves. A target
+requires the same screen result in every required scene before its key
+can be installed. The builder independently checks corpus
 coverage and recomputes the curves. No command here installs a table.

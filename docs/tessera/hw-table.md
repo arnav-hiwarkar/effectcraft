@@ -33,6 +33,11 @@ head  manifest_sha256  codec  scene  case_sha256  route  verified  kbps  video_b
   and is refused.
 - `route` is `patched-software` with `-` for the key, or `hardware` with the
   `calibration_key` printed by `hardware_export --probe` for that export.
+  For VideoToolbox the paired handoff emits `vt-screened` in place of
+  `hardware` on a passing same-target point. Both routes participate in the
+  curves. A plain `hardware` row in any required scene excludes that VT
+  bitrate from installation, including older rows with no screen evidence.
+  Regenerate VT rows from the paired receipts. Other APIs reject `vt-screened`.
 - `verified` and `original` are literal. Any other word refuses the row. Write
   `verified` only after independent decode, colour, timestamp, seek and drain
   checks. Write `original` only when the reference holds the exact I420 pictures
