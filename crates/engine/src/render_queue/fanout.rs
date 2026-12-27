@@ -79,13 +79,18 @@ impl Stages {
         if !enabled || (!job.strict_footage && job.item.output.format != OutputFormat::WebM) {
             return None;
         }
-        let followers = companions(remaining);
+        // A mixed batch must meet the stricter WebM delivery constraints
+        // even if its first follower happens to be another MP4.
+        let mixed =
+            job.item.output.format == OutputFormat::Av1 && job.accel.is_none() && job.storage.is_none() && job.project.render_prefs.overflow_folders.is_empty();
+        let followers = if mixed { prefix(remaining, true) } else { companions(remaining) };
+        let followers = if job.item.output.format == OutputFormat::Av1 {
+            let end = followers.iter().position(|slot| needs_reconstruction(job.project, slot)).unwrap_or(followers.len());
+            &followers[..end]
+        } else {
+            followers
+        };
         let next = followers.first()?;
-        // MP4 packets never include the WebM reconstruction. All compatible
-        // cross-container followers must have the same video settings.
-        if job.item.output.format == OutputFormat::Av1 && needs_reconstruction(job.project, next) {
-            return None;
-        }
         if next.item.output.format == OutputFormat::Av1 || job.item.output.format == OutputFormat::WebM {
             // Only the leader renders. Never block on deferred GPU readback
             // or bypass quota-based routing for an independent destination.
@@ -134,13 +139,16 @@ fn compatible_format(leader: &OutputModule, next: &OutputModule) -> bool {
 
 // Segment 1 alone is insufficient: the next entry can be its continuation.
 fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
+    prefix(outputs, false)
+}
+
+fn prefix(outputs: &[PlannedOutput], mixed: bool) -> &[PlannedOutput] {
     let Some((first, rest)) = outputs.split_first() else { return &[] };
     let item = &first.item;
     if first.segment != 1 || item.settings.skip_existing || item.log != RenderLog::ErrorsOnly {
         return &[];
     }
-    // A batch either mirrors MP4 bytes or muxes WebM packets. Never skip
-    // over an intervening module to find a later match.
+    // Restricted destinations can still use a homogeneous run of copies.
     let copies = item.output.format == OutputFormat::Av1 && rest.first().is_some_and(|next| next.item.output.format == OutputFormat::Av1);
     let mut count = 0;
     for (index, next) in rest.iter().take(15).enumerate() {
@@ -151,8 +159,10 @@ fn companions(outputs: &[PlannedOutput]) -> &[PlannedOutput] {
             || next.item.comp != item.comp
             || next.item.settings != item.settings
             || next.item.log != RenderLog::ErrorsOnly
-            || (copies && next.item.output.format != OutputFormat::Av1)
-            || (!copies && !compatible_format(&item.output, &next.item.output))
+            || !(match next.item.output.format {
+                OutputFormat::Av1 => copies || (mixed && item.output.format == OutputFormat::Av1),
+                _ => (mixed || !copies) && compatible_format(&item.output, &next.item.output),
+            })
         {
             break;
         }
@@ -389,9 +399,11 @@ mod tests {
         }
         outputs[2].item.output.webm_codec = WebmVideoCodec::Av1;
         assert_eq!(companions(&outputs).len(), 1);
+        assert_eq!(prefix(&outputs, true).len(), 3);
         outputs[2].module = outputs[1].module;
         outputs[2].segment = 2;
         assert!(companions(&outputs).is_empty());
+        assert!(prefix(&outputs, true).is_empty());
     }
 
     #[test]
