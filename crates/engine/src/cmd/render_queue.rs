@@ -137,7 +137,15 @@ fn apply_settings(rs: &mut RenderSettings, templates: &RenderTemplates, p: &Valu
         any = true;
     }
     let before = rs.clone();
-    if let Some(q) = str_p(p, "quality") {
+    // The legacy quality key also carries a numeric output setting on add.
+    // Accept a distinct render setting so the two can travel in one edit.
+    let quality = match (p.get("renderQuality"), str_p(p, "quality")) {
+        (None | Some(Value::Null), legacy) => legacy,
+        (Some(Value::String(q)), None) => Some(q.as_str()),
+        (Some(_), Some(_)) => return Err(bad(cmd, "supply render quality only once")),
+        (Some(_), None) => return Err(bad(cmd, "renderQuality: best|draft")),
+    };
+    if let Some(q) = quality {
         rs.quality = match q.to_ascii_lowercase().as_str() {
             "best" => RenderQuality::Best,
             "draft" => RenderQuality::Draft,
@@ -1498,7 +1506,7 @@ pub(super) const ADD: CommandSpec = cmd!(
     "Add to Render Queue",
     ["Composition"],
     ["Cmd+M", "Cmd+Shift+/"],
-    "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), unqueueExisting?: bool (uncheck previously queued items), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, quality?: best|draft|1-100 (jpeg, webm), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: auto|speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
+    "{comp?: id|name, comps?: [id|name, …] (one item each, one undo step), unqueueExisting?: bool (uncheck previously queued items), template?: Render Settings template, format?: h264|hevc|av1|prores|uncompressed|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff, output?: path|template, log?: errorsOnly|plusSettings|plusPerFrameInfo, renderQuality?: best|draft, quality?: best|draft|1-100 (JPEG, WebM, HEVC, AV1), resolution?: full|half|third|quarter|scale, proxyUse?, effects?, solo?, guideLayers?, colorDepth?, frameBlending?, fieldRender?, pulldown?, motionBlur?, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool, channels?: rgb|rgba|alpha, color?, bitrate?: kbps, h264Preset?: auto|speed|balanced|quality, webmBitrate?, keyframeInterval?, proresProfile?, exrCompression?, stillBitDepth?, exrBitDepth?, profile?, level?, rateControl?, webmCodec?, audioBitrate?: WebM Opus kbps, opusApplication?, crop?, resize?, audio?: auto|on|off, sampleRate?: Hz (WebM fixed at 48000), audioChannels?, audioFormat?, loop?: bool (values as in setRenderSettings / setOutputModule)}",
     can_add,
     add
 );
@@ -1530,7 +1538,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Render Settings...",
             [],
             None,
-            "{item?|index?|items?: [id, …], template?: name, quality?: best|draft, resolution?: full|half|third|quarter|scale, proxyUse?: current|all|comp|none, effects?: current|allOn|allOff, solo?: current|allOff, guideLayers?: current|allOff, colorDepth?: current|8|16|32, frameBlending?: current|onForChecked|offForAll, fieldRender?: off|upper|lower, pulldown?: off|WSSWW|SSWWW|SWWWS|WWWSS|WWSSW, motionBlur?: bool|current|onForChecked|offForAll, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool}",
+            "{item?|index?|items?: [id, …], template?: name, renderQuality?: best|draft, quality?: best|draft, resolution?: full|half|third|quarter|scale, proxyUse?: current|all|comp|none, effects?: current|allOn|allOff, solo?: current|allOff, guideLayers?: current|allOff, colorDepth?: current|8|16|32, frameBlending?: current|onForChecked|offForAll, fieldRender?: off|upper|lower, pulldown?: off|WSSWW|SSWWW|SWWWS|WWWSS|WWSSW, motionBlur?: bool|current|onForChecked|offForAll, timeSpan?: workArea|comp|custom, start?: s, end?: s, duration?: s, frameRate?: fps|null, skipExisting?: bool, storageOverflow?: bool}",
             has_items,
             set_render_settings
         ),
