@@ -10,18 +10,21 @@ use serde_json::json;
 
 use super::{Args, Failure, Session, usage_err};
 
-#[cfg(target_os = "linux")]
+// Only the optional Linux executable can install the guard. The normal
+// CLI still supports --peak-rss without compiling a guard into its poll.
+#[cfg(all(target_os = "linux", feature = "mimalloc-export"))]
 pub(super) fn guarded() -> bool {
-    peak::receipt().is_some()
+    peak::installed()
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(super) fn guarded() -> bool {
+#[cfg(not(all(target_os = "linux", feature = "mimalloc-export")))]
+pub(super) const fn guarded() -> bool {
     false
 }
 
+#[inline]
 pub(super) fn enforce() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "mimalloc-export"))]
     peak::enforce().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -85,7 +88,9 @@ pub(super) fn admit(session: &Session, args: &Args) -> Result<(), Failure> {
             return usage_err("peak guard requires unsegmented output");
         }
         #[cfg(target_os = "linux")]
-        peak::enforce_at(Checkpoint::Admission).map_err(|e| Failure::Error(e.to_string()))?;
+        if guarded() {
+            peak::enforce_at(Checkpoint::Admission).map_err(|e| Failure::Error(e.to_string()))?;
+        }
     }
     Ok(())
 }
@@ -171,31 +176,8 @@ fn credit_report() -> Value {
 
 #[cfg(target_os = "linux")]
 fn report(args: &Args, failed: bool) -> Option<Value> {
-    if let Some(r) = peak::receipt() {
-        let status = if r.first_excess_kib.is_some() {
-            "exceeded"
-        } else if r.unavailable || r.peak_kib.is_none() {
-            "unavailable"
-        } else {
-            "within_limit"
-        };
-        let pressure = r.pressure;
-        let contraction = pressure.first_contraction.map(|event| {
-            json!({"request": event.request, "budget_bytes": event.budget_bytes, "peak_kib": event.peak_kib})
-        });
-        return Some(json!({
-            "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
-            "first_excess_kib": r.first_excess_kib, "telemetry_lost": r.unavailable,
-            "first_loss_at": r.first_loss.map(|loss| checkpoint_name(loss.at)),
-            "peak_before_loss_kib": r.first_loss.and_then(|loss| loss.prior_peak_kib),
-            "batch_budget_bytes": r.batch_budget_bytes, "credits": credit_report(),
-            "pressure": {
-                "budget_requests": pressure.requests, "rss_limited_requests": pressure.rss_limited,
-                "last_request_bytes": pressure.last_request_bytes, "last_request_peak_kib": pressure.last_request_peak_kib,
-                "first_below_batch_budget": contraction, "rss_ceiling_bytes": r.headroom(),
-            },
-            "peak_kib": r.peak_kib, "system_peak_kib": r.system_peak_kib, "limit_kib": r.limit_kib,
-        }));
+    if guarded() {
+        return peak::receipt().map(guarded_report);
     }
     args.flag("--peak-rss").then(|| {
         let at = if failed { Checkpoint::ErrorReport } else { Checkpoint::Drain };
@@ -213,6 +195,34 @@ fn report(args: &Args, failed: bool) -> Option<Value> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn guarded_report(r: peak::Receipt) -> Value {
+    let status = if r.first_excess_kib.is_some() {
+        "exceeded"
+    } else if r.unavailable || r.peak_kib.is_none() {
+        "unavailable"
+    } else {
+        "within_limit"
+    };
+    let pressure = r.pressure;
+    let contraction = pressure.first_contraction.map(|event| {
+        json!({"request": event.request, "budget_bytes": event.budget_bytes, "peak_kib": event.peak_kib})
+    });
+    json!({
+        "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
+        "first_excess_kib": r.first_excess_kib, "telemetry_lost": r.unavailable,
+        "first_loss_at": r.first_loss.map(|loss| checkpoint_name(loss.at)),
+        "peak_before_loss_kib": r.first_loss.and_then(|loss| loss.prior_peak_kib),
+        "batch_budget_bytes": r.batch_budget_bytes, "credits": credit_report(),
+        "pressure": {
+            "budget_requests": pressure.requests, "rss_limited_requests": pressure.rss_limited,
+            "last_request_bytes": pressure.last_request_bytes, "last_request_peak_kib": pressure.last_request_peak_kib,
+            "first_below_batch_budget": contraction, "rss_ceiling_bytes": r.headroom(),
+        },
+        "peak_kib": r.peak_kib, "system_peak_kib": r.system_peak_kib, "limit_kib": r.limit_kib,
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
 fn report(_: &Args, _: bool) -> Option<Value> {
     None
@@ -222,7 +232,9 @@ fn report(_: &Args, _: bool) -> Option<Value> {
 // but before the final progress line. Keep guard failures in error JSON.
 pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
     #[cfg(target_os = "linux")]
-    peak::enforce_at(Checkpoint::Drain).map_err(|e| Failure::Error(format!("{e} at queue drain. Output may already be published")))?;
+    if guarded() {
+        peak::enforce_at(Checkpoint::Drain).map_err(|e| Failure::Error(format!("{e} at queue drain. Output may already be published")))?;
+    }
     if let Some(memory) = report(args, false) {
         if memory["peak_kib"].is_null() {
             return Err(Failure::Error("process peak RSS unavailable at queue drain. Output may already be published".into()));
@@ -236,7 +248,7 @@ pub(super) fn on_error(response: &mut Value, args: &Args, message: &mut String) 
     // A worker that sees the stop flag first can report only "User Stopped".
     // Retain the worker's own error and any cleanup details alongside the cause.
     #[cfg(target_os = "linux")]
-    let sampled = peak::enforce_at(Checkpoint::ErrorReport).map_err(|e| e.to_string());
+    let sampled = if guarded() { peak::enforce_at(Checkpoint::ErrorReport).map_err(|e| e.to_string()) } else { Ok(()) };
     #[cfg(not(target_os = "linux"))]
     let sampled = enforce();
     if let Err(reason) = sampled
@@ -263,6 +275,18 @@ mod tests {
     use std::sync::{Arc, atomic::Ordering, mpsc};
 
     use effectcraft_engine::render_queue::JobShared;
+
+    #[test]
+    fn ordinary_jobs_leave_the_response_and_diagnostic_alone() {
+        let args = super::Args::parse(vec!["render".into(), "--json".into()]).unwrap();
+        let mut response = serde_json::json!({"rendered": []});
+        let original = response.clone();
+        assert!(super::finish(&mut response, &args).is_ok());
+        let mut error = String::from("write failed");
+        super::on_error(&mut response, &args, &mut error);
+        assert_eq!(response, original);
+        assert_eq!(error, "write failed");
+    }
 
     #[test]
     fn failed_baseline_read_cannot_be_replaced_by_an_error_report_sample() {

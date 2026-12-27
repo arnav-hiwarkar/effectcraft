@@ -145,7 +145,9 @@ pub fn install(system_peak_kib: u64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn installed() -> bool {
+/// Fast presence check. No receipt lock or status read.
+#[inline]
+pub fn installed() -> bool {
     GUARD.get().is_some()
 }
 
