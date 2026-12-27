@@ -104,6 +104,8 @@ pub struct VtConfig {
     /// Launch-only. Requires offline quality preference and measured software bytes.
     pub max_frame_qp: Option<u8>,
     pub quality_first: bool,
+    pub lookahead_frames: Option<u8>,
+    pub spatial_qp: Option<bool>,
 }
 
 fn positive(v: &Value, field: &str) -> Result<u32, String> {
@@ -144,7 +146,20 @@ impl VtConfig {
             }
             _ => return Err("choose a positive average or VT quality with zero bitrate".into()),
         };
-        Ok(Self { codec, width, height, timescale, frame_duration, keyframe_interval, target, max_bytes: None, max_frame_qp: None, quality_first: false })
+        Ok(Self {
+            codec,
+            width,
+            height,
+            timescale,
+            frame_duration,
+            keyframe_interval,
+            target,
+            max_bytes: None,
+            max_frame_qp: None,
+            quality_first: false,
+            lookahead_frames: None,
+            spatial_qp: None,
+        })
     }
 
     pub fn prefer_quality(self) -> bool {
@@ -174,6 +189,13 @@ impl VtConfig {
         if self.prefer_quality() {
             plan["real_time"] = json!(false);
             plan["prioritize_speed"] = json!(false);
+        }
+        if let Some(n) = self.lookahead_frames {
+            plan["lookahead_frames"] = json!(n);
+            plan["max_frame_delay_count"] = json!(n);
+        }
+        if let Some(allow) = self.spatial_qp {
+            plan["spatial_qp"] = json!(allow);
         }
         plan
     }
@@ -226,6 +248,8 @@ impl Launch {
                     | "match_video_bytes"
                     | "max_frame_qp"
                     | "quality_first"
+                    | "lookahead_frames"
+                    | "spatial_qp"
             ) {
                 return Err(format!("unknown VT rate field {key}"));
             }
@@ -261,6 +285,19 @@ impl Launch {
                 return Err("quality_first requires true, scalar quality, measured bytes and a peak".into());
             }
             config.quality_first = true;
+        }
+        if let Some(value) = plan.get("lookahead_frames") {
+            let n = value.as_u64().filter(|n| (1..=8).contains(n)).ok_or("expected a lookahead of 1..8 frames")?;
+            if !config.quality_first || config.target == Target::QualityPermille(1000) || guard.is_none_or(|g| g.frames < n + 2) {
+                return Err("lookahead requires offline scalar quality below 1000 and a complete window after the first IDR".into());
+            }
+            config.lookahead_frames = Some(n as u8);
+        }
+        if let Some(value) = plan.get("spatial_qp") {
+            if !config.quality_first {
+                return Err("spatial QP requires offline scalar quality".into());
+            }
+            config.spatial_qp = Some(value.as_bool().ok_or("expected a boolean for spatial QP")?);
         }
         Ok(Self::Exact(config, guard))
     }
@@ -298,6 +335,8 @@ impl Launch {
                     max_bytes: legacy_limit(target),
                     max_frame_qp: None,
                     quality_first: false,
+                    lookahead_frames: None,
+                    spatial_qp: None,
                 })
             }
         }
@@ -331,6 +370,8 @@ impl Launch {
                 c.max_bytes = expected.max_bytes;
                 c.max_frame_qp = expected.max_frame_qp;
                 c.quality_first = expected.quality_first;
+                c.lookahead_frames = expected.lookahead_frames;
+                c.spatial_qp = expected.spatial_qp;
                 if c != expected {
                     return Err("open request differs from the exact VT launch plan".into());
                 }
@@ -521,6 +562,35 @@ mod tests {
             bad["bit_depth"] = json!(depth);
             assert!(exact(&bad).is_err());
             assert!(Launch::Legacy(None).open(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn analysis_preferences_are_bound_to_the_trial_and_live_session() {
+        let mut open = request();
+        open["bitrate_kbps"] = json!(0);
+        open["vt_quality_permille"] = json!(825);
+        let mut plan = open.clone();
+        plan["frames"] = json!(60);
+        plan["match_video_bytes"] = json!(3_003_000);
+        plan["max_kbps"] = json!(20000);
+        plan["lookahead_frames"] = json!(4);
+        assert!(exact(&plan).is_err());
+        plan["quality_first"] = json!(true);
+        for allow in [true, false] {
+            plan["spatial_qp"] = json!(allow);
+            let launch = exact(&plan).unwrap();
+            let live = launch.open(&open).unwrap().0;
+            assert_eq!(launch.probe(live.codec), Some(live));
+            assert_eq!(live.receipt()["spatial_qp"], allow);
+            assert_eq!(live.receipt()["max_frame_delay_count"], plan["lookahead_frames"]);
+            assert_eq!(live.receipt()["lookahead_frames"], plan["lookahead_frames"]);
+            assert!(live.receipt().get("average_bps").is_none());
+        }
+        for (key, value) in [("vt_quality_permille", json!(1000)), ("lookahead_frames", json!(9)), ("frames", json!(5)), ("spatial_qp", Value::Null)] {
+            let mut invalid = plan.clone();
+            invalid[key] = value;
+            assert!(exact(&invalid).is_err());
         }
     }
 
