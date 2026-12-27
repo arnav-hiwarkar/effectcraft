@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use effectcraft_host::hardware::VideoAdapter;
+use effectcraft_media::GopStats;
 use effectcraft_project::render_queue::{EncoderChoice, RenderTiming};
 use serde_json::{Value, json};
 
@@ -15,7 +16,7 @@ pub(super) fn adapter(spec: &str) -> Result<VideoAdapter, String> {
     spec.parse()
 }
 
-pub(super) fn report(timing: &RenderTiming, elapsed: f64, decoded: u64, seeks: u64) -> Result<(), String> {
+pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, after: GopStats) -> Result<(), String> {
     let movie = timing.movie.as_deref().ok_or("missing movie evidence")?;
     if timing.frames == 0
         || timing.reused_frames != 0
@@ -25,11 +26,23 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, decoded: u64, seeks: u
     {
         return Err(format!("refusing fallback, reuse or missing live evidence: {}", timing.encoder));
     }
+    let packets = after.decoded.checked_sub(before.decoded).ok_or("packet counter reset")?;
+    let pictures = after.frames.checked_sub(before.frames).ok_or("picture counter reset")?;
+    let seeks = after.seeks.checked_sub(before.seeks).ok_or("seek counter reset")?;
+    if after.draft != before.draft {
+        return Err("unexpected draft pictures during export".into());
+    }
     let calibration_key = movie.probe.and_then(|p| p.pair_key).map(|key| format!("{key:016x}"));
+    // The legacy decoded fields counted packet feeds. Preserve that meaning
+    // for existing consumers and name the two counters explicitly going forward.
+    let packets_per_output = packets as f64 / timing.frames as f64;
     let row = json!({
         "calibration_key":calibration_key,
         "frames":timing.frames, "render_call_s":elapsed, "encoder":timing.encoder, "renderer":timing.renderer,
-        "choice":movie.choice, "probe":movie.probe, "decoded":decoded, "seeks":seeks, "decoded_per_output":decoded as f64 / timing.frames as f64
+        "choice":movie.choice, "probe":movie.probe, "seeks":seeks,
+        "decoded":packets, "decoded_per_output":packets_per_output,
+        "packets":packets, "packets_per_output":packets_per_output,
+        "pictures":pictures, "pictures_per_output":pictures as f64 / timing.frames as f64
     });
     println!("{row}");
     Ok(())

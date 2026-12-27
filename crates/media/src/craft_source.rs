@@ -1189,7 +1189,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
         let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision };
-        let v_state = VideoState::packet(video_decoder);
+        let v_state = Mutex::new(VideoState::Packet(PacketVideoState::fresh(video_decoder, CursorRole::Primary(workers))));
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation, aperture }, duration)
     } else {
         let duration = audio_candidates
@@ -2174,14 +2174,15 @@ enum VideoState {
 
 impl VideoState {
     fn packet(decoder: TrackDecoder) -> Mutex<Self> {
-        Mutex::new(Self::Packet(PacketVideoState::fresh(decoder)))
+        Mutex::new(Self::Packet(PacketVideoState::fresh(decoder, CursorRole::Single)))
     }
 }
 
 impl PacketVideoState {
-    fn fresh(decoder: TrackDecoder) -> Box<Self> {
+    fn fresh(decoder: TrackDecoder, role: CursorRole) -> Box<Self> {
         Box::new(Self {
             decoder,
+            role,
             parked: None,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             hardware: hardware::Route::default(),
@@ -2199,11 +2200,25 @@ impl PacketVideoState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CursorRole {
+    Single,
+    Primary(usize),
+    Auxiliary(usize),
+}
+
+struct ParkedCursor {
+    cursor: Box<PacketVideoState>,
+    required_budget: usize,
+    remaining_reads: usize,
+}
+
 struct PacketVideoState {
     decoder: TrackDecoder,
+    role: CursorRole,
     // At most one other live H.264 reference chain. The parked cursor never
     // owns another cursor or any emitted pictures.
-    parked: Option<Box<PacketVideoState>>,
+    parked: Option<ParkedCursor>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     hardware: hardware::Route,
     next_decode_idx: usize,
@@ -2230,6 +2245,30 @@ struct PacketVideoState {
 }
 
 impl PacketVideoState {
+    // Never abandon a live reference chain merely to restore parallelism.
+    // At a required seek, the auxiliary decoder can give the next clip the
+    // original worker budget. Failed setup keeps the already reset decoder.
+    fn restore_workers(&mut self, file: &ContainerFile, video_idx: usize, draft: bool) {
+        let (CursorRole::Auxiliary(workers), ContainerFile::Isobmff(mp4)) = (self.role, file) else { return };
+        if workers > 1 {
+            let options = TrackDecoderOptions { threads: Some(workers), draft };
+            let Ok(decoder) = TrackDecoder::with_options(&mp4.tracks[video_idx].codec_params(), options) else { return };
+            self.decoder = decoder;
+        }
+        self.role = CursorRole::Primary(workers);
+    }
+
+    // Count demand rather than clocks. A single continuing clip should not
+    // retain the other clip's reference chain until the next keyframe.
+    fn age_cursor(&mut self, budget: usize) {
+        let Some(slot) = self.parked.as_mut() else { return };
+        if budget < slot.required_budget || slot.remaining_reads == 0 {
+            self.parked = None;
+        } else {
+            slot.remaining_reads -= 1;
+        }
+    }
+
     /// A -> B -> A+1 deep inside two distant GOPs. Keep B's codec references
     /// instead of repeatedly reconstructing its entire prefix. Only restart
     /// the incoming decoder on the first switch. Both use the same track index.
@@ -2254,10 +2293,12 @@ impl PacketVideoState {
         let Some(picture) = cached_picture(&active.decoded, track.samples[last].pts, false) else { return };
         // Estimate headroom for the extra codec references from a real frame.
         // Keep one single-threaded decoder and share the movie and sample index.
-        if picture.frame.byte_size() > (budget / 64).min(4 << 20) {
+        let required_budget = picture.frame.byte_size().saturating_mul(64).max(64 << 20);
+        if required_budget > budget.min(256 << 20) {
             return;
         }
-        let mut incoming = if let Some(cursor) = active.parked.take() {
+        let mut incoming = if let Some(slot) = active.parked.take() {
+            let cursor = slot.cursor;
             if cursor.gop_start_idx != sync
                 || cursor.last_target.and_then(|i| i.checked_add(1)) != Some(target)
                 || cursor.emitted_max_pts.is_none_or(|pts| pts >= track.samples[target].pts)
@@ -2266,13 +2307,14 @@ impl PacketVideoState {
             }
             cursor
         } else {
+            let CursorRole::Primary(workers) = active.role else { return };
             let Some((previous, index)) = active.warm.previous else { return };
             if previous != sync || index.checked_add(1) != Some(target) || track.samples[index].pts >= track.samples[target].pts {
                 return;
             }
             let options = TrackDecoderOptions { threads: Some(1), draft: false };
             let Ok(decoder) = TrackDecoder::with_options(&track.codec_params(), options) else { return };
-            let mut cursor = Self::fresh(decoder);
+            let mut cursor = Self::fresh(decoder, CursorRole::Auxiliary(workers));
             cursor.next_decode_idx = sync;
             cursor.gop_start_idx = sync;
             stats::seek();
@@ -2283,7 +2325,7 @@ impl PacketVideoState {
         active.decoded.clear();
         active.cached_bytes = 0;
         std::mem::swap(active, &mut incoming);
-        active.parked = Some(incoming);
+        active.parked = Some(ParkedCursor { cursor: incoming, required_budget, remaining_reads: WARM_FRAMES });
     }
 
     // A reset is imminent. Move only already emitted pictures, leaving the
@@ -2623,9 +2665,7 @@ impl MediaSource for CraftMediaSource {
         // reset and clear their cache for the same full-quality picture.
         let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
         let want_draft = req.scale < 0.99 && supports_draft;
-        if want_draft || budget < (64 << 20) {
-            state.parked = None;
-        }
+        state.age_cursor(if want_draft { 0 } else { budget });
         // Release an over-budget warm block even on an active-cache hit, so a
         // zero-budget request does not retain it until the next miss.
         if state.warm.bytes > budget / 2 {
@@ -2703,6 +2743,7 @@ impl MediaSource for CraftMediaSource {
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
             state.decoder.reset().map_err(video_decode_error)?;
+            state.restore_workers(&self.file, video_idx, want_draft);
             state.decoded.clear();
             state.cached_bytes = 0;
             state.next_decode_idx = sync_idx;
@@ -6186,6 +6227,39 @@ mod tests {
         assert_eq!(reads(), after_switch, "alternation reconstructed an already paid prefix");
         with_read_ahead(0, || media.video_frame(FrameRequest::full(Tick::from_units(110, 25)))).unwrap();
         assert!(reads() > after_switch, "withdrawn budget retained the other cursor");
+
+        let read = |index| {
+            with_read_ahead(128 << 20, || media.video_frame(FrameRequest::full(Tick::from_units(index, 25)))).unwrap();
+        };
+        let parked = || {
+            let video = media.video.as_ref().unwrap().lock().unwrap();
+            matches!(&*video, VideoState::Packet(state) if state.parked.is_some())
+        };
+        for index in [111, 231, 112] {
+            read(index);
+        }
+        assert!(parked(), "a new pair of forward reads could not resume");
+        for _ in 0..=WARM_FRAMES {
+            read(112);
+        }
+        assert!(!parked(), "single-position hits retained the idle decoder");
+
+        // End on the single-thread cursor. Retiring the peer must not replay
+        // this GOP, or constrain the following independent clip to one worker.
+        let parallel = open_isobmff_with_workers("parallel.mp4", source, 2).unwrap().unwrap();
+        let role = |index, budget| {
+            let time = Tick::from_units(index, 25);
+            let frame = with_read_ahead(budget, || parallel.video_frame(FrameRequest::full(time))).unwrap();
+            assert_eq!(frame.pts, time);
+            let video = parallel.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &*video else { panic!("expected packet decoder") };
+            state.role
+        };
+        role(70, 128 << 20);
+        role(190, 128 << 20);
+        assert!(matches!(role(71, 128 << 20), CursorRole::Auxiliary(2)));
+        assert!(matches!(role(72, 0), CursorRole::Auxiliary(2)));
+        assert!(matches!(role(190, 0), CursorRole::Primary(2)));
     }
 
     #[test]

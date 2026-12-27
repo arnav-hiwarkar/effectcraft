@@ -93,7 +93,7 @@ fn run() -> Result<(), String> {
             let elapsed = start.elapsed().as_secs_f64();
             let after = effectcraft_media::gop_stats();
             let timing = item.last_timing.as_ref().ok_or("missing export receipt")?;
-            pair::report(timing, elapsed, after.decoded.saturating_sub(before.decoded), after.seeks.saturating_sub(before.seeks))
+            pair::report(timing, elapsed, before, after)
         }
         RenderStatus::Done => {
             let timing = item.last_timing.as_ref().map(|t| format!("{}\n{}", t.encoder, t.summary())).unwrap_or_default();
