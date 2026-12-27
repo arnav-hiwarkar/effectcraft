@@ -7,6 +7,19 @@ import seek
 
 
 class SeekTest(unittest.TestCase):
+    def test_long_gop_work_compares_against_both_cold_prefixes(self):
+        left = dict(requested_positions=24, pictures=594, packets=596)
+        right = dict(requested_positions=24, pictures=594, packets=598)
+        split = dict(requested_positions=48, pictures=1188, packets=1194)
+        estimate = seek.relative_work(split, left, right)
+        self.assertEqual(estimate["pictures_vs_separate"], 1)
+        self.assertEqual(estimate["packets_vs_separate"], 1)
+        repeated = seek.relative_work(dict(split, pictures=28064), left, right)
+        self.assertGreater(repeated["pictures_vs_separate"], 20)
+        for invalid in (dict(left, requested_positions=12), dict(left, packets=0)):
+            with self.assertRaises(ValueError):
+                seek.relative_work(split, invalid, right)
+
     def test_fixed_preroll_cancels_for_single_and_dual_reads(self):
         for positions in (1, 2):
             short = dict(requested_positions=30 * positions, pictures=180 + 30 * positions, packets=190 + 30 * positions)

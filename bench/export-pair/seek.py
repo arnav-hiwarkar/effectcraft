@@ -15,6 +15,24 @@ from run import decode, digest, job_env
 CASES = {"linear": ["0:120"], "trimmed-short": ["180:30"], "trimmed": ["180:120"],
          "edits": ["0:37", "180:29", "50:54"],
          "simultaneous-short": ["0+180:30"], "simultaneous": ["0+180:120"]}
+GOP_CASES = {
+    f"{label}-{kind}": [f"{position}:24"]
+    for label, start in (("sync", 0), ("deep", 570))
+    for kind, position in (("left", start), ("right", start + 600), ("split", f"{start}+{start + 600}"))
+}
+
+
+def relative_work(split, left, right):
+    """Compare pictures and packet feeds to two cold, independent decodes."""
+    if split["requested_positions"] != left["requested_positions"] + right["requested_positions"]:
+        raise ValueError("different source demand")
+    result = {}
+    for key in ("pictures", "packets"):
+        separate = left[key] + right[key]
+        if min(left[key], right[key], split[key]) <= 0:
+            raise ValueError("missing decoder count")
+        result[key + "_vs_separate"] = split[key] / separate
+    return result
 
 
 def counters(output, spans):
@@ -76,6 +94,8 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--long-gop", action="store_true",
+                        help="compare two 600-frame GOPs with separate reads of each interval")
     args = parser.parse_args()
     if min(args.threads, args.repeat) < 1:
         parser.error("expected positive threads and repeat")
@@ -88,16 +108,20 @@ def main():
     stream, times, sync = probe(source)
     if len(times) < 300 or not sync or sync[0] != 0:
         parser.error("need at least 300 frames starting on a sync sample")
+    if args.long_gop and (len(times) < 1200 or [k for k in sync if k < 1200] != [0, 600]):
+        parser.error("expected sync samples at only 0 and 600 in the first 1200 frames")
+    cases = GOP_CASES if args.long_gop else CASES
     env = job_env(args.threads)
     with args.results.open("x") as out:
         def emit(**data):
             print(json.dumps(data, allow_nan=False), file=out, flush=True)
 
         emit(binary_sha256=ids, source_sha256=source_id, source=stream, sync_frames=sync,
-             threads=args.threads, repeats=args.repeat)
+             threads=args.threads, repeats=args.repeat, cases=cases)
         summary, controls, suffixes = {}, {}, {}
+        separate, pictures = {}, {}
         linear = None
-        for index, (scene, spans) in enumerate(CASES.items()):
+        for index, (scene, spans) in enumerate(cases.items()):
             reference, rows = None, []
             for rep in range(args.repeat):
                 pair = {}
@@ -116,6 +140,17 @@ def main():
                             linear = verified["frames_sha256"]
                         if scene == "simultaneous" and verified["frames_sha256"] == linear:
                             raise ValueError("second source position has no visible effect")
+                        if args.long_gop:
+                            group, kind = scene.split("-")
+                            hashes = verified["frames_sha256"]
+                            if kind == "split":
+                                if hashes in (pictures[group, "left"], pictures[group, "right"]):
+                                    raise ValueError("split is indistinguishable from a single read")
+                                row.update(relative_work(row, separate[group, "left", arm, rep],
+                                                         separate[group, "right", arm, rep]))
+                            else:
+                                separate[group, kind, arm, rep] = row
+                                pictures[group, kind] = hashes
                         if reference is None:
                             reference = verified
                             emit(scene=scene, spans=spans, reference=reference)
@@ -132,7 +167,11 @@ def main():
                                     for k in ("pictures_per_output", "pictures_per_position", "packets_per_output",
                                               "packets_per_position", "seeks")}
                               for arm in binaries}
-            if scene + "-short" in CASES:
+            if scene.endswith("-split"):
+                for arm in binaries:
+                    for key in ("pictures_vs_separate", "packets_vs_separate"):
+                        summary[scene][arm][key] = median(pair[arm][key] for pair in rows)
+            if scene + "-short" in cases:
                 suffixes[scene] = {}
                 for arm in binaries:
                     suffixes[scene][arm] = {}

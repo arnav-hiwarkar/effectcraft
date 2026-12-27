@@ -81,3 +81,25 @@ linear and simultaneous decodes invalidate that witness. Compare single-sync
 and all-intra inputs separately. Consistent incremental ratios below 1.5
 deprioritize repeated decoding for that regime. An expensive first seek may
 still affect short trims.
+
+## Two distant decoder positions
+
+Use `--long-gop` with the same pair of binaries on a moving CFR movie
+whose first 1,200 pictures contain only two sync samples, at 0 and 600.
+Use closed GOPs and verify the source encoding separately. Run once with
+`--threads 1` and once with `--threads 2`, keeping the receipts separate.
+These six jobs replace the default cases in this mode.
+
+For 24 pictures starting at 0 and 600, export each position alone, then
+both together. Repeat at 570 and 1170. The latter two positions can each
+require decoding 570 pictures before the first requested one. Even perfect
+sequential cursors might therefore emit 1,188 pictures for 24 split outputs.
+That 49.5 pictures/output alone says little about avoidable work.
+
+Read `pictures_vs_separate` and `packets_vs_separate` on the split cases.
+Each divides the simultaneous count by the sum of the two isolated counts
+from the same binary and repeat. Compare the deep starts against the sync
+starts. Ratios consistently near one argue against repeated reconstruction.
+Large ratios warrant a decoder trace. The sum of two process times is not
+a fair speed reference because it includes two renders, encodes and muxes.
+This screen measures software decoder work, not delivery-cache savings.
