@@ -987,9 +987,42 @@ mod tests {
                 let loaded = cache.stats().hits;
                 round();
                 assert_eq!(cache.stats().hits - loaded, rereads);
+                // The run now stays on the tail. With room for only one
+                // group the old first shot must give up its reservation.
+                let held = stream.buffered_group(tail, false).unwrap();
+                let loaded = cache.stats().hits;
+                assert_eq!(stream.buffered_group(tail, false).unwrap(), held);
+                assert_eq!(cache.stats().hits, loaded);
                 assert!(stream.kept.replay_valid());
             });
         }
+    }
+
+    #[test]
+    fn retiring_a_group_after_invalidation_preserves_its_deleted_source_evidence() {
+        with_stream(|stream, source| {
+            let files = [ReadFile::new(source, FileStamp::native(source).unwrap())].into_iter().collect();
+            capture(stream, Some(files));
+            let pieces = stream.pieces();
+            let first = stream.group_read(pieces[0]).unwrap();
+            let tail = stream.group_read(pieces[1]).unwrap();
+            let load = |read| stream.buffered_group(read, false);
+            for _ in 0..2 {
+                load(first).unwrap();
+                load(tail).unwrap();
+            }
+            let cache = stream.kept.cache;
+            cache.drop_files(["unrelated"]);
+            cache.flush();
+            let hits = cache.stats().hits;
+            let unit = load(tail).unwrap();
+            assert!(cache.stats().hits > hits);
+            assert!(stream.kept.replay_valid());
+            fs::remove_file(source).unwrap();
+            assert_eq!(load(tail).unwrap(), unit);
+            assert!(!stream.kept.replay_valid());
+            assert!(load(first).is_err());
+        });
     }
 
     #[test]

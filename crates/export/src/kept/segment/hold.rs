@@ -70,26 +70,30 @@ fn duplicate(unit: &EncodedUnit, stop: Option<&AtomicBool>) -> Option<EncodedUni
 }
 
 impl Held {
-    fn funded(stream: &Stream, unit: &EncodedUnit, retained: usize) -> Option<Arc<dyn MemoryHolder>> {
+    fn funded(stream: &Stream, unit: &EncodedUnit, other: Option<&mut Candidate>, consecutive: bool) -> Option<Arc<dyn MemoryHolder>> {
         let storage = unit.packets.capacity().checked_mul(size_of::<EncodedPacket>())?.checked_add(size_of::<Candidate>())?;
         let bytes = unit.packets.iter().try_fold(storage, |sum, p| sum.checked_add(p.data.capacity()))?;
         let budget = stream.cx.options.cache_budget.unwrap_or(MAX_PIECE).min(MAX_PIECE);
-        let remaining = budget.checked_sub(retained)?;
-        if bytes > remaining || stream.cx.free_memory().is_some_and(|free| (bytes + retained) as u64 > free / 2) {
+        let budget = stream.cx.free_memory().map_or(budget, |free| (free / 2).min(budget as u64) as usize);
+        if bytes > budget {
             return None;
         }
-        Reservation::admit(bytes, Some(remaining))
+        let Some(other) = other else { return Reservation::admit(bytes, Some(budget)) };
+        let retained = other.held.as_ref().map_or(0, |held| held.reservation.bytes());
+        let granted = budget.checked_sub(retained).and_then(|remaining| Reservation::admit(bytes, Some(remaining)));
+        if granted.is_some() || retained == 0 || !consecutive {
+            return granted;
+        }
+        // A B A B with room for one should keep one. A B B B should
+        // release A's bytes before retrying B, even under process pressure.
+        // Neither operation releases the publication proof.
+        other.held = None;
+        Reservation::admit(bytes, Some(budget))
     }
 
     fn replay(&self, stream: &Stream, identity: Identity) -> Option<EncodedUnit> {
         let kept = stream.kept;
         let cache = kept.cache;
-        let current = || cache.drop_generation() == self.generation && cache.stats().writes == self.writes && !cache.is_dropping();
-        // A write may replace the same address at the same size. Check
-        // before allocating and again after the copy and source checks.
-        if !current() {
-            return None;
-        }
         let copy = duplicate(&self.unit, stream.cx.job.options.stop)?;
         {
             let proofs = lock(&kept.segments);
@@ -98,7 +102,10 @@ impl Held {
                 return None;
             }
         }
-        (current() && kept.replay_valid_revision()).then_some(copy)
+        if cache.drop_generation() != self.generation || cache.stats().writes != self.writes || cache.is_dropping() || !kept.replay_valid_revision() {
+            return None;
+        }
+        Some(copy)
     }
 }
 
@@ -119,6 +126,20 @@ fn load(recent: &mut Vec<Candidate>, stream: &Stream, read: Read, repeated: bool
         return Ok(unit);
     };
     let stop = stream.cx.job.options.stop;
+    let cache = stream.kept.cache;
+    let generation = cache.drop_generation();
+    let writes = cache.stats().writes;
+    if cache.is_dropping() {
+        return Err(GroupMissStage::CacheChanged);
+    }
+    // A replacement can have the same length. Retire stale allocations
+    // in both slots before copying or funding either of them.
+    for candidate in recent.iter_mut() {
+        if candidate.held.as_ref().is_some_and(|held| held.generation != generation || held.writes != writes) {
+            candidate.held = None;
+        }
+    }
+    let consecutive = index + 1 == recent.len();
     if let Some(held) = recent.remove(index).held
         && let Some(unit) = held.replay(stream, identity)
     {
@@ -128,14 +149,8 @@ fn load(recent: &mut Vec<Candidate>, stream: &Stream, read: Read, repeated: bool
     if stopped(stop) {
         return Err(GroupMissStage::Read);
     }
-    let cache = stream.kept.cache;
-    let generation = cache.drop_generation();
-    let writes = cache.stats().writes;
     let (unit, proof) = disk()?;
-    // At most one other entry survives removal. Charge its actual retained
-    // capacity before reserving another payload, including on alternating reads.
-    let retained = recent.first().and_then(|c| c.held.as_ref()).map_or(0, |held| held.reservation.bytes());
-    if let Some(reservation) = Held::funded(stream, &unit, retained)
+    if let Some(reservation) = Held::funded(stream, &unit, recent.first_mut(), consecutive)
         && let Some(copy) = duplicate(&unit, stop)
     {
         let held = Held { unit, proof, generation, writes, reservation };
