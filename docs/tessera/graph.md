@@ -57,7 +57,10 @@ The reported four-frame CPU comparison gives no GPU timing.
 
 For this additional proof, GPU export uses the same static 8 bpc solid,
 geometry and cache restrictions as the CPU proof. It runs for strict
-and non-strict GPU exports without the CPU opt-in. Animated transforms,
+and non-strict GPU exports. Only coincident panels run by default. The
+corpus census found fewer than two scenes justifying a larger proof.
+Set `EFFECTCRAFT_TESSERA_GRAPH=1` to measure the union on either backend.
+Trace `effectcraft_cover` for writer and hidden-prefix counts. Animated transforms,
 footage and mixed stacks keep the existing walk. In particular this
 extension cannot skip a moving blur behind several panels. Recompute
 at each sample so a cut can expose a previously hidden source.
