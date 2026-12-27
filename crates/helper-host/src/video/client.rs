@@ -802,7 +802,7 @@ impl<'a> VideoHelper<'a> {
         if let Some(conn) = &mut self.conn {
             conn.engine = engine;
         }
-        let plan = probe.as_ref().map(|probe| probe.plan);
+        let plan = probe.as_ref().and_then(|probe| probe.plan);
         self.active_device = probe.map(|probe| probe.block_id);
         self.reject_picture_claims = reject_picture_claims;
         self.vt_settings = videotoolbox.then(|| vt::Settings::new(p, vt.as_ref()));
