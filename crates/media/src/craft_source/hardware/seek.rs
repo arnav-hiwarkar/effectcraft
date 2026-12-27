@@ -66,6 +66,20 @@ impl Window {
         target.checked_sub(self.first).is_some_and(|i| i < self.frames.len())
     }
 
+    // A native window is dense and has at most 64 frames. Keep the
+    // source origin and use mask aligned when a byte limit splits it.
+    fn clip(&mut self, skip: usize, keep: usize) {
+        let removed = self.frames.len() - keep;
+        if removed == 0 {
+            return;
+        }
+        self.frames.drain(..skip);
+        self.frames.truncate(keep);
+        self.first += skip;
+        self.used = (self.used >> skip) & (u64::MAX >> (u64::BITS as usize - keep));
+        stats::evicted(removed as u64);
+    }
+
     fn exchange(&mut self, first: &mut usize, used: &mut u64, frames: &mut Vec<Arc<VideoFrame>>) {
         std::mem::swap(&mut self.first, first);
         std::mem::swap(&mut self.used, used);
@@ -114,32 +128,48 @@ impl Batch {
 }
 
 impl Route {
-    // Keep the end nearest a contiguous native miss. A turn may need only
-    // one of these pictures to avoid replaying hundreds of compressed inputs.
-    // Native windows are dense, so slicing also shifts the source ordinal
-    // and the corresponding bits in the distinct-use mask.
-    pub(super) fn native_edge(&mut self, batch: Batch, room: usize, slots: usize) -> Option<Window> {
+    // Reserve the incoming run before retaining any verified CPU frames.
+    // Walk from the active window out through recent neighbors, so a short
+    // ping-pong loop can cross more than one decoder launch in either order.
+    pub(super) fn park_native(&mut self, batch: Batch, room: usize, slots: usize) {
         let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / batch.format.bytes());
-        let len = self.frames.len();
-        let keep = len.min(capacity.saturating_sub(batch.retained().len()));
-        if keep == 0 || self.sync_scan.is_some() {
-            return None;
+        let mut free = capacity.saturating_sub(batch.retained().len());
+        if !self.frames.is_empty() {
+            let mut window = Window::default();
+            window.exchange(&mut self.first, &mut self.used, &mut self.frames);
+            self.parked.insert(0, window);
         }
-        let skip = if batch.end == self.first {
-            0
-        } else if batch.target == self.first + len {
-            len - keep
-        } else {
-            return None;
-        };
-        let mut edge = Window::default();
-        edge.exchange(&mut self.first, &mut self.used, &mut self.frames);
-        edge.frames.drain(..skip);
-        edge.frames.truncate(keep);
-        edge.first += skip;
-        edge.used = (edge.used >> skip) & (u64::MAX >> (u64::BITS as usize - keep));
-        stats::evicted((len - keep) as u64);
-        Some(edge)
+
+        let (mut low, mut high) = (batch.target, batch.end);
+        let mut remaining = MAX_PARKED;
+        self.parked.retain_mut(|window| {
+            let end = window.first + window.frames.len();
+            if free == 0 || remaining == 0 || (window.first < batch.end && end > batch.target) {
+                return false;
+            }
+            let before = end == low;
+            let after = window.first == high;
+            let (left, right) = if before || after {
+                (0, window.frames.len())
+            } else if window.used != 0 {
+                // An unrelated seek earns no speculative tail. Keep only
+                // the span between the outermost requested ordinals.
+                (window.used.trailing_zeros() as usize, (u64::BITS - window.used.leading_zeros()) as usize)
+            } else {
+                return false;
+            };
+            let keep = free.min(right - left);
+            let skip = if end <= batch.target { right - keep } else { left };
+            window.clip(skip, keep);
+            if before {
+                low = window.first;
+            } else if after {
+                high = window.first + keep;
+            }
+            free -= keep;
+            remaining -= 1;
+            true
+        });
     }
 
     pub(super) fn mac_transfer(&self, target: usize, pool: bool) -> Transfer {
@@ -401,8 +431,7 @@ impl Route {
             // Stepping back across the long-seek threshold uses the ordinary
             // planner. Protect the same edge without displacing other layers.
             if reverse && self.parked.is_empty() && self.ready.as_ref().is_some_and(|(_, install)| install.native) {
-                let edge = self.native_edge(batch, room, slots);
-                self.parked.extend(edge);
+                self.park_native(batch, room, slots);
             } else if !self.frames.is_empty() && !reverse && !exhausted {
                 let mut window = Window::default();
                 window.exchange(&mut self.first, &mut self.used, &mut self.frames);
@@ -546,6 +575,69 @@ mod tests {
         check(track, 134, &route.lookup(134, true).unwrap().0);
         route.clear();
         assert!(near.upgrade().is_none());
+    }
+
+    #[test]
+    fn native_ping_pong_crosses_multiple_verified_windows_and_clips_the_farthest_edge() {
+        let movie = generated_h264_movie(192, 192, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let bytes = format.bytes();
+        // Three full windows and a partial fourth. Exercise both limits
+        // without requiring a Mac or an actual decoder process.
+        for (slots, room) in [(50, 64 * bytes), (64, 51 * bytes - 1)] {
+            let mut route = Route::default();
+            let mut originals = Vec::new();
+            for target in 120..184 {
+                let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                    hit
+                } else {
+                    let batch = route.native_window(format, track, target, room, slots, true).unwrap();
+                    assert_eq!(batch.download, target);
+                    publish(&mut route, track, batch, target)
+                };
+                check(track, target, &frame);
+                originals.push(Arc::downgrade(&frame));
+                let count = route.frames.len() + route.parked.iter().map(|window| window.frames.len()).sum::<usize>();
+                assert!(count <= slots && count * bytes <= room && route.parked.len() <= super::MAX_PARKED);
+            }
+            assert!(originals[..14].iter().all(|frame| frame.upgrade().is_none()));
+            for target in (134..184).rev().chain(134..184).chain((134..184).rev()) {
+                let (hit, _) = route.lookup(target, true).expect("the entire turn fits");
+                check(track, target, &hit);
+                assert!(Arc::ptr_eq(&hit, &originals[target - 120].upgrade().unwrap()));
+            }
+            route.clear();
+            assert!(originals.iter().all(|frame| frame.upgrade().is_none()));
+        }
+    }
+
+    #[test]
+    fn native_isolated_jumps_keep_exact_endpoints_without_reading_a_suffix() {
+        let movie = generated_h264_movie(192, 192, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        let mut starts = 0;
+        for target in [123, 171, 148, 171, 123, 148, 123, 171] {
+            let frame = if let Some((hit, _)) = route.lookup(target, true) {
+                hit
+            } else {
+                let run = route.native_window(format, track, target, WINDOW_LIMIT, 3, true).unwrap();
+                if starts > 0 {
+                    assert_eq!(run.download..run.end, target..target + 1);
+                }
+                starts += 1;
+                publish(&mut route, track, run, target)
+            };
+            check(track, target, &frame);
+        }
+        assert_eq!(starts, 3);
+        assert!(route.lookup(124, true).is_none());
+        let resumed = route.native_window(format, track, 172, WINDOW_LIMIT, 3, true).unwrap();
+        assert!(resumed.end > 173);
     }
 
     #[test]

@@ -35,17 +35,21 @@ impl Route {
         let capacity = slots.min(MAX_SEEK_OUTPUTS).min(room.min(bytes) / format.bytes());
         // A backwards step needs the same compressed prefix. Keep its
         // last pictures instead of speculatively reading past the request.
-        let keep = if reverse { capacity.min(1) } else { capacity };
+        // A disjoint jump gives no evidence for reading a forward suffix.
+        // One exact picture also leaves room for a return to the old position.
+        let isolated = pool && len != 0 && target != self.first + len;
+        let keep = if reverse || isolated { capacity.min(1) } else { capacity };
         let mut run = Batch::plan_bounded(format, track, target, room, keep, transfer, MAX_SEEK_INPUTS)?;
         if reverse {
             run.target = run.end.checked_sub(capacity)?.max(run.start);
             run.download = run.target;
         }
-        // Do not trade a single new picture for speculative reuse. Only
-        // park the adjacent edge that fits after charging the full run.
-        let edge = if pool { self.native_edge(run, room, slots) } else { None };
-        self.clear();
-        self.parked.extend(edge);
+        if pool {
+            self.park_native(run, room, slots);
+            self.clear_active();
+        } else {
+            self.clear();
+        }
         self.descending = reverse;
         Some(run)
     }
