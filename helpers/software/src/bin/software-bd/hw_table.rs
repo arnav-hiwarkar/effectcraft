@@ -18,7 +18,10 @@ const PLANES: [&str; 3] = ["Y", "U", "V"];
 // The same limits the host applies to an installed table.
 const MAX_RATE_PCT: f64 = 2.0;
 const MIN_SPEED: f64 = 1.5;
-const MAX_ROWS: usize = 256;
+const MAX_RANGES: usize = 256;
+// The host accepts every value between the tested ends, so no gap may be wide.
+const MAX_RATE_STEP: u64 = 2;
+const MAX_LENGTH_STEP: u64 = 4;
 
 struct Request<'a> {
     api: &'static str,
@@ -54,26 +57,126 @@ impl<'a> Request<'a> {
     }
 }
 
-// Codec, width, height and frame count. The runtime key pins all four.
-type Class = (String, u64, u64, u64);
-
-#[derive(Default)]
+// Everything the host puts in one range key, at every tested length.
 struct Group {
-    scenes: BTreeMap<String, Scene>,
-    keys: BTreeMap<u32, u64>,
+    class: (String, u64, u64),
+    lengths: BTreeMap<u64, BTreeMap<String, Scene>>,
 }
 
 struct Evidence<'a> {
     request: Request<'a>,
-    groups: BTreeMap<Class, Group>,
+    groups: BTreeMap<u64, Group>,
     decoded: BTreeSet<String>,
 }
 
-fn calibration_key(s: &str) -> Result<u64, &'static str> {
+fn range_key(s: &str) -> Result<u64, &'static str> {
     if !digest(s, 16) {
-        return Err("expected the 16 digit calibration_key printed by hardware_export --probe");
+        return Err("expected the 16 digit range_key printed by hardware_export --probe");
     }
-    u64::from_str_radix(s, 16).map_err(|_| "invalid calibration key")
+    u64::from_str_radix(s, 16).map_err(|_| "invalid range key")
+}
+
+/// What one length proved over its complete scene list.
+struct Fit {
+    eligible: BTreeSet<u32>,
+    points: usize,
+    worst: [f64; 3],
+    speed: f64,
+}
+
+impl Fit {
+    fn new(label: &str, required: &[&str], scenes: &mut BTreeMap<String, Scene>, cases: &mut BTreeSet<String>) -> Result<Self, String> {
+        let mut fit = Self { eligible: BTreeSet::new(), points: usize::MAX, worst: [f64::NEG_INFINITY; 3], speed: f64::INFINITY };
+        for (i, &scene) in required.iter().enumerate() {
+            let pair = scenes.get_mut(scene).ok_or_else(|| format!("{label}: {scene} missing"))?;
+            if !cases.insert(pair.case.clone()) {
+                return Err(format!("{label}: {scene} repeats another case"));
+            }
+            pair.base.sort_unstable_by_key(|p| p.target);
+            pair.candidate.sort_unstable_by_key(|p| p.target);
+            if i == 0 {
+                fit.eligible = pair.candidate.iter().map(|p| p.target).collect();
+            }
+            for (plane, name) in PLANES.into_iter().enumerate() {
+                let why = |reason: &str| format!("{label}: {scene} {name} {reason}");
+                let delta = pair.compare(plane, true).map_err(why)?;
+                // The host accepts any bitrate in the range, so an average
+                // gain must not hide a loss. The peak also bounds the mean.
+                let peak = delta.rate.peak_log.exp_m1() * 100.0;
+                if peak > MAX_RATE_PCT {
+                    return Err(why(&format!("needs up to {peak:+.3}% more bytes at equal quality")));
+                }
+                let time = delta.time.ok_or_else(|| why("has no timings"))?;
+                let floor = (-time.peak_log).exp();
+                if floor < MIN_SPEED {
+                    return Err(why(&format!("falls to {floor:.3}x software speed at equal quality")));
+                }
+                let inside: BTreeSet<u32> = pair.candidate.iter().filter(|p| (delta.low..=delta.high).contains(&p.quality[plane])).map(|p| p.target).collect();
+                fit.points = fit.points.min(inside.len());
+                fit.eligible.retain(|target| inside.contains(target));
+                fit.worst[plane] = fit.worst[plane].max(delta.rate.mean_log.exp_m1() * 100.0);
+                fit.speed = fit.speed.min(floor);
+            }
+        }
+        Ok(fit)
+    }
+}
+
+// Both ends of the tested values, when no neighbours are too far apart.
+fn ends(values: impl IntoIterator<Item = u64>, step: u64) -> Option<[u64; 2]> {
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    let mut last = first;
+    for value in values {
+        if value > last.saturating_mul(step) {
+            return None;
+        }
+        last = value;
+    }
+    Some([first, last])
+}
+
+impl Group {
+    fn range(&mut self, key: u64, cases: &mut BTreeSet<String>) -> Result<String, String> {
+        let (codec, width, height) = &self.class;
+        let label = format!("{codec} {width}x{height} {key:016x}");
+        let required: &[&str] = if (*width, *height) == (3840, 2160) { &UHD } else { &HD };
+        let tested: BTreeSet<u32> = self.lengths.values().flat_map(BTreeMap::values).flat_map(|pair| &pair.candidate).map(|p| p.target).collect();
+        let mut eligible = tested.clone();
+        let mut points = usize::MAX;
+        let mut worst = [f64::NEG_INFINITY; 3];
+        let mut speed = f64::INFINITY;
+        for (frames, scenes) in &mut self.lengths {
+            let fit = Fit::new(&format!("{label} {frames} frames"), required, scenes, cases)?;
+            eligible.retain(|target| fit.eligible.contains(target));
+            points = points.min(fit.points);
+            speed = speed.min(fit.speed);
+            for (all, one) in worst.iter_mut().zip(fit.worst) {
+                *all = all.max(one);
+            }
+        }
+        let (Some(&low), Some(&high)) = (eligible.first(), eligible.last()) else {
+            return Err(format!("{label}: no bitrate lies inside every compared quality range"));
+        };
+        if tested.range(low..=high).ne(&eligible) {
+            return Err(format!("{label}: a bitrate between {low} and {high} kbps was not compared at every length"));
+        }
+        let kbps =
+            ends(eligible.iter().map(|&n| n.into()), MAX_RATE_STEP).ok_or_else(|| format!("{label}: tested bitrates are more than {MAX_RATE_STEP}x apart"))?;
+        // Two ends alone say nothing about a length between them.
+        if self.lengths.len() == 2 {
+            return Err(format!("{label}: also test a length between the two ends"));
+        }
+        let frames =
+            ends(self.lengths.keys().copied(), MAX_LENGTH_STEP).ok_or_else(|| format!("{label}: tested lengths are more than {MAX_LENGTH_STEP}x apart"))?;
+        let [y, u, v] = worst;
+        eprintln!("{label} {kbps:?} kbps {frames:?} frames admitted, worst BD-rate Y {y:+.3}% U {u:+.3}% V {v:+.3}%, slowest {speed:.3}x");
+        let ([k0, k1], [f0, f1]) = (kbps, frames);
+        let quality = format!(
+            r#"{{"key":"{key:016x}","points":{points},"worst_scene_bd_pct_yuv":[{y:.6},{u:.6},{v:.6}],"median_speed_vs_patched_sw":{speed:.6},"independent_decode_and_metadata_passed":true}}"#
+        );
+        Ok(format!(r#"{{"kbps":[{k0},{k1}],"frames":[{f0},{f1}],"quality":{quality}}}"#))
+    }
 }
 
 impl<'a> Evidence<'a> {
@@ -100,92 +203,39 @@ impl<'a> Evidence<'a> {
             return Err("scene does not belong to this frame size");
         }
         let target = kbps.parse::<u32>().ok().filter(|n| (50..=100_000).contains(n)).ok_or("invalid target kbps")?;
-        let key = match route {
-            "patched-software" if key == "-" => None,
-            "hardware" => Some(calibration_key(key)?),
-            _ => return Err("expected patched-software without a key, or hardware with one"),
+        let hardware = match route {
+            "patched-software" => false,
+            "hardware" => true,
+            _ => return Err("expected patched-software or hardware"),
         };
         if !self.decoded.insert(decoded.into()) {
             return Err("decoded pictures reused for another row");
         }
-        let class = (codec.to_owned(), positive(width)?, positive(height)?, positive(frames)?);
-        let group = self.groups.entry(class).or_default();
-        if let Some(key) = key
-            && *group.keys.entry(target).or_insert(key) != key
-        {
-            return Err("scenes at one target used different settings or devices");
+        let class = (codec.to_owned(), positive(width)?, positive(height)?);
+        let group = self.groups.entry(range_key(key)?).or_insert_with(|| Group { class: class.clone(), lengths: BTreeMap::new() });
+        if group.class != class {
+            return Err("one range key used for two codecs or frame sizes");
         }
-        let pair = group.scenes.entry(scene.into()).or_insert_with(|| Scene { case: case.into(), source: Some(source.clone()), ..Scene::default() });
+        let scenes = group.lengths.entry(positive(frames)?).or_default();
+        let pair = scenes.entry(scene.into()).or_insert_with(|| Scene { case: case.into(), source: Some(source.clone()), ..Scene::default() });
         if pair.case != case || pair.source.as_ref() != Some(&source) {
             return Err("different source or settings for the same scene");
         }
         let point = Point { target, bytes: positive(bytes)?, micros: Some(median(times)?), quality: score(&source, decoded)? };
-        let ladder = if key.is_some() { &mut pair.candidate } else { &mut pair.base };
+        let ladder = if hardware { &mut pair.candidate } else { &mut pair.base };
         ladder.push(point);
         Ok(())
     }
 
     fn table(mut self) -> Result<String, String> {
-        let mut seen = BTreeSet::new();
-        let mut rows = Vec::new();
-        for ((codec, width, height, frames), group) in &mut self.groups {
-            let label = format!("{codec} {width}x{height} {frames} frames");
-            let required: &[&str] = if (*width, *height) == (3840, 2160) { &UHD } else { &HD };
-            let mut eligible: BTreeSet<u32> = group.keys.keys().copied().collect();
-            let mut cases = BTreeSet::new();
-            let mut points = usize::MAX;
-            let mut worst = [f64::NEG_INFINITY; 3];
-            let mut speed = f64::INFINITY;
-            for &scene in required {
-                let pair = group.scenes.get_mut(scene).ok_or_else(|| format!("{label}: {scene} missing"))?;
-                if !cases.insert(pair.case.clone()) {
-                    return Err(format!("{label}: {scene} repeats another case"));
-                }
-                pair.base.sort_unstable_by_key(|p| p.target);
-                pair.candidate.sort_unstable_by_key(|p| p.target);
-                for (plane, bd) in worst.iter_mut().enumerate() {
-                    let why = |reason: &str| format!("{label}: {scene} {} {reason}", PLANES[plane]);
-                    let delta = pair.compare(plane, true).map_err(why)?;
-                    // A key admits one exact bitrate, so an average gain must
-                    // not hide a loss there. The peak also bounds the mean.
-                    let peak = delta.rate.peak_log.exp_m1() * 100.0;
-                    if peak > MAX_RATE_PCT {
-                        return Err(why(&format!("needs up to {peak:+.3}% more bytes at equal quality")));
-                    }
-                    let time = delta.time.ok_or_else(|| why("has no timings"))?;
-                    let floor = (-time.peak_log).exp();
-                    if floor < MIN_SPEED {
-                        return Err(why(&format!("falls to {floor:.3}x software speed at equal quality")));
-                    }
-                    let inside: BTreeSet<u32> =
-                        pair.candidate.iter().filter(|p| (delta.low..=delta.high).contains(&p.quality[plane])).map(|p| p.target).collect();
-                    points = points.min(inside.len());
-                    eligible.retain(|target| inside.contains(target));
-                    *bd = bd.max(delta.rate.mean_log.exp_m1() * 100.0);
-                    speed = speed.min(floor);
-                }
-            }
-            if eligible.is_empty() {
-                return Err(format!("{label}: no bitrate lies inside every compared quality range"));
-            }
-            let [y, u, v] = worst;
-            for target in eligible {
-                let key = group.keys[&target];
-                if !seen.insert(key) {
-                    return Err(format!("{label}: {target} kbps repeats another request's key"));
-                }
-                eprintln!("{label} {target} kbps admitted, worst BD-rate Y {y:+.3}% U {u:+.3}% V {v:+.3}%, slowest {speed:.3}x");
-                rows.push(format!(
-                    r#"{{"key":"{key:016x}","points":{points},"worst_scene_bd_pct_yuv":[{y:.6},{u:.6},{v:.6}],"median_speed_vs_patched_sw":{speed:.6},"independent_decode_and_metadata_passed":true}}"#
-                ));
-            }
+        if !(1..=MAX_RANGES).contains(&self.groups.len()) {
+            return Err(format!("expected 1 to {MAX_RANGES} range keys, found {}", self.groups.len()));
         }
-        if !(1..=MAX_ROWS).contains(&rows.len()) {
-            return Err(format!("expected 1 to {MAX_ROWS} admitted requests, found {}", rows.len()));
-        }
+        let mut cases = BTreeSet::new();
+        let ranges = self.groups.iter_mut().map(|(&key, group)| group.range(key, &mut cases)).collect::<Result<Vec<_>, _>>()?;
         let Request { api, generation, render_node, .. } = self.request;
         let node = render_node.map(|n| format!(r#""render_node":{n},"#)).unwrap_or_default();
-        Ok(format!(r#"[{{"api":"{api}","generation":"{generation}",{node}"quality":[{}]}}]"#, rows.join(",")))
+        Ok(format!(r#"[{{"api":"{api}","generation":"{generation}",{node}"ranges":[{}]}}]"#, ranges.join(",")))
     }
 }
 
@@ -215,29 +265,27 @@ mod tests {
     use super::*;
 
     const LEVELS: u32 = 5;
-
-    fn key(level: u32) -> String {
-        format!("{:016x}", 0xabc0 + level)
-    }
+    const KEY: &str = "0123456789abcdef";
 
     // The decoded path carries the scores, so an edit changes a picture's
     // quality the same way it changes any other field.
-    fn table(edit: impl Fn(&str, bool, u32, &mut Vec<String>)) -> Result<String, String> {
+    fn table(lengths: &[u32], edit: impl Fn(&str, bool, u32, &mut Vec<String>)) -> Result<String, String> {
         let args = ["qsv".into(), "driver-1".into(), "a".repeat(40), "b".repeat(64), "128".into()];
         let mut evidence = Evidence::new(Request::parse(&args)?);
-        for (i, scene) in HD.into_iter().enumerate() {
-            for level in 0..LEVELS {
-                for hardware in [false, true] {
-                    let q = 30 + level;
-                    let (route, bytes, us) = if hardware { ("hardware", 1900 << level, "100") } else { ("patched-software", 2000 << level, "400") };
-                    let mut row =
-                        vec![args[2].clone(), args[3].clone(), "hevc-main".into(), scene.into(), format!("{i:064x}"), route.into(), "verified".into()];
-                    row.extend([100 << level, bytes, 1920, 1080, 180].map(|n: u32| n.to_string()));
-                    row.extend(["original".into(), format!("{scene}.yuv"), format!("{q}/{q}/{q}/{scene}/{route}")]);
-                    row.push(if hardware { key(level) } else { "-".into() });
-                    row.extend([us; 5].map(String::from));
-                    edit(scene, hardware, level, &mut row);
-                    evidence.add(&row.join("\t"), |_, decoded| Ok(decoded.split('/').take(3).map(|s| s.parse().unwrap()).collect()))?;
+        for &frames in lengths {
+            for (i, scene) in HD.into_iter().enumerate() {
+                for level in 0..LEVELS {
+                    for hardware in [false, true] {
+                        let q = 30 + level;
+                        let (route, bytes, us) = if hardware { ("hardware", 1900 << level, "100") } else { ("patched-software", 2000 << level, "400") };
+                        let case = format!("{:064x}", frames as usize * 100 + i);
+                        let mut row = vec![args[2].clone(), args[3].clone(), "hevc-main".into(), scene.into(), case, route.into(), "verified".into()];
+                        row.extend([1000 << level, bytes, 1920, 1080, frames].map(|n: u32| n.to_string()));
+                        row.extend(["original".into(), format!("{scene}.yuv"), format!("{q}/{q}/{q}/{scene}/{route}/{frames}"), KEY.into()]);
+                        row.extend([us; 5].map(String::from));
+                        edit(scene, hardware, level, &mut row);
+                        evidence.add(&row.join("\t"), |_, decoded| Ok(decoded.split('/').take(3).map(|s| s.parse().unwrap()).collect()))?;
+                    }
                 }
             }
         }
@@ -245,18 +293,18 @@ mod tests {
     }
 
     #[test]
-    fn one_weak_scene_or_plane_refuses_every_key() {
-        let whole = table(|_, _, _, _| {}).unwrap();
-        assert!((0..LEVELS).all(|level| whole.contains(&key(level))));
+    fn one_weak_scene_or_plane_refuses_the_range() {
+        let whole = table(&[180], |_, _, _, _| {}).unwrap();
+        assert!(whole.contains(r#""kbps":[1000,16000],"frames":[180,180]"#), "{whole}");
 
-        let chroma = table(|scene, hardware, level, row| {
+        let chroma = table(&[180], |scene, hardware, level, row| {
             if scene == "footage" && hardware {
                 let q = 30 + level;
                 row[14] = format!("{q}/{q}/{}.5/{scene}/hw", q - 1);
             }
         });
         assert!(chroma.unwrap_err().contains("footage V"));
-        let slow = table(|scene, hardware, _, row| {
+        let slow = table(&[180], |scene, hardware, _, row| {
             if scene == "heavy" && hardware {
                 row[16..].fill("300".into());
             }
@@ -265,23 +313,45 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_outside_the_compared_quality_gets_no_key() {
+    fn a_rate_outside_the_compared_quality_ends_the_range() {
         // Software never reached the best hardware picture in one scene.
-        let clipped = table(|scene, hardware, level, row| {
+        let clipped = table(&[180], |scene, hardware, level, row| {
             if scene == "cards" && hardware {
                 let q = 31 + level;
                 row[14] = format!("{q}/{q}/{q}/{scene}/hw");
             }
-        })
-        .unwrap();
-        assert!(!clipped.contains(&key(LEVELS - 1)));
-        assert!((0..LEVELS - 1).all(|level| clipped.contains(&key(level))));
+        });
+        assert!(clipped.unwrap().contains(r#""kbps":[1000,8000]"#));
+        // Same curves, but too far apart to speak for the bitrates between.
+        let sparse = table(&[180], |_, _, level, row| row[7] = (100 << (2 * level)).to_string());
+        assert!(sparse.unwrap_err().contains("bitrates"));
+    }
+
+    #[test]
+    fn a_length_range_needs_a_passing_length_between_its_ends() {
+        let range = table(&[60, 240, 900], |_, _, _, _| {}).unwrap();
+        assert!(range.contains(r#""frames":[60,900]"#), "{range}");
+        assert!(table(&[60, 240], |_, _, _, _| {}).unwrap_err().contains("between"));
+        assert!(table(&[60, 100, 900], |_, _, _, _| {}).unwrap_err().contains("lengths"));
+        let middle = table(&[60, 240, 900], |scene, hardware, _, row| {
+            if scene == "title" && hardware && row[11] == "240" {
+                row[16..].fill("300".into());
+            }
+        });
+        assert!(middle.unwrap_err().contains("240 frames: title"));
+        // One length skipped a bitrate that the others tested.
+        let gap = table(&[60, 240, 900], |_, _, level, row| {
+            if row[11] == "240" && level == 2 {
+                row[7] = "3000".into();
+            }
+        });
+        assert!(gap.is_err());
     }
 
     #[test]
     fn archived_style_evidence_cannot_be_admitted() {
         let field = |index: usize, value: &'static str| {
-            table(move |scene, hardware, level, row| {
+            table(&[180], move |scene, hardware, level, row| {
                 if scene == "title" && hardware && level == 2 {
                     row[index] = value.into();
                 }
@@ -291,7 +361,7 @@ mod tests {
         assert!(field(6, "fallback").is_err());
         assert!(field(15, "00000000000000ff").is_err());
         assert!(field(2, "hevc-main10").is_err());
-        let stock = table(|_, hardware, _, row| {
+        let stock = table(&[180], |_, hardware, _, row| {
             if !hardware {
                 row[5] = "stock-software".into();
             }
@@ -301,9 +371,9 @@ mod tests {
         let args = ["VideoToolbox".into(), "mac".into(), "a".repeat(40), "b".repeat(64)];
         let mut single = Evidence::new(Request::parse(&args).unwrap());
         for (i, scene) in HD.into_iter().enumerate() {
-            for (route, key) in [("patched-software", "-"), ("hardware", "00000000000000aa")] {
+            for route in ["patched-software", "hardware"] {
                 let row = format!(
-                    "{}\t{}\th264-high\t{scene}\t{i:064x}\t{route}\tverified\t15000\t9000\t1920\t1080\t180\toriginal\tr\t{scene}/{route}\t{key}\t1\t1\t1\t1\t1",
+                    "{}\t{}\th264-high\t{scene}\t{i:064x}\t{route}\tverified\t15000\t9000\t1920\t1080\t180\toriginal\tr\t{scene}/{route}\t{KEY}\t1\t1\t1\t1\t1",
                     args[2], args[3]
                 );
                 single.add(&row, |_, _| Ok(vec![50.0; 3])).unwrap();

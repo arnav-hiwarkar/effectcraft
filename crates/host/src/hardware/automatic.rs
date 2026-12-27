@@ -83,9 +83,11 @@ mod tests {
     #[test]
     fn calibration_cannot_supply_commands_or_downgrade_chroma() {
         let table = json!({
-            "api":"qsv", "generation":"driver-test", "quality":[{
-                "key":"0123456789abcdef", "points":4, "worst_scene_bd_pct_yuv":[0,1,2],
-                "median_speed_vs_patched_sw":1.6, "independent_decode_and_metadata_passed":true
+            "api":"qsv", "generation":"driver-test", "ranges":[{
+                "kbps":[4000,16000], "frames":[60,900], "quality":{
+                    "key":"0123456789abcdef", "points":4, "worst_scene_bd_pct_yuv":[0,1,2],
+                    "median_speed_vs_patched_sw":1.6, "independent_decode_and_metadata_passed":true
+                }
             }]
         });
         let program = std::env::current_exe().unwrap();
@@ -95,16 +97,16 @@ mod tests {
         assert!(parse(json!([table, table])).is_none());
         for key in ["0123456789ABCDEF", "+123456789abcdef"] {
             let mut invalid = table.clone();
-            let mut extra = table["quality"][0].clone();
-            extra["key"] = json!(key);
-            invalid["quality"].as_array_mut().unwrap().push(extra);
+            let mut extra = table["ranges"][0].clone();
+            extra["quality"]["key"] = json!(key);
+            invalid["ranges"].as_array_mut().unwrap().push(extra);
             assert!(parse(json!([invalid])).is_none());
         }
         let mut unsafe_path = table.clone();
         unsafe_path["program"] = json!("relative-helper");
         assert!(parse(json!([unsafe_path])).is_none());
         let mut loss = table;
-        loss["quality"][0]["worst_scene_bd_pct_yuv"][1] = json!(3);
+        loss["ranges"][0]["quality"]["worst_scene_bd_pct_yuv"][1] = json!(3);
         assert!(parse(json!([loss])).is_none());
     }
 }

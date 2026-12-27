@@ -28,12 +28,26 @@ struct Quality {
 }
 
 impl Quality {
+    fn key(&self) -> Option<u64> {
+        let hex = self.key.len() == 16 && self.key.bytes().all(|b| b.is_ascii_hexdigit());
+        u64::from_str_radix(&self.key, 16).ok().filter(|_| hex)
+    }
+
     fn qualifies(&self) -> bool {
         self.points >= 4
             && self.independent_decode_and_metadata_passed
             && self.median_speed_vs_patched_sw >= 1.5
             && self.worst_scene_bd_pct_yuv.iter().all(|&v| v > -100.0 && v <= 2.0)
     }
+}
+
+/// One curve and the tested ends it may be used between, both inclusive.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Range {
+    kbps: [u32; 2],
+    frames: [u64; 2],
+    quality: Quality,
 }
 
 /// Trusted installation data. Never selects a program or supplies arguments.
@@ -43,7 +57,7 @@ pub struct InstalledCalibration {
     pub api: String,
     pub generation: String,
     pub render_node: Option<u16>,
-    quality: Vec<Quality>,
+    ranges: Vec<Range>,
 }
 
 impl InstalledCalibration {
@@ -51,17 +65,18 @@ impl InstalledCalibration {
         let mut keys = HashSet::new();
         !self.generation.trim().is_empty()
             && self.render_node.is_none_or(|n| (100..=999).contains(&n))
-            && (1..=256).contains(&self.quality.len())
-            && self.quality.iter().all(|q| {
-                q.key.len() == 16
-                    && q.key.bytes().all(|b| b.is_ascii_hexdigit())
-                    && u64::from_str_radix(&q.key, 16).is_ok_and(|key| keys.insert(key))
-                    && q.qualifies()
+            && (1..=256).contains(&self.ranges.len())
+            && self.ranges.iter().all(|r| {
+                (1..=r.kbps[1]).contains(&r.kbps[0])
+                    && (1..=r.frames[1]).contains(&r.frames[0])
+                    && r.quality.key().is_some_and(|key| keys.insert(key))
+                    && r.quality.qualifies()
             })
     }
 
-    pub fn accepts(&self, key: u64) -> bool {
-        self.qualified() && self.quality.iter().filter(|q| u64::from_str_radix(&q.key, 16) == Ok(key)).count() == 1
+    pub fn accepts(&self, key: u64, kbps: u32, frames: u64) -> bool {
+        let covers = |r: &Range| r.quality.key() == Some(key) && (r.kbps[0]..=r.kbps[1]).contains(&kbps) && (r.frames[0]..=r.frames[1]).contains(&frames);
+        self.qualified() && self.ranges.iter().any(covers)
     }
 }
 
@@ -171,17 +186,26 @@ mod tests {
     }
 
     #[test]
-    fn automatic_admission_requires_one_exact_qualified_point() {
-        let [mut q, _] = profile().quality;
-        q.key = "000000000000000a".into();
-        let mut table = InstalledCalibration { api: "qsv".into(), generation: "test".into(), render_node: None, quality: vec![q] };
-        assert!(table.accepts(10));
-        assert!(!table.accepts(11));
-        table.quality[0].points = 3;
-        assert!(!table.accepts(10));
-        table.quality[0].points = 4;
-        table.quality[0].independent_decode_and_metadata_passed = false;
-        assert!(!table.accepts(10));
+    fn automatic_admission_never_leaves_the_measured_range() {
+        let [mut quality, _] = profile().quality;
+        quality.key = "000000000000000a".into();
+        let range = Range { kbps: [4000, 16000], frames: [60, 900], quality };
+        let mut table = InstalledCalibration { api: "qsv".into(), generation: "test".into(), render_node: None, ranges: vec![range] };
+        for (kbps, frames) in [(4000, 60), (11_987, 181), (16000, 900)] {
+            assert!(table.accepts(10, kbps, frames));
+            assert!(!table.accepts(11, kbps, frames));
+        }
+        for (kbps, frames) in [(3999, 181), (16001, 181), (0, 181), (11_987, 59), (11_987, 901)] {
+            assert!(!table.accepts(10, kbps, frames), "{kbps} kbps, {frames} frames");
+        }
+        table.ranges[0].quality.points = 3;
+        assert!(!table.accepts(10, 8000, 180));
+        table.ranges[0].quality.points = 4;
+        table.ranges[0].quality.independent_decode_and_metadata_passed = false;
+        assert!(!table.accepts(10, 8000, 180));
+        table.ranges[0].quality.independent_decode_and_metadata_passed = true;
+        table.ranges[0].kbps.reverse();
+        assert!(!table.accepts(10, 8000, 180));
     }
 
     #[test]

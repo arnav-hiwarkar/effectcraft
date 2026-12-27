@@ -31,13 +31,15 @@ one to five objects in preference order, with each API listed once.
   and tested workload. During calibration set `EFFECTCRAFT_HW_PAIR_GENERATION`
   to this value. Run `hardware_export --probe` on the final installation
   with the same encoder path, driver revision, node and controls. Use the
-  emitted hex `calibration_key` for each tested request. The installed
-  generation supplies the default at runtime. A conflicting override
-  invalidates the table.
-- `quality` holds one to 256 measured objects in the same format as the
-  [pair quality evidence](#admit-a-measured-pair-for-independent-exports).
-  Use the key for the requested bitrate, depth, geometry, timing and frame
-  count. Require a matching four-point curve against patched software,
+  emitted hex `range_key`. It covers the installation, device, codec, depth,
+  geometry, timing, key interval and controls, but neither bitrate nor frame
+  count. The installed generation supplies the default at runtime. A
+  conflicting override invalidates the table.
+- `ranges` holds one to 256 objects with distinct keys. `kbps` and `frames`
+  are the lowest and highest tested values. An export must fall inside both,
+  ends included. Anything outside stays on software. `quality` uses the format
+  of the [pair quality evidence](#admit-a-measured-pair-for-independent-exports)
+  with the `range_key`. Require a matching four-point curve against patched software,
   all three worst-scene plane losses at most +2%, at least 1.5× median
   throughput and successful independent decode and metadata checks.
   Never infer these results from a provider name or a packet probe.

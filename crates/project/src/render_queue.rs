@@ -1725,6 +1725,9 @@ pub struct EncoderProbe {
     /// Local calibration generation, absent outside operator trials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_key: Option<u64>,
+    /// The same request at any bitrate or length, absent outside operator trials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_key: Option<u64>,
 }
 
 /// Frozen before the final frame. All durations use the exporter's active clock.
