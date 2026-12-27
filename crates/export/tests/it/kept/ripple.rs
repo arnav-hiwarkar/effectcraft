@@ -18,10 +18,8 @@ fn card(project: &mut Project, comp: &mut Comp, index: usize, start: i64, end: i
     layer.start_time = RATE.tick_of(start);
     layer.in_point = layer.start_time;
     layer.out_point = RATE.tick_of(end);
-    layer.props.prop_mut("transform/position").unwrap().keys = [(0, 8.0), (end - start, 55.0)]
-        .into_iter()
-        .map(|(k, x)| Keyframe::new(RATE.tick_of(k), Value::Vec3([x, 24.0, 0.0])))
-        .collect();
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        [(0, 8.0), (end - start, 55.0)].into_iter().map(|(k, x)| Keyframe::new(RATE.tick_of(k), Value::Vec3([x, 24.0, 0.0]))).collect();
     comp.layers.push(layer);
 }
 
@@ -80,6 +78,9 @@ fn ripple_key_census() {
     let group = output.keyint(RATE.as_f64()) as usize;
     let groups: HashSet<_> = original.chunks(group).collect();
     let grouped: usize = edited.chunks(group).filter(|g| groups.contains(*g)).map(<[u128]>::len).sum();
-    eprintln!("K1 HEVC quality 12 cuts, insert 1s at 15s: {hits}/{} keys, {aligned}/{} retained poses, {grouped} frames in matching {group}-frame groups",
-        edited.len(), original.len());
+    eprintln!(
+        "K1 HEVC quality 12 cuts, insert 1s at 15s: {hits}/{} keys, {aligned}/{} retained poses, {grouped} frames in matching {group}-frame groups",
+        edited.len(),
+        original.len()
+    );
 }
