@@ -1236,6 +1236,7 @@ fn bridge(provider: VideoProvider, scenario: &'static str) -> VideoAdapter {
         cmd.args(["--exact", "hardware_video::stand_in", "--nocapture"]).env(SCENARIO, scenario).env(MOCK_API, "stand-in");
         // Model an inherited selection which must not override the next attempt.
         cmd.env("EFFECTCRAFT_HW_PROVIDER", "wrong").env("EFFECTCRAFT_HW_RATE", "vbr");
+        cmd.env("EFFECTCRAFT_HW_BFRAMES", if scenario == "bridge_lost_b" { "1" } else { "0" });
         cmd
     })
 }
@@ -1288,7 +1289,7 @@ fn contradictory_live_claims_block_only_the_offending_device_until_retry() {
             let encoder = VideoHelperEncoder::from_adapters(candidates).expect("probe candidates");
             export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).unwrap().timing.unwrap().encoder
         };
-        for scenario in ["bridge_stale", "bridge_wrong_rate"] {
+        for scenario in ["bridge_stale", "bridge_wrong_rate", "bridge_lost_b"] {
             effectcraft_helper_host::blocklist::clear();
             for _ in 0..effectcraft_helper_host::blocklist::CRASH_LIMIT {
                 let receipt = run(vec![bridge(VideoProvider::Qsv, scenario)]);

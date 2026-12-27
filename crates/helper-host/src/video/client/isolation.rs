@@ -40,6 +40,18 @@ pub(super) fn setting(cmd: &Command, name: &str) -> Option<OsString> {
     }
 }
 
+// Bind reordering to the child launch. The explicit B1 trials imply one
+// reordered picture even when the operator leaves the environment unset.
+pub(super) fn bridge_reorder(cmd: &Command) -> Option<u32> {
+    let b1 = cmd.get_args().any(|arg| arg == "--mf-b1" || arg.to_str().is_some_and(|s| s.starts_with("--encode-mode=b1-")));
+    match setting(cmd, "EFFECTCRAFT_HW_BFRAMES").as_deref() {
+        None => Some(u32::from(b1)),
+        Some(n) if n == "0" && !b1 => Some(0),
+        Some(n) if n == "1" => Some(1),
+        _ => None,
+    }
+}
+
 // This is a cache generation, never a trust check. Do not retain local paths.
 fn executable(path: &Path, key: &mut DefaultHasher) {
     path.canonicalize().as_deref().unwrap_or(path).hash(key);
@@ -110,4 +122,25 @@ impl Adapter {
 pub(super) struct Probe {
     pub block_id: String,
     pub plan: blocklist::ProbeTicket,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_b_trials_cannot_be_downgraded_by_the_environment() {
+        let mut cmd = Command::new("bridge");
+        cmd.env_remove("EFFECTCRAFT_HW_BFRAMES");
+        assert_eq!(bridge_reorder(&cmd), Some(0));
+        cmd.env("EFFECTCRAFT_HW_BFRAMES", "1");
+        assert_eq!(bridge_reorder(&cmd), Some(1));
+        for flag in ["--mf-b1", "--encode-mode=b1-lp7-vbr", "--encode-mode=b1-speed-vbr"] {
+            let mut trial = Command::new("bridge");
+            trial.arg(flag).env_remove("EFFECTCRAFT_HW_BFRAMES");
+            assert_eq!(bridge_reorder(&trial), Some(1));
+            trial.env("EFFECTCRAFT_HW_BFRAMES", "0");
+            assert!(bridge_reorder(&trial).is_none());
+        }
+    }
 }

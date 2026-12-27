@@ -1094,10 +1094,10 @@ fn check_probe_refusals(exe: &Path) -> bool {
 fn check_bridge_admission(exe: &Path) -> Result<bool, VideoError> {
     blocklist::clear();
     let mut nvenc = command(exe, "drain_reuse");
-    nvenc.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr");
+    nvenc.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr").env_remove("EFFECTCRAFT_HW_BFRAMES");
     let mut first = named(nvenc)?;
     let mut qsv = command(exe, "patch");
-    qsv.env("EFFECTCRAFT_HW_RATE", "vbr");
+    qsv.env("EFFECTCRAFT_HW_RATE", "vbr").env_remove("EFFECTCRAFT_HW_BFRAMES");
     let mut second = named(qsv)?;
     let a = EncodeParams { device: "nvenc".into(), ..params() };
     let b = EncodeParams { device: "qsv".into(), ..params() };
@@ -1120,7 +1120,7 @@ fn check_retired_slots(exe: &Path) -> bool {
     let slots = 2 * (u64::from(WIDTH * HEIGHT) * 3 / 2 + (1 << 20));
     let run = |scenario: &str, budget| -> Result<Vec<EncodedPacket>, VideoError> {
         let mut cmd = command(exe, scenario);
-        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr");
+        cmd.env_remove("EFFECTCRAFT_NVENC_TRIAL").env("EFFECTCRAFT_HW_RATE", "cbr").env_remove("EFFECTCRAFT_HW_BFRAMES");
         let mut h = named(cmd)?;
         let p = EncodeParams { device: "nvenc".into(), ..params() };
         let job = h.open_encoder_bounded(&p, budget)?.job;
