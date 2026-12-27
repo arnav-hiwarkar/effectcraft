@@ -444,6 +444,40 @@ mod tests {
         (r, config, data)
     }
 
+    #[test]
+    fn assembly_requires_a_reference_idr_under_the_declared_avc_headers() {
+        let (r, config, data) = encoded_pictures(HardwareCodec::H264);
+        let mut avc = craft_media::isobmff::AvcConfig::parse(&config).unwrap();
+        let size = (r.width, r.height);
+        {
+            let picture = super::super::assembly_avc(&avc, size).unwrap();
+            assert_eq!(picture(&data[0]), Some(true));
+            assert_eq!(picture(&data[1]), Some(false));
+
+            // Keep the IDR type, lengths and first macroblock intact. A
+            // structural sync check cannot detect the missing reference.
+            let first_slice = |sample: &[u8]| {
+                let mut rest = sample;
+                loop {
+                    let at = sample.len() - rest.len() + 4;
+                    if matches!(super::super::next_nal(&mut rest).unwrap()[0] & 31, 1 | 5) {
+                        break at;
+                    }
+                }
+            };
+            let mut bad = data[0].clone();
+            bad[first_slice(&data[0])] &= !0x60;
+            assert!(picture(&bad).is_none());
+
+            // Relabelling a predicted slice cannot turn it into an IDR.
+            let mut forged = data[1].clone();
+            forged[first_slice(&data[1])] |= 4;
+            assert!(picture(&forged).is_none());
+        }
+        avc.level ^= 1;
+        assert!(super::super::assembly_avc(&avc, size).is_none());
+    }
+
     fn pictures(codec: HardwareCodec) -> (HardwareRequest, Headers, Vec<Vec<u8>>) {
         let (r, config, data) = encoded_pictures(codec);
         let (_, headers) = r.configuration(&config, 1, false).unwrap();
