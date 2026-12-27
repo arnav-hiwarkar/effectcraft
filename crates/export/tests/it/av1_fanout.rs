@@ -305,6 +305,7 @@ fn silent_leader_reuses_adjacent_opus_packets_through_an_off_grid_tail() {
                 let (report, stages) = block_on(export_av1_ladder(&leader, &targets, &mut |_| true)).unwrap();
                 assert_eq!(stages.len(), targets.len());
                 assert!(report.timing.encoder.contains("follower Opus groups reused"));
+                assert_eq!(report.timing.encoder.contains("follower WebM groups mirrored"), order == 0);
                 for (stage, (output, path)) in stages.into_iter().zip(targets) {
                     stage.publish(None).unwrap();
                     let solo = Path::new(path).with_extension("reference.webm");

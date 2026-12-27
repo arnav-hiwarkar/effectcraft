@@ -200,13 +200,6 @@ impl Writer {
         Ok(sound)
     }
 
-    fn write_group<'a>(&mut self, video: &'a [Block], sound: impl IntoIterator<Item = &'a Block>) -> Result<()> {
-        // A borrowed leader group is already interleaved. Select its video
-        // alone before adding this file's own (possibly silent) soundtrack.
-        let mut blocks: Vec<_> = video.iter().filter(|b| b.track == 1).chain(sound).collect();
-        write_clusters(&mut self.file, &mut self.len, &mut blocks, |b| b.packet())
-    }
-
     // Split only the container. Audio effects and Opus padding depend on the
     // original mix boundaries. Keep equal-time audio for the next video block
     // so the normal (time, track) ordering survives an early drain.
@@ -593,7 +586,7 @@ mod tests {
         panic!("finished an unreachable follower {path}");
     }
 
-    fn with_job(run: impl FnOnce(&Cx, &Window<'_>, &OutputModule, &OutputModule, &AtomicBool)) {
+    pub(super) fn with_job(run: impl FnOnce(&Cx, &Window<'_>, &OutputModule, &OutputModule, &AtomicBool)) {
         let rate = FrameRate::FPS_30;
         let mut project = Project::default();
         let comp = Comp::new(32, 32, rate, rate.tick_of(1));

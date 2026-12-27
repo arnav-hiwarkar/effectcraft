@@ -17,8 +17,10 @@ use crate::credits::{self, Permit, Stage};
 use crate::encode::{Input, Packet, Pixels, VideoEncoder, output_codes};
 use crate::hevc_av1::Av1;
 use crate::hevc_av1::ladder::{Input as LadderInput, Scaled};
+use crate::out::Broadcast;
 use crate::pipeline::{Stage as Phase, resize_output};
 use crate::webm::OpusMix;
+use crate::webm::cluster::write_clusters;
 use crate::webm_av1::Renditions;
 use crate::{Channels, Cx, ExportError, Fanout, Job, OutputFormat, OutputModule, Progress, Report, Result};
 
@@ -130,6 +132,30 @@ impl Rung {
     // therefore keeps its codec history as long as any copy needs it.
     fn same_sound(&self, other: &Self) -> bool {
         self.share_opus == other.share_opus && self.writer.soundtrack == other.writer.soundtrack
+    }
+
+    fn same_group(&self, other: &Self) -> bool {
+        self.audio_owner == other.audio_owner && self.video == other.video && self.writer.len == other.writer.len
+    }
+
+    // Borrowed leader blocks can contain both tracks. Select each track
+    // independently before sorting and sizing the cluster once for the run.
+    fn write_group(&mut self, copies: &mut [Self], video: &[Block], sound: &[Block]) -> Result<usize> {
+        let mut blocks: Vec<_> = video.iter().filter(|b| b.track == 1).chain(sound.iter().filter(|b| b.track == 2)).collect();
+        let writer = &mut self.writer;
+        if copies.is_empty() {
+            write_clusters(&mut writer.file, &mut writer.len, &mut blocks, |b| b.packet())?;
+            return Ok(1);
+        }
+        let files = copies.iter_mut().map(|r| &mut r.writer.file).collect();
+        let mut out = Broadcast { first: &mut writer.file, copies: files };
+        write_clusters(&mut out, &mut writer.len, &mut blocks, |b| b.packet())?;
+        let copied = out.copies.len();
+        drop(out);
+        for copy in &mut copies[..copied] {
+            copy.writer.len = writer.len;
+        }
+        Ok(1 + copied)
     }
 
     fn open(job: &Cx, output: &OutputModule, path: &str, rate: FrameRate, total: u64, track: &[u8], video: Option<usize>) -> Result<Self> {
@@ -295,6 +321,7 @@ struct Ladder<'a> {
     seen: u64,
     drained: u64,
     reused_audio_groups: u64,
+    reused_mux_groups: u64,
     scales: Vec<Scale>,
     poses: poses::Poses,
     draws: u64,
@@ -320,6 +347,7 @@ impl<'a> Ladder<'a> {
             seen: 0,
             drained: 0,
             reused_audio_groups: 0,
+            reused_mux_groups: 0,
             scales: vec![],
             poses: poses::Poses::new(holds, job.options.cache_budget),
             draws: 0,
@@ -603,8 +631,11 @@ impl Renditions for Ladder<'_> {
                     }
                 }
             };
-            for (slot, rung) in self.active[..keep].iter_mut().enumerate().skip(index) {
+            let mut slot = index;
+            for group in self.active[index..keep].chunk_by_mut(Rung::same_group) {
+                let Some((rung, copies)) = group.split_first_mut() else { break };
                 if rung.audio_owner != index {
+                    slot += group.len();
                     continue;
                 }
                 let video = match rung.video {
@@ -615,17 +646,24 @@ impl Renditions for Ladder<'_> {
                     keep = slot;
                     break;
                 }
-                let result = job.timed(Phase::Write, || match &sound {
-                    Some(track) => rung.writer.write_group(video, track),
-                    None => rung.writer.write_group(video, leader.iter().filter(|b| b.track == 2)),
-                });
-                if let Err(error) = result {
-                    log::info!("AV1 ladder group refused: {error}");
+                let result = job.timed(Phase::Write, || rung.write_group(copies, video, sound.as_deref().unwrap_or(leader)));
+                let written = match result {
+                    Ok(n) => n,
+                    Err(error) => {
+                        log::info!("AV1 ladder group refused: {error}");
+                        keep = slot;
+                        break;
+                    }
+                };
+                self.reused_mux_groups += (written - 1) as u64;
+                if sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
+                    self.reused_audio_groups += (written - usize::from(slot == index)) as u64;
+                }
+                slot += written;
+                if written != group.len() {
+                    // A mirror failed. Earlier interleaved recipes still run.
                     keep = slot;
                     break;
-                }
-                if slot != index && sound.as_ref().is_some_and(|packets| !packets.is_empty()) {
-                    self.reused_audio_groups += 1;
                 }
             }
         }
@@ -783,6 +821,9 @@ async fn run(
     if ladder.reused_audio_groups > 0 {
         report.timing.encoder.push_str(&format!(", {} follower Opus groups reused", ladder.reused_audio_groups));
     }
+    if ladder.reused_mux_groups > 0 {
+        report.timing.encoder.push_str(&format!(", {} follower WebM groups mirrored", ladder.reused_mux_groups));
+    }
     if ladder.draws > 0 {
         report.timing.encoder.push_str(&format!(", {} ladder source draws, {} certified ladder returns", ladder.draws, ladder.poses.hits));
     }
@@ -810,6 +851,40 @@ mod tests {
     use effectcraft_render::passes::block_on;
 
     use super::*;
+
+    #[test]
+    fn failed_cluster_copy_keeps_earlier_interleaved_soundtracks_and_discards_the_suffix() {
+        super::super::tests::with_job(|cx, _, _, silent, _| {
+            let dir = tempfile::tempdir().unwrap();
+            let audio = OutputModule { audio: AudioOutput::On, ..silent.clone() };
+            let outputs = [silent, &audio, silent, silent, silent, silent];
+            let paths: Vec<_> = (0..outputs.len()).map(|i| dir.path().join(format!("{i}.webm"))).collect();
+            let targets = outputs.into_iter().zip(&paths).map(|(output, path)| (output, path.to_str().unwrap())).collect();
+            let comp = cx.comp().unwrap();
+            let mut ladder = Ladder::new(cx, comp, targets, None, false);
+            ladder.open(cx, &[1], false);
+            // The silent run is written before the earlier Opus file.
+            // Fail after one successful copy within that run.
+            ladder.active[4].writer.file = crate::out::Out::Mem {
+                path: "broken".into(),
+                cur: Default::default(),
+                delivery: crate::out::Delivery::Refused("cluster refused".into()),
+                budget: None,
+            };
+            let video = [Block { ms: 0, track: 1, key: true, data: vec![1], discard_ns: 0 }];
+            ladder.drain(cx, cx.settings.span(comp).1, 1, &video, &mut OpusMix::default());
+            let (stages, _) = ladder.finish(cx, &mut Report::default());
+            assert_eq!(stages.len(), 4);
+            assert!(ladder.reused_mux_groups > 0);
+            for stage in stages {
+                stage.publish(None).unwrap();
+            }
+            let reference = fs::read(&paths[0]).unwrap();
+            assert!(fs::read(&paths[1]).unwrap() != reference);
+            assert!(fs::read(&paths[2]).unwrap() == reference && fs::read(&paths[3]).unwrap() == reference);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        });
+    }
 
     #[test]
     fn borrowed_group_requires_one_video_per_tick_even_with_interleaved_opus() {
