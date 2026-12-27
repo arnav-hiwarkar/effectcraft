@@ -18,6 +18,7 @@ const METRICS: [&str; 4] = ["Y", "U", "V", "VMAF"];
 // The same limits the host applies to an installed table.
 const MAX_RATE_PCT: f64 = 2.0;
 const MIN_SPEED: f64 = 1.5;
+const PSNR_ROUNDOFF_DB: f64 = 1e-9;
 const MAX_ROWS: usize = 256;
 
 struct Request<'a> {
@@ -154,6 +155,25 @@ impl<'a> Evidence<'a> {
                 for (plane, bd) in worst.iter_mut().enumerate() {
                     let why = |reason: &str| format!("{label}: {scene} {} {reason}", METRICS[plane]);
                     let delta = pair.compare(plane, true).map_err(why)?;
+                    if self.request.api == "VideoToolbox" {
+                        if delta.rate.mean_log > 0.0 {
+                            return Err(why(&format!("BD-rate loss {:+.6}%", delta.rate.mean_log.exp_m1() * 100.0)));
+                        }
+                        if plane < 3 {
+                            let (loss, bytes) = super::curve::worst_psnr_loss(&pair.base, &pair.candidate, plane).map_err(why)?;
+                            if loss > PSNR_ROUNDOFF_DB {
+                                return Err(why(&format!("loses {loss:.6} dB at equal payload near {bytes:.0} bytes")));
+                            }
+                            // Paired targets were checked by compare. A device can
+                            // underspend and win at equal bytes yet lose at this key.
+                            for (sw, vt) in pair.base.iter().zip(&pair.candidate) {
+                                let drop_db = sw.quality[plane] - vt.quality[plane];
+                                if drop_db > PSNR_ROUNDOFF_DB && eligible.remove(&vt.target) {
+                                    eprintln!("{label}: {scene} {} excludes {} kbps, loses {drop_db:.9} dB at requested rate", METRICS[plane], vt.target);
+                                }
+                            }
+                        }
+                    }
                     // A key admits one exact bitrate, so an average gain must
                     // not hide a loss there. The peak also bounds the mean.
                     let peak = delta.rate.peak_log.exp_m1() * 100.0;
@@ -293,6 +313,58 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn vt_rejects_local_chroma_loss_even_when_the_average_saves_bytes() {
+        let run = |api| {
+            table_for(api, |scene, hw, level, row| {
+                if hw {
+                    if api == "VideoToolbox" {
+                        row[5] = "vt-screened".into();
+                    }
+                    if scene == "cards" && level == 2 {
+                        row[8] = (2000 << level).to_string();
+                        row[14] = "32/31.99/32/32/cards/hw".into();
+                    }
+                }
+            })
+        };
+        assert!(run("qsv").is_ok());
+        let reason = run("VideoToolbox").unwrap_err();
+        assert!(reason.contains("cards U") && reason.contains("equal payload"), "{reason}");
+    }
+
+    #[test]
+    fn vt_underspend_can_pass_both_curves_but_lose_chroma_at_requested_rate() {
+        let output = table_for("VideoToolbox", |scene, hw, level, row| {
+            if hw {
+                row[5] = "vt-screened".into();
+                if scene == "cards" && level == 2 {
+                    // Five percent fewer bytes buys a favourable curve, but
+                    // the user asking for 400 kbps still loses 0.01 dB on U.
+                    row[14] = "32/31.99/32/32/cards/hw".into();
+                }
+            }
+        })
+        .unwrap();
+        assert!(!output.contains(&key(2)));
+        assert!((0..LEVELS).filter(|&n| n != 2).all(|n| output.contains(&key(n))));
+    }
+
+    #[test]
+    fn vt_needs_payload_overlap_and_no_average_rate_loss() {
+        let run = |bytes: u32| {
+            table_for("VideoToolbox", |_, hw, level, row| {
+                if hw {
+                    row[5] = "vt-screened".into();
+                    row[8] = (bytes << level).to_string();
+                }
+            })
+        };
+        assert!(run(2000_u32).is_ok());
+        assert!(run(2010).unwrap_err().contains("BD-rate"));
+        assert!(run(400).unwrap_err().contains("payload overlap"));
     }
 
     #[test]

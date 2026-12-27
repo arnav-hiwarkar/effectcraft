@@ -55,7 +55,7 @@ pub(super) fn compare(base: &[Point], candidate: &[Point], plane: usize) -> Resu
         if !mean_log.is_finite() {
             return Err("non-finite integral");
         }
-        let (peak_log, peak_quality) = peak_ratio(&left, &right)?;
+        let (peak_log, peak_quality) = peak_difference(&left, &right)?;
         Ok(Ratio { mean_log, peak_log, peak_quality })
     };
     let bytes = |points: &[Point]| points.iter().map(|p| (p.bytes as f64).ln()).collect();
@@ -138,9 +138,27 @@ fn integral(curve: &[Segment], low: f64, high: f64) -> f64 {
     sum
 }
 
-// Sweep the union of knots. The log ratio is cubic on each common
+// After compare validates both ladders, fit PSNR directly against log payload.
+// Swapping the arguments makes a positive peak a loss for the candidate.
+pub(super) fn worst_psnr_loss(base: &[Point], candidate: &[Point], plane: usize) -> Result<(f64, f64), &'static str> {
+    let payload = |points: &[Point]| points.iter().map(|p| (p.bytes as f64).ln()).collect::<Vec<_>>();
+    let a = payload(base);
+    let b = payload(candidate);
+    let low = a[0].max(b[0]);
+    let high = a[a.len() - 1].min(b[b.len() - 1]);
+    for x in [&a, &b] {
+        if x.windows(2).any(|w| w[0] >= w[1]) || x.iter().filter(|&&v| (low..=high).contains(&v)).count() < 4 {
+            return Err("need four distinct points per encoder in the payload overlap");
+        }
+    }
+    let fit = |x: &[f64], points: &[Point]| segments(x, &points.iter().map(|p| p.quality[plane]).collect::<Vec<_>>());
+    let (loss, log_bytes) = peak_difference(&fit(&b, candidate), &fit(&a, base))?;
+    Ok((loss, log_bytes.exp()))
+}
+
+// Sweep the union of knots. The difference is cubic on each common
 // interval, so checking knots alone (or a fixed grid) can miss its maximum.
-fn peak_ratio(mut base: &[Segment], mut candidate: &[Segment]) -> Result<(f64, f64), &'static str> {
+fn peak_difference(mut base: &[Segment], mut candidate: &[Segment]) -> Result<(f64, f64), &'static str> {
     let mut peak = f64::NEG_INFINITY;
     let mut quality = 0.0;
     while let (Some(a), Some(b)) = (base.first(), candidate.first()) {
@@ -182,7 +200,7 @@ fn peak_ratio(mut base: &[Segment], mut candidate: &[Segment]) -> Result<(f64, f
         }
     }
     if !peak.is_finite() {
-        return Err("non-finite peak ratio");
+        return Err("non-finite peak difference");
     }
     Ok((peak, quality))
 }
@@ -203,6 +221,17 @@ mod tests {
         assert!(result.low > a[0].quality[0] && result.high < b[4].quality[0]);
         assert!((result.rate.mean_log.exp() - 0.75).abs() < 1e-10);
         assert!(((-result.time.unwrap().mean_log).exp() - 3.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn equal_payload_loss_can_fall_between_passing_samples() {
+        let base = ladder(&[0, 1, 2, 3, 4], 100, 300);
+        let mut candidate = base.clone();
+        // A steeper slope at the third knot pulls the preceding segment down.
+        candidate[3].quality[0] += 0.1;
+        let (loss, bytes) = worst_psnr_loss(&base, &candidate, 0).unwrap();
+        assert!(loss > 0.0);
+        assert!(bytes > base[1].bytes as f64 && bytes < base[2].bytes as f64);
     }
 
     #[test]

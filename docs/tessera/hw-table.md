@@ -63,6 +63,20 @@ device. It trusts the operator for provenance and nothing for arithmetic.
 4. At most 2% more bytes at equal quality at the **worst** place on the fitted
    curve. The host checks the average. A key admits one bitrate, so an average
    gain must not hide a loss at that bitrate.
+   VideoToolbox also requires nonpositive BD-rate for every metric in
+   every scene. For Y, U and V the builder fits PSNR against log video
+   bytes and checks the worst software-minus-hardware difference across
+   the shared payload range, including extrema between samples. A loss
+   above 1e-9 dB (roundoff tolerance) refuses the table. Each encoder
+   needs four distinct samples inside that range. Extend the sweep if
+   the hardware underspends. Equal requested kbps alone proves nothing.
+   For each screened VT bitrate, the builder also compares the actual
+   decoded Y, U and V PSNR with patched software at that requested kbps.
+   A device can spend fewer bytes and win on the fitted curves while
+   losing chroma at the selected setting. A loss above the same tolerance
+   in any scene excludes that key and reports the first failing scene,
+   plane and loss on stderr. Both samples stay in the fitted curves.
+   These checks do not establish a whole-export speedup against 0.27.1.
 5. At least 1.5 times software speed at the slowest matched quality.
 6. A bitrate whose hardware picture lies outside any scene's shared quality
    range gets no key. Nothing is extrapolated.
