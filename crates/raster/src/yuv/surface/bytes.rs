@@ -1,4 +1,4 @@
-//! Already flattened byte inputs. Do not composite again or dither by position.
+//! Byte canvases, either already flattened or composited here at RGB8 precision.
 use super::WriteError;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::native;
@@ -10,10 +10,34 @@ use crate::yuv::{BLOCK, luma_chroma};
 /// limited-range value in 8-bit units to its final storage bytes.
 /// A malformed pair is refused before any plane is touched.
 #[inline]
-pub fn rgba8_pair<const N: usize>(
+pub fn rgba8_pair<const N: usize>(rows: [&[[u8; 4]]; 2], y: [&mut [[u8; N]]; 2], uv: &mut [[u8; N]], code: impl Fn(f32) -> [u8; N]) -> Result<(), WriteError> {
+    pair(rows, y, uv, std::convert::identity, code)
+}
+
+/// As [`rgba8_pair`], with premultiplied byte rows. Match `Pack::Over`
+/// before the matrix, including expansion by multiplication and RGB8 rounding.
+/// The output code still rounds only once, at its requested precision.
+#[inline]
+pub fn rgba8_pair_over<const N: usize>(
+    rows: [&[[u8; 4]]; 2],
+    y: [&mut [[u8; N]]; 2],
+    uv: &mut [[u8; N]],
+    bg: [f32; 3],
+    code: impl Fn(f32) -> [u8; N],
+) -> Result<(), WriteError> {
+    let finite = bg.iter().all(|v| v.is_finite());
+    let flatten = |p: [u8; 4]| {
+        if p[3] == 255 && finite { p } else { crate::over_bytes(crate::expand_u8(p), bg).map(|v| v as u8) }
+    };
+    pair(rows, y, uv, flatten, code)
+}
+
+#[inline]
+fn pair<const N: usize>(
     [a, b]: [&[[u8; 4]]; 2],
     [yt, yb]: [&mut [[u8; N]]; 2],
     uv: &mut [[u8; N]],
+    flatten: impl Fn([u8; 4]) -> [u8; 4],
     code: impl Fn(f32) -> [u8; N],
 ) -> Result<(), WriteError> {
     let width = a.len();
@@ -31,15 +55,18 @@ pub fn rgba8_pair<const N: usize>(
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(cpu) = crate::yuv::dispatch::detect(width) {
-        let rgb = |[r, g, b, _]: [u8; 4], _, _| [r, g, b].map(crate::yuv::dispatch::normalize);
+        let rgb = |p, _, _| {
+            let [r, g, b, _] = flatten(p);
+            [r, g, b].map(crate::yuv::dispatch::normalize)
+        };
         native::run(cpu, [a, b], [&mut *yt, &mut *yb], uv, None, &rgb, &code);
         let end = a.len() / native::WIDTH * native::WIDTH;
-        blocks::<2, N>(&a[end..], &b[end..], &mut yt[end..], &mut yb[end..], &mut uv[end..], &code);
+        blocks::<2, N>(&a[end..], &b[end..], &mut yt[end..], &mut yb[end..], &mut uv[end..], &flatten, &code);
         return Ok(());
     }
     let full = a.len() / BLOCK * BLOCK;
-    blocks::<BLOCK, N>(&a[..full], &b[..full], &mut yt[..full], &mut yb[..full], &mut uv[..full], &code);
-    blocks::<2, N>(&a[full..], &b[full..], &mut yt[full..], &mut yb[full..], &mut uv[full..], &code);
+    blocks::<BLOCK, N>(&a[..full], &b[..full], &mut yt[..full], &mut yb[..full], &mut uv[..full], &flatten, &code);
+    blocks::<2, N>(&a[full..], &b[full..], &mut yt[full..], &mut yb[full..], &mut uv[full..], &flatten, &code);
     Ok(())
 }
 
@@ -50,14 +77,15 @@ fn blocks<const B: usize, const N: usize>(
     yt: &mut [[u8; N]],
     yb: &mut [[u8; N]],
     uv: &mut [[u8; N]],
+    flatten: &impl Fn([u8; 4]) -> [u8; 4],
     code: &impl Fn(f32) -> [u8; N],
 ) {
     let rgb = top.as_chunks::<B>().0.iter().zip(bottom.as_chunks::<B>().0);
     let luma = yt.as_chunks_mut::<B>().0.iter_mut().zip(yb.as_chunks_mut::<B>().0);
     for (((a, b), (ya, yb)), pairs) in rgb.zip(luma).zip(uv.as_chunks_mut::<B>().0) {
         let y = |l| code(16.0 + 219.0 * l);
-        let a = luma_chroma(a, ya, y);
-        let b = luma_chroma(b, yb, y);
+        let a = luma_chroma(&a.map(flatten), ya, y);
+        let b = luma_chroma(&b.map(flatten), yb, y);
         for (i, pair) in pairs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let j = 2 * i;
             *pair = [0, 1].map(|c| code(128.0 + 224.0 * (a[c][j] + a[c][j + 1] + b[c][j] + b[c][j + 1]) / 4.0));
@@ -68,6 +96,30 @@ fn blocks<const B: usize, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_alpha_matches_packing_for_repeated_blocks_and_a_short_tail() -> Result<(), WriteError> {
+        const W: usize = 258;
+        let mut top = [[0; 4]; W];
+        for (i, p) in top.iter_mut().enumerate() {
+            let a = i as u8;
+            *p = [a, a / 2, a / 3, a];
+        }
+        let mut bottom = top;
+        bottom[15][3] += 1;
+        bottom[W - 1] = [166, 168, 0, 255];
+        for bg in [[0.2, 0.5, 0.7], [1.2, -0.1, f32::INFINITY]] {
+            let mut packed = [top, bottom];
+            crate::Pack::Over(bg).convert(packed.as_flattened_mut());
+            let code = super::super::p010;
+            let [mut a, mut b, mut uv] = [[[0; 2]; W]; 3];
+            rgba8_pair_over([&top, &bottom], [&mut a, &mut b], &mut uv, bg, code)?;
+            let [mut y0, mut y1, mut chroma] = [[[0; 2]; W]; 3];
+            rgba8_pair([&packed[0], &packed[1]], [&mut y0, &mut y1], &mut chroma, code)?;
+            assert_eq!([a, b, uv], [y0, y1, chroma]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn malformed_pairs_leave_every_plane_untouched() {

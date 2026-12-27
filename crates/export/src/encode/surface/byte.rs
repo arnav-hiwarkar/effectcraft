@@ -1,8 +1,8 @@
-//! Finished, opaque RGB bytes from the 8-bpc compositor. The input has already
-//! been flattened over the background. No deep picture may use this path.
+//! Eight-bpc compositor output, either finished RGB or premultiplied rows
+//! composited during conversion. No deep picture may use this path.
 use effectcraft_raster::whole;
 use effectcraft_raster::yuv::Codes420;
-use effectcraft_raster::yuv::surface::rgba8_pair;
+use effectcraft_raster::yuv::surface::{rgba8_pair, rgba8_pair_over};
 use effectcraft_render::color::PxRect;
 use rayon::prelude::*;
 
@@ -44,11 +44,11 @@ impl ByteSurface {
         Some(dst)
     }
 
-    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize) -> Option<()> {
+    fn pair(self, rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize, bg: Option<[f32; 3]>) -> Option<()> {
         match self {
-            Self::Nv12 => write_pair(rows, y, uv, x, |v| [whole(v + 0.5) as u8]),
+            Self::Nv12 => write_pair(rows, y, uv, x, bg, |v| [whole(v + 0.5) as u8]),
             // Scale before rounding. Widening a rounded YUV8 code loses information.
-            Self::P010Le => write_pair(rows, y, uv, x, |v| ((whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()),
+            Self::P010Le => write_pair(rows, y, uv, x, bg, |v| ((whole(4.0 * v + 0.5) as u16) << 6).to_le_bytes()),
         }
     }
 
@@ -74,7 +74,7 @@ impl ByteSurface {
         let blank = [fill; 2];
         let mut bg_y = [[0; CELL]; 2];
         let mut bg_uv = [0; CELL];
-        self.pair((&blank, &blank), bg_y.as_flattened_mut(), &mut bg_uv, 0)?;
+        self.pair((&blank, &blank), bg_y.as_flattened_mut(), &mut bg_uv, 0, None)?;
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
         pairs.enumerate().try_for_each_init(Vec::new, |scratch, (i, (y, uv))| {
             // Only write uncovered cells. A second span must not refill
@@ -90,10 +90,20 @@ impl ByteSurface {
                 uv.as_chunks_mut::<CELL>().0[cells].fill(bg_uv);
             };
             let mut cursor = 0;
-            for (cols, pixels) in crate::encode::rows::packed_runs(rows, i, scratch, fill) {
-                gap(y, uv, cursor, cols.start);
-                self.pair(pixels.split_at_checked(cols.len())?, y, uv, cols.start)?;
-                cursor = cols.end;
+            if let Some((bg, runs)) = rows.over_pair_runs(i, scratch) {
+                for run in runs {
+                    if !run.top.is_empty() {
+                        gap(y, uv, cursor, run.x);
+                        self.pair((run.top, run.bottom), y, uv, run.x, Some(bg))?;
+                        cursor = run.x + run.top.len();
+                    }
+                }
+            } else {
+                for (cols, pixels) in crate::encode::rows::packed_runs(rows, i, scratch, fill) {
+                    gap(y, uv, cursor, cols.start);
+                    self.pair(pixels.split_at_checked(cols.len())?, y, uv, cols.start, None)?;
+                    cursor = cols.end;
+                }
             }
             gap(y, uv, cursor, w as usize);
             Some(())
@@ -142,7 +152,7 @@ impl ByteSurface {
         let pairs = y.par_chunks_exact_mut(2 * stride).zip(uv.par_chunks_exact_mut(stride));
         pairs.zip(rgba.par_chunks_exact(pair)).try_for_each(|((y, uv), src)| {
             let rows = src.as_chunks::<4>().0.split_at(width);
-            self.pair(rows, y, uv, x)
+            self.pair(rows, y, uv, x, None)
         })
     }
 
@@ -157,7 +167,7 @@ impl ByteSurface {
                 uv.copy_from_slice(chroma);
                 continue;
             }
-            self.pair(src.as_chunks::<4>().0.split_at(width), y, uv, 0)?;
+            self.pair(src.as_chunks::<4>().0.split_at(width), y, uv, 0, None)?;
             previous = Some((src, y, uv));
         }
         Some(())
@@ -165,14 +175,25 @@ impl ByteSurface {
 }
 
 #[inline]
-fn write_pair<const N: usize>(rows: (&[[u8; 4]], &[[u8; 4]]), y: &mut [u8], uv: &mut [u8], x: usize, code: impl Fn(f32) -> [u8; N]) -> Option<()> {
+fn write_pair<const N: usize>(
+    rows: (&[[u8; 4]], &[[u8; 4]]),
+    y: &mut [u8],
+    uv: &mut [u8],
+    x: usize,
+    bg: Option<[f32; 3]>,
+    code: impl Fn(f32) -> [u8; N],
+) -> Option<()> {
     let (a, b) = rows;
     let end = x.checked_add(a.len())?;
     let (yt, yb) = y.split_at_mut_checked(uv.len())?;
     let yt = yt.as_chunks_mut::<N>().0.get_mut(x..end)?;
     let yb = yb.as_chunks_mut::<N>().0.get_mut(x..end)?;
     let uv = uv.as_chunks_mut::<N>().0.get_mut(x..end)?;
-    rgba8_pair([a, b], [yt, yb], uv, code).ok()
+    match bg {
+        Some(bg) => rgba8_pair_over([a, b], [yt, yb], uv, bg, code),
+        None => rgba8_pair([a, b], [yt, yb], uv, code),
+    }
+    .ok()
 }
 
 #[cfg(test)]

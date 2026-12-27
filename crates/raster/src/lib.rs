@@ -109,6 +109,12 @@ fn byte(v: f32) -> u32 {
     whole(v.max(0.0).min(1.0) * 255.0 + 0.5)
 }
 
+#[inline(always)]
+fn over_bytes(p: Px, bg: [f32; 3]) -> [u32; 4] {
+    let k = 1.0 - p[3].clamp(0.0, 1.0);
+    [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
+}
+
 /// How pixels become 8-bit RGBA.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pack {
@@ -130,10 +136,7 @@ impl Pack {
                 let inv = if p[3] > 0.0 { 1.0 / p[3] } else { 0.0 };
                 [byte(p[0] * inv), byte(p[1] * inv), byte(p[2] * inv), byte(p[3])]
             }),
-            Pack::Over(bg) => pack(px, out, |p| {
-                let k = 1.0 - p[3].clamp(0.0, 1.0);
-                [byte(p[0] + bg[0] * k), byte(p[1] + bg[1] * k), byte(p[2] + bg[2] * k), 255]
-            }),
+            Pack::Over(bg) => pack(px, out, |p| over_bytes(*p, bg)),
             Pack::Premultiplied => pack(px, out, |p| {
                 // A NaN alpha maps to transparent black and cannot bound clamp.
                 let a = if p[3].is_nan() { 0.0 } else { p[3].clamp(0.0, 1.0) };
