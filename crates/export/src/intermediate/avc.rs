@@ -157,6 +157,18 @@ impl AvcIntermediate {
         Self::deliver(job, plan, progress).await
     }
 
+    /// Let a host keep its own fallback policy. None declines before opening
+    /// the destination or reporting progress. Never retry a started export.
+    pub async fn try_export_assembly(
+        job: &Job<'_>,
+        sources: &BTreeMap<ItemId, Self>,
+        allow_bridge: bool,
+        progress: &mut dyn FnMut(&Progress) -> bool,
+    ) -> Option<Result<Report>> {
+        let (plan, _) = Self::prepare(job, |item| sources.get(&item))?.finish(allow_bridge)?;
+        Some(Self::deliver(job, Some(plan), progress).await)
+    }
+
     /// Inspect the same strict assembly plan without rendering or opening a sink.
     pub fn census(job: &Job<'_>, sources: &BTreeMap<ItemId, Self>) -> AvcEligibility {
         let Some(candidate) = Self::prepare(job, |item| sources.get(&item)) else { return AvcEligibility::Unverified };
@@ -250,6 +262,9 @@ impl AvcIntermediate {
                     };
                     let movie = &clip.source;
                     let video = OutputModule {
+                        // The queue resolves the destination separately in Job::path.
+                        // A repeat delivery can use a different output template.
+                        output: movie.output.output.clone(),
                         audio: movie.output.audio,
                         audio_sample_rate: movie.output.audio_sample_rate,
                         audio_channels: movie.output.audio_channels,
