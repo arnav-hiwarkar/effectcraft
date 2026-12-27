@@ -371,8 +371,10 @@ just the built-in HEVC control. Each native wall clock ends at process exit
 with a complete one-frame movie. This includes flush and close. It bounds
 time to first encoded frame from above and excludes application startup.
 
-The separate external experiment starts a three-picture FFmpeg trial
+The separate external experiment starts a one-picture FFmpeg trial
 before or alongside a one-frame raw export, alternating order each pair.
+This matches the trial length for a single-picture FFmpeg x265 job in
+`host::hardware::software`. Use `--trial-frames 3` as a longer stress control.
 `ready_s` ends when both have exited successfully. Only then does a new
 FFmpeg process encode the raw MOV. `wall_s` includes this delivery.
 `spawn_s` measures Popen return, including scheduling, and is part of

@@ -28,7 +28,7 @@ def launch(command, env):
     return dict(spawn_s=spawned - start, process_s=time.monotonic() - start)
 
 
-def sample(driver, helper, scene, size, mode, root):
+def sample(driver, helper, scene, size, mode, root, trial_frames=1):
     w, h = size
     env = job_env(4)
     with tempfile.TemporaryDirectory(dir=root) as work:
@@ -39,7 +39,7 @@ def sample(driver, helper, scene, size, mode, root):
         encode = ["-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
                   "-x265-params", "pools=none:frame-threads=1:log-level=error"]
         trial = [*ffmpeg, "-f", "lavfi", "-i", f"testsrc2=s={w}x{h}:r=30",
-                 "-frames:v", "3", *encode, "-f", "null", "-"]
+                 "-frames:v", str(trial_frames), *encode, "-f", "null", "-"]
         stages = {}
         start = time.monotonic()
         if mode == "parallel":
@@ -60,6 +60,7 @@ def sample(driver, helper, scene, size, mode, root):
         _, hashes = decode(movie, size, "hevc", False)
         frame, = hashes
         return dict(scene=scene, size=size, mode=mode, stages=stages,
+                    trial_frames=0 if mode == "native" else trial_frames,
                     ready_s=None if mode == "native" else ready, wall_s=wall,
                     bytes=movie.stat().st_size, frame=frame, sha256=digest(movie))
 
@@ -73,6 +74,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
     parser.add_argument("--pairs", type=int, default=5)
+    parser.add_argument("--trial-frames", type=int, choices=(1, 3), default=1)
     parser.add_argument("--native-only", action="store_true", help="skip the external trial and delivery")
     args = parser.parse_args()
     if args.pairs < 1:
@@ -89,7 +91,7 @@ def main():
             if pair % 2:
                 modes.reverse()
             for mode in ["native", *modes]:
-                row = sample(driver, helper, scene, size, mode, None)
+                row = sample(driver, helper, scene, size, mode, None, args.trial_frames)
                 pairs[-1][mode] = row
                 key = mode == "native"
                 if seen.setdefault(key, row["sha256"]) != row["sha256"]:
