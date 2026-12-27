@@ -233,7 +233,7 @@ impl Gpu {
                 let (stamp, work) = if consumer.surface && extra.is_none() {
                     let kernel = MovieKernel {
                         path: Path::DeviceSurface,
-                        patch: Some(damage::Footprint::Yuv420 { codes: consumer.conversion.output().codes, interleaved: true }),
+                        patch: Some(damage::Footprint::Yuv420 { codes: consumer.conversion.output().codes, interleaved: true, filter: None }),
                         input_size: size,
                         pipe: pipeline,
                         layout,

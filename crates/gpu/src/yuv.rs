@@ -627,7 +627,11 @@ fn start_for<'a, I: Into<MovieInput>>(
     let kernel = MovieKernel {
         path,
         pipe: pipeline,
-        patch: resize.is_none().then_some(damage::Footprint::Yuv420 { codes: conversion.output().codes, interleaved: !matches!(path, Path::Planar) }),
+        patch: Some(damage::Footprint::Yuv420 {
+            codes: conversion.output().codes,
+            interleaved: !matches!(path, Path::Planar | Path::ResizedPlanar),
+            filter: resize.map(|r| r.quality),
+        }),
         input_size: (w, h),
         layout,
         params: parameters(layout, bg, conversion),
@@ -669,7 +673,7 @@ impl From<GpuImage> for MovieInput {
 
 struct MovieKernel<'a> {
     path: Path,
-    // Only native output shares the compositor's pixel coordinates.
+    // The footprint maps source damage into the output coordinate system.
     patch: Option<damage::Footprint>,
     input_size: (u32, u32),
     pipe: &'a wgpu::ComputePipeline,
@@ -719,7 +723,7 @@ fn submit<'a, I: Into<MovieInput>>(
     let bgra = yp
         .bgra
         .as_ref()
-        .filter(|_| matches!(path, Path::Surface | Path::TemporarySurface) && layout.sample == 1 && kernel.patch.is_some() && extra.is_none())
+        .filter(|_| matches!(path, Path::Surface | Path::TemporarySurface) && layout.sample == 1 && input_size == (w, h) && extra.is_none())
         .and_then(|control| {
             let pass = control.prepare(&g.device, (w, h));
             if pass.is_none() {

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use effectcraft_project::render_queue::ResizeQuality;
 use effectcraft_raster::yuv::Codes420;
 
 use super::{Buffers, Layout, MovieKernel, Target};
@@ -38,7 +39,7 @@ pub(super) struct Patch {
 /// plane follows Cr and has the luma pitch. Only 4:2:0 halves the row count.
 #[derive(Clone, Copy)]
 pub(super) enum Footprint {
-    Yuv420 { codes: Codes420, interleaved: bool },
+    Yuv420 { codes: Codes420, interleaved: bool, filter: Option<ResizeQuality> },
     Rgba,
     Vp9Alpha,
     Master { full: bool, alpha: bool, origin: (u32, u32) },
@@ -75,9 +76,14 @@ impl Footprint {
         let pixels = w * h;
         let cells = w.div_ceil(2) * h.div_ceil(2);
         match self {
-            Self::Yuv420 { codes, .. } => {
-                let taps = if codes == Codes420::EightMean { 4 * cells } else { pixels };
-                ((pixels + 2 * cells) * u64::from(extent.sample), taps)
+            Self::Yuv420 { codes, filter, .. } => {
+                let samples = if codes == Codes420::EightMean { 4 * cells } else { pixels };
+                let taps = match filter {
+                    None => 1,
+                    Some(ResizeQuality::Low) => 4,
+                    Some(ResizeQuality::High) => 16,
+                };
+                ((pixels + 2 * cells) * u64::from(extent.sample), samples * taps)
             }
             Self::Rgba => (4 * pixels, pixels),
             Self::Vp9Alpha => (2 * (pixels + cells), 4 * cells),
@@ -124,6 +130,19 @@ pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: 
     (Some(stamp), work)
 }
 
+// For an exact 2:1 reduction filtered(i) is centred at 2i + 0.5.
+// Bilinear reads [2i, 2i+2), bicubic [2i-1, 2i+3). Invert that
+// footprint before rounding to output workgroups, including at seams.
+fn half_axis(source: u32, output: u32, start: u32, end: u32, quality: ResizeQuality) -> Option<(u32, u32)> {
+    // Tile history rounds the last source tile out past the canvas.
+    let end = end.min(source);
+    if output.checked_mul(2)? != source || !output.is_multiple_of(2) || start >= end {
+        return None;
+    }
+    let halo = u32::from(quality == ResizeQuality::High);
+    Some((start.saturating_sub(halo) / 2, end.saturating_add(halo).min(source).div_ceil(2)))
+}
+
 fn changed(kernel: &MovieKernel, rect: [u32; 4]) -> Work {
     let l = kernel.layout;
     let mut local = rect;
@@ -141,6 +160,10 @@ fn changed(kernel: &MovieKernel, rect: [u32; 4]) -> Work {
         if local[0] == local[2] || local[1] == local[3] {
             return Work::Hold;
         }
+    } else if let Some(Footprint::Yuv420 { filter: Some(quality), .. }) = kernel.patch {
+        let Some((left, right)) = half_axis(kernel.input_size.0, l.w, rect[0], rect[2], quality) else { return Work::Full };
+        let Some((top, bottom)) = half_axis(kernel.input_size.1, l.h, rect[1], rect[3], quality) else { return Work::Full };
+        local = [left, top, right, bottom];
     } else if kernel.input_size != (l.w, l.h) {
         return Work::Full;
     }
@@ -185,6 +208,26 @@ mod tests {
 
     use crate::Gpu;
     use crate::tests::{Pattern, Scene, gpu, v3};
+
+    #[test]
+    fn half_size_damage_covers_exact_filter_support_at_group_and_canvas_edges() {
+        use super::{ResizeQuality, half_axis};
+        for (quality, offsets) in [(ResizeQuality::Low, &[0, 1][..]), (ResizeQuality::High, &[-1, 0, 1, 2][..])] {
+            for width in [2, 16, 66, 130] {
+                let source = width * 2;
+                for x in 0..source {
+                    let (start, end) = half_axis(source, width, x, x + 1, quality).unwrap();
+                    for i in 0..width {
+                        let reads = offsets.iter().any(|offset| (2 * i) as i32 + offset == x as i32);
+                        assert_eq!((start..end).contains(&i), reads, "{quality:?} {width} src={x} dst={i}");
+                    }
+                }
+                assert_eq!(half_axis(source, width, source - 1, source + 15, quality), Some((width - 1, width)));
+                assert!(half_axis(source, width, source, source + 15, quality).is_none());
+                assert!(half_axis(source - 1, width, 0, 1, quality).is_none());
+            }
+        }
+    }
 
     // One lower-right workgroup in the 97×61 test comp. A full pack after
     // clearing both histories is independent of the patch and its staging bands.

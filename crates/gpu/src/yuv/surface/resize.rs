@@ -200,3 +200,65 @@ fn planar_resize_preserves_odd_chroma_and_maps_only_the_output() {
         }
     }
 }
+
+#[test]
+fn half_scale_repack_matches_fresh_planes_and_surfaces_across_a_clipped_tile() {
+    use crate::tests::{Pattern, Scene, gpu, v3};
+    use effectcraft_keyframe::Keyframe;
+    use effectcraft_project::BitDepth;
+    use effectcraft_render::{Backend, LayerCache, RenderOpts};
+
+    let Some(gpu) = gpu() else { return };
+    let mut ctx = gpu.ctx.without_kernel("pointwise");
+    ctx.damage = Some(Default::default());
+    let tiled = crate::Gpu::from_context(ctx);
+    let g = tiled.context();
+    let mut s = Scene::new(BitDepth::Bpc32);
+    let size = (520, 196);
+    s.comp.width = size.0;
+    s.comp.height = size.1;
+    *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+    let base = s.solid([0.13, 0.4, 0.7], size.0, size.1);
+    s.push(base);
+    let mut mark = s.solid([0.9, 0.1, 0.3], 5, 5);
+    let moved = Tick::from_seconds_f64(0.5);
+    mark.props.prop_mut("transform/position").unwrap().keys = vec![Keyframe::new(Tick::ZERO, v3(454.5, 179.5)), Keyframe::new(moved, v3(518.5, 194.5))];
+    s.push(mark);
+    let cache = LayerCache::new(8 << 20);
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+    r.cache = Some(&cache);
+    r.gpu_export = true;
+    let pipe = g.yuv_pipe().unwrap();
+    for quality in [ResizeQuality::Low, ResizeQuality::High] {
+        let resize = SurfaceResize { size: (260, 98), quality };
+        for semi in [false, true] {
+            let pipeline = pipe.packing_pipeline(&g.device, Some(resize), semi).unwrap();
+            for format in [Format::Nv12 { dither: true }, Format::P010Le] {
+                let pack = |time| {
+                    let target = if semi { Target::StagedSurface } else { Target::Staged };
+                    let packing = Packing { target, pipeline, resize: Some(resize) };
+                    let pending =
+                        start_for(&mut Enc::new(g), pipe, size, BG, conversion(format), packing, |e| crate::walk::render(e, &r, s.cid, time)).unwrap();
+                    pending.finish_with(|view, _| Ok(view.to_vec())).unwrap()
+                };
+                g.clear_uploads();
+                let first = pack(Tick::ZERO);
+                let before = g.packed_movie_traffic();
+                let patched = pack(moved);
+                let after = g.packed_movie_traffic();
+                assert!(patched != first);
+                let writes = after.storage_writes - before.storage_writes;
+                let staged = after.staging_writes - before.staging_writes;
+                assert!(writes > 0 && writes <= staged && staged < patched.len() as u64);
+                let taps = if quality == ResizeQuality::High { 16 } else { 4 };
+                let active = writes - (after.padding - before.padding);
+                let pixels = active * 2 / if format == Format::P010Le { 6 } else { 3 };
+                assert_eq!(after.texture_reads - before.texture_reads, pixels * taps * 16);
+                assert!(pack(moved) == patched);
+                assert_eq!(after.submissions, g.packed_movie_traffic().submissions);
+                g.clear_uploads();
+                assert!(pack(moved) == patched, "{quality:?} {format:?} semiplanar={semi}");
+            }
+        }
+    }
+}
