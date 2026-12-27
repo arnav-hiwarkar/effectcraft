@@ -220,6 +220,80 @@ mod tests {
     }
 
     #[test]
+    fn motion_under_zero_opacity_keeps_the_backdrop_cut_reveal_and_trim() {
+        let rate = FrameRate::FPS_25;
+        let (mut project, id, _) = with_soundtrack();
+        let layout = project.comp(id).unwrap().clone();
+        for (start, end, color) in [(0, 3, [0.0, 0.0, 1.0]), (3, 10, [0.0, 1.0, 0.0])] {
+            let solid = Solid { width: 32, height: 16, pixel_aspect: 1.0, color };
+            let item = project.add_item("Backdrop", Label::Aqua, None, ItemKind::Solid(solid));
+            let mut base = build::layer(&mut project, &layout, "Backdrop", LayerSource::Solid { item }, (32, 16), None);
+            base.in_point = rate.tick_of(start);
+            base.out_point = rate.tick_of(end);
+            project.comp_mut(id).unwrap().layers.push(base);
+        }
+        let card = &mut project.comp_mut(id).unwrap().layers[0];
+        let offset = Tick(rate.tick_of(1).0 / 2);
+        card.start_time = offset;
+        card.in_point = rate.tick_of(1);
+        card.out_point = rate.tick_of(9);
+        card.props.prop_mut("transform/position").unwrap().keys =
+            [(0, 10.0), (10, 22.0)].map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 8.0, 0.0]))).into();
+        card.props.prop_mut("transform/rotation").unwrap().keys =
+            [(0, 0.0), (10, 90.0)].map(|(k, angle)| Keyframe::new(rate.tick_of(k), Value::Scalar(angle))).into();
+        card.props.prop_mut("transform/opacity").unwrap().keys =
+            [(0, 0.0), (2, 0.0), (5, 100.0), (6, 0.0)].map(|(k, v)| Keyframe::new(rate.tick_of(k), Value::Scalar(v)).hold()).into();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let job = movie_job(&project, id, &settings, &output);
+        let cx = ordinary(&job);
+        let comp = cx.comp().unwrap();
+        let size = (Channels::Rgb, comp.width, comp.height);
+        let input = Input::Yuv420(Yuv420::default());
+        let ks = [1, 2, 5, 3, 6, 8, 7, 9];
+        let actual = ks.map(|k| block_on(cx.gop_frames(comp, vec![k], size, input, false)).pop().unwrap());
+        let fresh = block_on(cx.draw_gop(comp, ks.to_vec(), size, input, false));
+        assert_eq!(actual.len(), fresh.len());
+        for (picture, expected) in actual.iter().zip(&fresh) {
+            assert_eq!(picture.planes(8, 32, 16).unwrap(), expected.planes(8, 32, 16).unwrap());
+        }
+        let shared = |i: usize, j: usize| matches!((&actual[i], &actual[j]), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b));
+        assert!(shared(0, 1) && shared(2, 3) && shared(5, 6));
+        assert!(!shared(1, 2) && !shared(3, 5) && !shared(6, 7));
+        assert_ne!(actual[1].planes(8, 32, 16).unwrap(), actual[2].planes(8, 32, 16).unwrap());
+        assert_ne!(actual[3].planes(8, 32, 16).unwrap(), actual[4].planes(8, 32, 16).unwrap());
+        let spans = cx.gop_spans.get().unwrap().as_ref().unwrap();
+        let reveal = offset + rate.tick_of(5);
+        assert_eq!(spans.until(reveal - Tick(1)), Some(reveal));
+        assert_eq!(spans.until(reveal), Some(reveal));
+        assert_eq!(spans.until(rate.tick_of(7)), Some(rate.tick_of(9)));
+        assert_eq!(StillSpans::new(&job, comp).unwrap().until(rate.tick_of(2)), Some(rate.tick_of(2)));
+    }
+
+    #[test]
+    fn static_zero_alone_hides_motion_and_a_foreign_composition_cannot_claim_it() {
+        let rate = FrameRate::FPS_25;
+        let (mut project, id, _) = with_soundtrack();
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys =
+            [(0, 8.0), (9, 24.0)].map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 8.0, 0.0]))).into();
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::H264);
+        for alpha in [0.0, 0.001] {
+            let opacity = project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/opacity").unwrap();
+            opacity.keys.clear();
+            opacity.value = Value::Scalar(alpha);
+            let job = movie_job(&project, id, &settings, &output);
+            let cx = ordinary(&job);
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let input = Input::Yuv420(Yuv420::default());
+            assert_eq!(cx.gop_interval(comp, &[2, 4], size, input, false).is_some(), alpha == 0.0);
+            let foreign = comp.clone();
+            assert!(cx.gop_interval(&foreign, &[2, 4], size, input, false).is_none());
+        }
+    }
+
+    #[test]
     fn plateau_cannot_bridge_an_eased_excursion_or_admit_time_remap() {
         use effectcraft_project::keyframe::{Ease, Interp};
 

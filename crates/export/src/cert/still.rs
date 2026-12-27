@@ -23,11 +23,21 @@ pub(crate) struct StillSpans<'a> {
     pub(crate) proof_walks: std::sync::atomic::AtomicUsize,
 }
 
+struct OpacityPlateau {
+    value: f64,
+    from: Option<Tick>,
+    to: Option<Tick>,
+}
+
 /// Segment n has n keys at or before the sample. Segments zero and
 /// keys.len() are the constant tails. Check every intervening segment,
 /// since equal keys can bracket a pulse or a temporal Bezier excursion.
-fn opacity_plateau(property: &Property, local: Tick) -> Option<(Option<Tick>, Option<Tick>)> {
+fn opacity_plateau(property: &Property, local: Tick) -> Option<OpacityPlateau> {
     let keys = &property.keys;
+    if keys.is_empty() {
+        let Value::Scalar(value) = property.value else { return None };
+        return Some(OpacityPlateau { value, from: None, to: None });
+    }
     let here = keys.partition_point(|key| key.time <= local);
     let Value::Scalar(value) = keys.get(here.saturating_sub(1))?.value else { return None };
     let matches = |n: usize| {
@@ -56,7 +66,7 @@ fn opacity_plateau(property: &Property, local: Tick) -> Option<(Option<Tick>, Op
     while last < keys.len() && matches(last + 1) {
         last += 1;
     }
-    Some((first.checked_sub(1).map(|i| keys[i].time), keys.get(last).map(|k| k.time)))
+    Some(OpacityPlateau { value, from: first.checked_sub(1).map(|i| keys[i].time), to: keys.get(last).map(|k| k.time) })
 }
 
 /// The transform schema has already ruled out expressions, muted keys and
@@ -196,20 +206,26 @@ impl<'a> StillSpans<'a> {
             end = end.min(layer.out_point);
             // Independent layers have 100% stretch. Key times are layer-relative.
             let local = layer.layer_time(at);
-            for node in &layer.transform()?.children {
-                let property = node.as_prop()?;
-                let keys = &property.keys;
-                if keys.is_empty() {
+            let transform = layer.transform()?;
+            if self.gop_picture {
+                let Some(alpha) = opacity_plateau(transform.get("opacity")?, local) else { return Some(at..at) };
+                if let Some(from) = alpha.from {
+                    start = start.max(Tick(layer.start_time.0.saturating_add(from.0)));
+                }
+                if let Some(to) = alpha.to {
+                    end = end.min(Tick(layer.start_time.0.checked_add(to.0)?));
+                }
+                // At zero the CPU compositor skips this non-adjustment
+                // layer before placement. Compilation ruled out all matte,
+                // parent and effect links. Keep both trims and the reveal.
+                if alpha.value.to_bits() == 0.0_f64.to_bits() {
                     continue;
                 }
-                if self.gop_picture && property.match_id == "opacity" {
-                    let Some((from, to)) = opacity_plateau(property, local) else { return Some(at..at) };
-                    if let Some(from) = from {
-                        start = start.max(Tick(layer.start_time.0.saturating_add(from.0)));
-                    }
-                    if let Some(to) = to {
-                        end = end.min(Tick(layer.start_time.0.checked_add(to.0)?));
-                    }
+            }
+            for node in &transform.children {
+                let property = node.as_prop()?;
+                let keys = &property.keys;
+                if keys.is_empty() || (self.gop_picture && property.match_id == "opacity") {
                     continue;
                 }
                 let next = keys.partition_point(|key| key.time <= local);
