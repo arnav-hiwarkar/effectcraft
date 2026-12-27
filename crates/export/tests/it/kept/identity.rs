@@ -107,7 +107,7 @@ fn pair(base: &Case, family: &str, salt: u32) -> (Case, Case) {
     let pulse = 1 + i64::from(salt % 2);
     (scene.layers[0].in_point, scene.layers[0].out_point) = (at(pulse), at(pulse + 1));
     let x = f64::from(salt);
-    scene.background = [0.1 + x / 32.0, 0.2, 0.6];
+    scene.background = [(0.1 + x / 32.0) as f32, 0.2, 0.6];
     let bar = &mut scene.layers[1];
     bar.props.prop_mut("transform/position").unwrap().keys =
         vec![Keyframe::new(at(0), Value::Vec3([6.0 + x, 24.0, 0.0])), Keyframe::new(at(3), Value::Vec3([55.0 - x, 24.0, 0.0]))];
