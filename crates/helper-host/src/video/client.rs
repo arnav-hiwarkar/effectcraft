@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
@@ -79,6 +80,8 @@ pub enum VideoError {
         code: ErrorCode,
         message: String,
     },
+    /// Another process bridge in this host owns the hardware session.
+    EngineBusy,
     /// This device and driver have repeatedly stopped a named helper.
     DeviceBlocked,
     /// The same plan was recently refused by this device.
@@ -97,6 +100,7 @@ impl std::fmt::Display for VideoError {
         match self {
             VideoError::Job { code, message } => write!(f, "the video encoder refused the job ({code:?}): {message}"),
             VideoError::Helper(why) | VideoError::Request(why) => f.write_str(why),
+            VideoError::EngineBusy => f.write_str("hardware video bridge already reserved"),
             VideoError::DeviceBlocked => f.write_str("video device blocked after repeated helper failures, retry in Settings"),
             VideoError::CachedUnsupported => f.write_str("video probe recently refused these settings as unsupported"),
             VideoError::CachedTimeout => f.write_str("video probe recently timed out with these settings"),
@@ -373,6 +377,7 @@ enum Line {
 
 struct Conn {
     child: Child,
+    engine: Option<Arc<isolation::BridgePermit>>,
     /// Request lines for the writer thread, which owns the helper's stdin: a helper that stops
     /// reading can block that thread, never the export waiting for it.
     input: Sender<Vec<u8>>,
@@ -687,8 +692,14 @@ impl<'a> VideoHelper<'a> {
         if end > max_exchange_bytes {
             return Err(over_budget());
         }
+        // The process bridge runs its hardware probe on encode.open.
+        // Reserve before allocating the exchange or sending the request.
+        let engine = process_bridge.then(isolation::BridgePermit::acquire).transpose()?;
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
+        if let Some(conn) = &mut self.conn {
+            conn.engine = engine;
+        }
         let plan = probe.as_ref().map(|probe| probe.plan);
         self.active_device = probe.map(|probe| probe.block_id);
         self.vt = vt;
@@ -999,6 +1010,9 @@ impl<'a> VideoHelper<'a> {
         }
         self.vt = None;
         self.active_device = None;
+        if let Some(conn) = &mut self.conn {
+            conn.engine = None;
+        }
         Ok(())
     }
 
@@ -1352,14 +1366,20 @@ impl<'a> VideoHelper<'a> {
         let _ = conn.child.kill();
         let started = Instant::now();
         let wait = self.start_by.map_or(self.opts.stop_wait, |by| self.opts.stop_wait.min(by.saturating_duration_since(started)));
-        let stopped = poll_exit(|| matches!(conn.child.try_wait(), Ok(None)), || wait.saturating_sub(started.elapsed()), std::thread::sleep);
+        let stopped = poll_exit(|| !matches!(conn.child.try_wait(), Ok(Some(_))), || wait.saturating_sub(started.elapsed()), std::thread::sleep);
         if !stopped {
             // Dropping Child does not reap it. Keep a slow exit off the
             // export thread, including when the probe exhausted its budget.
             let mut child = conn.child;
+            let engine = conn.engine.clone();
             if let Err(e) = std::thread::Builder::new().name("video-helper-reap".into()).spawn(move || {
-                let _ = child.wait();
+                if let Err(e) = child.wait() {
+                    log::warn!("video helper: could not confirm child exit: {e}");
+                    // Cannot prove teardown. Retain the credit until host exit.
+                    std::mem::forget(engine);
+                }
             }) {
+                std::mem::forget(conn.engine);
                 log::warn!("video helper: could not wait for the killed child: {e}");
             }
         }
@@ -1580,7 +1600,7 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
             }
         });
     }
-    Ok(Conn { child, input, written, rx })
+    Ok(Conn { child, engine: None, input, written, rx })
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {

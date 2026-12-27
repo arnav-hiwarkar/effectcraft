@@ -354,6 +354,7 @@ impl<'a> Renderer<'a> {
             profile: None,
             accel: None,
             gpu_export: false,
+            gpu_cover_union: false,
             clip: None,
             part: None,
             compact: None,
@@ -1175,6 +1176,9 @@ impl<'a> Renderer<'a> {
     pub fn gpu_draw_layers(&self, ctx: &EvalCtx<'a>, size: (u32, u32)) -> Vec<&'a Layer> {
         let mut visible = self.visible_layers(ctx);
         if self.gpu_export && self.depth == 0 {
+            if self.profile.is_none() && self.reads.is_none() && visible.iter().any(|l| l.switches.adjustment) && self.identity_adjustments(ctx, &visible) {
+                visible.retain(|l| !l.switches.adjustment);
+            }
             self.retain_solid_writers(ctx, &mut visible, size, Backend::Gpu);
         }
         visible
@@ -1184,6 +1188,7 @@ impl<'a> Renderer<'a> {
     /// the original bottom layer remains first for CPU depth rounding.
     fn retain_solid_writers(&self, ctx: &EvalCtx, visible: &mut Vec<&Layer>, size: (u32, u32), backend: Backend) -> bool {
         let Some(mut writers) = self.required_solids(ctx, visible, size, backend) else { return true };
+        log::trace!(target: "effectcraft_cover", "{backend:?} writers={} visible={}", writers.count_ones(), visible.len());
         let first = writers & 1 != 0;
         visible.retain(|_| {
             let keep = writers & 1 != 0;
@@ -1249,7 +1254,7 @@ impl<'a> Renderer<'a> {
             let (x0, y0) = (x as u32, y as u32);
             let rect = color::PxRect { x0, y0, x1: x0 + w, y1: y0 + h };
             if coincident && count > 0 && rect != rects[0] {
-                if !gpu && std::env::var_os("EFFECTCRAFT_TESSERA_GRAPH").is_none_or(|v| v != "1") {
+                if !(gpu && self.gpu_cover_union) && std::env::var_os("EFFECTCRAFT_TESSERA_GRAPH").is_none_or(|v| v != "1") {
                     return false;
                 }
                 coincident = false;

@@ -175,10 +175,10 @@ fn same_codes(frame: &Frame420, packed: &[u8]) -> bool {
         }
         Frame420::Bits10(p) => {
             let uv = p.u.iter().zip(&p.v).flat_map(|(&u, &v)| [u, v]);
-            let words = packed.chunks_exact(2);
-            words.remainder().is_empty()
+            let (words, tail) = packed.as_chunks::<2>();
+            tail.is_empty()
                 && words.len() == p.y.len() + p.u.len() + p.v.len()
-                && words.zip(p.y.iter().copied().chain(uv)).all(|(word, code)| code.checked_mul(64) == Some(u16::from_le_bytes([word[0], word[1]])))
+                && words.iter().zip(p.y.iter().copied().chain(uv)).all(|(&word, code)| code.checked_mul(64) == Some(u16::from_le_bytes(word)))
         }
     }
 }

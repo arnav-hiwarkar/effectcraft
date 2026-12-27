@@ -31,6 +31,8 @@ use crate::{Cx, Job, JobRenderer};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod inputs;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use inputs::Inputs;
 mod merkle;
 #[cfg(not(target_arch = "wasm32"))]
 mod segment;

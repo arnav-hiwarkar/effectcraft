@@ -84,6 +84,7 @@ software-bd aom-av1-rt10 HEAD RT10_MANIFEST_SHA256 < rt10.tsv
 software-bd aom-av1-rt10-loop HEAD LOOP_MANIFEST_SHA256 < loop.tsv
 software-bd aom-av1-good6 HEAD GOOD6_MANIFEST_SHA256 < good6.tsv
 software-bd kvazaar HEAD MANIFEST_SHA256 < hevc.tsv
+software-bd ffmpeg-x265 HEAD MANIFEST_SHA256 < hevc-pipe.tsv
 ```
 
 Each positive row has 16 tab-separated fields in this order.
@@ -96,7 +97,9 @@ Run each [FFmpeg transport](ffmpeg.md) separately. Pin the executable for that
 transport and the libraries it loads for the full sweep. Never mix pipe and
 shared-memory rows, including refusal controls.
 
-Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and `kvazaar`.
+Use `craft-av1` and exactly one libaom recipe per report, or `craft-hevc` and one of `kvazaar` and `ffmpeg-x265`.
+The 8-bit HEVC pipe needs paired target lists and at least half-span overlap.
+Use a separate native-depth reference for `ffmpeg-x265-10`.
 The helper ID must match the selected recipe, including refusals. Run the
 AV1 comparisons on the same pinned executable and common cases.
 Never choose the fastest recipe separately at each rate. A build can

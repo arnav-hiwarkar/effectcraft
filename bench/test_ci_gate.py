@@ -72,6 +72,38 @@ class GateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci_gate.verify_codec(receipt, "same", patched, patched)
 
+    def test_single_patch_profile_rejects_stack_stale_attempt_and_swapped_stock(self):
+        import json
+        from build_patched_cli import DIGEST, PIN, STACK
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            stock, patched = Path("dist/head"), Path("dist/codec/effectcraft-cli")
+            patched.parent.mkdir(parents=True)
+            stock.write_text("stock")
+            patched.write_text("patched")
+            stock.with_suffix(".sha256").write_text(digest("stock"))
+            stock.with_suffix(".rev").write_text("same")
+            stock.with_suffix(".run").write_text("1.2")
+            Path("bench").mkdir()
+            Path("bench/gate.rev").write_text("gate")
+            Path("report").mkdir()
+            patches = [dict(name=p.name, sha256=d) for p, d in STACK]
+            receipt = dict(compiled=True, head="same", codec_rev=PIN, patch_sha256=DIGEST,
+                           cli_sha256=digest("patched"), patches=patches[:1], attempt="1.2")
+            with patch.dict(os.environ, GITHUB_SHA="same", GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="2",
+                            GENERATOR="gen", CENSUS="census"), patch.multiple(
+                    census, BASE=stock, HEAD=patched, REPORT=Path("report"), invoke=lambda *_: None,
+                    save=lambda *_: None):
+                for change in (dict(patches=patches), dict(attempt="1.1"), {}):
+                    Path("dist/codec/receipt.json").write_text(json.dumps(receipt | change))
+                    if not change:
+                        stock.write_text("other")
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        ci_gate.prepare_run("codec")
+                    Path("report/codec").rmdir()
+                stock.write_text("stock")
+                ci_gate.prepare_run("codec")
+
     def test_hold_profile_isolated_even_after_export_failure(self):
         def inspect(plan, root, side):
             self.assertEqual(os.environ["EFFECTCRAFT_TESSERA_SINK"], "0")

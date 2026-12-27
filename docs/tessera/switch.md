@@ -8,10 +8,28 @@ parallel group pass that have the same picture key are drawn once, as consecutiv
 frames always were. `EFFECTCRAFT_TESSERA_HOLDS=0` or `EFFECTCRAFT_TESSERA=0` turns that off too.
 
 `EFFECTCRAFT_TESSERA=1` turns on, for one process, the export features that are meant to leave the
-file unchanged: exact holds, card holds, tiles, affine holds, the effect plan, the AAC worker,
+file unchanged: exact holds, card holds, tiles, split damage, affine holds, the effect plan, the AAC worker,
 HEVC and AV1 period replay, group repeats, sequence repeats, PNG cycles and matte reuse. A feature's own variable wins over it, so
 `EFFECTCRAFT_TESSERA=1 EFFECTCRAFT_TESSERA_TILES=0` turns on all but tiles. The list is in
 `crates/export/src/switch.rs`.
+
+### Separated damage on the CPU
+
+Set `EFFECTCRAFT_SPLIT_CENSUS=1` and `RUST_LOG=effectcraft_export=debug` to compare
+the original rectangle and proposed pixel counts without changing which pixels are drawn.
+Leave `EFFECTCRAFT_TESSERA_SPLIT_DAMAGE=0` for this control. The census reports
+only transitions that reach the damage walk. Cold frames, reused keys and skipped
+walks do not contribute. Whole draws count the entire canvas.
+
+Set `EFFECTCRAFT_TESSERA_SPLIT_DAMAGE=1` to draw the two clips. This experiment
+uses strict, even-sized, uncropped 8 bpc CPU exports with RGBA or undithered planar
+output. The fixed crop checks must also admit the layer stack. Both footprints
+include whole chroma cells. The planner requires a completed damage walk, at most
+32 footprints, a box of at least 65,536 pixels and a cut saving over half its area.
+Both clips share the render pool and one previous-picture copy. With an in-flight
+cap the clips run in sequence. The debug log records admitted draws separately
+from the census. Compare decoded pixels and wall time with logging off before
+drawing conclusions about speed.
 
 Not in it, on purpose:
 

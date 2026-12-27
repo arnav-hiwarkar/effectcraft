@@ -93,6 +93,13 @@ pub(crate) struct Opening<E> {
 
 impl<E: Send> Opening<E> {
     pub fn new(job: &Cx, keyint: u32, w: u32, h: u32, frames: Range<u64>, make: impl FnOnce() -> Result<E>) -> Result<Self> {
+        Self::movie(job, keyint, (w, h), frames, false, |_| make())
+    }
+
+    /// Only the MP4 caller can certify that it will create a fresh AVC
+    /// controller per interval. Signal parallelism before opening the first
+    /// encoder so the private slice pools don't multiply across lanes.
+    pub fn movie(job: &Cx, keyint: u32, (w, h): (u32, u32), frames: Range<u64>, independent_avc: bool, make: impl FnOnce(bool) -> Result<E>) -> Result<Self> {
         let keyint = u64::from(keyint);
         // Each lane holds a frame while it encodes, so the CPU frames-in-flight cap (#1615)
         // bounds the lanes too.
@@ -100,12 +107,11 @@ impl<E: Send> Opening<E> {
         let n = if job.deferred() || job.draws_movies() || keyint == 0 || !frames.start.is_multiple_of(keyint) {
             1
         } else {
-            // (an H.264 encoder already codes the slices of a picture on all cores)
-            let count = if job.even_groups && job.output.format == OutputFormat::Av1 { lanes } else { workers };
+            let count = if independent_avc || (job.even_groups && job.output.format == OutputFormat::Av1) { lanes } else { workers };
             count(job.output, w, h, keyint, frames.end.saturating_sub(frames.start), threads)
         };
         let mut encoders = Vec::with_capacity(n);
-        encoders.push(make()?);
+        encoders.push(make(n > 1)?);
         Ok(Self {
             encoders,
             lanes: n,

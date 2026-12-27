@@ -321,3 +321,15 @@ fn screen_comparisons_require_the_same_targets_and_the_actual_recipe() {
         assert_eq!(evaluate(corpus, run.mode), Verdict::Hold);
     }
 }
+
+#[test]
+fn ffmpeg_hevc_needs_paired_targets_and_cannot_score_main10_as_i420() {
+    let mut corpus = experiment("ffmpeg-x265", true);
+    assert_eq!(evaluate(corpus.clone(), Mode::Promotion), Verdict::Pass);
+    corpus.scenes.get_mut("short").unwrap().candidate.remove(1);
+    assert_eq!(evaluate(corpus, Mode::Promotion), Verdict::Hold);
+    for (base, candidate) in [("craft-hevc", "ffmpeg-x265-10"), ("ffmpeg-x265-10", "trial")] {
+        let args = ["--quality".into(), base.into(), candidate.into(), "a".repeat(40), "b".repeat(64)];
+        assert!(Run::parse(&args).is_err());
+    }
+}

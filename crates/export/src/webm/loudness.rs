@@ -96,7 +96,7 @@ impl Meter {
                     count += 1;
                 }
             }
-            (count != 0).then(|| sum / count as f64)
+            if count == 0 { None } else { Some(sum / count as f64) }
         };
         let absolute = 10f64.powf((-70.0 + 0.691) / 10.0);
         let relative = mean(absolute)? / 10.0;

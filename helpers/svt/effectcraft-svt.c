@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Operator-built Linux sidecar only. No codec objects in the app or its build.
 // Protocol and resource limits are mirrored in host/hardware/software/svt.rs.
+#ifdef SVT_TEST_VQ
+#define _GNU_SOURCE
+#include <sched.h>
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <EbSvtAv1Enc.h>
 #include <errno.h>
 #include <pthread.h>
@@ -82,6 +87,12 @@ static void open_stream(void) {
     cfg.enable_overlays = false;
     cfg.enable_tf = 0;
     cfg.look_ahead_distance = 0;
+#ifdef SVT_TEST_VQ
+    // A successful parse alone does not prove that low delay honoured the
+    // settings. The lab caller checks both probe and live configuration logs.
+    require(svt_av1_enc_parse_parameter(&cfg, "tune", "0") == EB_ErrorNone);
+    require(svt_av1_enc_parse_parameter(&cfg, "enable-variance-boost", "1") == EB_ErrorNone);
+#endif
     require(svt_av1_enc_set_parameter(encoder, &cfg) == EB_ErrorNone);
     require(svt_av1_enc_init(encoder) == EB_ErrorNone);
 }
@@ -185,9 +196,27 @@ int main(void) {
     wire = dup(STDOUT_FILENO);
     require(wire >= 0 && dup2(STDERR_FILENO, STDOUT_FILENO) == STDOUT_FILENO);
     for (unsigned i = 0; i < WORDS; ++i) plan[i] = receive_word();
-    require(plan[MAGIC] == 0x31545653u);
     uint32_t w = plan[WIDTH], h = plan[HEIGHT], p = plan[PRESET];
+#ifdef SVT_TEST_VQ
+    // Separate SVQ1 lab handshake. An ordinary SVT1 host must decline.
+    require(plan[MAGIC] == 0x31515653u && (p == 8 || p == 10) && plan[LEVEL] == 1);
+    cpu_set_t available, selected;
+    require(!sched_getaffinity(0, sizeof available, &available));
+    int budget = CPU_COUNT(&available) - 1;
+    require(budget > 0);
+    if (budget > 2) budget = 2;
+    CPU_ZERO(&selected);
+    for (int i = 0; i < CPU_SETSIZE && budget; ++i) {
+        if (CPU_ISSET(i, &available)) {
+            CPU_SET(i, &selected);
+            --budget;
+        }
+    }
+    require(!budget && !sched_setaffinity(0, sizeof selected, &selected));
+#else
+    require(plan[MAGIC] == 0x31545653u);
     require(p == 4 || p == 6 || p == 8 || p == 10);
+#endif
     require(w >= 64 && w <= 4096 && h >= 64 && h <= 2160 && !((w | h) & 1));
     require(plan[DEN] && plan[DEN] <= 1001 && plan[NUM] >= plan[DEN] && plan[NUM] <= 120 * plan[DEN]);
     require(plan[FRAMES] && plan[FRAMES] <= 10000000 && plan[KEYINT] && plan[KEYINT] <= 100000);

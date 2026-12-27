@@ -544,10 +544,7 @@ fn capture(job: &Job<'_>, spool: &Spool, frames: &Range<u64>, key: u128, permitt
     }
     result?;
     crate::check_vector_draw(&cx.vector_failure)?;
-    if !cx.sound() {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(cx.sound())
 }
 
 #[cfg(test)]

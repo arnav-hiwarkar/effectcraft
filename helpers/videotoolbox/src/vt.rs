@@ -79,6 +79,18 @@ fn maximum_qp_key() -> CFRetained<CFString> {
     CFString::from_str("MaxAllowedFrameQP")
 }
 
+// Establish the delay cap before requesting a lookahead window. These
+// are property values only. The driver chooses the actual analysis.
+fn analysis_properties(config: VtConfig) -> impl Iterator<Item = (&'static str, i32)> {
+    let n = config.lookahead_frames.map(i32::from);
+    let qp = config.spatial_qp.map(|allow| {
+        if allow { objc2_video_toolbox::kVTQPModulationLevel_Default } else { objc2_video_toolbox::kVTQPModulationLevel_Disable }
+    });
+    [("MaxFrameDelayCount", n), ("SuggestedLookAheadFrameCount", n), ("SpatialAdaptiveQPLevel", qp)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+}
+
 fn data_rate_limits(bytes: i32) -> CFRetained<CFArray<CFType>> {
     CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bytes).as_ref(), CFNumber::new_f64(1.0).as_ref()])
 }
@@ -476,6 +488,11 @@ impl VtEncoder {
             return Err("invalid frame rate".into());
         }
         let queue = queue.for_picture(Picture::from(config).wire_bytes())?;
+        if let Some(n) = config.lookahead_frames
+            && !matches!(queue, Queue::Fixed(depth) if depth >= n)
+        {
+            return Err("VT lookahead requires a fixed async depth at least as large as the requested window".into());
+        }
         let codec = config.codec;
         let shared = Arc::new(Shared { codec, timescale: i64::from(config.timescale), out: Mutex::new(Vec::new()), params: Mutex::new(None) });
 
@@ -576,6 +593,12 @@ impl VtEncoder {
                 }
             }
         }
+        for (name, expected) in analysis_properties(self.config) {
+            let actual = self.property(&CFString::from_str(name)).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
+            if actual != Some(f64::from(expected)) {
+                return Err(format!("VideoToolbox did not confirm {name}={expected} (read back {actual:?})"));
+            }
+        }
         if let Some(qp) = self.config.max_frame_qp {
             let actual = self.property(&maximum_qp_key()).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
             if actual != Some(f64::from(qp)) {
@@ -616,6 +639,9 @@ impl VtEncoder {
         require(set_value(session, fps_key, CFNumber::new_f64(c.fps()).as_ref()), "the expected frame rate")?;
 
         Self::configure_rate(session, c)?;
+        for (name, value) in analysis_properties(*c) {
+            require(set_value(session, &CFString::from_str(name), CFNumber::new_i32(value).as_ref()), name)?;
+        }
         if let Some(qp) = c.max_frame_qp {
             require(set_value(session, &maximum_qp_key(), CFNumber::new_i32(i32::from(qp)).as_ref()), "maximum frame QP")?;
         }

@@ -699,19 +699,7 @@ impl ExactBatch {
             if !supported || !transform_with_host(layer, true, linked, host) {
                 return None;
             }
-            let tint = match layer.source {
-                LayerSource::Solid { item } => {
-                    let source = job.project.item(item)?;
-                    let ItemKind::Solid(s) = &source.kind else { return None };
-                    if source.proxy.is_some() || s.width == 0 || s.height == 0 || s.pixel_aspect != 1.0 || !s.color.iter().all(|v| (0.0..=1.0).contains(v)) {
-                        return None;
-                    }
-                    pointwise_stack(layer, &mut Hash128::default())?
-                }
-                LayerSource::Shape if fixed_shape(layer.props.sub("contents")?, 8, &mut 256) => pointwise_stack(layer, &mut Hash128::default())?,
-                LayerSource::Text if fixed_title(job, comp, layer) => None,
-                _ => return None,
-            };
+            let tint = sampled_tint(job, comp, layer)?;
             let tr = layer.transform()?;
             // Use the original stack index even if splice omitted an audio layer.
             let bit = 1u64 << (comp.layers.len() - 1 - i);
@@ -814,6 +802,24 @@ fn fixed(p: &Property) -> bool {
 
 fn flat_fixed(g: &PropGroup) -> bool {
     g.children.len() <= 24 && g.children.iter().all(|n| n.as_prop().is_some_and(fixed))
+}
+
+/// The outer option admits a supported source. The inner value is the
+/// only effect parameter that may vary while the source stays fixed.
+fn sampled_tint<'a>(job: &Job<'_>, comp: &Comp, layer: &'a Layer) -> Option<Option<&'a Property>> {
+    Some(match layer.source {
+        LayerSource::Solid { item } => {
+            let source = job.project.item(item)?;
+            let ItemKind::Solid(s) = &source.kind else { return None };
+            if source.proxy.is_some() || s.width == 0 || s.height == 0 || s.pixel_aspect != 1.0 || !s.color.iter().all(|v| (0.0..=1.0).contains(v)) {
+                return None;
+            }
+            pointwise_stack(layer, &mut Hash128::default())?
+        }
+        LayerSource::Shape if fixed_shape(layer.props.sub("contents")?, 8, &mut 256) => pointwise_stack(layer, &mut Hash128::default())?,
+        LayerSource::Text if fixed_title(job, comp, layer) => None,
+        _ => return None,
+    })
 }
 
 fn fixed_title(job: &Job<'_>, comp: &Comp, layer: &Layer) -> bool {

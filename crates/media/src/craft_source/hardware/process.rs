@@ -39,6 +39,7 @@ pub(super) struct Install {
     executable: File,
     pub(super) api: &'static str,
     pub(super) pool: bool,
+    pub(super) trim_preroll: bool,
     #[cfg(target_os = "linux")]
     device: String,
     #[cfg(any(target_os = "macos", windows))]
@@ -146,6 +147,7 @@ impl Install {
             executable,
             api,
             pool,
+            trim_preroll: env::var("EFFECTCRAFT_HW_TRIM_PREROLL").as_deref() == Ok("1"),
             #[cfg(target_os = "linux")]
             device,
             #[cfg(any(target_os = "macos", windows))]
@@ -234,7 +236,8 @@ impl Install {
         // All three pipes must progress independently. A write acknowledgement
         // alone says nothing about pictures delayed until the decoder drains.
         let writer = child.worker(move || stdin.write_all(&input))?;
-        let pixels = child.worker(move || output::read(batch, stdout))?;
+        let api = self.api;
+        let pixels = child.worker(move || output::read_pipe(batch, stdout, api))?;
         let timing = child.worker(move || {
             let mut receipt = Vec::new();
             if stderr.take(65537).read_to_end(&mut receipt)? > 65536 {

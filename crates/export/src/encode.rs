@@ -258,6 +258,12 @@ impl Pixels {
 /// Write full chroma cells straight into a copy of the previous picture. The source
 /// rows are packed to the patch width, but the destination strides belong to the canvas.
 pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
+    let mut out = old.clone();
+    write_420_8(&mut out, part, rect, w)?;
+    Some(out)
+}
+
+fn write_420_8(out: &mut Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<()> {
     let PxRect { x0, y0, x1, y1 } = rect;
     if [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || x0 >= x1 || y0 >= y1 || x1 > w {
         return None;
@@ -266,10 +272,9 @@ pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -
     let (x, pw) = (x0 as usize, (x1 - x0) as usize);
     let (top, end) = (y0 as usize, y1 as usize);
     let bytes = pw.checked_mul(8)?;
-    if part.len() != bytes.checked_mul((end - top) / 2)? || end.checked_mul(w)? > old.y.len() {
+    if part.len() != bytes.checked_mul((end - top) / 2)? || end.checked_mul(w)? > out.y.len() {
         return None;
     }
-    let mut out = old.clone();
     let y = out.y[top * w..end * w].par_chunks_exact_mut(2 * w);
     let chroma = top / 2 * cw..end / 2 * cw;
     let u = out.u.get_mut(chroma.clone())?.par_chunks_exact_mut(cw);
@@ -277,7 +282,24 @@ pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -
     y.zip(u.zip(v)).zip(part.par_chunks_exact(bytes)).for_each(|((y, (u, v)), rgba)| {
         effectcraft_raster::yuv::rgba_to_yuv420_pair(rgba, &mut y[x..], w, &mut u[x / 2..], &mut v[x / 2..]);
     });
-    Some(out)
+    Some(())
+}
+
+/// The caller owns one copy of the previous picture for all dirty regions.
+fn patch_planes(out: &mut Frame420, to: Yuv420, part: &[u8], rect: PxRect, w: u32) -> Option<()> {
+    fn planes<T: Copy>(frame: &mut Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) {
+        let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
+        crate::pipeline::patch(&mut frame.y, &new.y, rect, w, 1);
+        crate::pipeline::patch(&mut frame.u, &new.u, half, w.div_ceil(2), 1);
+        crate::pipeline::patch(&mut frame.v, &new.v, half, w.div_ceil(2), 1);
+    }
+    let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+    match (out, &new) {
+        (Frame420::Bits8(old), Frame420::Bits8(new)) => planes(old, new, rect, w),
+        (Frame420::Bits10(old), Frame420::Bits10(new)) => planes(old, new, rect, w),
+        _ => return None,
+    }
+    Some(())
 }
 
 impl crate::pipeline::Picture for Pixels {
@@ -319,18 +341,25 @@ impl crate::pipeline::Picture for Pixels {
         self.patched(&part, rect, size.0).map(Arc::new)
     }
 
-    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
-        /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
-        fn planes<T: Copy>(frame: &Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) -> Planes<T> {
-            let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
-            let plane = |old: &[T], new: &[T], rect, w| {
-                let mut out = old.to_vec();
-                crate::pipeline::patch(&mut out, new, rect, w, 1);
-                out
-            };
-            let cw = w.div_ceil(2);
-            Planes { y: plane(&frame.y, &new.y, rect, w), u: plane(&frame.u, &new.u, half, cw), v: plane(&frame.v, &new.v, half, cw) }
+    fn patched_pair(&self, parts: [(PxRect, Vec<u8>); 2], w: u32) -> Option<Self> {
+        match self {
+            Pixels::Rgba(rgba) => rgba.patched_pair(parts, w).map(Pixels::Rgba),
+            Pixels::Yuv420(to, frame) => {
+                let mut out = frame.clone();
+                for (rect, part) in parts {
+                    if let (Codes420::Eight, Frame420::Bits8(planes)) = (to.codes, &mut out) {
+                        write_420_8(planes, &part, rect, w)?;
+                    } else {
+                        patch_planes(&mut out, *to, &part, rect, w)?;
+                    }
+                }
+                Some(Pixels::Yuv420(*to, out))
+            }
+            _ => None,
         }
+    }
+
+    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         match self {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
             Pixels::ByteSurface(layout, old) => layout.patch(old, part, rect, w).map(|bytes| Pixels::ByteSurface(*layout, bytes)),
@@ -340,13 +369,8 @@ impl crate::pipeline::Picture for Pixels {
                 {
                     return Some(Pixels::Yuv420(*to, Frame420::Bits8(out)));
                 }
-                let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-                let patched = match (frame, &new) {
-                    (Frame420::Bits8(old), Frame420::Bits8(new)) => Frame420::Bits8(planes(old, new, rect, w)),
-                    (Frame420::Bits10(old), Frame420::Bits10(new)) => Frame420::Bits10(planes(old, new, rect, w)),
-                    // (`to` made both)
-                    (old, _) => old.clone(),
-                };
+                let mut patched = frame.clone();
+                patch_planes(&mut patched, *to, part, rect, w)?;
                 Some(Pixels::Yuv420(*to, patched))
             }
             Pixels::Held420(_) | Pixels::Vp9Alpha(..) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
@@ -1838,11 +1862,14 @@ impl MovieEncoders {
         .then_some(input)
     }
 
-    fn make<'a>(&self, job: &Cx<'a>, end: u64) -> Result<Box<dyn VideoEncoder + 'a>> {
+    fn make<'a>(&self, job: &Cx<'a>, end: u64, parallel: bool) -> Result<Box<dyn VideoEncoder + 'a>> {
         let Self { w, h, rate, codes, channels, keyint, even, threads, .. } = *self;
         let om = job.job.output;
         let preset = job.h264_preset();
         let h264 = move || {
+            // Parallel groups run on Rayon. Keep the same slice boundaries
+            // with just one private codec worker per active group.
+            let threads = if parallel { Some(1) } else { threads };
             let mut cfg = h264_config(w, h, rate, om, codes, threads, preset);
             // Each independent group needs one IDR. A second IDR at a
             // cut could meet the next group's under the same id.
@@ -1872,17 +1899,18 @@ impl MovieEncoders {
 
     fn opening<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>, first: Option<Box<dyn VideoEncoder + 'a>>) -> Result<MovieOpening<'a>> {
         let end = frames.end;
-        let make = || first.map_or_else(|| self.make(job, end), Ok);
+        let make = |parallel| first.map_or_else(|| self.make(job, end, parallel), Ok);
         if self.gop_pool == usize::MAX || (self.gop_pool > 0 && rayon::current_num_threads() <= self.gop_pool) {
-            crate::gop::Opening::new(job, self.keyint, self.w, self.h, frames, make)
+            let independent_avc = !cfg!(target_arch = "wasm32") && self.even && job.output.format == OutputFormat::H264;
+            crate::gop::Opening::movie(job, self.keyint, (self.w, self.h), frames, independent_avc, make)
         } else {
-            Ok(crate::gop::Opening::serial(vec![make()?]))
+            Ok(crate::gop::Opening::serial(vec![make(false)?]))
         }
     }
 
     fn groups<'a>(&self, job: &Cx<'a>, frames: std::ops::Range<u64>) -> Result<MovieGops<'a>> {
         let end = frames.end;
-        self.opening(job, frames, None)?.finish(true, || self.make(job, end))
+        self.opening(job, frames, None)?.finish(true, || self.make(job, end, true))
     }
 
     fn initial_run<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, opening: MovieOpening<'a>, fresh: Option<u64>) -> Result<MovieGops<'a>> {
@@ -1892,9 +1920,9 @@ impl MovieEncoders {
             // Recompute the lane count for the actual prefix. Never carry
             // a rate controller or a submitted picture across a replay seam.
             let first = opening.into_first().and_then(|mut encoder| encoder.shorten_unstarted(end).then_some(encoder));
-            return self.opening(job, 0..end, first)?.finish(true, || self.make(job, end));
+            return self.opening(job, 0..end, first)?.finish(true, || self.make(job, end, true));
         }
-        opening.finish(fresh.is_some(), || self.make(job, tracks.total))
+        opening.finish(fresh.is_some(), || self.make(job, tracks.total, true))
     }
 
     fn start<'a>(&self, job: &Cx<'a>, tracks: &MovieTracks, workers: usize, external: Option<crate::hardware::Hardware<'a>>) -> Result<MovieOpening<'a>> {
@@ -1904,7 +1932,7 @@ impl MovieEncoders {
             Ok(crate::gop::Opening::serial(vec![stream]))
         } else if tracks.brand == Brand::Mov {
             // MOV frames are independent.
-            Ok(crate::gop::Opening::serial((0..workers).map(|_| self.make(job, tracks.total)).collect::<Result<Vec<_>>>()?))
+            Ok(crate::gop::Opening::serial((0..workers).map(|_| self.make(job, tracks.total, false)).collect::<Result<Vec<_>>>()?))
         } else {
             self.opening(job, 0..tracks.total, None)
         }
@@ -1936,6 +1964,43 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     Err(enc("built-in movie encoder declined the export"))
 }
 
+/// Prefer the job's own validated pictures to revision inputs. Preserve
+/// this order on both the first batch and overlapped prefetch.
+async fn movie_batch(
+    job: &Cx<'_>,
+    comp: &Comp,
+    ks: Vec<u64>,
+    held: &crate::pipeline::Held<Pixels>,
+    (channels, w, h): (Channels, u32, u32),
+    input: Input,
+    #[cfg(not(target_arch = "wasm32"))] revisions: Option<&crate::kept::Inputs<'_, '_, '_>>,
+) -> Vec<Arc<Pixels>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(cycle) = &job.frontier_cycle
+        && let Some(batch) = cycle.batch(job, &ks, (channels, w, h), input).await
+    {
+        return batch;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pictures) = cache {
+        if let Some(hit) = pictures.batch(&ks) {
+            return hit;
+        }
+        let batch = job.movie_frames(comp, ks.clone(), held, (channels, w, h), input).await;
+        pictures.capture(&ks, &batch);
+        return batch;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(revisions) = revisions
+        && let Some(batch) = revisions.batch(&ks, held).await
+    {
+        return batch;
+    }
+    job.movie_frames(comp, ks, held, (channels, w, h), input).await
+}
+
 /// None only for a proven pre-dispatch refusal, before progress, output or
 /// companions. A missing first packet says nothing about submitted input.
 async fn movie_attempt<'a>(
@@ -1957,9 +2022,20 @@ async fn movie_attempt<'a>(
     {
         return holds.write(job, comp, st, setup).await.map(Some);
     }
+    write_movie_stream(job, comp, st, companions, setup).await
+}
+
+/// Ordinary packet path, including replay and any additional muxers.
+async fn write_movie_stream<'a>(
+    job: &Cx<'a>,
+    comp: &Comp,
+    st: &mut State<'_>,
+    companions: &mut Option<&mut dyn Av1Muxes>,
+    setup: MovieSetup<'a>,
+) -> Result<Option<Report>> {
     check_movie_stop(job)?;
     let fmt = job.output.format;
-    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, mut reuse, even, beside, limits, window } = setup;
+    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, reuse, even, beside, limits, window } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
     crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
@@ -1979,9 +2055,7 @@ async fn movie_attempt<'a>(
     let MovieRuns { first_run, mut fresh_end, mut capture } = movie_runs(job, comp, &tracks, keyint, opening.first()?.as_ref(), &mut runs)?;
     let replay_parallel = first_run.is_none() && opening.parallel();
     let mut gops = encoders.initial_run(job, &tracks, opening, first_run)?;
-    if first_run.is_none() {
-        reuse = None;
-    }
+    let mut reuse = first_run.and(reuse);
     // Choose Main10 plane sharing before trimming. This input serves every
     // lane, including later fresh runs with different cache opportunities.
     let input = gops.first().input(job.project.settings.bit_depth);
@@ -1997,30 +2071,17 @@ async fn movie_attempt<'a>(
         .filter(|_| first_run == Some(total) && !using_external && !gops.parallel())
         .and_then(|stream| stream.revision_inputs(input, (channels, w, h)));
     let batch_frames = async |ks: Vec<u64>| {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(cycle) = &job.frontier_cycle
-            && let Some(batch) = cycle.batch(job, &ks, (channels, w, h), input).await
-        {
-            return batch;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let cache = job.frontier_pictures.as_ref().filter(|p| p.accepts(input, (w, h)));
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(pictures) = cache {
-            if let Some(hit) = pictures.batch(&ks) {
-                return hit;
-            }
-            let batch = job.movie_frames(comp, ks.clone(), &held, (channels, w, h), input).await;
-            pictures.capture(&ks, &batch);
-            return batch;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(revisions) = &revisions
-            && let Some(batch) = revisions.batch(&ks, &held).await
-        {
-            return batch;
-        }
-        job.movie_frames(comp, ks, &held, (channels, w, h), input).await
+        movie_batch(
+            job,
+            comp,
+            ks,
+            &held,
+            (channels, w, h),
+            input,
+            #[cfg(not(target_arch = "wasm32"))]
+            revisions.as_ref(),
+        )
+        .await
     };
     // Read as each batch is encoded: Auto's CPU cap settles only once frames have rendered.
     let encode_cap = || if workers > 1 { window_cap(workers, window.frames as usize, job.cpu_cap()) } else { None };
@@ -2042,6 +2103,9 @@ async fn movie_attempt<'a>(
         repeats.raw_cycle = job.frontier_cycle.as_ref();
     }
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
+    // A streaming encoder has its own one-picture queue. Do not render
+    // the next window as well when that queue will consume it.
+    let prefetch_end = |end, limit| if streaming().is_some() { end } else { window.movie_end(end, limit) };
     // Single-stream encoders overlap each batch with the next render.
     let opening_end = fragment::opening_end(job, using_external, run_end);
     // VT must establish its parameter sets on frame zero. Let the existing
@@ -2056,7 +2120,7 @@ async fn movie_attempt<'a>(
         (vec![PacketRun::Once(packets.into_iter().flatten().collect())], Vec::new(), None)
     } else {
         let mut first: Vec<Arc<Pixels>> = batch_frames((0..first_end).collect()).await;
-        let next_end = if streaming().is_some() { first_end } else { window.movie_end(first_end, opening_end) };
+        let next_end = prefetch_end(first_end, opening_end);
         let cap = encode_cap();
         let (pending, ready) = job
             .beside(beside, next_frames((first_end..next_end).collect()), || -> Result<Vec<PacketRun>> {
@@ -2268,7 +2332,7 @@ async fn movie_attempt<'a>(
             audio_after(&mut audio, &mut mux, end, &mut cursor)?;
             st.advance(end - i)?;
         } else {
-            let next_end = if streaming().is_some() { end } else { window.movie_end(end, run_end) };
+            let next_end = prefetch_end(end, run_end);
             if ready.is_empty() {
                 ready = batch_frames((i..end).collect()).await;
             }

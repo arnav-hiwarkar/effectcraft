@@ -141,6 +141,10 @@ pub(in crate::yuv) fn planar(
 }
 
 pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: ItemId, t: Tick, size: (u32, u32), output: Output) -> Option<MovieInput> {
+    if pipe.materialize_tail {
+        log::trace!(target: "effectcraft_gpu", "movie tail materialized by request");
+        return walk::render(e, r, comp, t).map(MovieInput::from);
+    }
     let mut tail = None;
     let mut canvas = walk::render_with_tail(e, r, comp, t, |e, ctx, layer, start| {
         let clear = start.first;
@@ -1405,6 +1409,7 @@ mod tests {
         let pack = |scene: &Scene, export| {
             let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
             r.accel = Some(gpu);
+            r.gpu_cover_union = true;
             r.gpu_export = export;
             let mode = Conversion::Rgb8(Codes420::EightMean.into());
             let before = g.transfer_stats();

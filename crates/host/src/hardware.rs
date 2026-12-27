@@ -145,6 +145,8 @@ impl VideoAdapter {
             "svt-av1-grain8",
             "svt-av1-scene-grain",
             "ffmpeg-aom-rt8",
+            "ffmpeg-x265",
+            "ffmpeg-x265-10",
             "ffmpeg-shm-rt8",
             "aom-av1",
             "aom-av1-luma-grain",
@@ -204,6 +206,7 @@ impl VideoAdapter {
             VideoError::Stopped => return HardwareRefusal::Stopped,
             e if self.provider.is_none() => e.to_string(),
             VideoError::Job { code, .. } => format!("refused ({code:?})"),
+            VideoError::EngineBusy => "hardware video bridge already reserved".into(),
             VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
             VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
             VideoError::CachedTimeout => "recent probe timed out with the same settings, retry in Settings".into(),
@@ -317,7 +320,7 @@ impl std::str::FromStr for VideoAdapter {
             VideoProvider::VideoToolbox
         } else {
             VideoProvider::advertised(api).ok_or(
-                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-scene, svt-av1-grain8, svt-av1-scene-grain, ffmpeg-aom-rt8, ffmpeg-shm-rt8, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
+                "expected vt, vt-rate-v1, nvenc, amf, qsv, vaapi, svt-av1, svt-av1-scene, svt-av1-grain8, svt-av1-scene-grain, ffmpeg-aom-rt8, ffmpeg-shm-rt8, ffmpeg-x265, ffmpeg-x265-10, aom-av1, aom-av1-luma-grain, aom-av1-rt10, aom-av1-rt10-loop, aom-av1-good6, aom-av1-sr9..16, aom-av1-rt8-screen, aom-av1-rt10-screen, aom-av1-rt10-auto, aom-av1-good6-screen, kvazaar, kvazaar-screen, kvazaar-screen-loop, kvazaar-intra, kvazaar-holds, kvazaar-b8, kvazaar-wpp or kvazaar-tiles for the video helper",
             )?
         };
         if provider == VideoProvider::MediaFoundation {
