@@ -6,6 +6,7 @@ mod settings;
 
 pub(super) use settings::Settings;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,13 +18,17 @@ use super::wire::{Codec, Colour, ColourRange, Device};
 /// Only an exact, identified probe can supply reusable VT evidence. Generic
 /// ordinals remain usable for diagnostics, never for installed or pair keys.
 pub(super) fn identified(id: &str, codec: Codec, profile: &str, depth: u8) -> bool {
+    id.strip_prefix("vt1:").is_some_and(|tag| matches_output(tag, codec, profile, depth))
+}
+
+fn matches_output(tag: &str, codec: Codec, profile: &str, depth: u8) -> bool {
     let prefix = match (codec, profile, depth) {
-        (Codec::H264, "high", 8) => "vt1:h264:high:8:",
-        (Codec::Hevc, "main", 8) => "vt1:hevc:main:8:",
-        (Codec::Hevc, "main10", 10) => "vt1:hevc:main10:10:",
+        (Codec::H264, "high", 8) => "h264:high:8:",
+        (Codec::Hevc, "main", 8) => "hevc:main:8:",
+        (Codec::Hevc, "main10", 10) => "hevc:main10:10:",
         _ => return false,
     };
-    id.strip_prefix(prefix).is_some_and(|tag| tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    tag.strip_prefix(prefix).is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
 }
 
 // Optional controls can be absent. Explicit null must not silently turn off a guard.
@@ -43,6 +48,9 @@ pub struct Calibration {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
+    /// A host-side pin for replaying a measured recipe on the same encoder.
+    #[serde(default, deserialize_with = "present", skip_serializing)]
+    pub calibration_device: Option<String>,
     #[serde(skip_serializing)]
     pub fallback_kbps: u32,
     /// Optional software quality lookup key. Never sent as a VT property.
@@ -79,6 +87,28 @@ pub struct Point {
 }
 
 impl Point {
+    // Unlike the installed pair key, this must survive changes in rate
+    // control and duration between the sample and its full validation.
+    fn device_tag(&self, device: &Device, generation: &str) -> Option<String> {
+        if generation.trim().is_empty()
+            || !device.api.eq_ignore_ascii_case("VideoToolbox")
+            || device.driver.strip_prefix("macOS ")?.trim().is_empty()
+            || !identified(&device.id, self.codec, &self.profile, self.bit_depth)
+        {
+            return None;
+        }
+        let mut key = DefaultHasher::new();
+        (generation, &device.driver, &device.id).hash(&mut key);
+        let (format, _) = device.id.strip_prefix("vt1:")?.rsplit_once(':')?;
+        Some(format!("vtcal1:{format}:{:016x}", key.finish()))
+    }
+
+    /// Only report this tag after live VT settings and codec validation.
+    pub fn calibration_tag(&self, devices: &[Device]) -> Option<String> {
+        let [device] = devices else { return None };
+        self.device_tag(device, &std::env::var("EFFECTCRAFT_HW_PAIR_GENERATION").ok()?)
+    }
+
     pub fn offline(&self) -> bool {
         self.max_frame_qp.is_some()
     }
@@ -92,6 +122,11 @@ impl Point {
         };
         if self.profile != profile {
             return Err("VT rate v1 profile and depth disagree");
+        }
+        if let Some(pin) = &self.calibration_device
+            && !pin.strip_prefix("vtcal1:").is_some_and(|s| matches_output(s, self.codec, profile, self.bit_depth))
+        {
+            return Err("invalid VT calibration device for this output format");
         }
         if [self.width, self.height].into_iter().any(|n| !(64..=8192).contains(&n) || !n.is_multiple_of(2)) {
             return Err("unsupported VT rate v1 geometry");
@@ -170,6 +205,11 @@ impl Point {
     pub(super) fn params(&self, devices: &[Device]) -> Result<EncodeParams, &'static str> {
         self.validate()?;
         let [device] = devices else { return Err("expected one VT device") };
+        if let Some(pin) = &self.calibration_device
+            && self.calibration_tag(devices).as_ref() != Some(pin)
+        {
+            return Err("VT calibration device missing or changed");
+        }
         let [caps] = device.encode.as_slice() else { return Err("expected one VT capability") };
         let size = [self.width, self.height];
         if !device.api.eq_ignore_ascii_case("VideoToolbox") || device.id.trim().is_empty() || caps.min_size != size || caps.max_size != size {
@@ -515,6 +555,34 @@ mod tests {
         for stale in ["videotoolbox:0", "vt1:hevc:main10:10:", "vt1:hevc:main10:10:0123456789abcdeg"] {
             assert!(!identified(stale, Codec::Hevc, "main10", 10));
         }
+    }
+
+    #[test]
+    fn a_replayed_point_requires_the_same_machine_driver_encoder_and_format() {
+        let mut plan = point(average());
+        let mut device: Device = serde_json::from_value(json!({
+            "api":"VideoToolbox", "id":"vt1:hevc:main:8:0123456789abcdef", "name":"trial", "driver":"macOS 15.0",
+            "encode":[{"codec":"hevc", "profiles":["main"], "bit_depths":[8],
+                "min_size":[3840,2160], "max_size":[3840,2160], "rate_control":["bitrate"]}]
+        }))
+        .unwrap();
+        let tag = plan.device_tag(&device, "first").unwrap();
+        plan.calibration_device = Some(tag.clone());
+        assert!(!plan.argument().unwrap().contains(&tag));
+        plan.frames = Some(3);
+        assert_eq!(plan.device_tag(&device, "first").as_ref(), Some(&tag));
+        plan.frames = Some(2);
+        assert_eq!(plan.device_tag(&device, " "), None);
+        assert_ne!(plan.device_tag(&device, "second").as_ref(), Some(&tag));
+        device.driver = "macOS 15.1".into();
+        assert_ne!(plan.device_tag(&device, "first").as_ref(), Some(&tag));
+        device.driver = "macOS 15.0".into();
+        device.id = "vt1:hevc:main:8:0123456789abcdee".into();
+        assert_ne!(plan.device_tag(&device, "first").as_ref(), Some(&tag));
+        device.id = "videotoolbox:0".into();
+        assert!(plan.params(&[device]).is_err());
+        plan.calibration_device = Some(tag.replace("hevc:main:8", "hevc:main10:10"));
+        assert!(plan.argument().is_err());
     }
 
     #[test]

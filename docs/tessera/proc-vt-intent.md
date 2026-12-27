@@ -31,6 +31,23 @@ partial publication or damage to an existing destination.
 
 ## Operator selection
 
+For a reusable trial set `EFFECTCRAFT_HW_PAIR_GENERATION` to a unique,
+nonempty machine and driver generation. Change it when replacing the
+machine or driver stack. With a verified live session the host reports
+`calibration_device=vtcal1:hevc:main:8:<16 lowercase hex digits>` for
+HEVC Main, with analogous tags for Main10 and AVC High. Keep the value
+from a completed export. It binds the generation, macOS version, encoder,
+GPU registry ID and output format. It intentionally excludes duration and
+rate for [sample and full validation](../vt-rate.md#search-a-supplied-sample-ladder).
+Treat it as a local cache tag. It can change across boots or builds.
+
+To replay measured settings add the observed value as a JSON string in
+`calibration_device` on every point, using each format's own tag. The
+host compares it after hello before opening a live job. A missing or
+changed identity or missing live readback declines the pinned trial.
+Unpinned tables remain explicit experiments. Keep their provenance
+separate from automatic selection, which requires its own exact pair key.
+
 Use one inline table as a single argument to native CLI render. This
 hypothetical example is **not a measured calibration**. Replace the path
 and the numbers with the trusted helper and independently chosen points.

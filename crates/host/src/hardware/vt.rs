@@ -44,6 +44,9 @@ impl VideoAdapter {
         if points.iter().any(Point::offline) && points.iter().any(|p| !p.offline()) {
             return Err("offline VT calibration requires a maximum frame QP on every row".into());
         }
+        if points.iter().any(|p| p.calibration_device.is_some()) && points.iter().any(|p| p.calibration_device.is_none()) {
+            return Err("a pinned VT calibration requires a device on every row".into());
+        }
         let mut adapter = Self::at(VideoProvider::VideoToolbox, program)?;
         adapter.vt_points = Some(points);
         Ok(adapter)
@@ -116,7 +119,7 @@ impl VideoHelperEncoder {
             HardwareRefusal::Declined(why) => HardwareRefusal::Declined(format!("VT rate v1 probe or prepared settings unconfirmed ({why})")),
         })?;
         let live = helper.vt_settings_confirmed();
-        if !live && (adapter.calibration.is_some() || point.offline()) {
+        if !live && (adapter.calibration.is_some() || point.offline() || point.calibration_device.is_some()) {
             return Err(HardwareRefusal::Declined("VT rate and timing property readback missing".into()));
         }
         if let Err(reason) = r.validate_configuration(&opened.codec_config, opened.reorder) {
@@ -142,7 +145,9 @@ impl VideoHelperEncoder {
         } else {
             format!("VideoToolbox (VT rate v1 plan requested, prepared {plan})")
         };
-        let description = if live {
+        let description = if live && let Some(tag) = point.calibration_tag(helper.devices()) {
+            format!("{description}, VT rate and timing read back at open, calibration_device={tag}")
+        } else if live {
             format!("{description}, VT rate and timing read back at open")
         } else {
             format!("{description}, no VT property audit")
@@ -199,6 +204,16 @@ mod tests {
         let program = std::env::current_exe().map_err(|e| e.to_string())?;
         let table = json!({"program":program, "points":points});
         format!("vt-rate-v1={table}").parse()
+    }
+
+    #[test]
+    fn a_pinned_table_cannot_fall_through_to_an_unbound_trial() {
+        let mut pinned = calibration();
+        pinned["calibration_device"] = json!("vtcal1:hevc:main:8:0123456789abcdef");
+        assert!(adapter(json!([pinned])).is_ok());
+        let mut unbound = calibration();
+        unbound["width"] = json!(1920);
+        assert!(adapter(json!([pinned, unbound])).is_err());
     }
 
     #[test]
