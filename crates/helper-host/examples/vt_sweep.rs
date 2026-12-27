@@ -27,12 +27,45 @@ fn main() -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn reference_row(input: &str) -> Result<serde_json::Value, serde_json::Error> {
+    use serde::de::{Deserializer, Error, MapAccess, Visitor};
+    use serde_json::{Map, Value};
+
+    // Parsing directly into Value would silently keep only the last copy
+    // of a repeated field. Point validation would then see a different job.
+    struct Reference;
+    impl<'de> Visitor<'de> for Reference {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("one measured VT reference object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut row = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if row.contains_key(&key) {
+                    return Err(A::Error::custom("duplicate VT reference field"));
+                }
+                row.insert(key, map.next_value()?);
+            }
+            Ok(Value::Object(row))
+        }
+    }
+
+    let mut parser = serde_json::Deserializer::from_str(input);
+    let row = parser.deserialize_map(Reference)?;
+    parser.end()?;
+    Ok(row)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn sweep(program: &str, reference: &str, quality: Option<&str>) -> Result<Vec<String>, String> {
     use effectcraft_helper_host::video::vt::Point;
     use serde_json::{Value, json};
 
-    let mut row: Value = serde_json::from_str(reference).map_err(|e| e.to_string())?;
-    if !row.is_object() || ["bitrate_kbps", "max_frame_qp", "vt_quality_permille", "quality_first"].iter().any(|&k| row.get(k).is_some()) {
+    let mut row = reference_row(reference).map_err(|e| e.to_string())?;
+    if ["bitrate_kbps", "max_frame_qp", "vt_quality_permille", "quality_first"].iter().any(|&k| row.get(k).is_some()) {
         return Err("provide one reference row without encoder targets".into());
     }
     let [num, den]: [u32; 2] = serde_json::from_value(row["rate"].clone()).map_err(|_| "expected rate [num, den]")?;
@@ -128,6 +161,41 @@ mod tests {
     use super::*;
     use effectcraft_helper_host::video::vt::Calibration;
     use serde_json::{Value, json};
+
+    #[test]
+    fn scaled_references_keep_their_own_intent_even_at_the_same_average() -> Result<(), String> {
+        for (codec, profile, depth, width, height, rate, frames, bytes) in [
+            ("h264", "high", 8, 1280, 720, [24, 1], 24, 1_500_000),
+            ("hevc", "main", 8, 1920, 1080, [30000, 1001], 30, 1_501_500),
+            ("hevc", "main10", 10, 3840, 2160, [60000, 1001], 60, 1_501_500),
+        ] {
+            let mut reference = json!({
+                "codec":codec, "profile":profile, "bit_depth":depth, "width":width, "height":height,
+                "rate":rate, "frames":frames, "keyint":frames, "fallback_kbps":12000,
+                "match_video_bytes":bytes, "max_kbps":12012
+            });
+            if codec == "hevc" {
+                reference["project_quality"] = json!(70);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for arg in sweep("helper", &reference.to_string(), None)? {
+                let raw = arg.strip_prefix("vt-rate-v1=").ok_or("missing selector")?;
+                let mut table: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+                let row = table["points"][0].as_object_mut().ok_or("missing row")?;
+                let kbps = row.remove("bitrate_kbps").and_then(|v| v.as_u64()).ok_or("missing average")?;
+                let qp = row.remove("max_frame_qp").and_then(|v| v.as_u64()).ok_or("missing ceiling")?;
+                assert!(seen.insert((kbps, qp)));
+                assert_eq!(table["points"][0], reference);
+            }
+            assert!(seen.iter().any(|&(kbps, _)| kbps == 12000));
+            for field in [r#""codec":"hevc""#, r#""bit_depth":8"#, r#""width":64"#, r#""rate":[1,1]"#] {
+                let ambiguous = reference.to_string().replacen('{', &format!("{{{field},"), 1);
+                assert!(sweep("helper", &ambiguous, None).is_err());
+                assert!(sweep("helper", &ambiguous, Some("825")).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn an_empty_byte_interval_cannot_cancel_other_rates_or_equal_rate_qp_trials() -> Result<(), String> {
