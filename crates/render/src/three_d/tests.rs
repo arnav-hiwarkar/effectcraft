@@ -509,6 +509,47 @@ fn export_holds_stop_at_a_last_sample_camera_cut_and_a_reversed_step() {
 }
 
 #[test]
+fn classic_export_over_a_flat_backdrop_tracks_hidden_parent_motion_and_visibility() {
+    use effectcraft_keyframe::Keyframe;
+
+    let (mut p, cid, comp) = setup();
+    let at = |k| comp.frame_rate.tick_of(k);
+    let mut backdrop = solid3(&mut p, &comp, [0.2, 0.3, 0.4], W, H, [100.0, 50.0, 0.0]);
+    backdrop.switches.three_d = false;
+    backdrop.out_point = at(8);
+    let mut parent = solid3(&mut p, &comp, [0.0; 3], W, H, [100.0, 50.0, 0.0]);
+    parent.switches.three_d = false;
+    parent.switches.video = false;
+    // Only the second of five samples sees the parent away from its
+    // original position. Both ends and every frame centre agree.
+    let step = |t, x| Keyframe::new(t, Value::Vec3([x, 50.0, 0.0])).hold();
+    let sample = at(5) + Tick(comp.frame_duration().0 / 8);
+    parent.props.prop_mut("transform/position").unwrap().keys = vec![step(at(0), 100.0), step(sample, 135.0), step(sample + Tick(1), 100.0)];
+    let mut plane = solid3(&mut p, &comp, [1.0; 3], 12, 12, [80.0, 50.0, 0.0]);
+    plane.parent = Some(parent.id);
+    plane.switches.motion_blur = true;
+    let c = p.comp_mut(cid).unwrap();
+    c.enable_motion_blur = true;
+    c.shutter_phase = 0.0;
+    c.shutter_angle = 180.0;
+    c.motion_blur_samples = 5;
+    c.layers.extend([plane, parent, backdrop]);
+
+    let r = Renderer { job: Some(1), ..Renderer::new(&p, &NoFootage, RenderOpts::default()) };
+    let picture = |k| (r.held_key(cid, at(k)).unwrap(), r.comp_frame(cid, at(k)));
+    let still = picture(4);
+    let pulse = picture(5);
+    let clear = picture(8);
+    assert_eq!(still, picture(3));
+    assert_eq!(still, picture(7));
+    assert_eq!(clear, picture(9));
+    assert_ne!(still.0, pulse.0);
+    assert_ne!(still.1, pulse.1);
+    assert_ne!(still.0, clear.0);
+    assert_ne!(still.1, clear.1);
+}
+
+#[test]
 fn shutter_follows_animated_parent_and_a_camera_starting_mid_exposure() {
     let (mut p, cid, comp) = setup();
     let mut parent = solid3(&mut p, &comp, [0.0; 3], W, H, [100.0, 50.0, 0.0]);

@@ -260,8 +260,7 @@ impl<'r, 'a> Walk<'r, 'a> {
             // Include inactive cameras, parents and hidden matte providers.
             // A layer can enter and leave entirely between two samples.
             let crosses = |cut| start < cut && cut <= end;
-            if !l.is_3d()
-                || crosses(l.in_point)
+            if crosses(l.in_point)
                 || crosses(l.out_point)
                 || l.switches.adjustment
                 || l.environment_background
@@ -269,6 +268,12 @@ impl<'r, 'a> Walk<'r, 'a> {
                 || l.masks().is_some_and(|m| !m.children.is_empty())
                 || l.effects().is_some_and(|fx| !fx.children.is_empty())
             {
+                return false;
+            }
+            // A flat backdrop must not introduce an adaptive shutter grid.
+            // Still prove its full interval below: even a hidden 2D layer
+            // can parent a plane sampled away from the centre.
+            if !l.is_3d() && (!r.independent_2d(ctx, l) || l.switches.motion_blur || l.switches.collapse || l.track_matte.is_some()) {
                 return false;
             }
             if l.is_camera() || l.is_light() {
