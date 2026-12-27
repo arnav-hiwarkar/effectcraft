@@ -75,7 +75,7 @@ impl Software {
         let (name, digest) = api.split_once('@').map_or((api, None), |(name, digest)| (name, Some(digest)));
         let name = name.to_ascii_lowercase();
         let shared = svt::Preset::parse(&name);
-        let ffmpeg = matches!(name.as_str(), "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" | "ffmpeg-x265" | "ffmpeg-x265-10");
+        let ffmpeg = matches!(name.as_str(), "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" | "ffmpeg-shm-rt8-hold" | "ffmpeg-x265" | "ffmpeg-x265-10");
         if ffmpeg && digest.is_none() {
             return Some(Err("the FFmpeg helper requires @sha256:HEX".into()));
         }
@@ -111,7 +111,7 @@ impl Software {
                 }
                 Provider::AomAv1Superres(denom)
             }
-            "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" => Provider::FfmpegAomRealtime8,
+            "ffmpeg-aom-rt8" | "ffmpeg-shm-rt8" | "ffmpeg-shm-rt8-hold" => Provider::FfmpegAomRealtime8,
             "ffmpeg-x265" => Provider::FfmpegX265Nv12,
             "ffmpeg-x265-10" => Provider::FfmpegX265P010,
             // Share the existing SVT input validation. Only the CLI uses its argv.
@@ -164,6 +164,9 @@ impl Software {
     }
 
     pub fn name(&self) -> &'static str {
+        if matches!(self.shared, Some(svt::Preset::FfmpegHold)) {
+            return "FFmpeg libaom shared input static group replay";
+        }
         if matches!(self.shared, Some(svt::Preset::Ffmpeg)) {
             return "FFmpeg libaom shared input";
         }
@@ -264,10 +267,10 @@ impl Software {
             let cap = request.keyint.min(24).min(request.frames / 2);
             request.keyint = ((cap / 2 + 1)..=cap).rev().find(|&k| request.frames.is_multiple_of(k)).unwrap_or(cap);
         }
-        if matches!(self.shared, Some(svt::Preset::P8Hold))
+        if matches!(self.shared, Some(svt::Preset::P8Hold | svt::Preset::FfmpegHold))
             && (request.frames > 600 || request.keyint < 2 || request.frames / request.keyint < 2 || !request.frames.is_multiple_of(request.keyint))
         {
-            return Err("SVT hold needs at least two whole groups of two or more frames, at most 600 frames total".into());
+            return Err("Shared AV1 hold needs at least two whole groups of two or more frames, at most 600 frames total".into());
         }
         if self.loop_seed {
             aom_loop::validate(request)?;
@@ -321,7 +324,7 @@ impl Software {
                     return Err(HardwareRefusal::Stopped);
                 }
                 if !proven || Instant::now() >= by {
-                    return Err(declined("SVT hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
+                    return Err(declined("Shared AV1 hold could not establish one static CPU picture or GPU picture for each possible renderer in time".into()));
                 }
             }
             let expected_sha256 = self.pin.ok_or_else(|| declined("missing shared helper pin".into()))?;
@@ -1158,6 +1161,31 @@ mod tests {
         ] {
             assert!(enc.request(&unsupported).is_err());
         }
+    }
+
+    #[test]
+    fn static_ffmpeg_requires_a_pin_whole_groups_and_a_render_proof() {
+        let api = "ffmpeg-shm-rt8-hold";
+        assert!(Software::parse(api, "installed").unwrap().is_err());
+        let enc = Software::parse(&format!("{api}@sha256:{}", "ab".repeat(32)), "installed").unwrap().unwrap();
+        assert_eq!(enc.program.file_name().unwrap(), "effectcraft-ffmpeg");
+        let movie = HardwareRequest { frames: 600, keyint: 60, ..request(HardwareCodec::Av1) };
+        let plan = enc.request(&movie).unwrap();
+        assert_eq!(plan.provider, Provider::FfmpegAomRealtime8);
+        assert_eq!(plan.keyint, movie.keyint);
+        for bad in [
+            HardwareRequest { frames: 59, ..movie },
+            HardwareRequest { frames: 599, ..movie },
+            HardwareRequest { frames: 660, ..movie },
+            HardwareRequest { quality: Some(70), ..movie },
+            HardwareRequest { bit_depth: 10, ..movie },
+            HardwareRequest { codec: HardwareCodec::Hevc, ..movie },
+        ] {
+            assert!(enc.request(&bad).is_err());
+        }
+        let hints = super::super::SceneHints::new(super::super::nvenc::Scene::Unknown, false, &|_| false, &|_| 0, &|| false);
+        let result = enc.open(&movie, Instant::now() + Duration::from_secs(1), None, "", hints);
+        assert!(matches!(result, Err(HardwareRefusal::Declined(why)) if why.contains("static CPU picture")));
     }
 
     #[test]

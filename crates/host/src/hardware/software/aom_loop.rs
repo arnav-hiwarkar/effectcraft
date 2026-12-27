@@ -45,6 +45,7 @@ pub(super) fn wrap<'a>(job: Job<'a>, request: Request, program: PathBuf, sha256:
     let restart: Restart<'a> = Box::new(move |frames| {
         let stream = holds::Session::start(Request { frames, ..request }, program, sha256).map_err(Failure::Io)?;
         Ok(Box::new(Job {
+            offline: None,
             stream: Session::Running(stream),
             config,
             stop,

@@ -49,6 +49,36 @@ fn prime(hold: &mut Hold<'_>) {
 }
 
 #[test]
+fn fav1_static_delivery_stops_commands_after_one_group_and_closes_retry_on_first_write() -> io::Result<()> {
+    let (mut hold, mut wire) = session(true, 8192)?;
+    hold.job.ffmpeg = true;
+    hold.plan.request.provider = Provider::FfmpegAomRealtime8;
+    assert!(hold.no_input_dispatched());
+    prime(&mut hold);
+    assert!(!hold.no_input_dispatched());
+    let mut packets = Vec::new();
+    for i in 2..9 {
+        hold.repeat_planar(i - 2).unwrap();
+        packets.extend(hold.take_packets().unwrap());
+    }
+    packets.extend(hold.finish().unwrap());
+    drop(hold);
+    let mut commands = Vec::new();
+    wire.read_to_end(&mut commands)?;
+    let words: Vec<_> = commands.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+    assert_eq!(commands.len(), 3 * 28);
+    assert_eq!(&words[..7], &[0, 0, 4096, 0, 1024, 0, 1024]);
+    assert_eq!(&words[7..14], &[1, 0, 4096, 0, 1024, 0, 1024]);
+    assert_eq!(&words[14..], &[2, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(packets.len(), 9);
+    for (i, packet) in packets.iter().enumerate() {
+        assert_eq!(packet.data, packets[i % 3].data);
+        assert_eq!(packet.pts, i as i64 * 1001);
+    }
+    Ok(())
+}
+
+#[test]
 fn only_one_group_crosses_the_wire_and_each_copy_decodes_from_its_key() -> io::Result<()> {
     let (mut hold, mut wire) = session(true, 8192)?;
     prime(&mut hold);
