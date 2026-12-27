@@ -433,6 +433,11 @@ pub(crate) trait Picture: Send + Sync + Sized {
         None
     }
 
+    /// Packed replacement bytes can prove identity only in the same representation.
+    fn packed_rgba(&self) -> Option<&[u8]> {
+        None
+    }
+
     /// Apply a draw in frame order. Only movie planes can reuse an earlier patch.
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, (w, _): (u32, u32), _k: u64, _: &mut Self::History) -> Option<Arc<Self>> {
         self.patched(&part, rect, w).map(Arc::new)
@@ -452,6 +457,34 @@ enum Drawn<T> {
     Whole(T),
     Part(PxRect, Vec<u8>),
     Parts(Vec<(PxRect, Vec<u8>)>),
+}
+
+impl<T: Picture> Drawn<T> {
+    /// Damage bounds every possible change. Verify the actual replacements,
+    /// including alpha and every disjoint clip, before retaining the old Arc.
+    /// This is input equality only. Inter codecs still submit every sample.
+    fn unchanged(&self, previous: &T, w: u32, h: u32) -> bool {
+        let Some(old) = previous.packed_rgba() else { return false };
+        let Some(stride) = (w as usize).checked_mul(4) else { return false };
+        if stride == 0 || stride.checked_mul(h as usize) != Some(old.len()) {
+            return false;
+        }
+        let same = |rect: PxRect, bytes: &[u8]| {
+            if rect.x1 > w || rect.y1 > h || rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+                return false;
+            }
+            let start = rect.x0 as usize * 4;
+            let row = (rect.x1 - rect.x0) as usize * 4;
+            let region = &old[rect.y0 as usize * stride..rect.y1 as usize * stride];
+            bytes.len() == row * (rect.y1 - rect.y0) as usize
+                && region.chunks_exact(stride).zip(bytes.chunks_exact(row)).all(|(a, b)| &a[start..start + row] == b)
+        };
+        match self {
+            Self::Whole(_) => false,
+            Self::Part(rect, bytes) => same(*rect, bytes),
+            Self::Parts(parts) => !parts.is_empty() && parts.iter().all(|(rect, bytes)| same(*rect, bytes)),
+        }
+    }
 }
 
 /// Write the rows of `part` over the `rect` of a frame `w` pixels wide, `samples` to a pixel.
@@ -1920,6 +1953,10 @@ impl<'a> Cx<'a> {
             if *new != Damage::Nothing {
                 last = match (drawn.next().flatten(), last) {
                     (Some(Drawn::Whole(picture)), _) => Some(Arc::new(picture)),
+                    (Some(part), Some(last)) if part.unchanged(&last, w, h) => {
+                        history = T::History::default();
+                        Some(last)
+                    }
                     (Some(Drawn::Parts(parts)), Some(last)) => {
                         history = T::History::default();
                         last.patched_parts(parts, w).map(Arc::new)

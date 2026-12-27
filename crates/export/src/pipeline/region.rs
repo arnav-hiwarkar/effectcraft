@@ -658,3 +658,48 @@ fn four_moving_rows_patch_the_previous_picture_as_one_transition() {
     assert_ne!(frames[0].planes(8, w, h).unwrap(), frames[1].planes(8, w, h).unwrap());
     assert_eq!(frames[1].planes(8, w, h).unwrap(), expected.planes(8, w, h).unwrap());
 }
+
+#[test]
+fn sparse_identity_requires_every_packed_row_and_alpha_in_the_last_clip() {
+    let bytes: Vec<u8> = (0..128).collect();
+    let a = PxRect { x0: 1, y0: 0, x1: 3, y1: 2 };
+    let b = PxRect { x0: 6, y0: 2, x1: 8, y1: 4 };
+    let first = [&bytes[4..12], &bytes[36..44]].concat();
+    let mut second = [&bytes[88..96], &bytes[120..128]].concat();
+    let old = Pixels::Rgba(bytes);
+    assert!(Drawn::Part(a, first.clone()).unchanged(&old, 8, 4));
+    assert!(!Drawn::Part(a, first[..8].to_vec()).unchanged(&old, 8, 4));
+    let both = |part| Drawn::Parts(vec![(a, first.clone()), (b, part)]);
+    assert!(both(second.clone()).unchanged(&old, 8, 4));
+    second[15] ^= 1;
+    assert!(!both(second).unchanged(&old, 8, 4));
+}
+
+#[test]
+fn a_moving_black_mark_holds_over_black_but_not_with_alpha() {
+    let (mut project, id) = artwork();
+    project.settings.bit_depth = BitDepth::Bpc8;
+    let item = project.add_item("Black", Label::Red, None, ItemKind::Solid(Solid { width: 13, height: 32, color: [0.0; 3], pixel_aspect: 1.0 }));
+    let comp = project.comp_mut(id).unwrap();
+    comp.background = [0.0; 3];
+    comp.layers[0].source = LayerSource::Solid { item };
+    let settings = RenderSettings::default();
+    let output = OutputModule::for_format(OutputFormat::Uncompressed);
+    let mut job = job(&project, id, &settings, &output);
+    job.options.strict_footage = true;
+    let mut cx = Cx::new(&job);
+    cx.covered_holds = false;
+    cx.sparse_tiles = false;
+    cx.exact_holds = false;
+    let comp = cx.comp().unwrap();
+    assert_eq!(cx.runs(comp, &[0, 1]).len(), 2);
+    for channels in [Channels::Rgb, Channels::Rgba] {
+        let size = (channels, comp.width, comp.height);
+        let frames = block_on(cx.movie_frames(comp, vec![0, 1], &Held::new(), size, Input::Rgba8));
+        assert_eq!(Arc::ptr_eq(&frames[0], &frames[1]), channels == Channels::Rgb);
+        for (k, actual) in frames.iter().enumerate() {
+            let expected = Input::Rgba8.pack(&cx, comp, &cx.frame(comp, k as u64), channels, comp.width, comp.height);
+            assert_eq!(actual.packed_rgba().unwrap(), expected.packed_rgba().unwrap());
+        }
+    }
+}
