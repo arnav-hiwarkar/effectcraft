@@ -9,6 +9,7 @@
 //! sequence header at open, before receiving real pictures.
 
 mod aom_loop;
+pub mod dmabuf;
 mod holds;
 pub(super) mod link;
 mod packed;
@@ -545,29 +546,7 @@ impl Samples {
     }
 
     fn convert_hevc(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
-        let mut data = Vec::with_capacity(bytes.len() + 16);
-        let mut key = false;
-        for nal in nals(bytes) {
-            let kind = nal.first().ok_or("it has an empty NAL unit")? >> 1 & 0x3f;
-            match kind {
-                32..=34 => {
-                    let set = &mut self.sets[usize::from(kind - 32)];
-                    if set.is_empty() {
-                        set.extend_from_slice(nal);
-                    } else if set.as_slice() != nal {
-                        return Err("its parameter sets changed".into());
-                    }
-                    continue;
-                }
-                35 => continue,
-                19 | 20 => key = true,
-                _ => {}
-            }
-            let len = u32::try_from(nal.len()).map_err(|_| "it has an oversized NAL unit")?;
-            data.extend_from_slice(&len.to_be_bytes());
-            data.extend_from_slice(nal);
-        }
-        Ok((data, key))
+        annex_b_sample(&mut self.sets, bytes)
     }
 
     fn configuration<'a>(&self, trial: impl Iterator<Item = &'a [u8]>, r: &HardwareRequest) -> Result<(Vec<u8>, u32), String> {
@@ -577,6 +556,32 @@ impl Samples {
         }
         r.av1_trial(trial.map(av1_sample), self.provider.requests_film_grain(), self.provider.superres_denom())
     }
+}
+
+fn annex_b_sample(sets: &mut [Vec<u8>; 3], bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    let mut data = Vec::with_capacity(bytes.len() + 16);
+    let mut key = false;
+    for nal in nals(bytes) {
+        let kind = nal.first().ok_or("it has an empty NAL unit")? >> 1 & 0x3f;
+        match kind {
+            32..=34 => {
+                let set = &mut sets[usize::from(kind - 32)];
+                if set.is_empty() {
+                    set.extend_from_slice(nal);
+                } else if set.as_slice() != nal {
+                    return Err("its parameter sets changed".into());
+                }
+                continue;
+            }
+            35 => continue,
+            19 | 20 => key = true,
+            _ => {}
+        }
+        let len = u32::try_from(nal.len()).map_err(|_| "it has an oversized NAL unit")?;
+        data.extend_from_slice(&len.to_be_bytes());
+        data.extend_from_slice(nal);
+    }
+    Ok((data, key))
 }
 
 /// The NAL units of an Annex B access unit, without start codes and the zeros around them.

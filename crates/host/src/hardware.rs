@@ -12,6 +12,8 @@ mod nvenc;
 #[cfg(target_os = "linux")]
 mod software;
 #[cfg(target_os = "linux")]
+pub use software::dmabuf;
+#[cfg(target_os = "linux")]
 pub use software::link::{HelperLinker, LinkedShot, PreparedShot, ShotInput};
 #[cfg(target_os = "linux")]
 pub use software::reordered::{inspect_reordered_av1, reordered_av1_trial};
