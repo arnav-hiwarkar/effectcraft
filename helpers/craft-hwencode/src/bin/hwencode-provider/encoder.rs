@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -417,6 +417,28 @@ impl Drop for Guard {
 
 type Output<T> = Result<Option<T>>;
 
+// A lookahead packet released before its future input even started
+// contradicts the probe. Check at the pipe reader, before the output FIFO
+// and host delay can hide the shortfall. Queuing alone cannot prove tuning.
+#[derive(Default)]
+struct Submissions {
+    started: AtomicU64,
+    draining: AtomicBool,
+}
+
+impl Submissions {
+    fn check(&self, emitted: u64, pts: i64, trial: Trial) -> Result<()> {
+        let submitted = self.started.load(Ordering::Acquire);
+        if emitted > submitted || pts as u64 >= submitted {
+            return Err(invalid("unrequested encoder packet"));
+        }
+        if submitted - emitted < trial.depth() as u64 && !self.draining.load(Ordering::Acquire) {
+            return Err(invalid("NVENC packet arrived before the requested lookahead input"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Encoder {
     child: Guard,
     input: Option<SyncSender<Vec<u8>>>,
@@ -516,8 +538,8 @@ impl Encoder {
         // including the current one has room for a full packet.
         let outstanding = 2 * DELAY + 1;
         let (send, output) = mpsc::sync_channel(install.preroll().max(outstanding) as usize);
-        let started = Arc::new(AtomicU64::new(0));
-        let writes = started.clone();
+        let submissions = Arc::new(Submissions::default());
+        let writes = submissions.clone();
         let inputs = install.probe_inputs(p);
         let copies = install.probe_copies(p);
         let tail = install.tail;
@@ -526,7 +548,7 @@ impl Encoder {
                 // Permit the loop's output only when its source write starts.
                 // The first movie write still earns only its own packet here.
                 let credit = if ordinal == inputs { 1 + copies } else { 1 };
-                writes.fetch_add(credit, Ordering::Release);
+                writes.started.fetch_add(credit, Ordering::Release);
                 if let Err(e) = stdin.write_all(&frame) {
                     let _ = ack.send(Err(e));
                     return;
@@ -536,13 +558,15 @@ impl Encoder {
                 if let Some(tail) = tail {
                     let extra = tail.extra_credit(ordinal, inputs);
                     if extra > 0 {
-                        writes.fetch_add(extra, Ordering::Release);
+                        writes.started.fetch_add(extra, Ordering::Release);
                     }
                 }
                 if ack.send(Ok(Some(frame))).is_err() {
                     return;
                 }
             }
+            // EOF may release a short suffix immediately. Publish before closing.
+            writes.draining.store(true, Ordering::Release);
             drop(stdin);
             let _ = ack.send(Ok(None));
         })?;
@@ -557,9 +581,8 @@ impl Encoder {
                 let mut next = stream.next(size, rate, codec);
                 if let Ok(Some(packet)) = &next {
                     count += 1;
-                    let submitted = started.load(Ordering::Acquire);
-                    if count > submitted || packet.pts as u64 >= submitted {
-                        next = Err(invalid("unrequested encoder packet"));
+                    if let Err(error) = submissions.check(count, packet.pts, trial) {
+                        next = Err(error);
                     }
                 }
                 let end = reader.observe(&next);
@@ -667,6 +690,28 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvenc_trial_future_credit_cannot_shrink_until_eof() {
+        for trial in [Trial::Lookahead, Trial::Lookahead3, Trial::TemporalLookahead] {
+            let input = Submissions::default();
+            let emitted = 154;
+            let pts = emitted as i64 - 1;
+            input.started.store(emitted + trial.depth() as u64, Ordering::Release);
+            input.check(emitted, pts, trial).unwrap();
+            // The next packet is still within the raw submission count.
+            // It can no longer have used the measured number of future inputs.
+            assert!(input.check(emitted + 1, pts + 1, trial).is_err());
+            for other in [Trial::Off, Trial::Control, Trial::Spatial, Trial::Temporal] {
+                input.check(emitted + 1, pts + 1, other).unwrap();
+            }
+            input.draining.store(true, Ordering::Release);
+            let last = input.started.load(Ordering::Acquire);
+            input.check(last, last as i64 - 1, trial).unwrap();
+            assert!(input.check(last + 1, last as i64 - 1, trial).is_err());
+            assert!(input.check(last, last as i64, trial).is_err());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

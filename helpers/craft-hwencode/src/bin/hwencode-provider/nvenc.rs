@@ -48,7 +48,7 @@ impl Trial {
         }
     }
 
-    fn depth(self) -> usize {
+    pub fn depth(self) -> usize {
         match self {
             Self::Lookahead | Self::TemporalLookahead => DEPTH,
             Self::Lookahead3 => 3,
@@ -74,6 +74,20 @@ impl Trial {
             command.args(["-split_encode_mode", "disabled"]);
         }
         command
+    }
+
+    // The opening probe checks through CUT. The remaining probe pictures
+    // follow that IDR's GOP clock until the forced IDR at movie zero. Never
+    // let an early reset move the origin of subsequent scheduled cuts.
+    pub fn check_delayed_idr(self, index: u64, preroll: u64, interval: u64, key: bool) -> Result<()> {
+        if self != Self::Off {
+            let origin = if index < preroll { CUT as u64 } else { preroll };
+            let offset = index.checked_sub(origin).ok_or_else(|| invalid("invalid delayed NVENC picture"))?;
+            if key != offset.is_multiple_of(interval) {
+                return Err(invalid("NVENC trial IDR schedule changed after the probe"));
+            }
+        }
+        Ok(())
     }
 
     // Run disposable sessions sequentially before starting the retained one.
@@ -316,6 +330,29 @@ mod tests {
             });
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn nvenc_trial_rejects_late_resets_and_missing_cuts_even_on_drain() {
+        let start = CUT as u64 + 1 + crate::provider::DELAY;
+        for trial in [Trial::Control, Trial::Spatial, Trial::Temporal, Trial::Lookahead, Trial::Lookahead3, Trial::TemporalLookahead] {
+            for interval in [7, 8, 30] {
+                let check = |index, key| trial.check_delayed_idr(index, start, interval, key);
+                // Short GOPs require a natural IDR even in the discarded suffix.
+                for index in CUT as u64 + 1..start {
+                    let due = index == CUT as u64 + interval;
+                    assert!(check(index, due).is_ok());
+                    assert!(check(index, !due).is_err());
+                }
+                for frame in 0..=2 * interval + 1 {
+                    let due = frame % interval == 0;
+                    assert!(check(start + frame, due).is_ok());
+                    assert!(check(start + frame, !due).is_err());
+                }
+            }
+        }
+        // Ordinary zero-B encoders may insert scene cuts.
+        assert!(Trial::Off.check_delayed_idr(start + 1, start, 30, true).is_ok());
     }
 
     #[test]
