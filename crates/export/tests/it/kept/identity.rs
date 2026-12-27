@@ -310,3 +310,69 @@ fn ripple_trim_slip_and_lengthen_match_fresh_pictures_and_quality_movies() {
         }
     }
 }
+
+#[test]
+fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
+    if std::env::var("EFFECTCRAFT_CUT_CACHE").as_deref() != Ok("1") {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kept::identity::cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio", "--nocapture"])
+            .env("EFFECTCRAFT_CUT_CACHE", "1")
+            .env("RAYON_NUM_THREADS", "2")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && log.contains("cut joins complete"), "{log}");
+        return;
+    }
+
+    let rate = FrameRate::FPS_30;
+    let mut project = Project::default();
+    let mut scene = Comp::new(64, 48, rate, rate.tick_of(27));
+    for i in 0..3 {
+        ripple::card(&mut project, &mut scene, i, i as i64 * 9, i as i64 * 9 + 9);
+    }
+    let comp = project.add_item("Cuts", Label::Sandstone, None, ItemKind::Comp(scene.into()));
+    for format in [OutputFormat::Hevc, OutputFormat::Av1] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cache = DiskCache::open(root.join("before"), 64 << 20).unwrap();
+        let empty = DiskCache::open(root.join("fresh"), 64 << 20).unwrap();
+        let mut output = OutputModule::for_format(format);
+        output.codec.rate_control = RateControlMode::Quality;
+        output.keyframe_interval = 6;
+        output.audio = AudioOutput::On;
+        let original = Case {
+            project: project.clone(),
+            comp,
+            output,
+            settings: RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+            expression: None,
+        };
+        let before = original.run(root, Some(&cache));
+        let mut edit = original.clone();
+        edit.project.comp_mut(comp).unwrap().layers[1].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(25.0);
+        // Both the reference and the candidate must use the same GOP layout.
+        // The empty cache has no encoded entries from either edit.
+        let fresh = edit.run(root, Some(&empty));
+        let joined = edit.run(root, Some(&cache));
+        assert_eq!(fresh.hits, 0);
+        assert!(before.bytes != fresh.bytes);
+        assert_eq!(joined.hits, 18, "{format:?} both complete neighbouring shots");
+        assert!(joined.bytes == fresh.bytes, "{format:?} changed at a fresh/replayed seam");
+        let warm = edit.run(root, Some(&cache));
+        assert_eq!(warm.hits, fresh.frames);
+        assert!(warm.bytes == fresh.bytes);
+        let movie = root.join("joined.mp4");
+        std::fs::write(&movie, &joined.bytes[0]).unwrap();
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(movie)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .output();
+        match decoded {
+            Ok(out) => assert!(out.status.success() && out.stderr.is_empty(), "{format:?}: {}", String::from_utf8_lossy(&out.stderr)),
+            Err(_) => crate::ffmpeg_skip("ffmpeg not found: skipping the independent join decode"),
+        }
+    }
+    eprintln!("cut joins complete");
+}

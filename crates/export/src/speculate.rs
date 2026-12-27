@@ -395,9 +395,6 @@ impl Batch {
             return Ok(None);
         }
         let Some(spool) = Spool::open(revision)? else { return Ok(None) };
-        // Later groups have the same geometry and at most the admitted
-        // length. A short first group is already the final tail.
-        let width = first.end - first.start;
         {
             // A probe clones the project and constructs a codec description.
             // Share only that immutable description across this prediction.
@@ -406,13 +403,19 @@ impl Batch {
             let cx = Cx::new(&probe);
             let Some(stream) = descriptor(&cx)? else { return Ok(None) };
             for i in 0..plan.groups {
+                // The next shot can be longer than the first. Recheck both
+                // work limits before each write against the writer's partition.
+                let Some(width) = stream.capture_frames(start) else { break };
+                if width > MAX_GROUP_FRAMES || start + width > horizon {
+                    break;
+                }
                 if i != 0 {
-                    if start == total || (start + width).min(total) > horizon || !permitted(true) {
+                    if !permitted(true) {
                         break;
                     }
                     began = Instant::now();
                 }
-                let frames = start..(start + width).min(total);
+                let frames = start..start + width;
                 let Some(key) = stream.independent_action(frames.clone()) else { break };
                 start = frames.end;
                 if self.groups.iter().any(|g| g.action == key) {
@@ -452,10 +455,14 @@ fn eligible(job: &Job<'_>, start: u64) -> Option<Range<u64>> {
     let comp = job.project.comp(job.comp)?;
     let interval = u64::from(job.output.keyint(job.settings.rate(comp).as_f64()));
     let total = job.settings.frame_count(comp);
-    if interval == 0 || start >= total || total > 1 << 20 || !start.is_multiple_of(interval) {
+    if interval == 0 || start >= total || total > 1 << 20 {
         return None;
     }
-    let end = start.saturating_add(interval).min(total);
+    let end = match crate::kept::anchors::Anchors::new(job, comp, total) {
+        Some(cuts) => cuts.end(start, interval)?,
+        None if start.is_multiple_of(interval) => start.saturating_add(interval).min(total),
+        None => return None,
+    };
     let (w, h) = job.settings.output_size(comp);
     if end - start > MAX_GROUP_FRAMES || u64::from(w) * u64::from(h) > WINDOW_PIXELS {
         return None;
