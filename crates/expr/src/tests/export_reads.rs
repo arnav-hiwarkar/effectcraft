@@ -459,3 +459,23 @@ fn identical_slider_results_preserve_later_expression_observations() {
     let expected = sequence(&Expressions);
     assert_eq!(sequence(planned.as_ref()), expected);
 }
+
+/// Even with an immutable project and identical sample time, a scripted
+/// slider can observe a binding written between two consumers' reads.
+#[test]
+fn scripted_slider_observes_intervening_writes_at_the_same_tick() {
+    let mut f = fx();
+    f.set_expr(f.a, "effects/#1/slider", "value + sliderBias");
+    f.set_expr(f.b, ROT, "var sliderBias = 0; sliderBias");
+    f.set_expr(f.b, OPA, "var sliderBias = 13; sliderBias");
+    for owner in [f.title, f.shape] {
+        f.set_expr(owner, ROT, r#"thisComp.layer("A").effect(1)("Slider").value"#);
+    }
+    let p = Arc::new(f.p);
+    let planned = Expressions.for_export(&p, f.cid).unwrap();
+    let sequence =
+        |host: &dyn ExprHost| [(f.b, ROT), (f.title, ROT), (f.b, OPA), (f.shape, ROT)].map(|(owner, path)| run(host, &p, f.cid, owner, path, 0.25).0);
+    let expected = sequence(&Expressions);
+    assert_ne!(expected[1], expected[3]);
+    assert_eq!(sequence(planned.as_ref()), expected);
+}
