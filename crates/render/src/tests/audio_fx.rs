@@ -1,7 +1,7 @@
 //! Audio effects through the mixdown (the path preview playback and export share).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build::{self, Ids};
@@ -471,14 +471,8 @@ fn peak_summary_bins() {
     assert!((peaks[150][1] - 1.51).abs() < 0.01, "{:?}", peaks[150]);
 }
 
-/// Audio Spectrum reads its Audio Layer's samples at the frame time, so the layer cache keys it
-/// by time: a cached frame after the sound starts matches an uncached render (#209).
-#[test]
-fn audio_spectrum_follows_time_through_the_layer_cache() {
-    fn late_tone(t: f64) -> (f32, f32) {
-        let v = if t < 0.5 { 0.0 } else { (2.0 * std::f64::consts::PI * 1000.0 * t).sin() as f32 };
-        (v, v)
-    }
+/// A black solid with an Audio Spectrum of the footage layer below it.
+fn spectrum_comp() -> (Project, ItemId) {
     let mut p = Project::default();
     let comp = Comp::new(64, 64, FrameRate::new(25, 1), Tick::from_seconds_f64(2.0));
     let audio = p.add_item("x.wav", effectcraft_color::Label::SeaFoam, None, ItemKind::Footage(audio_footage()));
@@ -494,7 +488,19 @@ fn audio_spectrum_follows_time_through_the_layer_cache() {
     let mut comp = comp;
     comp.layers = vec![s, a].into();
     let cid = p.add_item("C", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    (p, cid)
+}
 
+fn late_tone(t: f64) -> (f32, f32) {
+    let v = if t < 0.5 { 0.0 } else { (2.0 * std::f64::consts::PI * 1000.0 * t).sin() as f32 };
+    (v, v)
+}
+
+/// Audio Spectrum reads its Audio Layer's samples at the frame time, so the layer cache keys it
+/// by time: a cached frame after the sound starts matches an uncached render (#209).
+#[test]
+fn audio_spectrum_follows_time_through_the_layer_cache() {
+    let (p, cid) = spectrum_comp();
     let src = Signal(late_tone);
     let render = |t: f64, cache: Option<&crate::LayerCache>| {
         let mut r = crate::Renderer::new(&p, &src, crate::RenderOpts::default());
@@ -508,6 +514,39 @@ fn audio_spectrum_follows_time_through_the_layer_cache() {
     let fresh = render(0.8, None);
     assert!(lit(&fresh) > lit(&silent), "the tone draws more than the baseline: {} vs {}", lit(&fresh), lit(&silent));
     assert_eq!(cached.data, fresh.data, "cached {} px, uncached {} px", lit(&cached), lit(&fresh));
+}
+
+/// A spectrum drawn while its sound could not be read must not stand for the frame once it can.
+#[test]
+fn a_failed_audio_read_is_drawn_again() {
+    struct Flaky(Signal, AtomicBool);
+    impl FootageSource for Flaky {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            None
+        }
+        fn audio(&self, item: ItemId, f: &Footage, t: Tick, frames: usize, rate: u32) -> Option<Vec<f32>> {
+            Some(self.try_audio(item, f, t, frames, rate).ok().flatten().unwrap_or_else(|| vec![0.0; frames * 2]))
+        }
+        fn try_audio(&self, item: ItemId, f: &Footage, t: Tick, frames: usize, rate: u32) -> Result<Option<Vec<f32>>, String> {
+            if self.1.load(Ordering::Relaxed) { Err("unreadable".into()) } else { Ok(self.0.audio(item, f, t, frames, rate)) }
+        }
+    }
+    let (p, cid) = spectrum_comp();
+    let src = Flaky(Signal(late_tone), AtomicBool::new(true));
+    let cache = crate::LayerCache::default();
+    let render = |cache: Option<&crate::LayerCache>| {
+        let partial = AtomicBool::new(false);
+        let mut r = crate::Renderer::new(&p, &src, crate::RenderOpts::default());
+        (r.cache, r.partial) = (cache, Some(&partial));
+        let img = r.comp_frame(cid, Tick::from_seconds_f64(0.8));
+        (img, partial.load(Ordering::Relaxed))
+    };
+    let (failed, partial) = render(Some(&cache));
+    assert!(partial);
+    src.1.store(false, Ordering::Relaxed);
+    let (fresh, _) = render(None);
+    assert_ne!(failed, fresh, "the tone must show");
+    assert_eq!(render(Some(&cache)), (fresh, false));
 }
 
 /// Compare the content/cache path with the complete solid and unmodified
