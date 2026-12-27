@@ -213,6 +213,7 @@ enum Transfer {
     Surface,
     PooledSurface,
     SequentialSurface,
+    SequentialGop,
 }
 
 impl Transfer {
@@ -255,11 +256,11 @@ impl Batch {
         let (download, max_keep, max_bytes) = match transfer {
             Transfer::Full => (start, INITIAL_FRAMES, WINDOW_LIMIT),
             Transfer::TrimPreroll | Transfer::SingleGopSurface | Transfer::Surface | Transfer::PooledSurface => (target, INITIAL_FRAMES, WINDOW_LIMIT),
-            Transfer::SequentialSurface => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
+            Transfer::SequentialSurface | Transfer::SequentialGop => (target, u64::BITS as usize, 4 * WINDOW_LIMIT),
         };
         let keep = slots.min(max_keep).min(room.min(max_bytes) / format.bytes());
         let limit = (target + keep).min(start + MAX_FRAMES).min(download + OUTPUT_LIMIT / format.bytes()).min(track.samples.len());
-        let single_gop = matches!(transfer, Transfer::Full | Transfer::TrimPreroll | Transfer::SingleGopSurface);
+        let single_gop = matches!(transfer, Transfer::Full | Transfer::TrimPreroll | Transfer::SingleGopSurface | Transfer::SequentialGop);
         let mut bytes = 0;
         let mut end = start;
         while end < limit {
@@ -434,6 +435,7 @@ impl Route {
             self.descending = job.reverse;
             (job.batch, job.finish(), true)
         } else {
+            let transfer = if install.sequential_gop { self.forward_transfer(track, target, transfer) } else { transfer };
             let Some(batch) = self.demand(format, track, target, room, slots, transfer) else { return Ok(None) };
             let Some(permit) = process::Permit::acquire() else { return Ok(None) };
             let Some(input) = batch.fragment(file, source, index) else {
@@ -453,8 +455,6 @@ impl Route {
         match result {
             Ok(pictures) => {
                 stats::miss();
-                stats::decoded((batch.end - batch.start) as u64);
-                stats::frames((batch.end - batch.start) as u64);
                 let hit = self.publish(batch, track, target, pictures);
                 log::debug!(
                     "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",

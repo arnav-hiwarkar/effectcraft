@@ -327,12 +327,34 @@ impl Route {
         }
     }
 
+    // Every synchronous miss starts a fresh fragment at the preceding
+    // IDR. Amortize that prefix only after a fully consumed, dense window.
+    // Keep first reads, jumps, independent IDRs and held layers unchanged.
+    pub(super) fn forward_transfer(&self, track: &Track, target: usize, ordinary: Transfer) -> Transfer {
+        if matches!(ordinary, Transfer::TrimPreroll | Transfer::SingleGopSurface)
+            && self.forward
+            && matches!(Transfer::surface(self.first, self.frames.len(), self.used, target), Transfer::SequentialSurface)
+            && self.sync_scan.as_ref().is_none_or(|scan| scan.spacing == 1 && scan.held.is_none() && scan.last + 1 == target)
+            && track.samples.get(target).is_some_and(|sample| !sample.is_sync)
+        {
+            Transfer::SequentialGop
+        } else {
+            ordinary
+        }
+    }
+
     // Called on a demand miss after the old prediction has been retired.
     pub(super) fn demand(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, transfer: Transfer) -> Option<Batch> {
         let pool = matches!(transfer, Transfer::PooledSurface);
         let stride = pool && self.scrub.reverse_stride(format, room, slots);
         let reverse = pool && !self.frames.is_empty() && target < self.first && (target + 1 == self.first || stride);
-        let batch = if matches!(transfer, Transfer::SingleGopSurface) {
+        let batch = if matches!(transfer, Transfer::SequentialGop) {
+            let batch = Batch::plan(format, track, target, room, slots, transfer)?;
+            if let Some(scan) = &mut self.sync_scan {
+                scan.advance(target);
+            }
+            batch
+        } else if matches!(transfer, Transfer::SingleGopSurface) {
             self.sync_demand(format, track, target, room, slots)?
         } else if reverse {
             let sustained = stride || (self.descending && self.used.count_ones() as usize == self.frames.len());
@@ -407,6 +429,42 @@ mod tests {
         assert_eq!(frame.pts, Tick::from_units(track.samples[target].pts, i64::from(track.timescale)));
         let PixelData::Yuv8 { planes, .. } = &frame.data else { panic!("expected NV12") };
         assert!(planes.iter().flat_map(|plane| plane.iter()).all(|&code| usize::from(code) == target));
+    }
+
+    #[test]
+    fn sequential_windows_reduce_repeated_prefixes_without_crossing_idrs_or_changing_pts() {
+        let movie = generated_h264_movie(64, 60, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let end = track.samples.iter().enumerate().skip(1).find(|(_, s)| s.is_sync).unwrap().0;
+        for ordinary in [Transfer::TrimPreroll, Transfer::SingleGopSurface] {
+            for ten in [false, true] {
+                let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten };
+                let scan = |grow: bool, slots: usize| {
+                    let mut route = Route::default();
+                    let mut inputs = 0;
+                    for target in 0..end {
+                        if let Some((hit, _)) = route.lookup(target, false) {
+                            check(track, target, &hit);
+                            continue;
+                        }
+                        let transfer = if grow { route.forward_transfer(track, target, ordinary) } else { ordinary };
+                        let batch = route.demand(format, track, target, 4 * WINDOW_LIMIT, slots, transfer).unwrap();
+                        assert_eq!(batch.start, track.sync_sample_before(target));
+                        assert!(batch.end <= end && batch.download == target && batch.retained().len() <= slots);
+                        inputs += batch.end - batch.start;
+                        // Keep the UHD planning costs but publish tiny labelled test planes.
+                        let tiny = Batch { format: Format { width: 2, height: 2, ten: false, ..format }, ..batch };
+                        check(track, target, &publish(&mut route, track, tiny, target));
+                        assert!(!matches!(route.forward_transfer(track, batch.end, ordinary), Transfer::SequentialGop));
+                    }
+                    assert!(!matches!(route.forward_transfer(track, end, ordinary), Transfer::SequentialGop));
+                    inputs
+                };
+                assert!(scan(true, 64) < scan(false, 64));
+                assert_eq!(scan(true, 1), scan(false, 1));
+            }
+        }
     }
 
     #[test]
