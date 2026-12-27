@@ -1,13 +1,15 @@
 """Post-install replay of one calibrated operating point. Never writes installation files."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+from statistics import median
 import subprocess
 import tempfile
 
 from hardware_corpus import scenes
-from hardware_rd import read_capture
+from hardware_rd import ORDER, paired_speed, read_capture
 from hardware_table import pinned
 from run import digest
 
@@ -29,6 +31,35 @@ def confirm(arm, row, expected, key, movie_hash):
         raise ValueError(f"{arm}: bytes differ from scored evidence, require independent review")
 
 
+def decision_table(capture, replay):
+    # Auto hashes the installed files after rendering. Compare whole queue
+    # calls, never mix process wall with a clock excluding those audit reads.
+    def compare(rows, control, trial):
+        base, head = rows[control], rows[trial]
+        speed = paired_speed(base, head, "render_call_s")
+        slower = sum(h["render_call_s"] > b["render_call_s"] for b, h in zip(base, head, strict=True))
+        return dict(paired_speed_vs_software=speed, slower_pairs=slower, pairs=len(base))
+
+    def summarize(runs):
+        times = [r.get("render_call_s") for r in runs]
+        if any(type(t) not in (int, float) or not math.isfinite(t) or t <= 0 for t in times):
+            raise ValueError("invalid render call duration")
+        return dict(choice=runs[0]["choice"], median_render_call_s=median(times), runs=len(times))
+
+    hardware = summarize(capture["head"])
+    hardware["control"] = summarize(capture["base"])
+    hardware.update(compare(capture, "base", "head"))
+    installed = {arm: summarize(rows) for arm, rows in replay.items()}
+    auto = installed["auto"]
+    auto.update(compare(replay, "software", "auto"))
+    hold = []
+    if auto["paired_speed_vs_software"] < 1.5:
+        hold.append("installed Auto below 1.5x")
+    if auto["slower_pairs"] * 10 > auto["pairs"]:
+        hold.append("installed Auto slower in over 10% of pairs")
+    return dict(regime="cold/HW", captured_hardware=hardware, installed=installed, hold=hold)
+
+
 def audit(args):
     root = args.root.resolve()
     index = root / "cohort.json"
@@ -43,9 +74,11 @@ def audit(args):
     job, records, _ = read_capture(capture, scene / "source.i420")
     if job.calibration != identity or job.sha256["hardware"] != identity["binaries"]["hardware"]:
         raise ValueError("different calibration session")
-    controls = {r["arm"]: r["run"] for r in records[1:-1] if r["target"] == args.kbps}
-    if set(controls) != {"base", "head"}:
+    captured = {arm: [r["run"] for r in records[1:-1] if r["target"] == args.kbps and r["arm"] == arm]
+                for arm in ("base", "head")}
+    if not all(captured.values()):
         raise ValueError("unmeasured rate")
+    controls = {arm: rows[0] for arm, rows in captured.items()}
     key = controls["head"]["calibration_key"]
     candidate = root / "candidate.json"
     candidate_hash = digest(candidate)
@@ -65,7 +98,10 @@ def audit(args):
 
         emit(cohort_sha256=args.sha256, candidate_sha256=candidate_hash, scene=args.scene,
              kbps=args.kbps, key=key, project_sha256=job.sha256["project"], executable_sha256=job.sha256["hardware"])
-        for arm in ("software", "auto", "stale"):
+        arms = {"base": "software", "head": "auto"}
+        order = [arms[a] for a in ORDER] if args.measure else ["software", "auto"]
+        replay = {"software": [], "auto": [], "stale": []}
+        for arm in [*order, "stale"]:
             pinned(exe, job.sha256["hardware"])
             pinned(project, job.sha256["project"])
             movie = Path(td) / f"{arm}.mp4"
@@ -77,22 +113,28 @@ def audit(args):
                 [exe, mode, "-", project, job.comp, movie, job.codec, str(args.kbps)],
                 env=child, timeout=3600))
             actual = digest(movie)
+            movie.unlink()
             emit(arm=arm, run=row, movie_sha256=actual)
             if arm != "software" and (row.get("installed_helper_sha256") != identity["binaries"]["helper"]
                                       or row.get("installed_table_sha256") != candidate_hash):
                 raise ValueError("installed helper or calibration differs from the measured candidate")
             confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual)
+            replay[arm].append(row)
         pinned(exe, job.sha256["hardware"])
         pinned(project, job.sha256["project"])
         pinned(candidate, candidate_hash)
         pinned(index, args.sha256)
-        emit(complete=True, route_verified=True)
+        result = decision_table(captured, replay) if args.measure else {}
+        emit(complete=True, route_verified=True, **result)
+        if result.get("hold"):
+            raise SystemExit(", ".join(result["hold"]))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("root", "sha256", "executable", "project", "scene", "kbps", "receipt"):
         parser.add_argument(name, type=int if name == "kbps" else str if name in ("sha256", "scene") else Path)
+    parser.add_argument("--measure", action="store_true", help="run five software/Auto ABBA blocks before stale fallback")
     audit(parser.parse_args())
 
 

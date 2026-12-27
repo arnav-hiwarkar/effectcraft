@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hardware_auto import audit, confirm
+from hardware_auto import audit, confirm, decision_table
 from run import digest
 
 
@@ -35,6 +35,27 @@ class AutoReplay(unittest.TestCase):
             with self.assertRaises(ValueError):
                 confirm("auto", bad, expected, self.key, "hw")
 
+    def test_fast_capture_cannot_mask_installed_slowdown_or_tail_losses(self):
+        software = [dict(self.cpu, render_call_s=4)] * 10
+        fast = dict(self.hw, render_call_s=1)
+        slow = dict(self.hw, render_call_s=5)
+        capture = dict(base=software, head=[fast] * 10)
+        replay = dict(software=software, auto=[slow] * 10, stale=[dict(self.stale, render_call_s=6)])
+        result = decision_table(capture, replay)
+        self.assertGreater(result["captured_hardware"]["paired_speed_vs_software"], 1)
+        self.assertLess(result["installed"]["auto"]["paired_speed_vs_software"], 1)
+        self.assertTrue(result["hold"])
+        replay["auto"] = [fast] * 9 + [slow]
+        self.assertFalse(decision_table(capture, replay)["hold"])
+        replay["auto"][0] = slow
+        result = decision_table(capture, replay)
+        self.assertGreater(result["installed"]["auto"]["paired_speed_vs_software"], 1.5)
+        self.assertTrue(result["hold"])
+        for invalid in (self.hw, dict(fast, render_call_s=float("nan")), dict(fast, render_call_s=0)):
+            replay["auto"][0] = invalid
+            with self.assertRaises(ValueError):
+                decision_table(capture, replay)
+
     def test_normal_discovery_and_conflicting_generation_are_separate_processes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -57,7 +78,7 @@ class AutoReplay(unittest.TestCase):
             for arm, row in (("base", self.cpu), ("head", self.hw)):
                 movie = root / arm
                 movie.write_text(arm)
-                records.append(dict(target=500, arm=arm, run=dict(row, movie_sha256=digest(movie))))
+                records.append(dict(target=500, arm=arm, run=dict(row, render_call_s=2 if arm == "base" else 1, movie_sha256=digest(movie))))
             records.append({})
             calls = []
 
@@ -69,12 +90,26 @@ class AutoReplay(unittest.TestCase):
                 auto = mode == "--auto" and not stale
                 Path(command[5]).write_text("head" if auto else "base")
                 row = self.hw if auto else self.stale if stale else self.cpu
-                return json.dumps(dict(row, installed_helper_sha256="bridge", installed_table_sha256=digest(table)))
+                return json.dumps(dict(row, render_call_s=1 if auto else 2, installed_helper_sha256="bridge", installed_table_sha256=digest(table)))
 
             args = Namespace(root=root, scene="demo", sha256=digest(index), project=project,
-                             executable=exe, kbps=500, receipt=root / "result")
+                             executable=exe, measure=False, kbps=500, receipt=root / "result")
             with (patch("hardware_auto.read_capture", return_value=(job, records, [])),
                   patch("hardware_auto.subprocess.check_output", launch)):
                 audit(args)
             self.assertEqual(calls, [("--control", False), ("--auto", False), ("--auto", True)])
             self.assertTrue(json.loads(args.receipt.read_text().splitlines()[-1])["route_verified"])
+
+            args.measure = True
+            args.receipt = root / "timed"
+            calls.clear()
+            records[1:-1] = records[1:-1] * 10
+            with (patch("hardware_auto.read_capture", return_value=(job, records, [])),
+                  patch("hardware_auto.subprocess.check_output", launch)):
+                audit(args)
+            result = json.loads(args.receipt.read_text().splitlines()[-1])
+            self.assertFalse(result["hold"])
+            self.assertEqual(result["installed"]["stale"]["choice"], "OpenDeclined")
+            self.assertEqual(calls[:-1], [("--control", False), ("--auto", False),
+                                          ("--auto", False), ("--control", False)] * 5)
+            self.assertEqual(calls[-1], ("--auto", True))
