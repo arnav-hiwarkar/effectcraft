@@ -8,10 +8,11 @@ use craft_media::isobmff::{self, CodecConfig, SampleEntry, TrackKind, WriteSampl
 use effectcraft_project::{FootageKind, ItemId, ItemKind, LayerSource};
 use effectcraft_time::Tick;
 
-use super::Movie;
+use super::{Movie, stopped};
 use crate::cuts::Cuts;
+use crate::pipeline::Stage;
 use crate::render_queue::{Channels, H264Preset, OutputFormat, OutputModule};
-use crate::{ExportError, HardwareCodec, Job, Progress, Report, Result, io};
+use crate::{Cx, ExportError, HardwareCodec, Job, Progress, Report, Result, State, io};
 
 /// Video-only, closed-GOP AVC source. Retain this handle when registering
 /// its bytes as footage. There is deliberately no constructor from raw bytes.
@@ -253,6 +254,29 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    /// A video-only identity edit can retain the entire container. Checking
+    /// the count alone would also accept a repeat or permutation of groups.
+    pub(crate) fn try_copy(&self, cx: &Cx<'_>, st: &mut State<'_>) -> Result<Option<Report>> {
+        if self.clips.len() != 1 || crate::wants_audio(cx.job) {
+            return Ok(None);
+        }
+        let Some(clip) = self.clips.values().next() else { return Ok(None) };
+        let movie = &clip.source;
+        if movie.frames != st.total || self.copies.len() != clip.index.ends.len() || self.copies.iter().any(|run| run.at != run.source.start as u64) {
+            return Ok(None);
+        }
+        let (w, h) = movie.size;
+        let path = cx.place_stream(w, h, st.total, movie.rate.as_f64(), false);
+        let bytes = cx.timed(Stage::Write, || movie.copy_file(cx, &path))?;
+        st.advance(st.total)?;
+        if stopped(cx) {
+            return Err(ExportError::Cancelled);
+        }
+        let _ = cx.linked_samples.set(st.total);
+        let _ = cx.passed_through.set("original MP4 bytes");
+        Ok(Some(Report { path, bytes, ..Default::default() }))
+    }
+
     pub(crate) fn compatible(&self, entry: &SampleEntry, delay: i64) -> bool {
         self.clips.values().all(|clip| {
             let source = &clip.index;

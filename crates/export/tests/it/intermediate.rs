@@ -489,6 +489,18 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     let whole = job(&p, id, &pool, &settings, &output, path);
     let report = block_on(clip.export(&whole, &mut |_| true)).unwrap();
     assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    assert!(report.timing.encode_seconds.is_none());
+    assert_eq!(std::fs::read(&dest).unwrap().as_slice(), original.as_ref());
+
+    // A new audio track requires a new container even for an identity edit.
+    let audio = OutputModule { audio: AudioOutput::On, ..output.clone() };
+    let mixed = job(&p, id, &pool, &settings, &audio, path);
+    let report = block_on(clip.export(&mixed, &mut |_| true)).unwrap();
+    assert!(report.audio);
+    assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    let mixed_bytes = std::fs::read(&dest).unwrap();
+    let mixed_movie = open(mixed_bytes.as_slice()).unwrap();
+    assert!(mixed_movie.tracks.iter().any(|track| track.kind == craft_media::isobmff::TrackKind::Audio));
 
     let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
     let edited = job(&p, id, &pool, &trim, &output, path);
@@ -593,9 +605,32 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
             dst += 1;
         }
     }
+    // Preserve both the duration and the number of complete groups while
+    // swapping the two halves. Copying the original file would undo the edit.
+    let original = sources[&a].bytes();
+    let source = open(original.as_ref()).unwrap();
+    let mut swapped = Comp::new(crate::support::W, crate::support::H, rate, rate.tick_of(12));
+    for (start, from) in [(0, 6), (6, 0)] {
+        let mut layer = build::layer(&mut edit, &swapped, "half", LayerSource::Footage { item: a }, (swapped.width, swapped.height), None);
+        layer.start_time = rate.tick_of(start - from);
+        layer.in_point = rate.tick_of(start);
+        layer.out_point = rate.tick_of(start + 6);
+        swapped.layers.push(layer);
+    }
+    let swapped_id = edit.add_item("Swap", Label::Sandstone, None, ItemKind::Comp(swapped.into()));
+    let swap = job(&edit, swapped_id, &pool, &settings, &output, path.to_str().unwrap());
+    let report = block_on(sources[&a].export(&swap, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    let swapped_bytes = std::fs::read(&path).unwrap();
+    let result = open(swapped_bytes.as_slice()).unwrap();
+    for i in 0..12 {
+        assert_eq!(result.read_sample(swapped_bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, (i + 6) % 12).unwrap());
+    }
+
     // Same recipe, dimensions and sample clock cannot vouch for another file.
     let wrong = sources[&a].clone();
     sources.insert(b, wrong);
+    let target = job(&edit, id, &pool, &settings, &output, path.to_str().unwrap());
     let report = block_on(AvcIntermediate::export_assembly(&target, &sources, &mut |_| true)).unwrap();
     assert!(!report.timing.encoder.contains("passthrough"));
 }

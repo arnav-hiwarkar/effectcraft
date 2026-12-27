@@ -561,10 +561,17 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let (w, h) = plan.coded_size();
     hardware::note_format(cx);
     let mut report = match plan.writer() {
-        Writer::IsoMovie => match cx.intermediate.as_ref().map(|m| m.try_copy(cx, comp, &mut st)).transpose()?.flatten() {
-            Some(copied) => copied,
-            None => encode::movie(cx, comp, w, h, &mut st, companions.packets).await?,
-        },
+        Writer::IsoMovie => {
+            let copied = if let Some(link) = &cx.source_link {
+                link.try_copy(cx, &mut st)?
+            } else {
+                cx.intermediate.as_ref().map(|m| m.try_copy(cx, comp, &mut st)).transpose()?.flatten()
+            };
+            match copied {
+                Some(copied) => copied,
+                None => encode::movie(cx, comp, w, h, &mut st, companions.packets).await?,
+            }
+        }
         Writer::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         Writer::WebM if cx.output.webm_codec == render_queue::WebmVideoCodec::Av1 => webm_av1::webm_av1(cx, comp, w, h, &mut st, companions.ladder).await?,
         Writer::WebM => webm::webm(cx, comp, w, h, &mut st).await?,

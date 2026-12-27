@@ -332,6 +332,18 @@ impl Movie {
         file.finish().map(Some)
     }
 
+    fn copy_file(&self, cx: &Cx<'_>, path: &str) -> Result<u64> {
+        let mut file = cx.create(path)?;
+        file.check_size(self.movie.len() as u64)?;
+        for part in self.movie.chunks(1 << 20) {
+            if stopped(cx) {
+                return Err(ExportError::Cancelled);
+            }
+            file.write_all(part).map_err(io)?;
+        }
+        file.finish()
+    }
+
     pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
         if !self.matches_recipe(cx.job) || !self.plain_layers(cx.job, comp) {
             return Ok(None);
@@ -347,15 +359,7 @@ impl Movie {
             if !whole {
                 return self.remux(cx, &path, &cuts);
             }
-            let mut file = cx.create(&path)?;
-            file.check_size(self.movie.len() as u64)?;
-            for part in self.movie.chunks(1 << 20) {
-                if stopped(cx) {
-                    return Err(ExportError::Cancelled);
-                }
-                file.write_all(part).map_err(io)?;
-            }
-            file.finish().map(Some)
+            self.copy_file(cx, &path).map(Some)
         })?;
         let Some(bytes) = bytes else { return Ok(None) };
         st.advance(st.total)?;

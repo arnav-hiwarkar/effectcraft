@@ -1095,7 +1095,10 @@ impl<'a> Cx<'a> {
             group_repeats,
             packet_replay,
             movie: None,
-            encoder: if let Some(method) = self.passed_through.get() {
+            encoder: if let Some(&copied) = self.linked_samples.get().filter(|&&n| n == frames) {
+                let method = self.passed_through.get().copied().unwrap_or("remuxed original samples");
+                format!("AVC source passthrough ({method}): {copied} samples copied, 0 re-encoded")
+            } else if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
