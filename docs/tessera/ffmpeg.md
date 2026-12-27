@@ -256,7 +256,7 @@ The recorded file hashes identify tools, they cannot establish build
 provenance. No driver is built or installed by this experiment.
 
 ```sh
-python3 -B helpers/ffmpeg/encoder_oracle.py --recipe svt8 --regime moving \
+python3 -B helpers/ffmpeg/encoder_oracle.py --recipe library-svt8 --regime moving \
   --ffmpeg /usr/bin/ffmpeg --ffprobe /usr/bin/ffprobe \
   --stock /opt/stock/encbench --patched /opt/patched/encbench \
   --source /data/moving.yuv --width 1920 --height 1080 --fps 30 --frames 60 \
@@ -274,11 +274,16 @@ hashes across repetitions. The first copy supplies packet bytes, key
 and presentation checks and pooled PSNR for each decoded plane.
 Missing tags hold the result even when raw sample ratios are available.
 
-Recipes are `x264`, `x265`, `svt8`, `svt10`, `svt12`, `libaom` (good),
+Library controls are `x264`, `library-x265`, `library-svt8`, `library-svt10`,
+`library-svt12`, `libaom` (good),
 `libvpx` (VP9), `rav1e`, `kvazaar` (FFmpeg libkvazaar) and diagnostic
 `openh264`. Random-access SVT VQ is distinct from low-delay shared
 memory. For one candidate-only trial per rate use `--smoke` without
-the Craft binaries. Smoke rows can never qualify for review.
+the Craft binaries. Smoke rows and all library controls are diagnostic
+only. Historical svt8/10/12 rows describe random-access VQ and x265
+rows describe ultrafast with default prediction. Historical libaom
+rows used good 6 with default lag. All used FFmpeg bitrate targets.
+Older pipe reports lacking policy and cut receipts require a fresh run.
 
 Require four or more samples from each ladder inside every shared
 quality interval, covering at least half the larger span. The weaker
@@ -356,8 +361,12 @@ For the [raw encoder comparison](#raw-encoder-comparison), use
 and `--helper-sha256 HEX`. The programs are respectively `SvtAv1EncApp`,
 `aomenc` and `kvazaar`. This measures an independent low-delay CLI
 session. The FFmpeg library and shared-memory recipes remain separate.
-The source must be one real shot fitting the Craft control key limit.
-No splitting a long input at fixed times. Each repetition starts a fresh
+Supply interior editorial picture numbers with e.g. `--cuts 39 90` for
+a 120-picture, 30 fps master. Each shot must fit the two-second key
+limit. The Craft controls retain their own native key cadence. The
+candidate must decode with exactly the requested sync map. Receipts
+describe requested low-delay CBR for SVT and libaom or the target
+bitrate for Kvazaar. No splitting a long input at fixed times. Each repetition starts a fresh
 driver and must report the exact pinned route, rate, geometry, count
 and zero reused frames. Preserve both executable hashes. Include staging
 and file sync in the driver time. Hold on a mismatched pin, fallback,
