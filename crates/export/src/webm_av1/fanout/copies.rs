@@ -56,6 +56,7 @@ impl Copies<'_> {
     // later file just to discard it at publication. Drop the remaining file
     // handles before their stage guards remove the private names.
     pub(super) fn finish_with(&mut self, copies: Vec<Out<'static>>, bytes: u64, mut webm: impl FnMut() -> Option<Result<StagedMovie>>) {
+        let mixed = self.targets.iter().any(|(output, _)| output.format == OutputFormat::WebM);
         let mut stages = self.mirrors.drain(..);
         let mut files = copies.into_iter();
         for &(output, _) in self.targets {
@@ -80,6 +81,12 @@ impl Copies<'_> {
                 let Some(stage) = stages.next() else { break };
                 stage
             };
+            // Mixed AV1 finalizes after primary publication. Stop may have
+            // arrived in the last seek, worker join or sync, even when no
+            // next slot remains. Keep the earlier completed prefix only.
+            if mixed && self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
             self.ready.push(stage);
         }
     }

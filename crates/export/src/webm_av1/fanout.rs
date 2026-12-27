@@ -165,6 +165,28 @@ impl Drop for StagedMovie {
     }
 }
 
+// Broadcast uses write_all on each matching follower. A slow final copy
+// may require many partial writes without returning to the group loop.
+struct FollowerSink<'a, W> {
+    file: W,
+    stop: Option<&'a AtomicBool>,
+}
+
+impl<W: Write> Write for FollowerSink<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Some(stop) = self.stop else { return self.file.write(bytes) };
+        if stop.load(Ordering::Relaxed) {
+            // Interrupted would turn write_all into an endless retry.
+            return Err(std::io::Error::other("WebM follower stopped"));
+        }
+        self.file.write(&bytes[..bytes.len().min(BORROW_PACKET_BYTES)])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 // Once a group is mixed the queue can only shrink. Account for actual
 // descriptor capacity once, compacting a very long consumed prefix only
 // when necessary. A later split never copies or recharges the suffix.
@@ -262,8 +284,10 @@ impl Writer {
         }
         // Identical tracks also have identical headers and segment lengths.
         // Each destination keeps its own file, journal and final seek.
-        let copies = later.iter_mut().filter(|w| w.soundtrack == self.soundtrack).map(|w| &mut w.file).collect();
-        let mut out = Broadcast { first: &mut self.file, copies };
+        let stop = job.options.stop;
+        let first = FollowerSink { file: &mut self.file, stop };
+        let copies = later.iter_mut().filter(|w| w.soundtrack == self.soundtrack).map(|w| FollowerSink { file: &mut w.file, stop }).collect();
+        let mut out = Broadcast { first, copies };
         write_clusters(&mut out, &mut self.len, &mut blocks, |b| *b)?;
         let copied = out.copies.len();
         drop(out);
@@ -514,6 +538,12 @@ impl Av1Muxes for Batch<'_> {
                     break;
                 }
             }
+        }
+        // A stop during the very last write has no next soundtrack or
+        // sample to catch it. Discard incomplete histories before any wait.
+        if job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            self.abandon();
+            return;
         }
         self.release_group();
         // A pressure split can be inside the final admission group. Keep
@@ -888,6 +918,75 @@ mod tests {
             assert_eq!(POOL.receipt().live, 0);
             assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
             assert!(batch.completed(&mut Report::default()).is_empty());
+        });
+    }
+
+    #[test]
+    fn stop_during_the_last_short_write_prevents_retrying_or_forwarding_the_remainder() {
+        struct Slow<'a>(&'a AtomicBool, Vec<u8>);
+        impl Write for Slow<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::Relaxed), "retried a cancelled sink");
+                let n = bytes.len().min(3);
+                self.1.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let flag = AtomicBool::new(false);
+        let stop = Some(&flag);
+        let mut slow = Slow(&flag, vec![]);
+        let mut first = vec![];
+        let mut out = Broadcast {
+            first: FollowerSink { file: &mut first, stop },
+            copies: vec![FollowerSink { file: &mut slow, stop }],
+        };
+        // The first file accepted one chunk. Broadcast drops the failed
+        // copy, then the first writer must refuse the remaining chunks too.
+        let payload = vec![7; 2 * BORROW_PACKET_BYTES];
+        let error = out.write_all(&payload).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(out.copies.is_empty());
+        drop(out);
+        assert!(slow.1.len() < first.len() && first.len() < payload.len());
+        assert!(payload.starts_with(&first) && first.starts_with(&slow.1));
+    }
+
+    #[test]
+    fn stop_inside_the_final_mixed_trailer_preserves_only_the_previous_stage() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        fn cancel(_: &str, _: Vec<u8>) {
+            STOP.store(true, Ordering::Relaxed);
+        }
+
+        with_job(|cx, window, mp4, webm, _| {
+            for (first, last) in [(mp4, webm), (webm, mp4)] {
+                STOP.store(false, Ordering::Relaxed);
+                let dir = tempfile::tempdir().unwrap();
+                let paths = ["first", "last"].map(|name| dir.path().join(name));
+                let targets = [(first, paths[0].to_str().unwrap()), (last, paths[1].to_str().unwrap())];
+                let mut batch = Batch::new(&targets, Some(&STOP), FrameRate::FPS_30, 1);
+                let mut mirrors = batch.start(cx, Some(&[1]));
+                let trap = crate::out::create(&cancel, None, targets[1].1);
+                if last.format == OutputFormat::WebM {
+                    batch.active[0].file = trap;
+                } else {
+                    mirrors[0] = trap;
+                }
+                mirrors[0].write_all(&[1]).unwrap();
+                batch.sample(cx, WriteSample { data: &[1], duration: 1, composition_offset: 0, is_sync: true }, window);
+                batch.finish_copies(mirrors, 1);
+                let ready = batch.completed(&mut Report { frames: 1, bytes: 1, ..Default::default() });
+                assert!(STOP.load(Ordering::Relaxed));
+                assert_eq!(ready.len(), 1);
+                assert_eq!(ready[0].report.as_ref().unwrap().path, targets[0].1);
+                drop(ready);
+                assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+            }
         });
     }
 
