@@ -202,13 +202,13 @@ impl Picture {
         }
         for band in main10_bands(dst, stride, row) {
             copied.slot += read_rows(*reader, band, stride, 0..row).map_err(failed)?;
-            for line in band.chunks_exact(stride) {
-                // A single bit outside the ten-bit field survives OR. Keep
-                // the validity branch outside the inner loop on valid rows.
-                let low = line[..row].as_chunks::<2>().0.iter().fold(0_u8, |bits, word| bits | word[0]);
-                if low & 0x3f != 0 {
-                    return Err(format!("expected high-aligned P010LE samples in plane {index}"));
-                }
+            let valid = if stride == row {
+                p010_aligned(band)
+            } else {
+                band.chunks_exact(stride).all(|line| p010_aligned(&line[..row]))
+            };
+            if !valid {
+                return Err(format!("expected high-aligned P010LE samples in plane {index}"));
             }
         }
         Ok(copied)
@@ -312,6 +312,14 @@ impl Picture {
 
 const PITCHED_ROWS: usize = 64;
 
+// The active span contains whole little-endian words. A forbidden bit
+// survives OR in its lane. Byte arrays need no alignment from CoreVideo.
+fn p010_aligned(active: &[u8]) -> bool {
+    let (groups, tail) = active.as_chunks::<8>();
+    let bits = groups.iter().fold(0_u64, |bits, &group| bits | u64::from_le_bytes(group));
+    bits & 0x003f_003f_003f_003f == 0 && tail.iter().step_by(2).all(|byte| byte & 0x3f == 0)
+}
+
 // Keep validation (or the planar luma shift) close to the write into
 // CoreVideo. For padded planes use the existing vectored I/O boundary.
 // The caller has already checked the pitch and the whole mapping.
@@ -365,14 +373,29 @@ fn read_rows(reader: &mut dyn Read, dst: &mut [u8], stride: usize, active: std::
             IoSliceMut::new(bytes)
         });
         let mut rest = &mut slices[..count];
-        while !rest.is_empty() {
+        let mut remaining = count * active.len();
+        while remaining != 0 {
             match reader.read_vectored(rest) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) if n > remaining => return Err(io::ErrorKind::InvalidData.into()),
                 Ok(n) => {
                     read += n as u64;
-                    IoSliceMut::advance_slices(&mut rest, n);
+                    remaining -= n;
+                    // A complete read needs no second walk of the descriptors.
+                    if remaining != 0 {
+                        IoSliceMut::advance_slices(&mut rest, n);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    // A prior short read may have stopped within a sample.
+                    // Only the unread suffixes are still in the descriptors.
+                    for suffix in rest {
+                        reader.read_exact(suffix)?;
+                        read += suffix.len() as u64;
+                    }
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -624,6 +647,35 @@ mod tests {
     }
 
     #[test]
+    fn p010_validates_each_lane_and_the_last_pair_without_reading_pitch_padding() {
+        let picture = Picture { width: 66, height: 6, ten_bit: true };
+        let row = picture.row_bytes();
+        for index in 0..2 {
+            let len = picture.plane_bytes(index, row).unwrap();
+            // Every legitimate bit is set. The last UV row ends with
+            // two words outside the last complete group of four.
+            let mut wire = [0xc0, 0xff].repeat(len / 2);
+            for stride in [row, row + 2] {
+                let mut dst = vec![0xff; picture.plane_bytes(index, stride).unwrap()];
+                let import = picture.fill_plane(index, stride, &mut dst, &mut Input::Surface(&mut wire.as_slice())).unwrap();
+                assert_eq!(import.slot, len as u64);
+                assert_eq!((import.scratch, import.repacked), (0, 0));
+                for line in dst.chunks_exact(stride) {
+                    assert_eq!(&line[..row], &wire[..row]);
+                    assert!(line[row..].iter().all(|&byte| byte == 0xff));
+                }
+                for at in [0, 2, 4, 6, row - 2, row, len - 4, len - 2] {
+                    for bit in 0..6 {
+                        wire[at] ^= 1 << bit;
+                        assert!(picture.fill_plane(index, stride, &mut dst, &mut Input::Surface(&mut wire.as_slice())).is_err());
+                        wire[at] ^= 1 << bit;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tight_main10_y_resumes_split_words_and_rejects_bad_fragments_before_refill() {
         struct Split<'a> {
             src: &'a [u8],
@@ -708,6 +760,70 @@ mod tests {
                 assert!(fill(&mut &wire[..len - 1], &mut dst).is_err());
             }
         }
+    }
+
+    #[test]
+    fn pitched_reads_refuse_excess_progress_after_a_short_read() {
+        struct Excess(bool);
+        impl Read for Excess {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("invalid progress cannot trigger scalar fallback")
+            }
+            fn read_vectored(&mut self, dst: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    dst[0][0] = 1;
+                    return Ok(1);
+                }
+                Ok(dst.iter().map(|row| row.len()).sum::<usize>() + 1)
+            }
+        }
+        let mut dst = [0; 10];
+        let err = read_rows(&mut Excess(true), &mut dst, 5, 0..4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn pitched_reads_resume_after_partial_vector_support_without_replaying_a_prefix() {
+        struct Limited<'a> {
+            src: &'a [u8],
+            prefix: usize,
+            error: io::ErrorKind,
+        }
+        impl Read for Limited<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.src.read(dst)
+            }
+            fn read_vectored(&mut self, dst: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+                let n = std::mem::take(&mut self.prefix);
+                if n == 0 {
+                    return Err(self.error.into());
+                }
+                self.src.read(&mut dst[0][..n])
+            }
+        }
+
+        let bytes: Vec<_> = (1..=TEN.wire_bytes() / 2).flat_map(|i| (i as u16).to_le_bytes()).collect();
+        let mut wire = bytes.clone();
+        wire.extend([0xde, 0xad]);
+        let mut src = Limited { src: &wire, prefix: 3, error: io::ErrorKind::Unsupported };
+        let mut input = Input::Planar(&mut src);
+        let mut receipt = Import::default();
+        for (index, stride) in [(0, 10), (1, 14)] {
+            let mut actual = vec![0xff; TEN.plane_bytes(index, stride).unwrap()];
+            let mut expected = actual.clone();
+            TEN.pack(index, stride, &mut expected, &bytes).unwrap();
+            receipt.add(TEN.fill_plane(index, stride, &mut actual, &mut input).unwrap());
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(src.src, &[0xde, 0xad]);
+        assert_eq!(receipt.slot, bytes.len() as u64);
+        assert_eq!(receipt.repacked, receipt.slot);
+        assert_eq!(receipt.scratch, receipt.slot / 3);
+
+        let mut failed = Limited { src: &wire, prefix: 3, error: io::ErrorKind::BrokenPipe };
+        let mut dst = vec![0; TEN.plane_bytes(0, 10).unwrap()];
+        assert!(TEN.fill_plane(0, 10, &mut dst, &mut Input::Planar(&mut failed)).is_err());
+        assert_eq!(failed.src, &wire[3..]);
     }
 
     #[test]
