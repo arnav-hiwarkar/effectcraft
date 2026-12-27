@@ -1,3 +1,5 @@
+mod strip;
+
 use super::{Colour, Format, Plane, Surface, WriteError};
 use crate::Image;
 use crate::yuv::{Codes420, Frame420, Planes, UNIT8, Yuv420, rgba_to_yuv420_bits};
