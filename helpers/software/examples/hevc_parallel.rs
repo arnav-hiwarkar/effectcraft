@@ -33,7 +33,7 @@ fn main() -> io::Result<()> {
         if mode == "require-screen" {
             let [accepted] = screen::compare(install, Path::new(directory), Path::new(check), [(Provider::KvazaarHevcScreen, "screen")])?;
             if !accepted {
-                return Err(io::Error::other("screen recipe rejected by the size or decoded PSNR guard"));
+                return Err(io::Error::other("screen recipe rejected by the size, time or decoded PSNR guard"));
             }
             return Ok(());
         }
@@ -45,7 +45,7 @@ fn main() -> io::Result<()> {
         };
         let accepted = screen::run(install, Path::new(directory), Path::new(check))?;
         if require.is_some_and(|i| !accepted[i]) {
-            return Err(io::Error::other("parallel recipe rejected by the size or decoded PSNR guard"));
+            return Err(io::Error::other("parallel recipe rejected by the size, time or decoded PSNR guard"));
         }
         return Ok(());
     }

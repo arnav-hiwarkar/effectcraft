@@ -1,4 +1,4 @@
-//! Compare each signalled parallel layout with the unforced CLI on identical
+//! Compare each signalled layout with the default layout at the same thread budget on identical
 //! generated I420 samples. Every decision is per scene, including the worst
 //! frame on any plane. A rejected candidate is a valid measurement.
 use std::fs::File;
@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use effectcraft_software::{HevcParallelism, Install, Picture, Provider, Request, encode_into};
 
@@ -39,6 +39,7 @@ fn loss(base: u64, candidate: u64) -> f64 {
 
 struct ResultRow {
     bytes: u64,
+    adapter: Duration,
     errors: Errors,
 }
 
@@ -49,11 +50,15 @@ impl ResultRow {
             loss(total(self), total(candidate))
         });
         let worst = self.errors.iter().flatten().zip(candidate.errors.iter().flatten()).map(|(&a, &b)| loss(a, b)).fold(f64::NEG_INFINITY, f64::max);
-        let pass = candidate.bytes * 100 <= self.bytes * 105 && pooled.iter().all(|&d| d <= 0.10) && worst <= 0.50;
+        // A single short run can veto a candidate, never prove a speedup.
+        let slower_and_larger = candidate.adapter > self.adapter && candidate.bytes > self.bytes;
+        let pass = !slower_and_larger && candidate.bytes * 100 <= self.bytes * 105 && pooled.iter().all(|&d| d <= 0.10) && worst <= 0.50;
         println!(
-            "bytes={}->{} loss_YUV_dB={pooled:.4?} worst_loss_dB={worst:.4} decision={}",
+            "bytes={}->{} adapter_ns={}->{} slower_and_larger={slower_and_larger} loss_YUV_dB={pooled:.4?} worst_loss_dB={worst:.4} decision={}",
             self.bytes,
             candidate.bytes,
+            self.adapter.as_nanos(),
+            candidate.adapter.as_nanos(),
             if pass { "pass" } else { "reject" }
         );
         pass
@@ -129,7 +134,8 @@ fn measure(install: &Install<'_>, request: Request, input: &[u8], dir: &Path, ch
             Ok(())
         },
     )?;
-    println!("{name} adapter_ms={} bytes={}", start.elapsed().as_millis(), receipt.payload_bytes);
+    let adapter = start.elapsed();
+    println!("{name} adapter_ms={} bytes={}", adapter.as_millis(), receipt.payload_bytes);
     let grid = match request.hevc_parallelism() {
         None => [0, 0],
         Some(HevcParallelism::Wavefront { .. }) => [1, 1],
@@ -141,12 +147,12 @@ fn measure(install: &Install<'_>, request: Request, input: &[u8], dir: &Path, ch
         return Err(io::Error::other("incomplete or invalid parallel comparison"));
     }
     let decoded = File::open(dir.join(format!("{name}.yuv")))?;
-    Ok(ResultRow { bytes: receipt.payload_bytes, errors: errors(input, decoded, pixels)? })
+    Ok(ResultRow { bytes: receipt.payload_bytes, adapter, errors: errors(input, decoded, pixels)? })
 }
 
 pub(super) fn run(install: Install<'_>, dir: &Path, checker: &Path) -> io::Result<[bool; 2]> {
     let accepted = compare(install, dir, checker, [(Provider::KvazaarHevcWpp, "wpp"), (Provider::KvazaarHevcTiles, "tiles")])?;
-    println!("synthetic size and PSNR screen passed: wpp={} tiles={}", accepted[0], accepted[1]);
+    println!("synthetic size, time and PSNR screen passed: wpp={} tiles={}", accepted[0], accepted[1]);
     Ok(accepted)
 }
 
@@ -174,8 +180,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_joint_regression_inside_size_tolerance_at_identical_quality() {
+        let base = ResultRow { bytes: 1000, adapter: Duration::from_millis(10), errors: [[100; 3]; FRAMES] };
+        let mut trial = ResultRow { bytes: 1030, ..base };
+        assert!(base.accepts(&trial));
+        trial.adapter += Duration::from_micros(1);
+        assert!(!base.accepts(&trial));
+        trial.bytes = base.bytes;
+        assert!(base.accepts(&trial));
+    }
+
+    #[test]
     fn rejects_more_bytes_or_a_single_chroma_dip_even_when_other_planes_improve() {
-        let row = || ResultRow { bytes: 1000, errors: [[100; 3]; FRAMES] };
+        let row = || ResultRow { bytes: 1000, adapter: Duration::ZERO, errors: [[100; 3]; FRAMES] };
         let mut trial = row();
         trial.errors[1][2] = 113;
         trial.errors[0] = [0; 3];
@@ -193,11 +210,11 @@ mod tests {
     fn exact_planes_and_wrong_frame_counts_are_distinct() {
         let input = [32; FRAMES * 6];
         let zero = errors(&input, &input[..], 4).unwrap();
-        let row = ResultRow { bytes: 100, errors: zero };
+        let row = ResultRow { bytes: 100, adapter: Duration::ZERO, errors: zero };
         assert!(row.accepts(&row));
         let mut changed = input;
         changed[5] += 1;
-        assert!(!row.accepts(&ResultRow { bytes: 90, errors: errors(&input, &changed[..], 4).unwrap() }));
+        assert!(!row.accepts(&ResultRow { bytes: 90, errors: errors(&input, &changed[..], 4).unwrap(), ..row }));
         assert!(errors(&input, &input[1..], 4).is_err());
         assert!(errors(&input[1..], &input[..], 4).is_err());
     }
