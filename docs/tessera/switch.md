@@ -22,6 +22,9 @@ Not in it, on purpose:
   high-quality resized frames directly. Set it to `0` to compare with staged packing or `1` to also
   enable the broader sink experiment. The encoder timing label counts successful direct Main10 packs,
   including repeated work in separate passes. Unsupported geometry still uses staged packing.
+  Eligible strict software HEVC jobs can also pack [byte rows](sink.md) directly at native
+  even geometry. The encoder description counts successful row packs. Setting the sink to
+  `0` disables both automatic paths. The umbrella opt-out also disables automatic HEVC byte rows.
 * parallel image sequences, controlled independently by `EFFECTCRAFT_SEQUENCE_PARALLEL`
 * splice replay, even groups, encoder priors, saliency, AV1 holds and PNG levels, which change the file
 * GPU switches and the memory and process budgets, which need their own trials
