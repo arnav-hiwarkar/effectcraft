@@ -906,7 +906,9 @@ impl<'c, 'a> Stream<'c, 'a> {
 
     /// Read once, before choosing a renderer or sending any samples to the muxer.
     /// A full set of hits from different encodes could still splice rate histories.
-    fn history(&self) -> Option<(Piece, History)> {
+    fn history(&self, clock: Option<TrackClock>) -> Option<(Piece, History)> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = clock;
         if !self.history_fits() || !self.kept.cache.has_encoded() {
             return None;
         }
@@ -925,11 +927,31 @@ impl<'c, 'a> Stream<'c, 'a> {
                 // regular payload cap. It is still safe to index that movie.
                 if bytes > self.buffer_limit() as u64 {
                     let cursor = self.kept.cache.open_history(key, bytes, self.total as usize, self.cx.job.options.stop)?;
+                    self.preflight_movie(clock?, cursor.timings())?;
+                    if !self.kept.replay_valid_revision() {
+                        return None;
+                    }
                     self.cx.decide_as_kept(on);
                     return Some((piece, History::File(Box::new(cursor))));
                 }
             }
             let read = self.schedule(std::iter::once(Some(piece))).pop()??;
+            #[cfg(not(target_arch = "wasm32"))]
+            let unit = if let Some(clock) = clock {
+                let (unit, sources) = self.kept.cache.get_encoded_with_sources(read.key, read.bytes, read.packets, MAX_PIECE)?;
+                if unit.packets.iter().any(|p| p.data.is_empty()) {
+                    return None;
+                }
+                self.preflight_movie(clock, unit.packets.iter().map(|p| (p.key, p.offset, p.after)))?;
+                if !self.kept.replay_valid_revision() {
+                    return None;
+                }
+                lock(&self.kept.segments).retain(sources)?;
+                unit
+            } else {
+                self.read(read)?
+            };
+            #[cfg(target_arch = "wasm32")]
             let unit = self.read(read)?;
             self.cx.decide_as_kept(on);
             Some((piece, History::Memory(unit)))
@@ -1513,12 +1535,22 @@ pub(crate) struct Runs<'s, 'c, 'a> {
 
 impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub fn new(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize) -> Self {
+        Self::planned(stream, total, ahead, None)
+    }
+
+    /// The initial encoder supplies the same clock used for the MP4 track
+    /// edit. Never infer its reorder delay from the cached first packet.
+    pub fn movie(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize, step: i64, delay: i64) -> Self {
+        Self::planned(stream, total, ahead, Some(TrackClock { step, delay }))
+    }
+
+    fn planned(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize, clock: Option<TrackClock>) -> Self {
         let mut read = VecDeque::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut file = None;
         let make = || vec![Piece::Make { start: 0, end: total }];
         let pieces = match stream {
-            Some(s) if s.whole => match s.history() {
+            Some(s) if s.whole => match s.history(clock) {
                 Some((piece, unit)) => {
                     match unit {
                         History::Memory(unit) => read.push_back(Some(unit)),
