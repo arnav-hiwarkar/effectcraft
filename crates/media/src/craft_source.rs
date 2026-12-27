@@ -2199,11 +2199,17 @@ impl PacketVideoState {
     }
 }
 
+struct ParkedCursor {
+    cursor: Box<PacketVideoState>,
+    required_budget: usize,
+    remaining_reads: usize,
+}
+
 struct PacketVideoState {
     decoder: TrackDecoder,
     // At most one other live H.264 reference chain. The parked cursor never
     // owns another cursor or any emitted pictures.
-    parked: Option<Box<PacketVideoState>>,
+    parked: Option<ParkedCursor>,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     hardware: hardware::Route,
     next_decode_idx: usize,
@@ -2230,6 +2236,17 @@ struct PacketVideoState {
 }
 
 impl PacketVideoState {
+    // Count demand rather than clocks. A single continuing clip should not
+    // retain the other clip's reference chain until the next keyframe.
+    fn age_cursor(&mut self, budget: usize) {
+        let Some(slot) = self.parked.as_mut() else { return };
+        if budget < slot.required_budget || slot.remaining_reads == 0 {
+            self.parked = None;
+        } else {
+            slot.remaining_reads -= 1;
+        }
+    }
+
     /// A -> B -> A+1 deep inside two distant GOPs. Keep B's codec references
     /// instead of repeatedly reconstructing its entire prefix. Only restart
     /// the incoming decoder on the first switch. Both use the same track index.
@@ -2254,10 +2271,12 @@ impl PacketVideoState {
         let Some(picture) = cached_picture(&active.decoded, track.samples[last].pts, false) else { return };
         // Estimate headroom for the extra codec references from a real frame.
         // Keep one single-threaded decoder and share the movie and sample index.
-        if picture.frame.byte_size() > (budget / 64).min(4 << 20) {
+        let required_budget = picture.frame.byte_size().saturating_mul(64).max(64 << 20);
+        if required_budget > budget.min(256 << 20) {
             return;
         }
-        let mut incoming = if let Some(cursor) = active.parked.take() {
+        let mut incoming = if let Some(slot) = active.parked.take() {
+            let cursor = slot.cursor;
             if cursor.gop_start_idx != sync
                 || cursor.last_target.and_then(|i| i.checked_add(1)) != Some(target)
                 || cursor.emitted_max_pts.is_none_or(|pts| pts >= track.samples[target].pts)
@@ -2283,7 +2302,7 @@ impl PacketVideoState {
         active.decoded.clear();
         active.cached_bytes = 0;
         std::mem::swap(active, &mut incoming);
-        active.parked = Some(incoming);
+        active.parked = Some(ParkedCursor { cursor: incoming, required_budget, remaining_reads: WARM_FRAMES });
     }
 
     // A reset is imminent. Move only already emitted pictures, leaving the
@@ -2623,9 +2642,7 @@ impl MediaSource for CraftMediaSource {
         // reset and clear their cache for the same full-quality picture.
         let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
         let want_draft = req.scale < 0.99 && supports_draft;
-        if want_draft || budget < (64 << 20) {
-            state.parked = None;
-        }
+        state.age_cursor(if want_draft { 0 } else { budget });
         // Release an over-budget warm block even on an active-cache hit, so a
         // zero-budget request does not retain it until the next miss.
         if state.warm.bytes > budget / 2 {
@@ -6186,6 +6203,22 @@ mod tests {
         assert_eq!(reads(), after_switch, "alternation reconstructed an already paid prefix");
         with_read_ahead(0, || media.video_frame(FrameRequest::full(Tick::from_units(110, 25)))).unwrap();
         assert!(reads() > after_switch, "withdrawn budget retained the other cursor");
+
+        let read = |index| {
+            with_read_ahead(128 << 20, || media.video_frame(FrameRequest::full(Tick::from_units(index, 25)))).unwrap();
+        };
+        let parked = || {
+            let video = media.video.as_ref().unwrap().lock().unwrap();
+            matches!(&*video, VideoState::Packet(state) if state.parked.is_some())
+        };
+        for index in [111, 231, 112] {
+            read(index);
+        }
+        assert!(parked(), "a new pair of forward reads could not resume");
+        for _ in 0..=WARM_FRAMES {
+            read(112);
+        }
+        assert!(!parked(), "single-position hits retained the idle decoder");
     }
 
     #[test]
