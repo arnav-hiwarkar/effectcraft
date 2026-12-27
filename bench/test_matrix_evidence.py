@@ -1,0 +1,60 @@
+"""Synthetic chart of four binaries with separately observed contrasts."""
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+from matrix_evidence import RELEASE, STACK, reconcile
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        self.head = "f"*40
+        self.pairs = {"base-codec": ("base", "base-stack"), "head-codec": ("head", "head-stack"),
+                      "application": ("base-stack", "head-stack"), "combined": ("base", "head-stack")}
+        self.gate = SimpleNamespace(FRAMES={"demo": 1}, REGIMES={"demo": "demo"},
+                                    verify_codec=lambda *_: None, evaluate=lambda *_: ({}, []))
+        common = dict(run="1.1", gate="g", generator="p", census="c")
+        arms = {}
+        for i, (key, rev) in enumerate((("base", RELEASE), ("head", self.head))):
+            arms[key] = dict(revision=rev, sha256=str(i)*64)
+            receipt = dict(attempt="1.1", patches=[dict(name=p.name, sha256=d) for p, d in STACK])
+            arms[key+"-stack"] = dict(revision=rev, sha256=str(i+2)*64, receipt=receipt)
+        self.files = {}
+        for key, (a, b) in {"stock": ("base", "head"), **self.pairs}.items():
+            root = Path(".") if key == "stock" else Path(key)
+            self.files[root/"manifest.json"] = dict(**common, base=arms[a], head=arms[b], arms=arms)
+            label = "base/head" if key == "stock" else f"{a} vs {b}"
+            self.files[root/"gate.json"] = dict(comparison=label, mode="fresh-process CPU, disk cache off",
+                                                 errors={}, held={}, scenes={"demo": {}}, status="PASS")
+            rows = [{side: dict(ns=400 if side == "base" else 100) for side in order}
+                    for order in [("base", "plain"), ("plain", "base")] * 2 + [("base", "plain")]]
+            self.files[root/"demo.json"] = dict(plan={}, sources={"demo.ecproj": "a"}, checks={"digest": {}}, rows=rows)
+
+    def result(self, base=RELEASE):
+        return reconcile(Path("."), self.gate, self.pairs, self.files.__getitem__, base, self.head)
+
+    def test_individual_fourfold_wins_do_not_establish_a_tenfold_combined_gain(self):
+        result = self.result()
+        self.assertFalse(result["tenfold_every_scene_and_pair"])
+        self.assertAlmostEqual(result["combined_geomean"], 4)
+        rows = self.files[Path("combined/demo.json")]["rows"]
+        for row in rows:
+            row["base"]["ns"] = 1200
+        self.assertTrue(self.result()["tenfold_every_scene_and_pair"])
+        rows[-1]["base"]["ns"] = 900
+        self.assertFalse(self.result()["tenfold_every_scene_and_pair"])
+
+    def test_wrong_release_and_mixed_attempt_cannot_supply_evidence(self):
+        with self.assertRaises(ValueError):
+            self.result("a"*40)
+        self.files[Path("application/manifest.json")]["run"] = "1.2"
+        with self.assertRaises(ValueError):
+            self.result()
+
+    def test_cross_contrast_input_change_or_prior_hold_withholds_aggregate(self):
+        sources = self.files[Path("combined/demo.json")]["sources"]
+        sources["demo.ecproj"] = "b"
+        self.assertNotIn("combined_geomean", self.result())
+        sources["demo.ecproj"] = "a"
+        self.files[Path("head-codec/gate.json")].update(held={"demo": ["changed decode"]}, status="HOLD")
+        self.assertNotIn("combined_geomean", self.result())

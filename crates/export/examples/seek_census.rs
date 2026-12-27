@@ -80,12 +80,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let after = gop_stats();
     let pictures = after.frames - before.frames;
     let packets = after.decoded - before.decoded;
+    let decode_ns = after.decode_ns.checked_sub(before.decode_ns).ok_or("decoder clock reset")?;
     if report.frames != total as u64 || pictures == 0 || after.draft != before.draft {
         return Err("incomplete export, uninstrumented decoder or draft pictures".into());
     }
-    println!("output,pictures,packets,seeks,hits,misses,evictions,pictures_per_output,packets_per_output,wall_seconds");
+    println!("output,pictures,packets,seeks,hits,misses,evictions,pictures_per_output,packets_per_output,wall_seconds,decode_ns");
     println!(
-        "{},{pictures},{packets},{},{},{},{},{:.6},{:.6},{:.9}",
+        "{},{pictures},{packets},{},{},{},{},{:.6},{:.6},{:.9},{decode_ns}",
         report.frames,
         after.seeks - before.seeks,
         after.hits - before.hits,

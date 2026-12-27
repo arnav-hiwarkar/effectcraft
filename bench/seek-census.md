@@ -141,3 +141,32 @@ Read `pictures_per_output` for emitted pictures. Legacy `decoded` and
 instrumented source decoders in that process. Zero on generated artwork
 does not establish hardware decoding. A counter reset or draft output
 invalidates a trial. These counts do not establish encoder quality parity.
+
+### Falsify a tenfold seek improvement
+
+Use `--abba` with either timeline set. For example, on a 1,200-frame
+constant-rate source with closed GOPs starting at frames 0 and 600, run
+
+```sh
+python3 bench/export-pair/seek.py source.mp4 base/seek_census head/seek_census long.jsonl --abba --long-gop
+```
+
+This runs five blocks of base, head, head, base per case. The process clock
+includes launch, source probing, composition setup, Export and exit. Export's
+own wall timer is a separate clock. Input hashing and independent verification
+stay outside both clocks. All runs must decode to the same pictures and
+metadata for that case. The default five-pair diagnostic remains available.
+
+Read `matched_abba` only on the final complete record. Each block ratio is
+the sum of both baseline observations divided by the sum of both candidate
+observations. For each clock, compare the median block ratio with the two
+medians grouped by which arm ran first. The tenfold flag requires all six
+values to reach 10. It applies to this case alone. Compare the linear,
+sync and separate-position controls before extrapolating to other footage.
+
+The picture and packet ratios describe work. The optional decoder model
+divides process wall by process wall minus the accumulated decoder intervals
+and takes the median. It assumes that all timed calls disappear and other
+work stays fixed. Calls can overlap and the timer excludes sample reads,
+cache work and lock waits. A missing, zero or process-sized aggregate
+makes the model unavailable. It never contributes to the tenfold flag.

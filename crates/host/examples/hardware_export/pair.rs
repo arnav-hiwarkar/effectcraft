@@ -19,12 +19,25 @@ pub(super) fn adapter(spec: &str) -> Result<VideoAdapter, String> {
     spec.parse()
 }
 
-pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, after: GopStats, control: bool) -> Result<(), String> {
+pub(super) enum Route {
+    Software,
+    Probe,
+    Auto,
+}
+
+pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, after: GopStats, route: Route) -> Result<(), String> {
     let movie = timing.movie.as_deref().ok_or("missing movie evidence")?;
-    let expected = if control {
-        movie.choice == EncoderChoice::BuiltInDefault && movie.probe.is_none()
-    } else {
-        matches!(movie.choice, EncoderChoice::LiveProbeAccepted | EncoderChoice::PreparedSettingsAccepted) && movie.probe.is_some()
+    let hardware = matches!(movie.choice, EncoderChoice::LiveProbeAccepted | EncoderChoice::PreparedSettingsAccepted) && movie.probe.is_some();
+    let expected = match route {
+        Route::Software => movie.choice == EncoderChoice::BuiltInDefault && movie.probe.is_none(),
+        Route::Probe => hardware,
+        // Auto must expose an ordinary software decline to the caller. A
+        // hardware result requires the installed table's exact live key.
+        Route::Auto => {
+            (hardware && movie.probe.is_some_and(|probe| probe.pair_key.is_some()))
+                || (movie.probe.is_none()
+                    && matches!(movie.choice, EncoderChoice::BuiltInDefault | EncoderChoice::OpenDeclined | EncoderChoice::DeclinedBeforeDispatch))
+        }
     };
     if timing.frames == 0 || timing.reused_frames != 0 || timing.gpu_fallback_frames != 0 || !expected {
         return Err(format!("refusing fallback, reuse or unexpected encoder evidence: {}", timing.encoder));
@@ -39,8 +52,13 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, afte
     // The legacy decoded fields counted packet feeds. Preserve that meaning
     // for existing consumers and name the two counters explicitly going forward.
     let packets_per_output = packets as f64 / timing.frames as f64;
-    let row = json!({
+    let mut row = json!({
         "renderer_identity":renderer_identity(&timing.renderer),
+        "stages_s": {
+            "job": timing.wall_seconds, "render": timing.render_seconds,
+            "encode": timing.encode_seconds, "write": timing.write_seconds,
+            "audio": timing.audio_seconds, "encode_write": timing.encode_write_seconds
+        },
         "calibration_key":calibration_key,
         "frames":timing.frames, "render_call_s":elapsed, "encoder":encoder_identity(&timing.encoder),
         "encoder_report":timing.encoder, "renderer":timing.renderer,
@@ -49,6 +67,16 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, afte
         "packets":packets, "packets_per_output":packets_per_output,
         "pictures":pictures, "pictures_per_output":pictures as f64 / timing.frames as f64
     });
+    if matches!(route, Route::Auto)
+        && let Some(helper) = effectcraft_helper_host::video::find_video_helper()
+    {
+        // Outside render_call_s. This is a route check, never a timing trial.
+        row["installed_helper_sha256"] = json!(fingerprint(&helper)?);
+        let table = helper.with_file_name("effectcraft-hardware-v1.json");
+        if table.is_file() {
+            row["installed_table_sha256"] = json!(fingerprint(&table)?);
+        }
+    }
     println!("{row}");
     Ok(())
 }

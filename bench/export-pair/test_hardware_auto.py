@@ -1,0 +1,80 @@
+"""Synthetic installed-route receipts. No helper or device is launched."""
+from argparse import Namespace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from hardware_auto import audit, confirm
+from run import digest
+
+
+class AutoReplay(unittest.TestCase):
+    def setUp(self):
+        self.key = "0000000000000010"
+        self.cpu = dict(choice="BuiltInDefault", frames=30, renderer_identity="cpu",
+                        probe=None, calibration_key=None)
+        self.hw = dict(self.cpu, choice="LiveProbeAccepted", calibration_key=self.key,
+                       probe=dict(pair_key=16, checked_packets=3))
+        self.stale = dict(self.cpu, choice="OpenDeclined", encoder="no matching hardware quality calibration")
+
+    def test_decline_must_have_the_expected_cause_and_software_output(self):
+        expected = dict(self.cpu, movie_sha256="sw")
+        confirm("stale", self.stale, expected, self.key, "sw")
+        for bad in (self.cpu, self.hw, dict(self.stale, encoder="provider busy")):
+            with self.assertRaises(ValueError):
+                confirm("stale", bad, expected, self.key, "sw")
+        with self.assertRaises(ValueError):
+            confirm("stale", self.stale, expected, self.key, "different")
+
+    def test_provider_drift_cannot_reuse_a_good_movie(self):
+        expected = dict(self.hw, movie_sha256="hw")
+        for bad in (self.cpu, dict(self.hw, calibration_key="other"),
+                    dict(self.hw, probe=dict(pair_key=16, checked_packets=1))):
+            with self.assertRaises(ValueError):
+                confirm("auto", bad, expected, self.key, "hw")
+
+    def test_normal_discovery_and_conflicting_generation_are_separate_processes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / "demo/capture"
+            folder.mkdir(parents=True)
+            manifest = folder / "capture.jsonl"
+            manifest.touch()
+            exe = root / "hardware_export"
+            exe.touch()
+            project = root / "project"
+            project.touch()
+            identity = dict(api="nvenc", generation="tested", binaries=dict(helper="bridge", hardware=digest(exe)))
+            index = root / "cohort.json"
+            index.write_text(json.dumps(dict(identity=identity, size=[640, 360], captures=dict(demo=digest(manifest)))))
+            table = root / "candidate.json"
+            table.write_text(json.dumps([dict(api="nvenc", generation="tested", quality=[dict(key=self.key)])]))
+            job = Namespace(calibration=identity, sha256=dict(hardware=digest(exe), project=digest(project)),
+                            comp="Comp", codec="hevc")
+            records = [{}]
+            for arm, row in (("base", self.cpu), ("head", self.hw)):
+                movie = root / arm
+                movie.write_text(arm)
+                records.append(dict(target=500, arm=arm, run=dict(row, movie_sha256=digest(movie))))
+            records.append({})
+            calls = []
+
+            def launch(command, env, timeout):
+                self.assertNotIn("EFFECTCRAFT_AUTO_HARDWARE", env)
+                stale = "EFFECTCRAFT_HW_PAIR_GENERATION" in env
+                mode = command[1]
+                calls.append((mode, stale))
+                auto = mode == "--auto" and not stale
+                Path(command[5]).write_text("head" if auto else "base")
+                row = self.hw if auto else self.stale if stale else self.cpu
+                return json.dumps(dict(row, installed_helper_sha256="bridge", installed_table_sha256=digest(table)))
+
+            args = Namespace(root=root, scene="demo", sha256=digest(index), project=project,
+                             executable=exe, kbps=500, receipt=root / "result")
+            with (patch("hardware_auto.read_capture", return_value=(job, records, [])),
+                  patch("hardware_auto.subprocess.check_output", launch)):
+                audit(args)
+            self.assertEqual(calls, [("--control", False), ("--auto", False), ("--auto", True)])
+            self.assertTrue(json.loads(args.receipt.read_text().splitlines()[-1])["route_verified"])
