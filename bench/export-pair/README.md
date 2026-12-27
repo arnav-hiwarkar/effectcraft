@@ -265,3 +265,31 @@ reach the threshold in every scene. Each contrast has five alternating
 pairs. This report cannot replace the separate five-block HEVC screen
 or give changed bytes matched-quality credit. Treat the artifacts as
 trusted inputs from the fork job and keep the original build receipts.
+
+### Memory policy experiment (Linux x86-64, glibc)
+
+Run `python3 memory_pack.py > copy.jsonl` for five alternating rounds of
+4K NV12-sized copies into a reused private mapping, with and without a
+full immediate CRC reader. The THP arms request MADV_HUGEPAGE on that
+mapping. Advice can fail or succeed without promotion. AnonHugePages is
+process-wide, including the source. The probe times a warm copy, excludes
+first touch and does not time an export.
+
+Run `python3 memory_pack.py /path/to/export-pair > export.jsonl` with
+a binary built from this tree for the full cold CPU comparison. All arms
+request the CPU row sink. Compare the system default against an 8 MiB
+glibc streaming copy threshold, allocator THP advice, both, gap filling
+alone, and all three. Each policy is confined to the export subprocess.
+The glibc threshold applies to eligible bulk copies, not arithmetic
+stores in the conversion loop. The export uses normal allocator arenas,
+not the probe's explicit mapping. No kernel policy or reserved pages
+are required. Loader checks reject unavailable knobs, but cannot prove
+which instructions ran or which export allocations were promoted.
+
+Five pairs per case alternate order. The summary uses the geometric
+mean of median paired render-stage speedups across the full corpus
+plus three 4K H.264 cases. It rejects below 1.10×, any peak RSS ratio
+above 1.10 or any job wall regression above 2%. Drift in file bytes,
+decoded frames or stream description aborts scoring. Inspect individual
+rows for noise and route eligibility. These timings include fallback
+paths. They don't measure warm project reuse, cuts-only, HW or PNG.
