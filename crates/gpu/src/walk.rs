@@ -728,11 +728,9 @@ fn draw_adjustment(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canv
     let (w, h) = (canvas.width, canvas.height);
     let pipe = r.pipe();
     if r.gpu_export
-        && let Some(levels) = pipe.levels
         && pipe.from_blend().is_none()
         && pipe.to_blend().is_none()
-        && let Some((placement, size)) = r.point_adjustment_placement(ctx, layer)
-        && let Some(patch) = ops::AdjustmentPatch::new((w, h), size, &placement, levels, opacity)
+        && let Some(patch) = ops::AdjustmentPatch::new(r, ctx, layer, (w, h), opacity)
     {
         let below = patch.input(e, canvas);
         let mut fx = crate::effects::GpuFx::new(e, below, [0.0; 2], r.opts.scale, pipe.levels);
