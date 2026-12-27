@@ -84,7 +84,7 @@ mod tests {
     fn calibration_cannot_supply_commands_or_downgrade_chroma() {
         let table = json!({
             "api":"qsv", "generation":"driver-test", "quality":[{
-                "key":"0123456789abcdef", "points":4, "worst_scene_bd_pct_yuv":[0,1,2],
+                "key":"0123456789abcdef", "points":4, "worst_scene_bd_pct_yuv":[0,1,2], "worst_scene_bd_pct_vmaf":1,
                 "median_speed_vs_patched_sw":1.6, "independent_decode_and_metadata_passed":true
             }]
         });
@@ -100,6 +100,9 @@ mod tests {
             invalid["quality"].as_array_mut().unwrap().push(extra);
             assert!(parse(json!([invalid])).is_none());
         }
+        let mut legacy = table.clone();
+        legacy["quality"][0].as_object_mut().unwrap().remove("worst_scene_bd_pct_vmaf");
+        assert!(parse(json!([legacy])).is_none());
         let mut unsafe_path = table.clone();
         unsafe_path["program"] = json!("relative-helper");
         assert!(parse(json!([unsafe_path])).is_none());

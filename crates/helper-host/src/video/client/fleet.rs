@@ -23,6 +23,7 @@ struct Quality {
     key: String,
     points: u32,
     worst_scene_bd_pct_yuv: [f64; 3],
+    worst_scene_bd_pct_vmaf: f64,
     median_speed_vs_patched_sw: f64,
     independent_decode_and_metadata_passed: bool,
 }
@@ -32,7 +33,7 @@ impl Quality {
         self.points >= 4
             && self.independent_decode_and_metadata_passed
             && self.median_speed_vs_patched_sw >= 1.5
-            && self.worst_scene_bd_pct_yuv.iter().all(|&v| v > -100.0 && v <= 2.0)
+            && self.worst_scene_bd_pct_yuv.into_iter().chain([self.worst_scene_bd_pct_vmaf]).all(|v| v > -100.0 && v <= 2.0)
     }
 }
 
@@ -164,6 +165,7 @@ mod tests {
                 key: key.into(),
                 points: 4,
                 worst_scene_bd_pct_yuv: [0.0, -0.5, 2.0],
+                worst_scene_bd_pct_vmaf: 1.0,
                 median_speed_vs_patched_sw: 1.5,
                 independent_decode_and_metadata_passed: true,
             }),
@@ -224,6 +226,9 @@ mod tests {
         let mut p = profile();
         p.quality[1].worst_scene_bd_pct_yuv[2] = 2.01;
         assert!(p.lane(10).is_none());
+        let mut p = profile();
+        p.quality[0].worst_scene_bd_pct_vmaf = 2.01;
+        assert!(p.lane(11).is_none());
         let mut p = profile();
         p.seconds[..2].fill([2.0, 9.0, 3.0, 9.0, 9.5]);
         assert!(p.lane(10).is_some());

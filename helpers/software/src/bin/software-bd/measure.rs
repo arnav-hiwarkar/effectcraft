@@ -126,24 +126,45 @@ fn pooled(source: &Source, distorted: &str) -> io::Result<(PathBuf, PathBuf, [f6
     Ok((reference, decoded, planes, holds))
 }
 
-/// Pooled Y, U and V PSNR alone. No external program runs.
-pub(super) fn planes(source: &Source, distorted: &str) -> Result<Vec<f64>, &'static str> {
-    pooled(source, distorted).map(|(_, _, planes, _)| planes.to_vec()).map_err(|why| {
-        eprintln!("measurement failed: {why}");
-        "could not score decoded pair"
-    })
-}
-
-fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
-    let (reference, decoded, planes, holds) = pooled(source, distorted)?;
+fn with_scratch<T>(run: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     let dir = std::env::temp_dir().join(format!("software-bd-{}", std::process::id()));
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir)?;
-    let result = perceptual(source, &reference, &decoded, &dir, &holds);
+    let result = run(&dir);
     fs::remove_dir_all(dir)?;
-    Ok([planes.as_slice(), &result?].concat())
+    result
+}
+
+/// Installation evidence uses every native I420 picture, including holds.
+/// The caller supplies the trusted executable separately from the data rows.
+pub(super) fn hardware(source: &Source, distorted: &str, ffmpeg: &Path) -> Result<Vec<f64>, &'static str> {
+    with_scratch(|dir| {
+        let (reference, decoded, planes, _) = pooled(source, distorted)?;
+        let size = format!("{}x{}", source.width, source.height);
+        let mut cmd = Command::new(ffmpeg);
+        cmd.current_dir(dir).args(["-nostdin", "-v", "error", "-xerror"]);
+        for path in [decoded, reference] {
+            cmd.args(["-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", &size, "-i"]).arg(path);
+        }
+        let graph = "[0:v][1:v]libvmaf=model=version=vmaf_v0.6.1:log_fmt=csv:log_path=scores.csv:shortest=1:repeatlast=0[v]";
+        if !cmd.args(["-filter_complex", graph, "-map", "[v]", "-f", "null", "-"]).status()?.success() {
+            return Err(invalid("hardware comparison requires FFmpeg with libvmaf"));
+        }
+        let score = vmaf(BufReader::new(File::open(dir.join("scores.csv"))?), source.frames)?;
+        Ok(vec![planes[0], planes[1], planes[2], score])
+    })
+    .map_err(|why| {
+        eprintln!("measurement failed: {why}");
+        "could not score hardware comparison"
+    })
+}
+
+fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
+    let (reference, decoded, planes, holds) = pooled(source, distorted)?;
+    let result = with_scratch(|dir| perceptual(source, &reference, &decoded, dir, &holds))?;
+    Ok([planes.as_slice(), &result].concat())
 }
 
 pub(super) fn score(source: &Source, distorted: &str) -> Result<Vec<f64>, &'static str> {
