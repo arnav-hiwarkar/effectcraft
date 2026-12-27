@@ -438,6 +438,106 @@ fn straight_cuts_follow_timeline_order_even_when_the_output_has_the_original_len
     assert_eq!(std::fs::read(path).unwrap(), original.as_ref());
 }
 
+fn split_imports(pool: &MediaPool, clip: &ProResIntermediate) -> (Project, ItemId, ItemId) {
+    let (mut p, id, _) = import(pool, clip, "first.mov");
+    // The second import deliberately owns a separate allocation.
+    let (f, _) = pool.probe_and_add_bytes("second.mov", clip.bytes().to_vec().into(), false).unwrap();
+    let item = p.add_item("Second", Label::Aqua, None, ItemKind::Footage(f));
+    let c = p.comp(id).unwrap().clone();
+    let mut tail = build::layer(&mut p, &c, "Second", LayerSource::Footage { item }, (c.width, c.height), None);
+    tail.in_point = c.frame_rate.tick_of(5);
+    let layers = &mut p.comp_mut(id).unwrap().layers;
+    layers[0].out_point = tail.in_point;
+    layers.push(tail);
+    (p, id, item)
+}
+
+#[test]
+fn prores_duplicate_imports_replan_after_trim_and_slip() {
+    let pool = MediaPool::new();
+    let output = proxy();
+    let settings = RenderSettings::default();
+    let clip = make(&pool, &output);
+    let original = clip.bytes();
+    let source = craft_media::isobmff::open(original.as_ref()).unwrap();
+    let (mut p, id, _) = split_imports(&pool, &clip);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("cuts.mov");
+    let run = |p: &Project| {
+        let j = job(p, id, &pool, &settings, &output, dest.to_str().unwrap());
+        block_on(clip.export(&j, &mut |_| true)).unwrap().timing.encoder
+    };
+    assert!(run(&p).contains("original MOV bytes"));
+    assert_eq!(std::fs::read(&dest).unwrap(), original.as_ref());
+
+    let rate = p.comp(id).unwrap().frame_rate;
+    p.comp_mut(id).unwrap().work_area = (rate.tick_of(3), rate.tick_of(8));
+    // Same output length and same handles. Slipping the second import
+    // moves its first picture from the bright section to the dark one.
+    for (offset, expected) in [(0, [3, 4, 5, 6, 7]), (5, [3, 4, 0, 1, 2])] {
+        p.comp_mut(id).unwrap().layers[1].start_time = rate.tick_of(offset);
+        assert!(run(&p).contains("remuxed original samples"));
+        let bytes = std::fs::read(&dest).unwrap();
+        let movie = craft_media::isobmff::open(bytes.as_slice()).unwrap();
+        assert_eq!(movie.tracks[0].samples.len(), expected.len());
+        for (i, src) in expected.into_iter().enumerate() {
+            assert_eq!(movie.tracks[0].samples[i].pts, i as i64 * rate.den);
+            assert_eq!(movie.read_sample(bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, src).unwrap());
+        }
+    }
+}
+
+#[test]
+fn prores_duplicate_imports_recheck_each_item_even_after_coalescing() {
+    let pool = MediaPool::new();
+    let output = proxy();
+    let settings = RenderSettings::default();
+    let clip = make(&pool, &output);
+    let (p, id, second) = split_imports(&pool, &clip);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out.mov");
+    let path = dest.to_str().unwrap();
+    let copied = |p: &Project| {
+        let j = job(p, id, &pool, &settings, &output, path);
+        block_on(clip.export(&j, &mut |_| true)).unwrap().timing.encoder.contains("passthrough")
+    };
+    let mut edited = p.clone();
+    let ItemKind::Footage(f) = &mut edited.item_mut(second).unwrap().kind else { panic!("expected footage") };
+    // Sharing the first path cannot vouch for a different interpretation.
+    f.path = "first.mov".into();
+    assert!(copied(&edited));
+    let ItemKind::Footage(f) = &mut edited.item_mut(second).unwrap().kind else { panic!("expected footage") };
+    f.loop_count = 2;
+    assert!(!copied(&edited));
+    let mut edited = p.clone();
+    let ItemKind::Footage(f) = &mut edited.item_mut(second).unwrap().kind else { panic!("expected footage") };
+    f.pixel_aspect = 2.0;
+    assert!(!copied(&edited));
+
+    // Change only the file type minor version. Same length, decodable
+    // pictures and native geometry, but no longer the sealed movie.
+    let mut changed = clip.bytes().to_vec();
+    assert_eq!(&changed[4..8], b"ftyp");
+    changed[15] ^= 1;
+    let changed: Arc<[u8]> = changed.into();
+    pool.add_bytes("second.mov", changed.clone());
+    assert!(!copied(&p));
+    pool.add_bytes("second.mov", clip.bytes());
+    assert!(copied(&p));
+
+    std::fs::write(&dest, b"previous").unwrap();
+    let j = job(&p, id, &pool, &settings, &output, path);
+    let error = block_on(clip.export(&j, &mut |progress| {
+        if progress.done == progress.total {
+            pool.add_bytes("second.mov", changed.clone());
+        }
+        true
+    }))
+    .unwrap_err();
+    assert!(error.to_string().contains("Source changed"), "{error}");
+    assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+}
+
 #[test]
 fn replacing_registered_bytes_requires_a_fresh_native_interpretation() {
     use effectcraft_render::FootageSource;
