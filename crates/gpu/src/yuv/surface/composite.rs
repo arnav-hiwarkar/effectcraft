@@ -154,14 +154,12 @@ pub(in crate::yuv) fn render(e: &mut Enc, pipe: &YuvPipe, r: &Renderer, comp: It
     };
     let levels = r.pipe().levels;
     let repeat = matches!(output, Output::PlanarMean | Output::Bytes(MoviePack::Vp9Alpha(_)));
-    // Recover the 8 bpc codes before interpolation, opacity and matte.
-    // Multiple shutter poses still share one expansion.
     let mut draw = draw;
-    if draw.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm && !draw.can_sample_bytes(levels) {
-        draw.src = ops::quantize(e, &draw.src, 255.0);
-    }
     let composite = draw.plan(size, levels, clear, repeat).and_then(|plan| {
         let pipeline = pipe.composite_pipe(&e.g.device, output, plan.variant)?;
+        if plan.expand {
+            draw.src = ops::quantize(e, &draw.src, 255.0);
+        }
         Some(pipeline.bind(e, &draw, &plan))
     });
     if composite.is_none() {
@@ -250,7 +248,7 @@ fn prepare(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, size: (u32, 
             walk::Picture::Float(p) if p.img.is_empty() => return None,
             walk::Picture::Float(p) => p.conversion.is_none() && bounded_sprite(&p.img),
         };
-        // Keep the decoded bytes until the actual pose count is known.
+        // Wait for the clipped, de-duplicated tap count before expanding.
         let (src, scale) = picture.upload(e, true)?;
         let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
         (r.placement(ctx, layer, &shape), src, bounded)
@@ -327,16 +325,13 @@ fn shutter_bins(bounds: [u32; 4], poses: &[[u32; 4]], bounded: bool) -> [u32; BI
 
 struct Plan {
     variant: Variant,
+    expand: bool,
     words: [u32; 12 + 12 * MAX_SHIFTS + MATTE_WORDS + BIN_WORDS],
     loads: u64,
     float_inputs: u64,
 }
 
 impl Draw {
-    fn can_sample_bytes(&self, levels: Option<f32>) -> bool {
-        levels == Some(255.0) && self.at.matrices.len() == 1
-    }
-
     fn variant(&self) -> Variant {
         if self.at.matrices.iter().any(|m| {
             let [[a, b, _], [c, d, _], _] = m.0;
@@ -406,7 +401,7 @@ impl Draw {
             return None;
         }
         let bytes = self.src.texture.format() == wgpu::TextureFormat::Rgba8Unorm;
-        if bytes && !self.can_sample_bytes(levels) {
+        if bytes && levels != Some(255.0) {
             return None;
         }
         let samples = |len: u32| u64::from(len) + u64::from(repeat && !len.is_multiple_of(2));
@@ -498,7 +493,7 @@ impl Draw {
             loads += u64::from(taps) * width * height;
         }
         if variant == Variant::Single {
-            return Some(Plan { variant, words, loads, float_inputs });
+            return Some(Plan { variant, expand: false, words, loads, float_inputs });
         }
         let opacity = if n == 1 && self.matte.is_none() && !self.preserve { self.opacity.min(1.0) } else { self.opacity };
         words[..4].copy_from_slice(&[opacity.to_bits(), q, inv, (1.0 / n as f32).to_bits()]);
@@ -507,8 +502,12 @@ impl Draw {
         let end = variant.words();
         words[end - BIN_WORDS - MATTE_WORDS..end - BIN_WORDS].copy_from_slice(&matte_bounds);
         words[end - BIN_WORDS..end].copy_from_slice(&shutter_bins(bounds, &poses[..n], self.bounded));
-        words[end - BIN_WORDS + 3] = u32::from(bytes);
-        Some(Plan { variant, words, loads, float_inputs })
+        // Limit repeated UNORM recovery to the work of one full-source
+        // bilinear pass. Long dense sweeps share a float expansion. Count
+        // repeated edges and distinct pose runs, excluding both float inputs.
+        let expand = bytes && n > 1 && loads - float_inputs > 4 * u64::from(self.src.width) * u64::from(self.src.height);
+        words[end - BIN_WORDS + 3] = u32::from(bytes && !expand);
+        Some(Plan { variant, expand, words, loads, float_inputs })
     }
 }
 
@@ -1236,6 +1235,103 @@ mod tests {
             assert_eq!(got, want, "masked {masked}");
             assert_eq!(g.packed_movie_traffic().texture_reads - before.texture_reads, traffic);
         }
+    }
+
+    #[test]
+    fn clipped_byte_shutters_keep_native_taps_and_dense_motion_expands_once() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        let pipe = g.yuv_pipe().unwrap();
+        let t = Tick::from_seconds_f64(0.25);
+        // Seven distinct poses. The translated right edge uses two taps
+        // and the reflection uses four, including the affine filter halo.
+        for (x, scale, columns, taps, bytes) in [(129.75, 100.0, 17, 2, 4), (137.75, -100.0, 10, 4, 4), (48.75, 100.0, 98, 2, 16)] {
+            let (mut s, source) = byte_movie();
+            let size = (s.comp.width, s.comp.height);
+            let comp = s.p.comp_mut(s.cid).unwrap();
+            comp.enable_motion_blur = true;
+            comp.motion_blur_samples = 7;
+            let mut top = comp.layers.remove(0);
+            top.switches.motion_blur = true;
+            top.preserve_transparency = true;
+            set(&mut top, "transform/scale", v3(scale, 100.0));
+            set(&mut top, "transform/opacity", Value::Scalar(63.0));
+            top.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(x - 1.0, 30.5)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(x + 1.0, 30.5))];
+            let mut card = s.solid([0.21, 0.47, 0.63], size.0, size.1);
+            set(&mut card, "transform/opacity", Value::Scalar(51.0));
+            s.push(card);
+            let mut mask = s.solid([0.23, 0.79, 0.47], 13, 9);
+            mask.switches.video = false;
+            set(&mut mask, "transform/position", v3(93.0, 30.5));
+            top.track_matte = Some(TrackMatte { layer: s.push(mask), kind: MatteKind::LumaInverted });
+            s.push(top);
+            let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            let mode = Conversion::Rgb8(Codes420::EightMean.into());
+            let pack = |fuse: bool| {
+                let mut expected = 0;
+                let pending = crate::yuv::start(&mut Enc::new(g), pipe, size, [0.19; 3], mode, |e| {
+                    if !fuse {
+                        return walk::render(e, &r, s.cid, t).map(MovieInput::from);
+                    }
+                    let input = planar(e, pipe, &r, s.cid, t, size, mode)?;
+                    let draw = input.composite.as_ref()?;
+                    assert_eq!(draw.bytes_per_load, bytes);
+                    let mask = draw._matte.as_ref()?;
+                    // Only the last column of this cropped mask repeats.
+                    let float = 98 * 62 + u64::from(mask.width + 1) * u64::from(mask.height);
+                    expected = float * 16 + 7 * columns * 62 * taps * bytes;
+                    Some(input)
+                })
+                .unwrap();
+                let output = pending.finish_with(|view, _| Ok(view.to_vec())).unwrap();
+                assert_eq!(source.1.swap(0, Ordering::Relaxed), 1);
+                (output, expected)
+            };
+            let (want, _) = pack(false);
+            let before = g.packed_movie_traffic();
+            let (got, expected) = pack(true);
+            assert_eq!(got, want, "position {x}");
+            assert_eq!(g.packed_movie_traffic().texture_reads - before.texture_reads, expected, "position {x}");
+        }
+    }
+
+    #[test]
+    fn held_movie_upload_is_shared_across_packed_draws_until_replaced_or_trimmed() {
+        let Some(gpu) = gpu() else { return };
+        let g = gpu.context();
+        g.trim_uploads();
+        let pipe = g.yuv_pipe().unwrap();
+        let (s, source) = byte_movie();
+        let (w, h) = (s.comp.width, s.comp.height);
+        let bytes = source.0.rgba.len();
+        let changed = Levels(Arc::new(Frame8 { width: w, height: h, rgba: vec![0; bytes] }), AtomicUsize::new(0));
+        let start = |source: &Levels| {
+            let mut r = Renderer::new(&s.p, source, RenderOpts { backend: Backend::Gpu, ..opts() });
+            r.accel = Some(gpu);
+            let mode = Conversion::Rgb8(Codes420::Ten.into());
+            crate::yuv::start(&mut Enc::new(g), pipe, (w, h), [0.13; 3], mode, |e| {
+                let input = planar(e, pipe, &r, s.cid, Tick::ZERO, (w, h), mode)?;
+                assert_eq!(input.composite.as_ref()?.bytes_per_load, 4);
+                Some(input)
+            })
+            .unwrap()
+        };
+        let before = g.transfer_stats();
+        let first = start(&source);
+        let second = start(&source);
+        assert_eq!(g.transfer_stats().upload_bytes - before.upload_bytes, bytes as u64);
+        let want = second.finish().unwrap();
+        let other = start(&changed).finish().unwrap();
+        assert_ne!(want, other);
+        assert_eq!(first.finish().unwrap(), want);
+        assert_eq!(start(&source).finish().unwrap(), want);
+        g.trim_uploads();
+        assert_eq!(start(&source).finish().unwrap(), want);
+        assert_eq!(g.transfer_stats().upload_bytes - before.upload_bytes, 4 * bytes as u64);
+        assert_eq!(source.1.load(Ordering::Relaxed), 4);
+        assert_eq!(changed.1.load(Ordering::Relaxed), 1);
     }
 
     #[test]

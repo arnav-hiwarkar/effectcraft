@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use effectcraft_color::{ColorSpace, Conversion};
 use effectcraft_raster::Image;
+use effectcraft_render::disk_cache::Frame8;
 
 use crate::context::{Enc, GpuContext, GpuImage};
 
@@ -24,8 +25,8 @@ const STAGING_BUDGET: u64 = 192 << 20;
 
 impl GpuContext {
     /// Raw UNORM samples must go through the 8 bpc quantizer before any
-    /// mixing, either explicitly or inside the translated movie packer.
-    pub(crate) fn upload_movie_texture(&self, frame: &effectcraft_render::disk_cache::Frame8) -> Option<GpuImage> {
+    /// mixing, either explicitly or inside the movie packer.
+    pub(crate) fn upload_movie_texture(&self, frame: &Frame8) -> Option<GpuImage> {
         let (width, height) = (frame.width, frame.height);
         let row = width.checked_mul(4)?;
         if !self.fits(width, height) || (row as usize).checked_mul(height as usize)? != frame.rgba.len() || !self.has_kernel("quantize") {
@@ -117,11 +118,28 @@ fn picture_key(img: &Arc<Image>, conversion: Option<Conversion>) -> PictureKey {
 #[derive(Default)]
 pub(crate) struct Pictures {
     map: HashMap<PictureKey, Picture>,
+    /// One immutable queue upload for a held movie tail. Float pictures
+    /// have priority over this slot and their byte total excludes it.
+    movie: Option<(Weak<Frame8>, GpuImage)>,
     bytes: usize,
     clock: u64,
 }
 
 impl Pictures {
+    pub(crate) fn movie(&mut self, frame: &Arc<Frame8>) -> Option<GpuImage> {
+        let (key, image) = self.movie.as_ref()?;
+        if key.upgrade().is_some_and(|held| Arc::ptr_eq(&held, frame)) {
+            return Some(image.clone());
+        }
+        // Give back the previous slot before allocating a replacement.
+        self.movie = None;
+        None
+    }
+
+    pub(crate) fn keep_movie(&mut self, frame: &Arc<Frame8>, image: &GpuImage, budget: usize) {
+        self.movie = (Arc::strong_count(frame) > 1 && frame.rgba.len() <= budget.saturating_sub(self.bytes)).then(|| (Arc::downgrade(frame), image.clone()));
+    }
+
     /// The texture of `img` in the requested colour space if it is still kept.
     pub(crate) fn get(&mut self, img: &Arc<Image>, conversion: Option<Conversion>) -> Option<GpuImage> {
         self.clock += 1;
@@ -159,15 +177,25 @@ impl Pictures {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
             }
         }
+        self.trim_movie(budget);
+    }
+
+    pub(crate) fn trim_movie(&mut self, budget: usize) {
+        if let Some((key, _)) = &self.movie
+            && key.upgrade().is_none_or(|frame| frame.rgba.len() > budget.saturating_sub(self.bytes))
+        {
+            self.movie = None;
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + usize::from(self.movie.is_some())
     }
 
     pub(crate) fn clear(&mut self) {
         self.map.clear();
+        self.movie = None;
         self.bytes = 0;
     }
 }
