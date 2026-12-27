@@ -429,11 +429,7 @@ struct Submissions {
 // The host can cache Unsupported and retry a different NVENC trial.
 // A corrupt packet stream says nothing about which settings are supported.
 fn packet_error(trial: Trial, error: io::Error) -> io::Error {
-    if trial != Trial::Off && error.kind() == io::ErrorKind::InvalidData {
-        io::Error::other(error)
-    } else {
-        error
-    }
+    if trial != Trial::Off && error.kind() == io::ErrorKind::InvalidData { io::Error::other(error) } else { error }
 }
 
 fn read_packet(stream: &mut Packets<impl io::BufRead, impl io::Read>, size: [u32; 2], rate: [u32; 2], codec: &str, trial: Trial) -> Output<Packet> {
