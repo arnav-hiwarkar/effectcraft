@@ -32,7 +32,68 @@ struct Visibility {
     comp: ItemId,
     snapshot: Weak<Comp>,
     guides: bool,
-    candidates: Vec<(usize, std::ops::Range<Tick>)>,
+    layers: ActiveLayers,
+}
+
+const MAX_PLAN_LAYERS: usize = 256;
+type Span = (usize, std::ops::Range<Tick>);
+type Positions = [u64; MAX_PLAN_LAYERS.div_ceil(64)];
+
+enum ActiveLayers {
+    Scan(Vec<Span>),
+    /// Positions immediately after all starts and ends at each distinct tick.
+    Changes(Vec<(Tick, Positions)>),
+}
+
+impl ActiveLayers {
+    fn new(candidates: Vec<Span>) -> Self {
+        // Keep the short scan for small lists and stacks that can all be
+        // visible together. Neither needs an event sort or a second table.
+        if candidates.len() < 16
+            || candidates.iter().map(|(_, span)| span.start).max() < candidates.iter().map(|(_, span)| span.end).min()
+        {
+            return Self::Scan(candidates);
+        }
+        // At most two events per stack position, independent of the duration
+        // or sample rate. A position toggles exactly twice for a nonempty span.
+        let mut events = Vec::with_capacity(candidates.len() * 2);
+        for (i, span) in candidates {
+            events.push((span.start, i));
+            events.push((span.end, i));
+        }
+        events.sort_unstable();
+        let mut active = Positions::default();
+        let mut changes = Vec::with_capacity(events.len());
+        for group in events.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, i) in group {
+                active[i / 64] ^= 1 << (i % 64);
+            }
+            changes.push((group[0].0, active));
+        }
+        Self::Changes(changes)
+    }
+
+    fn at<'a>(&self, ctx: &EvalCtx<'a>) -> Option<Vec<&'a Layer>> {
+        let changes = match self {
+            Self::Scan(candidates) => return candidates.iter().filter(|(_, span)| span.contains(&ctx.time)).map(|(i, _)| ctx.comp.layers.get(*i)).collect(),
+            Self::Changes(changes) => changes,
+        };
+        // Last boundary at or before the sample gives [in, out), including
+        // simultaneous cuts. Queries may arrive in any order across workers.
+        let end = changes.partition_point(|(time, _)| *time <= ctx.time);
+        let Some((_, mask)) = changes[..end].last() else { return Some(Vec::new()) };
+        let mut visible = Vec::with_capacity(mask.iter().map(|word| word.count_ones() as usize).sum());
+        // Highest stack index first, also across 64-layer word boundaries.
+        for (word, &bits) in mask.iter().enumerate().rev() {
+            let mut remaining = bits;
+            while remaining != 0 {
+                let bit = 63 - remaining.leading_zeros() as usize;
+                visible.push(ctx.comp.layers.get(word * 64 + bit)?);
+                remaining ^= 1 << bit;
+            }
+        }
+        Some(visible)
+    }
 }
 
 struct Prefix {
@@ -203,9 +264,7 @@ impl Renderer<'_> {
         if self.job? != plan.job || ctx.comp_id != plan.comp || self.opts.guides != plan.guides || !std::ptr::eq(plan.snapshot.as_ptr(), ctx.comp) {
             return None;
         }
-        // Layer::is_active_at on the same immutable stack. Only touch the
-        // scattered layer allocations that are active at this sample.
-        plan.candidates.iter().filter(|(_, span)| span.contains(&ctx.time)).map(|(i, _)| ctx.comp.layers.get(*i)).collect()
+        plan.layers.at(ctx)
     }
 
     fn prefix_available(&self) -> bool {
@@ -231,7 +290,7 @@ impl Renderer<'_> {
         }
         let started = web_time::Instant::now();
         let (Some(snapshot), Some(cache)) = (self.project.comp_arc(comp), self.cache) else { return };
-        if snapshot.layers.len() > 256 {
+        if snapshot.layers.len() > MAX_PLAN_LAYERS {
             return;
         }
         // Switches depend only on this snapshot and the guide policy. Even
@@ -243,10 +302,11 @@ impl Renderer<'_> {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|(_, layer)| self.includes_video(layer, solo))
+                .filter(|(_, layer)| self.includes_video(layer, solo) && layer.in_point < layer.out_point)
                 .map(|(i, layer)| (i, layer.in_point..layer.out_point))
                 .collect();
-            let _ = plan.visibility.set(Visibility { job, comp, snapshot: Arc::downgrade(&snapshot), guides: self.opts.guides, candidates });
+            let layers = ActiveLayers::new(candidates);
+            let _ = plan.visibility.set(Visibility { job, comp, snapshot: Arc::downgrade(&snapshot), guides: self.opts.guides, layers });
         }
         let budget = cache.budget();
         let mut room = MAX_BYTES.min(budget / 4).min(budget.saturating_sub(cache.stats().bytes));
