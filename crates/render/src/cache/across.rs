@@ -191,7 +191,7 @@ impl FrameKeys {
                 stable = stable && enabled_effects(layer).all(|id| effectcraft_effects::lut_params(id).is_empty());
                 if let LayerSource::Comp { item } = layer.source {
                     pending.push(item);
-                    if enabled_effects(layer).any(|e| e.starts_with("ec.3d.")) {
+                    if reads_layer_numbers(layer) {
                         numbered.insert(item);
                     }
                 }
@@ -339,6 +339,12 @@ fn enabled_effects(layer: &Layer) -> impl Iterator<Item = &str> {
         GroupKind::Effect { effect } => Some(effect.as_str()),
         _ => None,
     })
+}
+
+/// Generated 3D channels address objects by their position in the source
+/// stack, including slots occupied by layers with video switched off.
+pub(crate) fn reads_layer_numbers(layer: &Layer) -> bool {
+    enabled_effects(layer).any(|e| e.starts_with("ec.3d."))
 }
 
 /// Has the layer an effect that looks at one other time whatever the frame's is (so it doesn't

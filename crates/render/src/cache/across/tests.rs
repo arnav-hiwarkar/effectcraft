@@ -83,6 +83,10 @@ fn a_hidden_layer_renumbers_the_object_selected_by_an_id_matte() {
     p.comp_mut(outer).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(matte.into());
     let before = frame(&p, outer, Tick::ZERO);
 
+    let preview = |p: &Project, id| crate::disk_cache::frame_key(comp_content_key(p, id), 0, 1000, 0);
+    let matte_key = preview(&p, outer);
+    let plain_key = preview(&p, inner);
+
     // Reuse the same solid item. Only the layer stack changes.
     let comp = p.comp(inner).unwrap().clone();
     let mut hidden = build::layer(&mut p, &comp, "Hidden", comp.layers[0].source.clone(), (40, 40), None);
@@ -92,6 +96,11 @@ fn a_hidden_layer_renumbers_the_object_selected_by_an_id_matte() {
     let after = frame(&p, outer, Tick::ZERO);
     assert_ne!(before.1, after.1, "the matte must change the rendered picture");
     assert_ne!(before.0, after.0);
+    assert_ne!(preview(&p, outer), matte_key, "the old viewer frame would show the wrong object");
+    assert_eq!(preview(&p, inner), plain_key, "the source alone draws no hidden pixels");
+    p.comp_mut(inner).unwrap().layers.remove(0);
+    assert_eq!(preview(&p, outer), matte_key);
+    assert_eq!(key(&p, outer), Some(before.0));
 }
 
 #[test]

@@ -3151,6 +3151,7 @@ fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: e
         Some(items) => items.into_iter().collect(),
         None => project.items.keys().copied().collect(),
     };
+    let mut numbered = std::collections::BTreeSet::new();
     for id in ids {
         let Some(it) = project.item(id) else { continue };
         h.write_u64(id.0);
@@ -3158,6 +3159,14 @@ fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: e
         match &it.kind {
             ItemKind::Comp(c) => {
                 let quiet = silent(id, c);
+                for layer in &c.layers {
+                    if let effectcraft_project::LayerSource::Comp { item } = layer.source
+                        && !quiet.contains(&layer.id)
+                        && crate::cache::reads_layer_numbers(layer)
+                    {
+                        numbered.insert(item);
+                    }
+                }
                 let heard = |l| heard.contains(id, l);
                 if quiet.is_empty() {
                     hash_debug(&mut h, &c.pixel_form_with(expressions, &heard));
@@ -3170,6 +3179,19 @@ fn comp_content_key_for_renderer(project: &effectcraft_project::Project, comp: e
             k => hash_debug(&mut h, k),
         }
         hash_debug(&mut h, &it.proxy);
+    }
+    // A silent layer can still renumber the visible object selected by a
+    // parent matte. Bind the order once per observed source without making
+    // ordinary previews depend on hidden artwork or unrelated music.
+    for id in numbered {
+        if let Some(source) = project.comp(id) {
+            h.write(b"source-layer-order-v1");
+            h.write_u64(id.0);
+            h.write_u64(source.layers.len() as u64);
+            for layer in &source.layers {
+                h.write_u64(layer.id.0);
+            }
+        }
     }
     h.write_u64(comp.0);
     h.finish()
