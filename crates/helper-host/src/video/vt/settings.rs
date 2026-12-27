@@ -10,6 +10,12 @@ use super::{EncodeParams, Trial, present};
 struct Envelope {
     #[serde(default, deserialize_with = "report_object")]
     vt_settings_v1: Option<Report>,
+    // Read these from the original message so a repeated key cannot
+    // overwrite contradictory evidence before the comparison.
+    #[serde(default, deserialize_with = "present")]
+    vt_quality_f64_bits: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    vt_average_bps: Option<u32>,
 }
 
 fn report_object<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Report>, D::Error> {
@@ -141,6 +147,19 @@ impl Settings {
         {
             return Err("VT quality requires an observed inactive average");
         }
+        // Trial::confirm requires both fields for exact quality. Legacy
+        // diagnostics can supply settings alone. When both forms are present,
+        // compare the actual observation, not the two allowed roundings of
+        // the request. Precision can change between open and flush.
+        if reply.vt_quality_f64_bits.is_some() || reply.vt_average_bps.is_some() {
+            let (Some(bits), Some(0)) = (reply.vt_quality_f64_bits, reply.vt_average_bps) else {
+                return Err("incomplete VT quality evidence or active average");
+            };
+            let observed = report.properties.get("Quality").and_then(|row| row.observed.as_ref()).and_then(Value::as_f64);
+            if !session.expected.contains_key("Quality") || observed.map(f64::to_bits) != Some(bits) {
+                return Err("VT quality bits differ from the reported property observation");
+            }
+        }
         // The native helper maps the boolean in vt_rate_v1 to a platform
         // enum. Require an actual matching numeric read, never a default.
         if session.spatial && !report.properties.get("SpatialAdaptiveQPLevel").is_some_and(|row| row.requested.as_ref().is_some_and(Value::is_i64)) {
@@ -192,6 +211,53 @@ mod tests {
             assert!(Settings::observe(Some(&mut session), &changed.to_string(), true).is_err());
         }
         Settings::observe(Some(&mut session), &line, true).unwrap();
+    }
+
+    #[test]
+    fn exact_quality_bits_bind_to_the_observation_in_each_reply() -> Result<(), &'static str> {
+        let mut session = Settings { expected: BTreeMap::from([("Quality", json!(0.825))]), spatial: false, seen: false };
+        let reply = |bits: f64, observed: f64| {
+            json!({
+                "vt_quality_f64_bits":bits.to_bits(), "vt_average_bps":0,
+                "vt_settings_v1":{"unconfirmed":[], "properties":{
+                    "Quality":{"requested":0.825,"observed":observed,"status":0,"state":"confirmed"},
+                    "AverageBitRate":{"observed":0,"status":0,"state":"not_set"}
+                }}
+            }).to_string()
+        };
+        let double = 0.825_f64;
+        let single = f64::from(double as f32);
+        assert!(Settings::observe(Some(&mut session), &reply(double, single), false).is_err());
+        assert!(!session.confirmed());
+        Settings::observe(Some(&mut session), &reply(single, single), false)?;
+        assert!(Settings::observe(Some(&mut session), &reply(single, double), true).is_err());
+        Settings::observe(Some(&mut session), &reply(double, double), true)
+    }
+
+    #[test]
+    fn duplicate_or_partial_scalar_evidence_cannot_hide_behind_valid_rows() -> Result<(), &'static str> {
+        let mut session = Settings { expected: BTreeMap::from([("Quality", json!(1.0))]), spatial: false, seen: false };
+        let rows = r#""vt_settings_v1":{"unconfirmed":[],"properties":{
+            "Quality":{"requested":1,"observed":1,"status":0,"state":"confirmed"},
+            "AverageBitRate":{"observed":0,"status":0,"state":"not_set"}
+        }}"#;
+        let scalar = format!(r#""vt_quality_f64_bits":{}"#, 1.0_f64.to_bits());
+        let pair = format!(r#"{scalar},"vt_average_bps":0"#);
+        let receipt = |fields: &str| format!("{{{fields},{rows}}}");
+        Settings::observe(Some(&mut session), &receipt(&pair), false)?;
+        // Keep duplicate names in the original JSON instead of constructing a map.
+        for bad in [
+            format!(r#""vt_quality_f64_bits":0,{pair}"#),
+            format!(r#""vt_average_bps":1,{pair}"#),
+            format!(r#"{scalar},"vt_average_bps":1"#),
+            format!(r#"{scalar},"vt_average_bps":null"#),
+            format!(r#""vt_quality_f64_bits":{},"vt_average_bps":0"#, f64::NAN.to_bits()),
+            scalar,
+            r#""vt_average_bps":0"#.into(),
+        ] {
+            assert!(Settings::observe(Some(&mut session), &receipt(&bad), true).is_err(), "{bad}");
+        }
+        Settings::observe(Some(&mut session), &receipt(&pair), true)
     }
 
     #[test]
