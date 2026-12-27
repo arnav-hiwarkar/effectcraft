@@ -242,26 +242,31 @@ impl Picture {
 
         let half = row / 2;
         copied.slot += read_rows(reader, dst, stride, 0..half).map_err(|e| format!("cannot read U: {e}"))?;
-        copied.slot += read_rows(reader, dst, stride, half..row).map_err(|e| format!("cannot read V: {e}"))?;
-        let mut scratch = vec![0; row];
-        for line in dst.chunks_exact_mut(stride) {
-            let active = &mut line[..row];
-            scratch.copy_from_slice(active);
-            copied.scratch += active.len() as u64;
-            let (cb, cr) = scratch.split_at(half);
-            if self.ten_bit {
-                let mut bits = 0;
-                for ((pair, u), v) in active.as_chunks_mut::<4>().0.iter_mut().zip(cb.as_chunks::<2>().0).zip(cr.as_chunks::<2>().0) {
-                    pair[..2].copy_from_slice(&align(*u, &mut bits));
-                    pair[2..].copy_from_slice(&align(*v, &mut bits));
+        // U precedes all of V on the wire. Once a V batch arrives both
+        // halves are local to these rows and no later read can touch them.
+        let mut scratch = Vec::with_capacity(row);
+        for band in dst.chunks_mut(stride.saturating_mul(PITCHED_ROWS)) {
+            copied.slot += read_rows(reader, band, stride, half..row).map_err(|e| format!("cannot read V: {e}"))?;
+            for line in band.chunks_exact_mut(stride) {
+                let active = &mut line[..row];
+                scratch.clear();
+                scratch.extend_from_slice(active);
+                copied.scratch += scratch.len() as u64;
+                let (cb, cr) = scratch.split_at(half);
+                if self.ten_bit {
+                    let mut bits = 0;
+                    for ((pair, u), v) in active.as_chunks_mut::<4>().0.iter_mut().zip(cb.as_chunks::<2>().0).zip(cr.as_chunks::<2>().0) {
+                        pair[..2].copy_from_slice(&align(*u, &mut bits));
+                        pair[2..].copy_from_slice(&align(*v, &mut bits));
+                    }
+                    validate_codes(bits)?;
+                } else {
+                    for ((pair, &u), &v) in active.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
+                        *pair = [u, v];
+                    }
                 }
-                validate_codes(bits)?;
-            } else {
-                for ((pair, &u), &v) in active.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
-                    *pair = [u, v];
-                }
+                copied.repacked += active.len() as u64;
             }
-            copied.repacked += active.len() as u64;
         }
         Ok(copied)
     }
@@ -479,10 +484,36 @@ mod tests {
                     let mut actual = vec![0xa5; picture.plane_bytes(index, stride).unwrap()];
                     let mut expected = actual.clone();
                     picture.pack(index, stride, &mut expected, &data[..bytes]).unwrap();
-                    picture.fill_plane(index, stride, &mut actual, &mut input).unwrap();
+                    let imported = picture.fill_plane(index, stride, &mut actual, &mut input).unwrap();
+                    let payload = (picture.row_bytes() * (actual.len() / stride)) as u64;
+                    assert_eq!(imported.slot, payload);
+                    assert_eq!(imported.scratch, if index == 1 { payload } else { 0 });
+                    assert_eq!(imported.repacked, if index == 1 || ten_bit { payload } else { 0 });
                     assert_eq!(actual, expected);
                 }
                 assert_eq!(reader.0, &data[bytes..]);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_planar_chroma_stops_before_reading_later_v_rows() {
+        let picture = Picture { width: 66, height: 2 * (2 * PITCHED_ROWS + 1), ten_bit: true };
+        let row = picture.row_bytes();
+        let stride = row + 6;
+        let component = row / 2 * (picture.height / 2);
+        for plane in [0, component] {
+            for band in [0, 1] {
+                let mut wire = vec![0; 2 * component];
+                // Corrupt the last word of this U or V batch. At least
+                // the tail V row must remain unread on either error.
+                let end = (band + 1) * PITCHED_ROWS * (row / 2);
+                wire[plane + end - 1] = 4;
+                let mut src = wire.as_slice();
+                let mut dst = vec![0xa5; picture.plane_bytes(1, stride).unwrap()];
+                assert!(picture.fill_plane(1, stride, &mut dst, &mut Input::Planar(&mut src)).is_err());
+                assert_eq!(src.len(), component - end);
+                assert!(dst.chunks_exact(stride).all(|line| line[row..].iter().all(|&b| b == 0xa5)));
             }
         }
     }
