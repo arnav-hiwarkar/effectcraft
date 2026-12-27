@@ -500,14 +500,17 @@ mod tests {
             wire.read_exact(&mut [0; 28])?;
             // Split a payload across a poll timeout. Exit may precede the final read.
             wire.write_all(&reply[..23])?;
-            let writer = std::thread::spawn(move || {
-                if len == complete && exit_ok {
-                    std::thread::sleep(POLL * 2);
-                }
-                wire.write_all(&reply[23..len])
+            let tail = &reply[23..len];
+            let (result, written) = std::thread::scope(|scope| {
+                let writer = scope.spawn(move || {
+                    if len == complete && exit_ok {
+                        std::thread::sleep(POLL * 2);
+                    }
+                    wire.write_all(tail)
+                });
+                (job.finish(), writer.join().unwrap())
             });
-            let result = job.finish();
-            writer.join().unwrap()?;
+            written?;
             if len == complete && exit_ok {
                 let packets = result.unwrap();
                 assert_eq!(packets.len(), 1);
