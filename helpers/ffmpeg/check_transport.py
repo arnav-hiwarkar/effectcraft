@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import selectors
 import socket
 import struct
 import subprocess
@@ -27,18 +28,66 @@ def pictures(w, h, count):
         yield bytes(y), bytes(u), bytes(v)
 
 
-def pipe(exe, w, h, count):
-    raw = b"".join(b"".join(frame) for frame in pictures(w, h, count))
+def recipe(exe, w, h, fps):
     columns = int(w >= 1280) + int(w >= 2560)
     args = f"""-nostdin -v error -f rawvideo -pixel_format yuv420p -video_size {w}x{h}
-        -framerate 30000/1001 -threads 1 -i pipe:0 -map 0:v:0 -fps_mode passthrough
+        -framerate {fps} -threads 1 -probesize 32 -analyzeduration 1 -fpsprobesize 0
+        -filter_threads 1 -i pipe:0 -map 0:v:0 -fps_mode passthrough
         -c:v libaom-av1 -usage realtime -cpu-used 8 -lag-in-frames 0 -row-mt 1
         -tile-columns {columns} -threads 2 -b:v 2000000 -minrate 2000000 -maxrate 2000000
         -bufsize 2000000 -g 8 -color_primaries bt709 -color_trc bt709 -colorspace bt709
         -color_range tv -aom-params color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709
         -flush_packets 1 -f ivf pipe:1""".split()
+    return [exe, *args]
+
+
+def check_credit(exe, w, h):
+    # A short disposable trial closes stdin. That cannot detect a demuxer
+    # waiting for a 33rd picture while the host waits for its first packet.
+    cmd = recipe(exe, w, h, "120/1")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env={"LC_ALL": "C"}, cwd="/", bufsize=0)
+    pending = memoryview(bytes([128]) * (w * h * 3 // 2 * 32))
+    data = bytearray()
+    deadline = time.monotonic() + 10
+    try:
+        with selectors.DefaultSelector() as poll:
+            os.set_blocking(proc.stdin.fileno(), False)
+            poll.register(proc.stdin, selectors.EVENT_WRITE)
+            poll.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                ready = poll.select(max(0, deadline - time.monotonic()))
+                if not ready or time.monotonic() >= deadline:
+                    raise TimeoutError(f"{w}x{h} exhausted picture credit without a complete packet")
+                for key, _ in ready:
+                    if key.fileobj is proc.stdin:
+                        sent = os.write(proc.stdin.fileno(), pending[:4096])
+                        pending = pending[sent:]
+                        if not pending:
+                            poll.unregister(proc.stdin)
+                    else:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                        if not chunk:
+                            raise EOFError("FFmpeg exited before the first packet")
+                        data.extend(chunk)
+                if len(data) >= 44:
+                    size, pts = struct.unpack_from("<IQ", data, 32)
+                    assert data[:4] == b"DKIF" and 0 < size <= 16 << 20 and pts == 0
+                    if len(data) >= 44 + size:
+                        print(f"{w}x{h} 120 fps delivered a packet within 32 credits before EOF")
+                        return
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdin.close()
+        proc.stdout.close()
+
+
+def pipe(exe, w, h, count):
+    raw = b"".join(b"".join(frame) for frame in pictures(w, h, count))
+    cmd = recipe(exe, w, h, "30000/1001")
     start = time.monotonic()
-    data = subprocess.run([exe, *args], input=raw, stdout=subprocess.PIPE, check=True,
+    data = subprocess.run(cmd, input=raw, stdout=subprocess.PIPE, check=True,
                           env={"LC_ALL": "C"}, cwd="/", timeout=60).stdout
     elapsed = time.monotonic() - start
     header = struct.unpack_from("<4sHH4sHHIIII", data)
@@ -178,6 +227,8 @@ if __name__ == "__main__":
             parser.error("use absolute operator-approved paths")
         with open(path, "rb") as file:
             print(path, hashlib.file_digest(file, "sha256").hexdigest())
+    for dims in [(64, 64), (320, 180)]:
+        check_credit(args.ffmpeg, *dims)
     for case in [(320, 180, 42), (1280, 720, 12), (3840, 2160, 3)]:
         encoded = pipe(args.ffmpeg, *case)
         print("decoded", decode(args.ffmpeg, args.ffprobe, encoded, *case))
