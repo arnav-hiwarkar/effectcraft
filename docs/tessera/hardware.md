@@ -35,6 +35,8 @@ one to five objects in preference order, with each API listed once.
   all three worst-scene plane losses at most +2%, at least 1.5× median
   throughput and successful independent decode and metadata checks.
   Never infer these results from a provider name or a packet probe.
+  Use [`software-bd --hw-table`](hw-table.md) to produce the file from decoded
+  pictures and raw timings instead of typing the numbers.
 
 An absent or malformed table prevents helper launch. After hello, a changed
 installation, advertised device or encode request declines before the live

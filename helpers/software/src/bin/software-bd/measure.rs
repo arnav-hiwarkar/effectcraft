@@ -112,7 +112,7 @@ fn perceptual(source: &Source, reference: &Path, decoded: &Path, dir: &Path, hol
     Ok([vmaf(BufReader::new(File::open(dir.join("scores.csv"))?), source.frames)?, ssimulacra2(dir, source.frames, holds)?])
 }
 
-fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
+fn pooled(source: &Source, distorted: &str) -> io::Result<(PathBuf, PathBuf, [f64; 3], Holds)> {
     let reference = source.reference.canonicalize()?;
     let decoded = Path::new(distorted).canonicalize()?;
     let (sizes, total) = source.sizes()?;
@@ -123,6 +123,19 @@ fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
         }
     }
     let (planes, holds) = psnr(File::open(&reference)?, File::open(&decoded)?, sizes, source.frames)?;
+    Ok((reference, decoded, planes, holds))
+}
+
+/// Pooled Y, U and V PSNR alone. No external program runs.
+pub(super) fn planes(source: &Source, distorted: &str) -> Result<Vec<f64>, &'static str> {
+    pooled(source, distorted).map(|(_, _, planes, _)| planes.to_vec()).map_err(|why| {
+        eprintln!("measurement failed: {why}");
+        "could not score decoded pair"
+    })
+}
+
+fn measure(source: &Source, distorted: &str) -> io::Result<Vec<f64>> {
+    let (reference, decoded, planes, holds) = pooled(source, distorted)?;
     let dir = std::env::temp_dir().join(format!("software-bd-{}", std::process::id()));
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
