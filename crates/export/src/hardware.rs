@@ -16,6 +16,7 @@ pub use obu::ReorderedAv1;
 mod patch;
 mod planar;
 mod screen;
+pub(crate) use headers::assembly_avc;
 pub(crate) use obu::next as next_obu;
 
 pub use hevc_order::HevcOrder;
@@ -1346,14 +1347,7 @@ fn sample_entry(config: &[u8], r: &HardwareRequest, grain: bool, denom: u8) -> s
     match r.codec {
         HardwareCodec::H264 => {
             let c = AvcConfig::parse(config).map_err(|e| e.to_string())?;
-            let ([sps], [_, ..], 4) = (&c.sps[..], &c.pps[..], c.length_size) else {
-                return Err("it needs one SPS, a PPS and 4-byte NAL lengths".into());
-            };
-            if c.pps.iter().any(|n| n.len() < 2 || n[0] & 0x9f != 8 || n[0] & 0x60 == 0) {
-                return Err("its PPS is not one".into());
-            }
-            let nal = sps.split_first().filter(|(b, _)| **b & 0x9f == 7 && **b & 0x60 != 0).map(|(_, rest)| unescape_rbsp(rest)).ok_or("its SPS is not one")?;
-            let sps = craft_video::h264::decode::params::Sps::parse(&nal).map_err(|e| e.to_string())?;
+            let sps = headers::avc_sps(&c)?;
             if sps.profile_idc != 100 || !sps.frame_mbs_only {
                 return Err(format!("profile {} where progressive High (100) was asked for", sps.profile_idc));
             }

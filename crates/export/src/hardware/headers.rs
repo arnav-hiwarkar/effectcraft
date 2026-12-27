@@ -108,15 +108,46 @@ pub(super) struct Slices {
     pub hevc: Option<hevc::slice::SliceHeader>,
 }
 
+pub(super) fn avc_sps(c: &AvcConfig) -> Result<avc::params::Sps, String> {
+    let ([sps], [_, ..], 4) = (&c.sps[..], &c.pps[..], c.length_size) else {
+        return Err("it needs one SPS, a PPS and 4-byte NAL lengths".into());
+    };
+    if c.pps.iter().any(|n| n.len() < 2 || n[0] & 0x9f != 8 || n[0] & 0x60 == 0) {
+        return Err("its PPS is not one".into());
+    }
+    let nal = sps.split_first().filter(|(b, _)| **b & 0x9f == 7 && **b & 0x60 != 0).map(|(_, rest)| unescape_rbsp(rest)).ok_or("its SPS is not one")?;
+    let sps = avc::params::Sps::parse(&nal).map_err(|e| e.to_string())?;
+    if (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc) {
+        return Err("avcC and its SPS disagree about the profile or level".into());
+    }
+    Ok(sps)
+}
+
+/// Validate the captured configuration once. A type-5 NAL alone does not
+/// establish an intra picture referencing this movie's parameter sets.
+pub(crate) fn assembly_avc(c: &AvcConfig, size: (u32, u32)) -> Option<impl Fn(&[u8]) -> Option<bool>> {
+    let sps = avc_sps(c).ok()?;
+    if !sps.frame_mbs_only || sps.crop_rect() != (0, 0, size.0, size.1) {
+        return None;
+    }
+    let headers = Headers::avc_sets(c, sps).ok()?;
+    Some(move |sample: &[u8]| {
+        let idr = super::picture(super::HardwareCodec::H264, sample).ok()?;
+        let slice = headers.parse_slices(sample, &mut Readback::default(), None, false).ok()?.avc?;
+        (slice.idr == idr && (!idr || slice.frame_num == 0)).then_some(idr)
+    })
+}
+
 impl Headers {
     pub(super) fn avc(c: &AvcConfig, sps: avc::params::Sps, r: &HardwareRequest) -> Result<Self, String> {
-        if (c.profile, c.compatibility, c.level) != (sps.profile_idc, sps.constraint_flags, sps.level_idc) {
-            return Err("avcC and its SPS disagree about the profile or level".into());
-        }
         geometry(r, (sps.width(), sps.height()), sps.crop_rect(), 16)?;
         if let Some(v) = &sps.vui {
             colour(r, v.full_range, [v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients])?;
         }
+        Self::avc_sets(c, sps)
+    }
+
+    fn avc_sets(c: &AvcConfig, sps: avc::params::Sps) -> Result<Self, String> {
         let mut table = vec![None; 32];
         let index = sps.id as usize;
         *table.get_mut(index).ok_or("invalid H.264 SPS id")? = Some(sps);

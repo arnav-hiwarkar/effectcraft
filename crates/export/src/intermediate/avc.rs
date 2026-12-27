@@ -12,7 +12,7 @@ use super::{Movie, stopped};
 use crate::cuts::Cuts;
 use crate::pipeline::Stage;
 use crate::render_queue::{Channels, H264Preset, OutputFormat, OutputModule};
-use crate::{Cx, ExportError, HardwareCodec, Job, Progress, Report, Result, State, io};
+use crate::{Cx, ExportError, Job, Progress, Report, Result, State, io};
 
 /// Video-only, closed-GOP AVC source. Retain this handle when registering
 /// its bytes as footage. There is deliberately no constructor from raw bytes.
@@ -57,15 +57,9 @@ impl Index {
         let [track] = movie.tracks.as_slice() else { return None };
         let [entry] = track.entries.as_slice() else { return None };
         let CodecConfig::Avc(avc) = &entry.codec else { return None };
+        let picture = crate::hardware::assembly_avc(avc, source.size)?;
         let step = source.rate.den;
-        if track.kind != TrackKind::Video
-            || avc.length_size != 4
-            || avc.sps.is_empty()
-            || avc.pps.is_empty()
-            || i64::from(track.timescale) != source.rate.num
-            || track.samples.len() as u64 != source.frames
-            || step <= 0
-        {
+        if track.kind != TrackKind::Video || i64::from(track.timescale) != source.rate.num || track.samples.len() as u64 != source.frames || step <= 0 {
             return None;
         }
         let mut samples = Vec::with_capacity(track.samples.len());
@@ -76,7 +70,7 @@ impl Index {
         for (i, s) in track.samples.iter().enumerate() {
             let from = usize::try_from(s.offset).ok()?;
             let bytes = from..from.checked_add(s.size as usize)?;
-            let sync = crate::hardware::picture(HardwareCodec::H264, source.movie.get(bytes.clone())?).ok()?;
+            let sync = picture(source.movie.get(bytes.clone())?)?;
             if sync != s.is_sync
                 || (i == 0 && !sync)
                 || s.description_index != 1
