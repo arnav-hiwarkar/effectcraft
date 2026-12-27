@@ -1,4 +1,5 @@
 [package]
+default-run = "effectcraft-helper-videotoolbox"
 name = "effectcraft-helper-videotoolbox"
 description = "PROTOTYPE: hardware H.264 and HEVC encoding on macOS as an EffectCraft video helper"
 version = "0.0.1"

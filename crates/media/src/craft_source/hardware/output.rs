@@ -205,6 +205,12 @@ pub(super) fn read(batch: Batch, pipe: impl Read) -> io::Result<Output> {
 }
 
 impl Output {
+    // The native Mac helper reads hardware use back from its live session and
+    // says so on the first line. The ffmpeg receipt has no such line.
+    pub(super) fn verify_native(self, format: Format, receipt: &[u8]) -> io::Result<Vec<VideoFrame>> {
+        self.verify(format, receipt.strip_prefix(b"#hardware 0: videotoolbox\n").ok_or_else(invalid)?)
+    }
+
     pub(super) fn verify(self, format: Format, receipt: &[u8]) -> io::Result<Vec<VideoFrame>> {
         let text = std::str::from_utf8(receipt).map_err(|_| invalid())?;
         let mut lines = text.lines().peekable();
@@ -309,6 +315,20 @@ mod tests {
         }
         assert!(read(batch, &raw[..11]).is_err());
         assert!(read(batch, &[0; 13][..]).is_err());
+    }
+
+    #[test]
+    fn a_native_receipt_must_confirm_hardware_exactly_once() {
+        let batch = batch(false);
+        let raw: Vec<u8> = (1..=12).collect();
+        let native = |text: &str| read(batch, &raw[..])?.verify_native(batch.format, text.as_bytes());
+        let confirmed = format!("#hardware 0: videotoolbox\n{RECEIPT}");
+        assert_eq!(native(&confirmed).unwrap().len(), 1);
+        assert!(native(RECEIPT).is_err());
+        assert!(native(&confirmed.replace("videotoolbox", "software")).is_err());
+        assert!(native(&format!("#hardware 0: videotoolbox\n{confirmed}")).is_err());
+        // ffmpeg cannot vouch for hardware, so its route refuses the claim.
+        assert!(read(batch, &raw[..]).unwrap().verify(batch.format, confirmed.as_bytes()).is_err());
     }
 
     #[test]

@@ -1,0 +1,70 @@
+//! The compressed run as the native Mac decoder reads it, without a container.
+//! Little-endian: `MAGIC`, eight `u32` (codec, bits, width, height, pictures,
+//! skip, step, parameter sets), then each set and picture as a `u32` length and
+//! its bytes. The reader is `helpers/videotoolbox/src/bin/effectcraft-decoder-videotoolbox/wire.rs`.
+use craft_media::ByteSource;
+use craft_media::isobmff::{CodecConfig, Mp4File};
+
+use super::{Batch, Codec, INPUT_LIMIT};
+
+const MAGIC: &[u8; 8] = b"ECVTDEC1";
+
+pub(super) fn input(batch: Batch, file: &Mp4File, source: &dyn ByteSource, index: usize) -> Option<Vec<u8>> {
+    let sets: Vec<&[u8]> = match &file.tracks[index].entries.first()?.codec {
+        CodecConfig::Avc(c) => c.sps.iter().chain(&c.pps).map(Vec::as_slice).collect(),
+        CodecConfig::Hevc(c) => [c.vps(), c.sps(), c.pps()].concat(),
+        _ => return None,
+    };
+    let mut out = header(batch, &sets)?;
+    batch.samples(file, source, index, |data, _| unit(&mut out, data))?;
+    (out.len() <= INPUT_LIMIT + (1 << 20)).then_some(out)
+}
+
+fn header(batch: Batch, sets: &[&[u8]]) -> Option<Vec<u8>> {
+    let format = batch.format;
+    let codec = match format.codec {
+        Codec::Avc => 0,
+        Codec::Hevc => 1,
+    };
+    let mut out = MAGIC.to_vec();
+    let counts = [batch.end - batch.start, batch.download - batch.start, batch.step, sets.len()];
+    for value in [codec, if format.ten { 10 } else { 8 }, format.width, format.height] {
+        out.extend(value.to_le_bytes());
+    }
+    for value in counts {
+        out.extend(u32::try_from(value).ok()?.to_le_bytes());
+    }
+    for set in sets {
+        unit(&mut out, set)?;
+    }
+    Some(out)
+}
+
+fn unit(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
+    out.extend(u32::try_from(bytes.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Batch, Codec, header, unit};
+    use crate::craft_source::hardware::Format;
+
+    /// The same bytes as `EXAMPLE` in the decoder's `wire.rs`: HEVC Main10, 4x2, two pictures of
+    /// which the second is wanted.
+    const EXAMPLE: &[u8] = b"ECVTDEC1\
+        \x01\0\0\0\x0a\0\0\0\x04\0\0\0\x02\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0\x03\0\0\0\
+        \x01\0\0\0v\x02\0\0\0ss\x01\0\0\0p\
+        \x03\0\0\0idr\x01\0\0\0n";
+
+    #[test]
+    fn writes_what_the_native_decoder_reads() {
+        let format = Format { width: 4, height: 2, codec: Codec::Hevc, ten: true };
+        let batch = Batch { format, start: 3, download: 4, target: 4, end: 5, step: 1 };
+        let mut out = header(batch, &[&b"v"[..], b"ss", b"p"]).unwrap();
+        unit(&mut out, b"idr").unwrap();
+        unit(&mut out, b"n").unwrap();
+        assert_eq!(out, EXAMPLE);
+    }
+}

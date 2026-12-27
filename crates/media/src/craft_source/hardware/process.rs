@@ -13,9 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use craft_frame::VideoFrame;
+use craft_media::{ByteSource, isobmff::Mp4File};
 use craft_media_source::cancel::cancelled;
 
-use super::{Batch, CLOCK, Codec, output, stats};
+use super::{Batch, CLOCK, Codec, native, output, stats};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -41,6 +42,8 @@ pub(super) struct Install {
     pub(super) pool: bool,
     pub(super) trim_preroll: bool,
     pub(super) sequential_gop: bool,
+    // The VideoToolbox helper instead of ffmpeg. Always false off macOS.
+    native: bool,
     #[cfg(target_os = "linux")]
     device: String,
     #[cfg(any(target_os = "macos", windows))]
@@ -114,17 +117,22 @@ impl Install {
             _ => return Err(io::Error::other("select vaapi or cuda")),
         };
         #[cfg(target_os = "macos")]
-        let api = match env::var("EFFECTCRAFT_HW_DECODE").as_deref() {
-            Ok("videotoolbox") => "videotoolbox",
-            _ => return Err(io::Error::other("select videotoolbox")),
+        let (api, native) = match env::var("EFFECTCRAFT_HW_DECODE").as_deref() {
+            Ok("videotoolbox") => ("videotoolbox", false),
+            Ok("videotoolbox-native") => ("videotoolbox-native", true),
+            _ => return Err(io::Error::other("select videotoolbox or videotoolbox-native")),
         };
-        let path = PathBuf::from(env::var_os("EFFECTCRAFT_HW_FFMPEG").ok_or_else(|| io::Error::other("missing decoder executable"))?);
+        #[cfg(not(target_os = "macos"))]
+        let native = false;
+        let setting = if native { "EFFECTCRAFT_HW_VT_DECODER" } else { "EFFECTCRAFT_HW_FFMPEG" };
+        let path = PathBuf::from(env::var_os(setting).ok_or_else(|| io::Error::other("missing decoder executable"))?);
         #[cfg(windows)]
         let executable = windows_executable(&path)?;
         #[cfg(unix)]
         let executable = {
-            if !path.is_absolute() || path.file_name().is_none_or(|name| name != "ffmpeg") {
-                return Err(io::Error::other("expected an absolute path to ffmpeg"));
+            let expected = if native { "effectcraft-decoder-videotoolbox" } else { "ffmpeg" };
+            if !path.is_absolute() || path.file_name().is_none_or(|name| name != expected) {
+                return Err(io::Error::other(format!("expected an absolute path to {expected}")));
             }
             let before = path.symlink_metadata()?;
             if !before.is_file() || before.mode() & 0o6022 != 0 || before.mode() & 0o111 == 0 {
@@ -150,6 +158,7 @@ impl Install {
             pool,
             trim_preroll: env::var("EFFECTCRAFT_HW_TRIM_PREROLL").as_deref() == Ok("1"),
             sequential_gop: env::var("EFFECTCRAFT_HW_SEQUENTIAL_GOP").as_deref() == Ok("1"),
+            native,
             #[cfg(target_os = "linux")]
             device,
             #[cfg(any(target_os = "macos", windows))]
@@ -170,7 +179,20 @@ impl Install {
         Ok(Command::new(&self.path))
     }
 
+    // The compressed run as the selected decoder reads it.
+    pub(super) fn input(&self, batch: Batch, file: &Mp4File, source: &dyn ByteSource, index: usize) -> Option<Vec<u8>> {
+        if self.native { native::input(batch, file, source, index) } else { batch.fragment(file, source, index) }
+    }
+
     fn command(&self, batch: Batch) -> io::Result<Command> {
+        #[cfg(target_os = "macos")]
+        if self.native {
+            // The run's own header replaces every argument.
+            let mut cmd = self.program()?;
+            cmd.env_clear().env("LC_ALL", "C").current_dir("/");
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            return Ok(cmd);
+        }
         let format = batch.format;
         // Require a hardware surface as the *input* to hwdownload. No upload
         // filter or implicit conversion can paper over a software decode.
@@ -263,7 +285,7 @@ impl Install {
                     writer.join().map_err(|_| stopped())??;
                     let pictures = pixels.join().map_err(|_| stopped())??;
                     let receipt = timing.join().map_err(|_| stopped())??;
-                    let verified = pictures.verify(batch.format, &receipt)?;
+                    let verified = if self.native { pictures.verify_native(batch.format, &receipt)? } else { pictures.verify(batch.format, &receipt)? };
                     // Charge the entire verified fragment exactly once, even
                     // when the consumer turns away from a ready prediction.
                     let inputs = (batch.end - batch.start) as u64;

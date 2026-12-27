@@ -157,6 +157,13 @@ configuration from these Apache-2.0 projects:
 - `crates/segment/src/mobilesam.rs` follows the MobileSAM, TinyViT and Segment Anything
   architectures and their Apache-2.0 reference code.
 
+## VideoToolbox helpers
+
+Adapted from FilmCraft (Storytold, https://github.com/storytold/filmcraft, MIT OR Apache-2.0). They are built separately and not shipped:
+
+- `helpers/videotoolbox/src/vt.rs`, from `crates/platform/src/videotoolbox_encode.rs` at commit `ec4c71fc8c73`.
+- `helpers/videotoolbox/src/bin/effectcraft-decoder-videotoolbox/session.rs`, from `crates/platform/src/videotoolbox.rs` at commit `7e11b76f2d68`.
+
 ## Frozen matte regression fixture
 
 | Asset | Author | Source | Licence |
