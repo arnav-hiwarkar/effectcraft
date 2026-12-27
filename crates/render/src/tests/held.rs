@@ -933,3 +933,32 @@ fn nested_warmup_counts_only_uncovered_samples_and_tracks_the_compact_echo_key()
         }
     }
 }
+
+#[test]
+fn a_hidden_spatial_adjustment_allows_a_foreground_patch_only_until_reveal() {
+    let at = |k| FrameRate::FPS_30.tick_of(k);
+    let (mut p, id) = scene(|p, comp, _| {
+        let mut panel = solid(p, comp, [0.4; 3], 200, 100);
+        panel.out_point = at(2);
+        let mut grade = solid(p, comp, [1.0; 3], 200, 100);
+        grade.switches.adjustment = true;
+        add_effect_200(p, &mut grade, "ec.blur.gaussian", &[("blurriness", Value::Scalar(8.0))]);
+        let card = solid(p, comp, [0.9, 0.4, 0.3], 80, 60);
+        comp.layers.extend([panel, grade, card]);
+    });
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.job = Some(1);
+    let rects = DrawnRects::default();
+    let Damage::Rect(rect) = r.damage(id, at(0), at(1), &rects) else { panic!("expected foreground damage") };
+    let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let mut patched = reference.comp_frame_cpu(id, at(0));
+    let part = r.comp_region(id, at(1), rect);
+    for (y, row) in part.data.chunks_exact(part.width as usize).enumerate() {
+        let i = (rect.y0 as usize + y) * patched.width as usize + rect.x0 as usize;
+        patched.data[i..i + row.len()].copy_from_slice(row);
+    }
+    assert_eq!(patched, reference.comp_frame_cpu(id, at(1)));
+    assert_eq!(r.damage(id, at(1), at(2), &rects), Damage::Whole);
+    assert_eq!(r.damage(id, at(2), at(1), &rects), Damage::Whole);
+}
