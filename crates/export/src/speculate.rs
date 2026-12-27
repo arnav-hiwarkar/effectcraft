@@ -23,6 +23,9 @@ use crate::{Cx, ExportError, Job, JobOptions, Progress, Report, Result};
 const SPOOL: u64 = 64 << 20;
 const MOVIE: u64 = 16 << 20;
 const MAX_GROUPS: usize = 16;
+// Permit four seconds at 60 Hz when the unchanged total pixel budget
+// admits it. Render batches, live writes and lifetime stay bounded separately.
+const MAX_GROUP_FRAMES: u64 = 240;
 const WINDOW_PIXELS: u64 = 8 << 20;
 const MAX_AGE: Duration = Duration::from_secs(120);
 
@@ -454,7 +457,7 @@ fn eligible(job: &Job<'_>, start: u64) -> Option<Range<u64>> {
     }
     let end = start.saturating_add(interval).min(total);
     let (w, h) = job.settings.output_size(comp);
-    if end - start > 64 || u64::from(w) * u64::from(h) > WINDOW_PIXELS {
+    if end - start > MAX_GROUP_FRAMES || u64::from(w) * u64::from(h) > WINDOW_PIXELS {
         return None;
     }
     // LUT dependencies may appear only in the frame-key walk, including

@@ -1,0 +1,91 @@
+//! Native idle spool differential probe. Pass a new directory, hevc or av1,
+//! and 2, 3 or 4 seconds per closed group. Keep both movies for decode checks.
+//! The moving card and synthetic idle grants are local to this experiment.
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    use effectcraft_color::Label;
+    use effectcraft_export::render_queue::{AudioOutput, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan};
+    use effectcraft_export::speculate::{Conditions, Power, Revision, Speculator};
+    use effectcraft_export::{Job, JobOptions, export};
+    use effectcraft_project::{Comp, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
+    use effectcraft_render::NoFootage;
+    use effectcraft_time::FrameRate;
+
+    let mut args = std::env::args().skip(1);
+    let dir = std::path::PathBuf::from(args.next().ok_or("provide a new output directory")?);
+    let format = match args.next().as_deref() {
+        Some("hevc") => OutputFormat::Hevc,
+        Some("av1") => OutputFormat::Av1,
+        _ => return Err("choose hevc or av1".into()),
+    };
+    let seconds: u32 = args.next().ok_or("provide group length in seconds")?.parse()?;
+    if !(2..=4).contains(&seconds) || args.next().is_some() {
+        return Err("choose a group length from 2 to 4 seconds".into());
+    }
+    std::fs::create_dir(&dir)?;
+    let reference = dir.join("fresh.mp4");
+    let joined = dir.join("joined.mp4");
+
+    // Make the middle group a distinct action between a cold prefix and
+    // a cold short tail. Fractional cadence exercises the original time grid.
+    let rate = FrameRate::new(60_000, 1001);
+    let interval = 60 * seconds;
+    let count = i64::from(interval) * 2 + 17;
+    let mut project = Project::default();
+    let mut comp = Comp::new(320, 180, rate, rate.tick_of(count));
+    let solid = Solid { width: 32, height: 48, color: [0.9, 0.2, 0.1], pixel_aspect: 1.0 };
+    let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (32, 48), None);
+    card.props.prop_mut("transform/position").ok_or("missing position")?.keys =
+        [(0, 20.0), (count, 300.0)].into_iter().map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 90.0, 0.0]))).collect();
+    comp.layers.push(card);
+    let id = project.add_item("Motion", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let mut output = OutputModule::for_format(format);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = interval;
+    output.audio = AudioOutput::On;
+    let job = |path| Job {
+        project: &project,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: id,
+        settings: &settings,
+        output: &output,
+        path,
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let cold = job(reference.to_str().ok_or("non-UTF8 path")?);
+    let candidate = job(joined.to_str().ok_or("non-UTF8 path")?);
+    let started = Instant::now();
+    let fresh = export(&cold, &mut |_| true)?;
+    let cold_time = started.elapsed();
+    let mut worker = Speculator::default();
+    let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
+    let ready = worker.prepare_ahead(&candidate, u64::from(interval), 1, revision, false, || Conditions {
+        idle: true,
+        power: Power::External,
+        spare_memory: 512 << 20,
+        spare_disk: 64 << 20,
+    })?;
+    let clicked = Instant::now();
+    let movie = worker.export(candidate, &mut |_| true)?;
+    let click_time = clicked.elapsed();
+    let receipt = worker.receipt();
+    let identical = std::fs::read(reference)? == std::fs::read(joined)?;
+    println!("format={format:?} interval={interval} cold={cold_time:?} click={click_time:?} ready={ready} identical={identical} {receipt:?}");
+    if !ready || receipt.replayed_frames != u64::from(interval) || !identical || !movie.audio || !fresh.audio || movie.frames != count as u64 {
+        return Err("expected exactly one replayed middle group and identical full movies including audio".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}
