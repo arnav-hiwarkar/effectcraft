@@ -1991,6 +1991,11 @@ async fn movie_attempt<'a>(
     let packed = (replay_parallel || gops.parallel()) && job.gpu_gop_planes();
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let revisions = stream
+        .as_ref()
+        .filter(|_| first_run == Some(total) && !using_external && !gops.parallel())
+        .and_then(|stream| stream.revision_inputs(input, (channels, w, h)));
     let batch_frames = async |ks: Vec<u64>| {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(cycle) = &job.frontier_cycle
@@ -2007,6 +2012,12 @@ async fn movie_attempt<'a>(
             }
             let batch = job.movie_frames(comp, ks.clone(), &held, (channels, w, h), input).await;
             pictures.capture(&ks, &batch);
+            return batch;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(revisions) = &revisions
+            && let Some(batch) = revisions.batch(&ks, &held).await
+        {
             return batch;
         }
         job.movie_frames(comp, ks, &held, (channels, w, h), input).await

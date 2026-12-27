@@ -232,7 +232,9 @@ pub struct JobOptions<'a> {
     /// frames whose pictures and output settings are the same are taken from there. Used by
     /// strict jobs that write files. [`export`] and [`export_async`] reuse rate-controlled
     /// streams only as a whole. An edit that changes a picture invalidates that history.
-    /// See [`RenderTiming::reused_frames`].
+    /// With `EFFECTCRAFT_TESSERA_REVISION_INPUTS=1` eligible CPU AVC jobs
+    /// may also keep generated 8-bit pictures for edits. These still pass
+    /// through the encoder and do not count as [`RenderTiming::reused_frames`].
     pub kept: Option<&'a effectcraft_render::disk_cache::DiskCache>,
     /// Most bytes a strict job with a [`Sink`] may hold before its module succeeds, counting
     /// files still being encoded (`None`: no limit). Going past it fails the job with no
