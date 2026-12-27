@@ -30,6 +30,73 @@ fn effect(p: &mut Project, id: &str) -> PropGroup {
     effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [80.0, 60.0])
 }
 
+/// Compare each repeat hit with a fresh CPU picture, including hits from
+/// unrelated earlier revisions. A key that ignores the sole edit must fail
+/// on at least one frame of every revision, or the witness is ineffective.
+#[test]
+fn repeat_export_invalidates_static_spans_after_edits() {
+    let mut p = Project::default();
+    let rate = FrameRate::FPS_30;
+    let mut comp = Comp::new(13, 9, rate, rate.tick_of(16));
+    let item = p.add_item("Card", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 5, height: 3, pixel_aspect: 1.0 }));
+    let card = build::layer(&mut p, &comp, "Card", LayerSource::Solid { item }, (5, 3), None);
+    comp.layers.push(card);
+    let id = p.add_item("Cards", Label::Red, None, ItemKind::Comp(comp.into()));
+    let mut history = HashMap::new();
+    let mut outside = 0usize;
+    let mut hits = 0;
+    for start in 0..8 {
+        for end in 8..16 {
+            let card = &mut p.comp_mut(id).unwrap().layers[0];
+            (card.in_point, card.out_point) = (rate.tick_of(start), rate.tick_of(end));
+            let mut baseline = Vec::new();
+            for edit in ["original", "colour", "opacity", "position", "extend", "undo"] {
+                let mut revision = p.clone();
+                let card = &mut revision.comp_mut(id).unwrap().layers[0];
+                match edit {
+                    "colour" => {
+                        let ItemKind::Solid(s) = &mut revision.items.get_mut(&item).unwrap().kind else { unreachable!() };
+                        s.color = [0.0, 1.0, 0.0];
+                    }
+                    "opacity" => card.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(40.0),
+                    "position" => card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([3.5, 4.5, 0.0]),
+                    "extend" => card.out_point = rate.tick_of(end + 1),
+                    _ => {}
+                }
+                let r = Renderer::new(&revision, &NoFootage, RenderOpts::default());
+                let memo = FrameKeys::for_export(&r, id, 16);
+                assert!(memo.activity.is_some());
+                let walk = FrameKeys::new(&r, id);
+                let mut caught = false;
+                // Seek across both boundaries before filling the gaps.
+                for (slot, frame) in (0..16).step_by(2).chain((0..16).rev().step_by(2)).enumerate() {
+                    let time = rate.tick_of(frame);
+                    let key = r.frame_key(id, time, &memo).unwrap();
+                    assert_eq!(Some(key), r.frame_key(id, time, &walk));
+                    let cold = r.comp_frame(id, time);
+                    let picture = history.entry(key).or_insert_with(|| cold.clone());
+                    assert!(*picture == cold, "{start}..{end} {edit} stale frame {frame}");
+                    if edit == "original" {
+                        baseline.push(key);
+                    } else if edit == "undo" {
+                        assert_eq!(key, baseline[slot]);
+                    } else {
+                        // Negative control: replay as though this edit were omitted.
+                        caught |= history[&baseline[slot]] != cold;
+                        if frame < start || frame >= end + i64::from(edit == "extend") {
+                            outside += 1;
+                            hits += usize::from(key == baseline[slot]);
+                        }
+                    }
+                }
+                assert!(matches!(edit, "original" | "undo") || caught, "{start}..{end} invisible {edit}");
+            }
+        }
+    }
+    eprintln!("repeat export outside-span hits {hits}/{outside}");
+    assert!(outside > 0 && hits * 100 >= outside * 98);
+}
+
 #[test]
 fn export_keys_keep_a_single_tick_flash_between_identical_holds() {
     use std::sync::atomic::{AtomicBool, Ordering};
