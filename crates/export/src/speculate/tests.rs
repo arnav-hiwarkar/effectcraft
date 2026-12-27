@@ -95,6 +95,48 @@ fn only_a_current_matching_group_survives_the_handoff_to_the_movie_writer() {
 }
 
 #[test]
+fn trimming_the_only_recorded_occurrence_keeps_an_identical_later_group() {
+    let _idle = IDLE.lock().unwrap();
+    static POOL: Pool = Pool::new(usize::MAX);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeated.mp4");
+    let rate = FrameRate::FPS_25;
+    let mut project = Project::default();
+    let comp = Comp::new(64, 48, rate, rate.tick_of(36));
+    let id = project.add_item("Hold", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = 3;
+    output.audio = AudioOutput::Off;
+    let full = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let tail = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(36) }, ..full.clone() };
+    let job = |settings| Job {
+        project: &project,
+        footage: &effectcraft_render::NoFootage,
+        expr: None,
+        accel: None,
+        comp: id,
+        settings,
+        output: &output,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let cold = crate::export(&job(&tail), &mut |_| true).unwrap();
+    let reference = std::fs::read(&path).unwrap();
+    let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
+    let mut worker = Speculator::default();
+    assert!(worker.try_prepare(&job(&full), 0, Plan::ahead(12), revision, &POOL, |_| true).unwrap());
+    assert_eq!(worker.receipt().prepared, 1);
+    assert!(cold.frames > 10 * u64::from(output.keyframe_interval));
+    let linked = worker.export(job(&tail), &mut |_| true).unwrap();
+    assert_eq!(linked.timing.reused_frames, cold.frames);
+    assert_eq!(worker.receipt().wasted_frames, 0);
+    assert_eq!(std::fs::read(&path).unwrap(), reference);
+}
+
+#[test]
 fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_handoff() {
     use effectcraft_project::{Keyframe, LayerSource, Solid, Value, build};
 
@@ -172,6 +214,13 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     assert_eq!(linked.timing.reused_frames, cold.frames);
     assert_eq!(std::fs::read(&path).unwrap(), reference);
     assert_eq!(worker.receipt().wasted_frames - before_tail.wasted_frames, partial.frames - cold.frames);
+
+    // The tail has the same length at output zero, but the moving card
+    // occupies different positions. A length match cannot authorize it.
+    let head = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(2) }, ..settings.clone() };
+    assert!(worker.try_prepare(&job(), 3, Plan::ONE, revision.clone(), &POOL, |_| true).unwrap());
+    let moved = worker.export(Job { settings: &head, ..job() }, &mut |_| true).unwrap();
+    assert_eq!(moved.timing.reused_frames, 0);
 
     // A strict subrange cannot borrow a prefix of the same sealed entry.
     let fragment = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(4) }, ..settings.clone() };
