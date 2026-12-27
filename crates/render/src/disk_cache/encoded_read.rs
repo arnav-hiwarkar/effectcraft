@@ -1,17 +1,24 @@
 //! Read a sealed encoded entry from one handle straight into the final packets.
 //! Only a fully verified unit may leave this module.
 
-use std::io::{BufReader, Read, Take};
+use std::io::{BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{CHECKSUM_SEED, EncodedPacket, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, checksum_extend, entry_files};
+use super::{EncodedPacket, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, checksum, checksum_extend, entry_files};
 
-struct Checked<R> {
-    input: Take<R>,
+pub(super) struct Checked<'a> {
+    input: &'a mut dyn Read,
     sum: u64,
 }
 
-impl<R: Read> Read for Checked<R> {
+impl Checked<'_> {
+    /// Envelope checksum through the last byte consumed by the decoder.
+    pub(super) fn sum(&self) -> u64 {
+        self.sum
+    }
+}
+
+impl Read for Checked<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.input.read(buf)?;
         self.sum = checksum_extend(self.sum, &buf[..n]);
@@ -78,7 +85,6 @@ pub(super) fn load(path: &std::path::Path, key: u128, max_file: u64, count: usiz
 
 fn read(file: impl Read, len: usize, key: u128, count: usize, max_payload: usize) -> Option<(EncodedUnit, EntryFiles)> {
     read_entry(file, len, key, count, entry_files::MAX_LIST_BYTES, |body, bytes| packets(body, bytes, Some((count, max_payload)), None))
-        .map(|(unit, files, _)| (unit, files))
 }
 
 /// Validate the complete envelope before returning a decoded value or a replay index.
@@ -89,17 +95,17 @@ pub(super) fn read_entry<T>(
     key: u128,
     count: usize,
     list_limit: usize,
-    decode: impl FnOnce(&mut dyn Read, usize) -> Option<T>,
-) -> Option<(T, EntryFiles, u64)> {
-    let mut checked = Checked { input: (&mut file).take(len.checked_sub(8)? as u64), sum: CHECKSUM_SEED };
-    let header = take::<8>(&mut checked)?;
+    decode: impl FnOnce(&mut Checked<'_>, usize) -> Option<T>,
+) -> Option<(T, EntryFiles)> {
+    let mut input = (&mut file).take(len.checked_sub(8)? as u64);
+    let header = take::<8>(&mut input)?;
     if header.get(..4)? != MAGIC || header[4] != Kind::Encoded.tag() || header[5] != FORMAT_ENCODED_FILES {
         return None;
     }
     // Reuse the entry-list parser. Leave space in the size bound for all
     // mandatory packet records. Bytes read past the list are chained back without rehashing.
     let min_body = count.checked_mul(13)?.checked_add(20)?;
-    let max_list = usize::try_from(checked.input.limit()).ok()?.checked_sub(min_body)?.min(entry_files::MAX_LIST_BYTES).min(list_limit);
+    let max_list = usize::try_from(input.limit()).ok()?.checked_sub(min_body)?.min(entry_files::MAX_LIST_BYTES).min(list_limit);
     let mut head = Vec::new();
     let (files, start) = loop {
         let from = head.len();
@@ -109,28 +115,31 @@ pub(super) fn read_entry<T>(
         }
         head.try_reserve_exact(end - from).ok()?;
         head.resize(end, 0);
-        checked.read_exact(head.get_mut(from..)?).ok()?;
+        input.read_exact(head.get_mut(from..)?).ok()?;
         match EntryFiles::decode_prefix(&head) {
             Ok((files, rest)) => break (files, head.len() - rest.len()),
             Err(entry_files::DecodeError::Short) => continue,
             Err(entry_files::DecodeError::Invalid) => return None,
         }
     };
-    let prefix = head.get(start..)?;
-    let bytes = prefix.len().checked_add(usize::try_from(checked.input.limit()).ok()?)?.checked_sub(16)?;
-    let mut body = prefix.chain(&mut checked);
+    // Charge prefetched packet bytes only when the decoder consumes them.
+    // A packet checkpoint must exclude every byte of the following record.
+    let (list, prefix) = head.split_at(start);
+    let bytes = prefix.len().checked_add(usize::try_from(input.limit()).ok()?)?.checked_sub(16)?;
+    let mut stream = prefix.chain(&mut input);
+    let mut body = Checked { input: &mut stream, sum: checksum_extend(checksum(&header), list) };
     if take::<16>(&mut body)? != key.to_le_bytes() {
         return None;
     }
     let unit = decode(&mut body, bytes)?;
-    if body.read(&mut [0]).ok()? != 0 || checked.input.limit() != 0 {
+    if body.read(&mut [0]).ok()? != 0 {
         return None;
     }
-    let sum = checked.sum;
-    if sum != u64::from_le_bytes(take(&mut file)?) || file.read(&mut [0]).ok()? != 0 {
+    let sum = body.sum();
+    if input.limit() != 0 || sum != u64::from_le_bytes(take(&mut file)?) || file.read(&mut [0]).ok()? != 0 {
         return None;
     }
-    Some((unit, files, sum))
+    Some((unit, files))
 }
 
 #[cfg(test)]

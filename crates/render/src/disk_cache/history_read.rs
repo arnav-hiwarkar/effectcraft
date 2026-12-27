@@ -7,14 +7,22 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::encoded_read::Checked;
 use super::history::{MAX_FILE, MAX_LIST, MAX_PACKET, MAX_PACKETS};
-use super::{CHECKSUM_SEED, DiskCache, EncodedPacket, EncodedUnit, EntryFiles, Kind, checksum, checksum_extend, encoded_read};
+use super::{DiskCache, EncodedPacket, EncodedUnit, EntryFiles, Kind, checksum_extend, encoded_read};
 
 const RECORD: usize = 13;
 
 struct Record {
     header: [u8; RECORD],
+    // Sealed envelope checksum through the end of this packet.
     sum: u64,
+}
+
+struct Index {
+    records: Vec<Record>,
+    bytes: u64,
+    before_first: u64,
 }
 
 // A purge can leave the open handle readable even after the entry is gone.
@@ -51,7 +59,6 @@ struct Verified<T> {
     body: T,
     sources: Sources,
     file: BufReader<HistoryFile>,
-    sum: u64,
 }
 
 /// Retained until publication. Recheck source stamps even after the last packet.
@@ -213,12 +220,35 @@ fn packet_len(header: &[u8; RECORD]) -> usize {
     u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize
 }
 
-fn index(mut reader: impl Read, bytes: usize, count: usize, stop: Option<&AtomicBool>) -> Option<Vec<Record>> {
+#[test]
+fn packet_checksums_end_at_logical_boundaries_even_inside_the_prefetched_list_buffer() {
+    use super::super::{FORMAT_ENCODED_FILES, checksum, encode_unit, seal_format};
+
+    let packet = |len| EncodedPacket { data: vec![51; len], key: true, offset: -1, after: 1 };
+    let unit = EncodedUnit { packets: vec![packet(3), packet(29), packet(99_001), packet(11)] };
+    let mut payload = Vec::new();
+    EntryFiles::default().encode(&mut payload);
+    payload.extend_from_slice(&7_u128.to_le_bytes());
+    encode_unit(&mut payload, unit.clone());
+    let sealed = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &payload);
+    let count = unit.packets.len();
+    let (index, _) = encoded_read::read_entry(&sealed[..], sealed.len(), 7, count, MAX_LIST, |reader, bytes| index(reader, bytes, count, None)).unwrap();
+    let mut end = sealed.len() - 8 - index.bytes as usize + 4;
+    assert_eq!(index.before_first, checksum(&sealed[..end]));
+    for (record, packet) in index.records.iter().zip(&unit.packets) {
+        end += RECORD + packet.data.len();
+        assert_eq!(record.sum, checksum(&sealed[..end]));
+    }
+    assert_eq!(end, sealed.len() - 8);
+}
+
+fn index(reader: &mut Checked<'_>, bytes: usize, count: usize, stop: Option<&AtomicBool>) -> Option<Index> {
     let mut n = [0; 4];
     reader.read_exact(&mut n).ok()?;
     if count == 0 || count > MAX_PACKETS || u32::from_le_bytes(n) as usize != count {
         return None;
     }
+    let before_first = reader.sum();
     let mut payload = bytes.checked_sub(4 + RECORD * count)?;
     if payload.checked_add(16 * count)? as u64 > MAX_FILE {
         return None;
@@ -234,19 +264,17 @@ fn index(mut reader: impl Read, bytes: usize, count: usize, stop: Option<&Atomic
             return None;
         }
         payload = payload.checked_sub(left)?;
-        let mut sum = CHECKSUM_SEED;
         while left != 0 {
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 return None;
             }
             let n = left.min(chunk.len());
             reader.read_exact(&mut chunk[..n]).ok()?;
-            sum = checksum_extend(sum, &chunk[..n]);
             left -= n;
         }
-        records.push(Record { header, sum });
+        records.push(Record { header, sum: reader.sum() });
     }
-    (payload == 0).then_some(records)
+    (payload == 0).then_some(Index { records, bytes: bytes as u64, before_first })
 }
 
 impl DiskCache {
@@ -269,12 +297,12 @@ impl DiskCache {
     /// Return a cursor only after verifying the complete entry, its embedded
     /// key, dependencies and advertised length. A miss never deletes a file.
     pub fn open_history(&self, key: u128, expected: u64, count: usize, stop: Option<&AtomicBool>) -> Option<HistoryReader> {
-        let verified = self.read_history(key, expected, count, |reader, bytes| Some((index(reader, bytes, count, stop)?, bytes as u64)))?;
-        let Verified { body: (records, body), sources, mut file, sum } = verified;
+        let verified = self.read_history(key, expected, count, |reader, bytes| index(reader, bytes, count, stop))?;
+        let Verified { body: Index { records, bytes, before_first }, sources, mut file } = verified;
         // Body includes its count. The last eight file bytes are the checksum.
-        file.seek(SeekFrom::Start(expected.checked_sub(8 + body)?.checked_add(4)?)).ok()?;
+        file.seek(SeekFrom::Start(expected.checked_sub(8 + bytes)?.checked_add(4)?)).ok()?;
         let packet = EncodedPacket { data: Vec::new(), key: false, offset: 0, after: 0 };
-        Some(HistoryReader { file, sum, length: expected, records: records.into_iter(), packet, sources })
+        Some(HistoryReader { file, sum: before_first, length: expected, records: records.into_iter(), packet, sources })
     }
 
     /// Read a bounded group straight into the muxer's owned packet buffers.
@@ -287,7 +315,7 @@ impl DiskCache {
         Some((verified.body, verified.sources))
     }
 
-    fn read_history<T>(&self, key: u128, expected: u64, count: usize, decode: impl FnOnce(&mut dyn Read, usize) -> Option<T>) -> Option<Verified<T>> {
+    fn read_history<T>(&self, key: u128, expected: u64, count: usize, decode: impl FnOnce(&mut Checked<'_>, usize) -> Option<T>) -> Option<Verified<T>> {
         let open = || {
             let generation = self.replay_generation()?;
             let drops = self.drops_now();
@@ -300,7 +328,7 @@ impl DiskCache {
                 return None;
             }
             let mut file = BufReader::new(HistoryFile { file, slot: self.history_slot.clone(), generation });
-            let (body, files, sum) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, decode)?;
+            let (body, files) = encoded_read::read_entry(&mut file, usize::try_from(expected).ok()?, key, count, MAX_LIST, decode)?;
             self.file_checks.fetch_add(files.len() as u64, Ordering::Relaxed);
             let mut sources = Sources { files, generation, drops };
             if !sources.files.packet_sources() || !sources.unchanged(self) {
@@ -309,7 +337,7 @@ impl DiskCache {
             // Pending paths already passed against this immutable list.
             // Keep the generation for reloads during delivery.
             sources.drops.1 = Vec::new();
-            Some(Verified { body, sources, file, sum })
+            Some(Verified { body, sources, file })
         };
         let reader = open();
         if reader.is_none() {
@@ -370,9 +398,12 @@ impl HistoryReader {
         packet.data.try_reserve_exact(growth).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         packet.data.resize(len, 0);
         self.file.read_exact(&mut packet.data)?;
-        if checksum(&packet.data) != record.sum {
+        // Advance only after this packet reproduces its indexed boundary.
+        // At the last record this also reproduces the sealed footer.
+        if checksum_extend(checksum_extend(self.sum, &header), &packet.data) != record.sum {
             return Err(invalid());
         }
+        self.sum = record.sum;
         (packet.key, packet.offset, packet.after) = record.timing();
         let _ = self.records.next();
         Ok(packet)
