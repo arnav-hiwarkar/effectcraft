@@ -66,7 +66,7 @@ impl Fixed {
         if groups > MAX_ACTIONS || !frames.stable_inputs() {
             return None;
         }
-        Some(Memo { fixed: self, generation: stream.kept.cache.drop_generation(), keys: vec![None; groups as usize] })
+        Some(Memo { fixed: self, generation: stream.kept.cache.drop_generation(), keys: vec![None; groups as usize], ends: None })
     }
 
     pub(super) fn cut(self, frames: &[Option<u128>], have: &impl Fn(u128) -> bool, mut memo: Option<&mut Memo>) -> Vec<Piece> {
@@ -88,16 +88,60 @@ pub(super) struct Memo {
     fixed: Fixed,
     generation: u64,
     keys: Vec<Option<u128>>,
+    // Shot-relative intervals can have a short tail before every cut.
+    ends: Option<Vec<u64>>,
 }
 
 impl Memo {
-    /// Outer None asks for a fresh walk. A planned unknown stays unknown.
-    pub(super) fn lookup(&self, frames: &Range<u64>, files: &ReadFiles, cache: &DiskCache) -> Option<Option<u128>> {
-        let key = *self.keys.get(self.fixed.index(frames)?)?;
-        if !files.is_complete() || files.is_partial() || files.is_unkeyed() || !files.is_empty() || cache.drop_generation() != self.generation {
+    pub(super) fn anchored(stream: &Stream, frames: &FrameKeys, edges: &[u64]) -> Option<Self> {
+        let fixed = Fixed::new(stream, JobRenderer::Cpu)?;
+        if !frames.stable_inputs() {
             return None;
         }
-        Some(key)
+        let count: u64 = edges.windows(2).map(|w| (w[1] - w[0]).div_ceil(fixed.interval)).sum();
+        // Include the extra end offsets within the same 2 MiB allowance.
+        if count > MAX_ACTIONS / 2 {
+            return None;
+        }
+        let mut keys = Vec::new();
+        let mut ends = Vec::new();
+        keys.try_reserve_exact(count as usize).ok()?;
+        ends.try_reserve_exact(count as usize).ok()?;
+        Some(Self { fixed, generation: stream.kept.cache.drop_generation(), keys, ends: Some(ends) })
+    }
+
+    pub(super) fn record_cut(&mut self, end: u64, key: Option<u128>) {
+        if let Some(ends) = &mut self.ends {
+            ends.push(end);
+            self.keys.push(key);
+        }
+    }
+
+    /// Outer None asks for a fresh walk. A planned unknown stays unknown.
+    pub(super) fn lookup(&self, frames: &Range<u64>, files: &ReadFiles, cache: &DiskCache) -> Option<Option<u128>> {
+        if !files.is_complete() || files.is_partial() || files.is_unkeyed() || !files.is_empty() {
+            return None;
+        }
+        self.address(frames, cache)
+    }
+
+    /// A memoized address proves only the ordered picture keys. The reader
+    /// still verifies the payload and source stamps on its sealed handle.
+    pub(super) fn address(&self, frames: &Range<u64>, cache: &DiskCache) -> Option<Option<u128>> {
+        if cache.drop_generation() != self.generation {
+            return None;
+        }
+        let index = if let Some(ends) = &self.ends {
+            let index = ends.binary_search(&frames.end).ok()?;
+            let start = if index == 0 { 0 } else { ends[index - 1] };
+            if start != frames.start {
+                return None;
+            }
+            index
+        } else {
+            self.fixed.index(frames)?
+        };
+        self.keys.get(index).copied()
     }
 }
 
@@ -116,7 +160,7 @@ fn repeat_dag_plans_match_ordered_picture_lists_even_after_unknowns() {
         // digest or planner decides which slices the oracle considers equal.
         let stored: HashMap<_, _> = seed.chunks(width).map(|group| (group, fixed.action(group.iter().copied()).unwrap())).collect();
         let have: HashSet<_> = stored.values().copied().collect();
-        let mut memo = Memo { fixed, generation: cache.drop_generation(), keys: vec![None; seed.len().div_ceil(width)] };
+        let mut memo = Memo { fixed, generation: cache.drop_generation(), keys: vec![None; seed.len().div_ceil(width)], ends: None };
         // Exhaust every timeline over two known leaves and an unknown one.
         // This includes repeated and relocated groups, permutations, holes
         // and a short tail with the same prefix as a complete group.
@@ -155,4 +199,31 @@ fn repeat_dag_plans_match_ordered_picture_lists_even_after_unknowns() {
         cache.drop_files(["reloaded"]);
         assert!(memo.lookup(&(0..width as u64), &files, &cache).is_none());
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn shot_memo_never_names_a_shortened_capture_or_a_shifted_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let files = ReadFiles::default();
+    let fixed = Fixed { interval: 6, total: 18, domain: Hash128::default() };
+    let mut memo = Memo { fixed, generation: cache.drop_generation(), keys: Vec::new(), ends: Some(Vec::new()) };
+    for (end, key) in [(6, Some(1)), (9, None), (15, Some(2)), (18, Some(3))] {
+        memo.record_cut(end, key);
+    }
+    for start in 0..18 {
+        for end in start + 1..=18 {
+            let expected = match (start, end) {
+                (0, 6) => Some(Some(1)),
+                (6, 9) => Some(None),
+                (9, 15) => Some(Some(2)),
+                (15, 18) => Some(Some(3)),
+                _ => None,
+            };
+            assert_eq!(memo.lookup(&(start..end), &files, &cache), expected);
+        }
+    }
+    cache.drop_files(["reloaded"]);
+    assert!(memo.lookup(&(9..15), &files, &cache).is_none());
 }

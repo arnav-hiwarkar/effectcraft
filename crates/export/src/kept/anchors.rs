@@ -3,6 +3,7 @@
 //! ordered picture closure, sealed packets and their live source checks.
 use effectcraft_project::render_queue::{FieldRender, Pulldown};
 
+use super::merkle::Memo;
 use super::{Comp, Job, JobRenderer, MAX_FRAMES, OutputFormat, Piece, RateControlMode, Stream, StreamKeys};
 
 pub(crate) struct Anchors {
@@ -60,6 +61,7 @@ impl Anchors {
     pub(super) fn pieces(&self, stream: &Stream, interval: u64, have: impl Fn(u128) -> bool) -> Vec<Piece> {
         let on = JobRenderer::Cpu;
         let keys = stream.kept.cache.has_encoded().then(|| stream.frame_keys(on));
+        let mut actions = keys.as_ref().and_then(|frames| Memo::anchored(stream, frames, &self.edges));
         let mut pieces = Vec::new();
         for pair in self.edges.windows(2) {
             let (mut start, limit) = (pair[0], pair[1]);
@@ -67,7 +69,11 @@ impl Anchors {
             if let Some(keys) = &keys {
                 while start < limit {
                     let end = start.saturating_add(interval).min(limit);
-                    if let Some(key) = stream.piece_key(start..end, keys, on).filter(|&k| have(k) && stream.kept.cache.holds_encoded(k)) {
+                    let key = stream.piece_key(start..end, keys, on);
+                    if let Some(memo) = &mut actions {
+                        memo.record_cut(end, key);
+                    }
+                    if let Some(key) = key.filter(|&k| have(k) && stream.kept.cache.holds_encoded(k)) {
                         if pending < start {
                             pieces.push(Piece::Make { start: pending, end: start });
                         }
@@ -82,7 +88,7 @@ impl Anchors {
             }
         }
         if let Some(frames) = keys {
-            let _ = stream.keys.set(StreamKeys { on, frames, actions: None, recurring_files: false });
+            let _ = stream.keys.set(StreamKeys { on, frames, actions, recurring_files: false });
         }
         pieces
     }
