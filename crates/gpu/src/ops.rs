@@ -82,10 +82,34 @@ fn warp_into(
 ) -> Option<GpuImage> {
     let plan = warp_plan((dst.width, dst.height), (src.width, src.height), m, opts, accumulate, levels)?;
     let img = plan.prefilter(e, src, reduced);
-    let mut out = e.scratch(dst.width, dst.height);
-    e.pixels("warp_blend", &plan.params, img, Some(dst), &out, None);
-    out.levels = levels;
-    Some(out)
+    Some(plan.draw(e, dst, img, (dst.width, dst.height), levels))
+}
+
+/// One pose on a disposable canvas. Use the ordinary warp's clipped
+/// bounds, inverse rows and mip level even for a partial dispatch.
+pub(crate) fn warp_canvas(e: &mut Enc, dst: &mut GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, levels: Option<f32>) -> GpuImage {
+    let mode = opts.mode;
+    if !matches!(mode, BlendMode::Normal | BlendMode::Screen) {
+        return warp_q(e, dst, src, m, opts, None, levels);
+    }
+    let size = (dst.width, dst.height);
+    let Some(mut plan) = warp_plan(size, (src.width, src.height), m, opts, None, levels) else { return dst.clone() };
+    let mut reduced = Vec::new();
+    let img = plan.prefilter(e, src, &mut reduced);
+    let [x, y, right, bottom] = plan.params.f[4].map(|v| v as u32);
+    if dst.width.max(dst.height) <= 1 << 23 && x < right && y < bottom && right <= dst.width && bottom <= dst.height {
+        // Round to the workgroup grid to reuse scratch sizes across poses.
+        let origin = [x / 16 * 16, y / 16 * 16];
+        let extent = (right.next_multiple_of(16).min(dst.width) - origin[0], bottom.next_multiple_of(16).min(dst.height) - origin[1]);
+        if can_patch(e, dst, origin, extent, mode, levels) {
+            plan.params.u[1][..2].copy_from_slice(&origin);
+            plan.params.u[2][..2].copy_from_slice(&origin);
+            let patch = plan.draw(e, dst, img, extent, levels);
+            e.copy_into(&patch, dst, origin[0], origin[1]);
+            return dst.clone();
+        }
+    }
+    plan.draw(e, dst, img, size, levels)
 }
 
 /// The shader's exact footprint and inputs, shared by full and tiled dispatch.
@@ -95,6 +119,13 @@ pub(crate) struct WarpPlan {
 }
 
 impl WarpPlan {
+    fn draw(&self, e: &mut Enc, dst: &GpuImage, img: &GpuImage, (w, h): (u32, u32), levels: Option<f32>) -> GpuImage {
+        let mut out = e.scratch(w, h);
+        e.pixels("warp_blend", &self.params, img, Some(dst), &out, None);
+        out.levels = levels;
+        out
+    }
+
     pub fn prefilter<'a>(&self, e: &mut Enc, src: &'a GpuImage, reduced: &'a mut Vec<GpuImage>) -> &'a GpuImage {
         while reduced.len() < self.depth {
             reduced.push(half(e, reduced.last().unwrap_or(src)));
@@ -140,18 +171,20 @@ fn blend_at(e: &mut Enc, dst: &GpuImage, (src, origin): (&GpuImage, [u32; 2]), m
     blend_region(e, dst, (src, origin), mode, opacity, seed, (levels, false))
 }
 
+fn can_patch(e: &Enc, dst: &mut GpuImage, [x, y]: [u32; 2], (w, h): (u32, u32), mode: BlendMode, levels: Option<f32>) -> bool {
+    matches!(mode, BlendMode::Normal | BlendMode::Screen)
+        && dst.levels == levels
+        && u64::from(w) * u64::from(h) * 8 < u64::from(dst.width) * u64::from(dst.height)
+        && x.checked_add(w).is_some_and(|end| end <= dst.width)
+        && y.checked_add(h).is_some_and(|end| end <= dst.height)
+        && e.private_canvas(dst)
+}
+
 /// When the backdrop is private and its exterior already has the
 /// requested precision, only the cropped result needs a new texture.
 /// Finish the compute pass before copying it back into the backdrop.
 fn blend_local(e: &mut Enc, dst: &mut GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
-    let pixels = u64::from(src.width) * u64::from(src.height);
-    if matches!(mode, BlendMode::Normal | BlendMode::Screen)
-        && dst.levels == levels
-        && pixels * 8 < u64::from(dst.width) * u64::from(dst.height)
-        && origin[0].checked_add(src.width).is_some_and(|end| end <= dst.width)
-        && origin[1].checked_add(src.height).is_some_and(|end| end <= dst.height)
-        && e.private_canvas(dst)
-    {
+    if can_patch(e, dst, origin, (src.width, src.height), mode, levels) {
         let patch = blend_region(e, dst, (src, origin), mode, opacity, seed, (levels, true));
         e.copy_into(&patch, dst, origin[0], origin[1]);
         return dst.clone();

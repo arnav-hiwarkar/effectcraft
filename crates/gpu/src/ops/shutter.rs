@@ -355,6 +355,44 @@ mod tests {
     }
 
     #[test]
+    fn single_pose_patches_use_absolute_backdrops_and_keep_dense_and_stencil_warps() {
+        let Some(gpu) = crate::tests::gpu() else { return };
+        let g = gpu.context();
+        let mut e = Enc::new(g);
+        let background = g.upload_image(&crate::tests::pattern(2, 513, 259)).unwrap();
+        let src = g.upload_image(&crate::tests::pattern(8, 37, 29)).unwrap();
+        for levels in [None, Some(255.0), Some(32768.0)] {
+            let mut dst = e.crop(&background, 0, 0, 513, 259);
+            if let Some(q) = levels {
+                dst = ops::quantize(&mut e, &dst, q);
+            }
+            let mut full = background.clone();
+            if let Some(q) = levels {
+                full = ops::quantize(&mut e, &full, q);
+            }
+            for (x, y, scale, mode, local) in [
+                (421.25, 198.75, -1.25, BlendMode::Screen, true),
+                (406.5, 192.0, 0.25, BlendMode::Normal, true),
+                (506.25, 251.5, 1.0, BlendMode::Normal, true),
+                (178.0, 16.0, 9.0, BlendMode::Screen, false),
+                (200.5, 92.25, 1.0, BlendMode::StencilAlpha, false),
+            ] {
+                let m = Mat3::translate(vec2(x, y)) * Mat3::rotate_deg(19.0) * Mat3::scale(vec2(scale, scale.abs()));
+                let opts = || WarpOptions { sampling: Sampling::Bilinear, mode, opacity: 0.68, seed: 29 };
+                full = ops::warp_q(&mut e, &full, &src, &m, opts(), None, levels);
+                let old = dst.texture.clone();
+                dst = ops::warp_canvas(&mut e, &mut dst, &src, &m, opts(), levels);
+                assert_eq!(old == dst.texture, local, "unexpected reuse at {x}, {y}");
+                let want = e.download(&full).unwrap();
+                let got = e.download(&dst).unwrap();
+                for (i, (a, b)) in want.data.iter().zip(&got.data).enumerate() {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "pixel {i}, {mode:?}, {scale}, {levels:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn private_shutter_updates_match_full_blends_and_protect_snapshots() {
         let Some(gpu) = crate::tests::gpu() else { return };
         let g = gpu.context();

@@ -944,7 +944,7 @@ fn place_on_canvas(
     levels: Option<f32>,
 ) -> GpuImage {
     if let [m] = pl.matrices.as_slice() {
-        return ops::warp_q(e, target, src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels);
+        return ops::warp_canvas(e, target, src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, levels);
     }
     if let Some(blended) = ops::blend_shutter(e, target, src, pl, mode, opacity, levels) {
         return blended;

@@ -39,9 +39,10 @@ fn warp_at(gid: vec2<u32>) {
     let seed = P.u[0].z;
     let flags = P.u[0].w;
     let b = P.f[4];
-    var d = textureLoad(aux, vec2<i32>(x, y), 0);
-    // Cropped shutter sums have local storage and absolute sample centres.
-    // All other warps set the origin to zero.
+    // A compact single-pose result reads the full backdrop at u[2].xy.
+    // A cropped shutter sum reads a local backdrop at zero. Both use
+    // absolute sample centres based on u[1].xy.
+    var d = textureLoad(aux, vec2<i32>(x, y) + vec2<i32>(P.u[2].xy), 0);
     let fx = f32(x + i32(P.u[1].x)) + 0.5;
     let fy = f32(y + i32(P.u[1].y)) + 0.5;
     if (fx < b.x || fy < b.y || fx > b.z || fy > b.w) {
