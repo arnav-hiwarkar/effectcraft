@@ -8,7 +8,7 @@ use craft_media::isobmff::{CodecConfig, ColorInfo, Track, TrackKind, open};
 use craft_video::h264::decode::{Decoder, Picture};
 use effectcraft_raster::yuv::Planes;
 
-use self::inputs::Inputs;
+use self::inputs::{Inputs, Prefix};
 use super::ranked::Floor;
 use super::{Pictures, Run, Status, invalid};
 use crate::plan::ExportPlan;
@@ -62,6 +62,15 @@ fn no_improvement() -> Status {
 
 fn failed(error: impl std::fmt::Display) -> Status {
     Status::Failed(crate::io(error))
+}
+
+// An inherited measurement still requires complete output planes. Padding
+// beyond the last visible sample is immaterial, just as in plane().
+fn complete(width: u32, height: u32, stride: usize, len: usize) -> bool {
+    let w = width as usize;
+    w > 0 && stride >= w && height.checked_sub(1).is_some_and(|last| {
+        (last as usize).checked_mul(stride).and_then(|start| start.checked_add(w)).is_some_and(|end| end <= len)
+    })
 }
 
 impl Observation {
@@ -125,6 +134,24 @@ impl Review<'_> {
         }
         *prior = actual;
         Ok(())
+    }
+
+    // The decoder received exactly the same calls from zero on the same
+    // immutable references. Require the entire shot to have been returned.
+    // The current sample table still supplies its rate, never the old table.
+    fn reuse_shot(&self, shot: usize, frame: u64, prefix: &Prefix, actual: &mut Observation) -> Result<bool, Status> {
+        let floor = self.floors.get(shot).ok_or_else(|| reject("missing shot floor"))?;
+        if floor.frames.end > prefix.displayed {
+            return Ok(false);
+        }
+        let prior = self.previous.and_then(|v| v.get(shot)).ok_or_else(|| reject("missing prior shot"))?;
+        let peaks = self.history.as_ref().and_then(|h| h.peaks.get(frame as usize)).ok_or_else(|| reject("missing prior picture peaks"))?;
+        if peaks.iter().any(|&peak| peak > self.limits[shot] || peak > prior.peak_error) {
+            return Err(reject("inconsistent prior preview peaks"));
+        }
+        actual.loss = prior.loss;
+        actual.peak_error = prior.peak_error;
+        Ok(true)
     }
 
     // Loss and peak can only rise as more pictures arrive. Equality can
@@ -242,24 +269,25 @@ impl Review<'_> {
             }
         }
         let avcc = config.to_bytes();
-        let mut buffered = None;
+        let mut prefix = Prefix::default();
         let mut recording = None;
         if let Some(history) = &mut self.history {
             // payloads checked the timestamp addition and every GOP before
             // this comparison. Same-size samples alone are insufficient.
             let calls = track.samples.iter().map(|sample| (sample.size, sample.pts + track.edit_offset));
-            if let Some(mut prior) = history.inputs.take().filter(|p| self.previous.is_some() && p.matches(&avcc, calls)) {
-                let identical = prior.replace(|i| {
+            let prior = history.inputs.take().filter(|_| self.previous.is_some()).and_then(|p| p.trim(&avcc, calls));
+            if let Some(mut prior) = prior {
+                prefix = prior.replace(|i| {
                     run.remaining(job)?;
                     movie.read_sample(&file, 0, i).map_err(failed)
                 })?;
                 run.remaining(job)?;
-                if identical {
+                if prefix.calls == track.samples.len() {
                     // The preceding publication was decoded through flush.
                     // Identical calls cannot pass accept's strict gain test.
                     return Err(no_improvement());
                 }
-                buffered = Some(prior);
+                recording = Some(prior);
             } else if history.retain {
                 recording = Inputs::new(&avcc, track, pictures.spare);
             }
@@ -272,7 +300,6 @@ impl Review<'_> {
         let mut display_shot = 0_usize;
         let mut consume = |picture: Picture| -> Result<(), Status> {
             run.remaining(job)?;
-            let source = pictures.reference(displayed).ok_or_else(|| reject("missing preview reference"))?;
             if picture.pts != displayed as i64 * rate.den
                 || picture.draft
                 || (picture.width, picture.height) != (w, h)
@@ -284,8 +311,17 @@ impl Review<'_> {
                 return Err(reject("unexpected decoded preview order, format or keyframe"));
             }
             let shot = observations.get_mut(display_shot).ok_or_else(|| reject("extra decoded picture"))?;
-            let peaks = shot.compare(source, &picture, self.limits[display_shot])?;
-            self.record_peaks(displayed, peaks)?;
+            if self.reuse_shot(display_shot, displayed, &prefix, shot)? {
+                if !complete(w, h, picture.y_stride, picture.y.len())
+                    || !complete(picture.chroma_width, picture.chroma_height, picture.uv_stride, picture.u.len().min(picture.v.len()))
+                {
+                    return Err(reject("short decoded preview plane"));
+                }
+            } else {
+                let source = pictures.reference(displayed).ok_or_else(|| reject("missing preview reference"))?;
+                let peaks = shot.compare(source, &picture, self.limits[display_shot])?;
+                self.record_peaks(displayed, peaks)?;
+            }
             self.check_prefix(display_shot, shot)?;
             displayed += 1;
             if displayed == self.floors[display_shot].frames.end {
@@ -294,33 +330,54 @@ impl Review<'_> {
             Ok(())
         };
 
-        let mut remaining = buffered.as_ref().map(Inputs::bytes);
+        // Only the portion read during comparison is already buffered.
+        // Appending the streamed tail must never advance this boundary.
+        let buffered = recording.as_ref().map_or(0, Inputs::len);
+        let mut offset = 0_usize;
         for (i, sample) in track.samples.iter().enumerate() {
             run.remaining(job)?;
             // The immutable sample table and edit offset were checked above.
             let pts = sample.pts + track.edit_offset;
             let owned;
-            let bytes = if let Some(rest) = remaining {
-                let (bytes, tail) = rest.split_at_checked(sample.size as usize).ok_or_else(|| reject("short buffered preview sample"))?;
-                remaining = Some(tail);
+            let bytes = if i < buffered {
+                let inputs = recording.as_ref().ok_or_else(|| reject("missing buffered preview input"))?;
+                let end = offset.checked_add(sample.size as usize).ok_or_else(|| reject("preview sample size overflow"))?;
+                let bytes = inputs.bytes().get(offset..end).ok_or_else(|| reject("short buffered preview sample"))?;
+                offset = end;
                 bytes
             } else {
                 owned = movie.read_sample(&file, 0, i).map_err(failed)?;
-                if let Some(inputs) = &mut recording {
+                if owned.len() != sample.size as usize {
+                    return Err(reject("short preview access unit"));
+                }
+                if let Some(inputs) = &mut recording
+                    && inputs.can_append(i, owned.len())
+                {
                     inputs.record(pts, &owned)?;
                 }
                 owned.as_slice()
             };
-            for picture in decoder.decode(bytes, pts).map_err(failed)? {
+            let decoded = decoder.decode(bytes, pts).map_err(failed)?;
+            if let Some(inputs) = &mut recording
+                && i < inputs.len()
+            {
+                inputs.emitted(i, decoded.len(), &prefix)?;
+            }
+            for picture in decoded {
                 consume(picture)?;
             }
         }
-        for picture in decoder.flush() {
-            consume(picture)?;
-        }
+        // Flush can return delayed pictures alongside a deferred error.
+        // Preserve that failure even if a tail picture would also veto the
+        // upgrade or a stop arrives while the decoder drains.
+        let tail = decoder.flush();
         if let Some(error) = decoder.take_error() {
             return Err(failed(error));
         }
+        for picture in tail {
+            consume(picture)?;
+        }
+        run.remaining(job)?;
         if displayed != report.frames || display_shot != self.floors.len() {
             return Err(reject("incomplete preview decode"));
         }
@@ -328,7 +385,7 @@ impl Review<'_> {
         if let Some(history) = &mut self.history
             && history.retain
         {
-            history.inputs = buffered.or(recording);
+            history.inputs = recording;
         }
         Ok(observations)
     }
@@ -345,6 +402,9 @@ mod tests {
         let reference = [128; 4];
         let mut chroma = [128, 128, 255, 128, 128];
         assert!(sample.plane(&reference, &chroma, 2, 3, 0).is_ok());
+        assert!(complete(2, 2, 3, chroma.len()));
+        assert!(!complete(2, 2, 3, chroma.len() - 1));
+        assert!(!complete(2, 2, usize::MAX, chroma.len()));
         chroma[4] += 1;
         assert!(sample.plane(&reference, &chroma, 2, 3, 0).is_err());
         assert!(sample.plane(&reference, &chroma[..4], 2, 3, 1).is_err());
@@ -418,6 +478,24 @@ mod tests {
         assert!(first.check_prefix(0, &candidate[0]).is_ok());
         candidate[0].loss = floors[0].max_loss + 1;
         assert!(first.check_prefix(0, &candidate[0]).is_err());
+    }
+
+    #[test]
+    fn only_fully_returned_shots_inherit_loss_and_the_next_picture_still_has_a_chroma_veto() {
+        let floors = [0, 1].map(|i| Floor { frames: 2 * i..2 * i + 2, class: Class::Background, max_loss: 150, missing_loss: 200 });
+        let previous = [Observation { loss: 40, peak_error: 5, video_bits: 200 }; 2];
+        let mut history = History { peaks: vec![[5, 0, 0]; 4], ..Default::default() };
+        let budget = Budget { max_bits: 1000, max_encode_us: 1000 };
+        let mut review = Review { floors: &floors, groups: &[], budget, limits: &[5, 5], previous: Some(&previous), history: Some(&mut history) };
+        let prefix = Prefix { calls: 4, displayed: 3 };
+        let mut observations = [Observation { video_bits: 180, ..Default::default() }; 2];
+        assert!(review.reuse_shot(0, 0, &prefix, &mut observations[0]).unwrap());
+        assert!(review.reuse_shot(0, 1, &prefix, &mut observations[0]).unwrap());
+        assert_eq!(observations[0].loss, previous[0].loss);
+        assert!(observations[0].video_bits < previous[0].video_bits);
+        assert!(!review.reuse_shot(1, 2, &prefix, &mut observations[1]).unwrap());
+        assert!(review.record_peaks(2, [0, 1, 0]).is_err());
+        assert!(review.record_peaks(3, [0, 0, 1]).is_err());
     }
 
     #[test]

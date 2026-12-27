@@ -48,15 +48,24 @@ can choose a worse preview. Keep directories and external inputs stable.
 A new target bitrate can still produce the same movie. For ranked upgrades
 only, compare the actual decoder configuration, ordered sample sizes, edited
 PTS values and every payload byte with the last fully decoded preview in this
-request. The immutable reference pictures, shot layout and decoder settings
-are shared for that request. Exact equality cannot improve any shot. It can
-only reject an upgrade. No approval or partial GOP reuse follows from it.
+request. The immutable reference pictures, shot layout and single-threaded
+decoder settings are shared for that request. Whole-stream equality can only
+reject an upgrade because no shot could strictly improve.
 
-Check the new track, edits, timing and payload limits first. On a matching
-sample layout, compare and replace the private bytes in place. A changed
-last byte still requires a fresh decoder from sample zero through flush,
-including the Y, Cb and Cr peak veto on every displayed picture. Keep the
-ordinary streaming path if the layout differs or there is no recording.
+Check the new track, edits, timing and payload limits first. For the leading
+samples with matching sizes and presentation times, compare and replace
+the private bytes in place. A changed
+last byte still requires a fresh decoder from sample zero through flush.
+An identical prefix can save the reference scans for whole shots returned
+before the first changed decoder call. Verify the return count on every
+matching call, picture metadata and complete planes. Carry forward the
+previous loss and each picture's Y, Cb and Cr peaks against the same limits.
+Always charge the new sample sizes. Recompare the entire shot if any part
+is still delayed. Flush, later IDRs and matching suffixes grant no credit.
+Stream from the first size or timestamp mismatch and use the ordinary
+streaming path without a recording. A large tail stops further retention
+at the first sample that does not fit. Only a match covering every sample
+can trigger the duplicate veto.
 Do not reopen any published file. A failed comparison, audit or publication
 ends the run before another candidate can read incomplete history.
 
