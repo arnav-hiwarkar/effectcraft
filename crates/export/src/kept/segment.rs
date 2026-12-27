@@ -161,17 +161,26 @@ impl Stream<'_, '_> {
         }
         // Continuous AVC may cut early, emit several samples together and
         // flush delayed pictures after the last input.
-        if !matches!(self.grid, super::Grid::Cuts(_)) || self.per_frame != 1 {
+        let super::Grid::Cuts(interval) = self.grid else { return None };
+        if interval == 0 || self.per_frame != 1 {
             return None;
         }
         let clock = clock?;
         let mut order = Order::new(Some(clock), pictures)?;
         let mut flushing = false;
+        // An early cut restarts the interval. A missing key can leave a
+        // perfect display permutation but no seek point within that bound.
+        let mut sync_due = 0;
         for (i, (sync, offset, after)) in timings.enumerate() {
             // A complete permutation can still straddle a seek point.
             // With at most one frame of delay, a sync occupying its own
             // slot prevents every later picture from crossing that cut.
-            if (i == 0 && !sync) || (sync && i64::from(offset) != clock.delay) {
+            if sync {
+                if i64::from(offset) != clock.delay {
+                    return None;
+                }
+                sync_due = (i as u64).checked_add(interval)?;
+            } else if i as u64 >= sync_due {
                 return None;
             }
             let taken = if after == u32::MAX {
@@ -936,6 +945,31 @@ mod tests {
     }
 
     #[test]
+    fn rated_avc_counts_the_seek_interval_from_each_early_cut() {
+        with_frames(9, |original, _| {
+            let output = OutputModule::for_format(OutputFormat::H264);
+            let job = Job {
+                output: &output,
+                options: JobOptions { strict_footage: true, kept: Some(original.kept.cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let cx = Cx::new(&job);
+            let accepts = |interval, cuts: &[u32]| {
+                let plan = StreamPlan::mp4(&output, interval, 9);
+                let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "avc".into()).unwrap();
+                let timings = (0..9u32).map(|i| (cuts.contains(&i), 0, i + 1));
+                stream.preflight_movie(Some(TrackClock { step: 1001, delay: 0 }), timings).is_some()
+            };
+            assert!(accepts(4, &[0, 2, 6])); // Short tail after a full off-grid group.
+            assert!(accepts(4, &[0, 3, 5])); // Exactly four pictures left.
+            assert!(!accepts(4, &[0, 2, 7])); // A later key cannot repair the gap.
+            assert!(!accepts(4, &[0, 2, 4])); // Overlong final group.
+            assert!(accepts(1, &[0, 1, 2, 3, 4, 5, 6, 7, 8]));
+            assert!(!accepts(1, &[0, 1, 2, 3, 4, 5, 6, 8]));
+        });
+    }
+
+    #[test]
     fn a_sealed_avc_history_must_fill_the_track_before_buffered_or_streamed_delivery() {
         use crate::kept::RateReuse;
 
@@ -971,6 +1005,14 @@ mod tests {
                 part.replay()
             };
             assert!(replay(RateReuse::Whole) && replay(RateReuse::Spill));
+            // The flushed singleton starts a new group even though there
+            // is no subsequent key from which to infer a missing cut.
+            let mut missing = valid.clone();
+            missing.packets[4].key = false;
+            assert!(cache.put_encoded(key, missing, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(!replay(RateReuse::Whole));
+            assert!(!replay(RateReuse::Spill));
             // Preserve every timestamp but move the cut onto a reference
             // displayed after two pictures that follow it in coded order.
             let mut crossing = valid.clone();
