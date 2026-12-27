@@ -53,7 +53,7 @@ fn replay(
             let result = transfer(req, 4, file, input.as_slice(), sent, &tx);
             let _ = tx.send(Event::Done(result));
         });
-        pump(&events, &AtomicBool::new(false), frames.map(Ok), consume)
+        pump(&events, &AtomicBool::new(false), || Ok(()), &mut frames.map(Ok), consume)
     })
 }
 
@@ -137,7 +137,7 @@ fn cancellation_wins_over_a_queued_request_and_sink_failure_stops_the_stream() {
     let (tx, events) = sync_channel(1);
     let (reply, rx) = sync_channel(1);
     tx.send(Event::Input(reply)).unwrap();
-    let err = pump(&events, &AtomicBool::new(true), std::iter::once(Ok(picture(0))), |_| Ok(())).unwrap_err();
+    let err = pump(&events, &AtomicBool::new(true), || Ok(()), &mut std::iter::once(Ok(picture(0))), |_| Ok(())).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     drop(tx);
     drop(events);
@@ -149,21 +149,69 @@ fn cancellation_wins_over_a_queued_request_and_sink_failure_stops_the_stream() {
     assert_eq!(err.to_string(), "sink failed");
 }
 
-#[test]
-fn cancelled_exit_wait_stops_the_direct_child() {
-    // Use this test binary as a process blocked on stdin, with no encoder installed.
-    const CHILD: &str = "EFFECTCRAFT_AV1_TEST_WAIT_FOR_EOF";
-    if std::env::var_os(CHILD).is_some() {
-        let _ = io::stdin().read_exact(&mut [0]);
-        return;
-    }
-    let mut child = Command::new(std::env::current_exe().unwrap())
+const CHILD: &str = "EFFECTCRAFT_AV1_TEST_WAIT_FOR_EOF";
+
+// Use this test binary as a process blocked on stdin, with no encoder installed.
+fn waiting_child() -> Child {
+    Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "av1_transport::tests::cancelled_exit_wait_stops_the_direct_child"])
         .env(CHILD, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn cancellation_or_exit_inside_a_packet_callback_withholds_the_acknowledgement() {
+    for cancel in [false, true] {
+        let mut child = waiting_child();
+        let process = std::cell::RefCell::new(Process(&mut child));
+        let abort = AtomicBool::new(false);
+        let (tx, events) = sync_channel(1);
+        let (reply, ack) = sync_channel(1);
+        tx.send(Event::Output(packet(0), reply)).unwrap();
+        drop(tx);
+        let consume = |_| {
+            if cancel {
+                abort.store(true, Ordering::Release);
+            } else {
+                // wait closes stdin, so the child sees EOF and exits successfully.
+                assert!(process.borrow_mut().0.wait().unwrap().success());
+            }
+            Ok(())
+        };
+        let err = pump(&events, &abort, || process.borrow_mut().running(), &mut std::iter::empty(), consume).unwrap_err();
+        assert_eq!(err.kind(), if cancel { io::ErrorKind::Interrupted } else { io::ErrorKind::BrokenPipe });
+        assert_eq!(ack.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
+}
+
+#[test]
+fn a_clean_exit_permits_done_but_never_another_input_pull() {
+    let mut child = waiting_child();
+    assert!(child.wait().unwrap().success());
+    let mut process = Process(&mut child);
+    let abort = AtomicBool::new(false);
+    let mut frames = std::iter::from_fn(|| panic!("pulled after helper exit"));
+    let (tx, events) = sync_channel(1);
+    let (reply, _rx) = sync_channel(1);
+    tx.send(Event::Input(reply)).unwrap();
+    let err = pump(&events, &abort, || process.running(), &mut frames, |_| Ok(())).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+    tx.send(Event::Done(Ok(()))).unwrap();
+    pump(&events, &abort, || process.running(), &mut frames, |_| Ok(())).unwrap();
+    process.finish(&abort).unwrap();
+}
+
+#[test]
+fn cancelled_exit_wait_stops_the_direct_child() {
+    if std::env::var_os(CHILD).is_some() {
+        let _ = io::stdin().read_exact(&mut [0]);
+        return;
+    }
+    let mut child = waiting_child();
     {
         let mut process = Process(&mut child);
         assert_eq!(process.finish(&AtomicBool::new(true)).unwrap_err().kind(), io::ErrorKind::Interrupted);
