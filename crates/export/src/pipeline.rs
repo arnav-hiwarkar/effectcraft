@@ -607,6 +607,8 @@ fn estimated_plane_window(memory: FrameMemory, caps: Inflight, slots: impl Fn(u6
 pub(crate) struct Cx<'a> {
     /// Each closed group gets an even share of the bitrate ([`crate::export_even_groups_async`]).
     pub even_groups: bool,
+    pub(crate) source_link: Option<Box<crate::intermediate::avc::Link>>,
+    pub(crate) linked_samples: std::sync::OnceLock<u64>,
     pub(crate) cut_groups: Option<crate::cuts::Cuts>,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
     master: master::Master,
@@ -949,6 +951,8 @@ impl<'a> Cx<'a> {
             pending: out::Pending::new(job.options.strict_sink_budget),
             phases: Phases::default(),
             even_groups: false,
+            source_link: None,
+            linked_samples: Default::default(),
             cut_groups: None,
             intermediate: None,
             master: Default::default(),
@@ -1095,6 +1099,11 @@ impl<'a> Cx<'a> {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
+                if let Some(&copied) = self.linked_samples.get() {
+                    label.push_str(&format!(", AVC source passthrough: {copied} samples copied, {} re-encoded", frames.saturating_sub(copied)));
+                } else if self.source_link.is_some() {
+                    label.push_str(", AVC source passthrough declined");
+                }
                 let previews = self.preview_lookups.load(std::sync::atomic::Ordering::Relaxed);
                 if previews > 0 {
                     label.push_str(&format!(", {previews} exact CPU preview lookup hits"));

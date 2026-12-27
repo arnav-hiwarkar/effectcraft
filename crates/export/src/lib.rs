@@ -109,6 +109,7 @@ pub use hardware::{
     HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key,
 };
 pub use intermediate::ProResIntermediate;
+pub use intermediate::avc::AvcIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
 pub use pipeline::{CACHE_BUDGET, GPU_INFLIGHT_MAX, RENDERER_ENV, auto_gpu_frames, pick_renderer};
@@ -453,6 +454,9 @@ async fn export_with_setup(
     #[cfg(not(target_arch = "wasm32"))]
     if r.is_ok() && cx.kept.get().is_some_and(|kept| !kept.replay_valid()) {
         r = Err(io("source changed while replaying cached video"));
+    }
+    if r.is_ok() && cx.linked_samples.get().is_some() && cx.source_link.as_ref().is_some_and(|link| !link.current(job)) {
+        r = Err(io("source changed while copying AVC groups"));
     }
     if r.is_ok()
         && (job.sink.is_none() || job.options.strict_footage)

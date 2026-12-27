@@ -2,6 +2,8 @@
 //! Keep its exact settings alongside its bytes: a MOV cannot tell us, for example,
 //! the working depth of the composition that produced it.
 
+pub(crate) mod avc;
+
 use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -27,7 +29,10 @@ struct SampleIndex {
 /// A video-only ProRes MOV and the recipe used to make it. The host owns its
 /// lifetime and can share the bytes with its media pool without a second copy.
 #[derive(Clone)]
-pub struct ProResIntermediate {
+pub struct ProResIntermediate(Movie);
+
+#[derive(Clone)]
+struct Movie {
     movie: Arc<[u8]>,
     index: Arc<OnceLock<Option<SampleIndex>>>,
     output: OutputModule,
@@ -47,35 +52,11 @@ impl ProResIntermediate {
         if job.output.format != OutputFormat::ProRes || crate::wants_audio(&job) || job.sink.is_some() {
             return Err(ExportError::Unsupported("An intermediate requires a video-only ProRes job without another sink".into()));
         }
-        let rate = job.settings.rate(job.project.comp(job.comp).ok_or(ExportError::NoComp)?);
-        let movie = Arc::new(OnceLock::new());
-        let captured = movie.clone();
-        let sink = move |_: &str, bytes: Vec<u8>| {
-            let _ = captured.set(Arc::<[u8]>::from(bytes));
-        };
-        let mut capture = Job { sink: Some(&sink), ..job };
-        capture.options.strict_footage = true;
-        capture.options.strict_sink_budget = Some(limit.min(capture.options.strict_sink_budget.unwrap_or(limit)));
-        capture.options.log = RenderLog::ErrorsOnly;
-        capture.options.kept = None;
-        capture.options.storage = None;
-        let report = crate::export_async(&capture, progress).await?;
-        let movie = movie.get().filter(|m| m.len() as u64 == report.bytes).ok_or_else(|| io("Missing intermediate movie"))?;
-        Ok(Self {
-            movie: movie.clone(),
-            index: Arc::default(),
-            output: capture.output.clone(),
-            settings: capture.settings.clone(),
-            project: capture.project.settings.clone(),
-            nested_switches: capture.nested_switches,
-            size: (report.width, report.height),
-            rate,
-            frames: report.frames,
-        })
+        Movie::capture(job, limit, None, progress).await.map(Self)
     }
 
     pub fn bytes(&self) -> Arc<[u8]> {
-        self.movie.clone()
+        self.0.movie.clone()
     }
 
     /// Export an imported intermediate. A strict job with an untouched source
@@ -96,11 +77,48 @@ impl ProResIntermediate {
         .await
     }
 
+    pub(crate) fn try_copy(&self, cx: &Cx<'_>, comp: &Comp, st: &mut State<'_>) -> Result<Option<Report>> {
+        self.0.try_copy(cx, comp, st)
+    }
+}
+
+impl Movie {
+    async fn capture(job: Job<'_>, limit: u64, cuts: Option<&[Tick]>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Self> {
+        let rate = job.settings.rate(job.project.comp(job.comp).ok_or(ExportError::NoComp)?);
+        let movie = Arc::new(OnceLock::new());
+        let captured = movie.clone();
+        let sink = move |_: &str, bytes: Vec<u8>| {
+            let _ = captured.set(Arc::<[u8]>::from(bytes));
+        };
+        let mut capture = Job { sink: Some(&sink), ..job };
+        capture.options.strict_footage = true;
+        capture.options.strict_sink_budget = Some(limit.min(capture.options.strict_sink_budget.unwrap_or(limit)));
+        capture.options.log = RenderLog::ErrorsOnly;
+        capture.options.kept = None;
+        capture.options.storage = None;
+        let report = match cuts {
+            Some(times) => crate::export_cut_groups_async(&capture, times, progress).await?,
+            None => crate::export_async(&capture, progress).await?,
+        };
+        let movie = movie.get().filter(|m| m.len() as u64 == report.bytes).ok_or_else(|| io("Missing intermediate movie"))?;
+        Ok(Self {
+            movie: movie.clone(),
+            index: Arc::default(),
+            output: capture.output.clone(),
+            settings: capture.settings.clone(),
+            project: capture.project.settings.clone(),
+            nested_switches: capture.nested_switches,
+            size: (report.width, report.height),
+            rate,
+            frames: report.frames,
+        })
+    }
+
     fn matches_picture(&self, footage: &effectcraft_project::Footage) -> bool {
         // With full chroma there is no subsampling grid to align at odd edges.
         // Keep the existing even-size restriction for 4:2:2.
         let (w, h) = self.size;
-        let full = self.output.effective_prores_profile().is_4444();
+        let full = self.output.format == OutputFormat::ProRes && self.output.effective_prores_profile().is_4444();
         match self.output.channels {
             Channels::Rgb => full || (w.is_multiple_of(2) && h.is_multiple_of(2)),
             Channels::Rgba => {
@@ -115,11 +133,15 @@ impl ProResIntermediate {
     }
 
     fn matches_recipe(&self, job: &Job<'_>) -> bool {
+        self.matches_video_recipe(job, job.output)
+    }
+
+    fn matches_video_recipe(&self, job: &Job<'_>, output: &OutputModule) -> bool {
         job.options.strict_footage
             && !job.options.staged_timeline
             && job.options.hardware.is_none()
             && job.options.log != RenderLog::PlusPerFrameInfo
-            && *job.output == self.output
+            && *output == self.output
             && *job.settings == (RenderSettings { time_span: job.settings.time_span, ..self.settings.clone() })
             && job.project.settings == self.project
             && job.nested_switches == self.nested_switches

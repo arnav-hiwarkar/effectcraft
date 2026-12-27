@@ -38,7 +38,11 @@ fn make(pool: &MediaPool, output: &OutputModule) -> ProResIntermediate {
 }
 
 fn import(pool: &MediaPool, movie: &ProResIntermediate, path: &str) -> (Project, ItemId, ItemId) {
-    let (f, _) = pool.probe_and_add_bytes(path, movie.bytes(), false).unwrap();
+    import_bytes(pool, movie.bytes(), path)
+}
+
+fn import_bytes(pool: &MediaPool, bytes: Arc<[u8]>, path: &str) -> (Project, ItemId, ItemId) {
+    let (f, _) = pool.probe_and_add_bytes(path, bytes, false).unwrap();
     let mut p = Project::default();
     let mut c = Comp::new(f.width, f.height, f.frame_rate, f.duration);
     let item = p.add_item("Source", Label::Aqua, None, ItemKind::Footage(f));
@@ -458,4 +462,74 @@ fn replacing_registered_bytes_requires_a_fresh_native_interpretation() {
     // A byte-identical independent allocation is also a valid match.
     let copy: Arc<[u8]> = short.bytes().to_vec().into();
     assert!(pool.matches_movie(item, &native, &copy));
+}
+
+#[test]
+fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
+    use craft_media::isobmff::{CodecConfig, open};
+    use craft_video::h264::decode::Decoder;
+    use effectcraft_export::AvcIntermediate;
+    use effectcraft_export::render_queue::H264Preset;
+
+    let pool = MediaPool::new();
+    let (p, id) = crate::support::project(None);
+    let rate = p.comp(id).unwrap().frame_rate;
+    let settings = RenderSettings::default();
+    let output =
+        OutputModule { keyframe_interval: 8, audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let cuts = [3, 7, 9].map(|i| rate.tick_of(i));
+    let source = job(&p, id, &pool, &settings, &output, "source.mp4");
+    let clip = block_on(AvcIntermediate::render(source, &cuts, 1 << 20, &mut |_| true)).unwrap();
+    let original = clip.bytes();
+    let source = open(original.as_ref()).unwrap();
+    let (p, id, _) = import_bytes(&pool, clip.bytes(), "clip.mp4");
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("edit.mp4");
+    let path = dest.to_str().unwrap();
+    let whole = job(&p, id, &pool, &settings, &output, path);
+    let report = block_on(clip.export(&whole, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+
+    let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
+    let edited = job(&p, id, &pool, &trim, &output, path);
+    let report = block_on(clip.export(&edited, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("6 samples copied, 4 re-encoded"));
+    let bytes = std::fs::read(&dest).unwrap();
+    let movie = open(bytes.as_slice()).unwrap();
+    let track = &movie.tracks[0];
+    assert_eq!(track.samples.len(), 10);
+    for i in 3..9 {
+        assert_eq!(movie.read_sample(bytes.as_slice(), 0, i - 1).unwrap(), source.read_sample(original.as_ref(), 0, i).unwrap());
+    }
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    for range in [0..2, 2..6, 6..8, 8..10] {
+        let mut decoder = Decoder::with_threads(1);
+        decoder.configure_avcc(&config.to_bytes()).unwrap();
+        let mut displayed = Vec::new();
+        for i in range.clone() {
+            let sample = &track.samples[i];
+            assert_eq!(sample.is_sync, i == range.start);
+            let packet = movie.read_sample(bytes.as_slice(), 0, i).unwrap();
+            displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+        }
+        displayed.extend(decoder.flush());
+        assert!(decoder.take_error().is_none());
+        assert!(displayed.iter().map(|p| p.pts).eq(range.map(|i| i as i64 * rate.den)));
+    }
+
+    let other = OutputModule { h264_preset: H264Preset::Speed, ..output.clone() };
+    let changed = job(&p, id, &pool, &trim, &other, path);
+    let report = block_on(clip.export(&changed, &mut |_| true)).unwrap();
+    assert!(!report.timing.encoder.contains("passthrough"));
+
+    let previous = std::fs::read(&dest).unwrap();
+    let error = block_on(clip.export(&whole, &mut |progress| {
+        if progress.done == progress.total {
+            pool.add_bytes("clip.mp4", Arc::from([0u8]));
+        }
+        true
+    }))
+    .unwrap_err();
+    assert!(matches!(error, ExportError::Io(_)));
+    assert_eq!(std::fs::read(dest).unwrap(), previous);
 }

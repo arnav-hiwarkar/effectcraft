@@ -54,6 +54,20 @@ impl Cuts {
         Ok(Self(ends.into()))
     }
 
+    // The linker has already intersected closed source groups with
+    // the timeline. Never invent an IDR inside a copied group.
+    pub(crate) fn linked(ends: Vec<u64>, total: u64, limit: u32) -> Option<Self> {
+        let mut start = 0;
+        for &end in &ends {
+            let len = end.checked_sub(start)?;
+            if len == 0 || len > u64::from(limit) || (len == 1 && end != total) {
+                return None;
+            }
+            start = end;
+        }
+        (start == total && total > 0 && limit >= 2).then(|| Self(ends.into()))
+    }
+
     /// Dispatch must release a worker on exactly the picture that flushes
     /// its encoder, including when a legacy run stops at a replay seam.
     pub(crate) fn finished(plan: Option<&Self>, next: u64, end: u64, interval: u64) -> bool {
