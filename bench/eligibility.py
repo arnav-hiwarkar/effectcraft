@@ -17,7 +17,16 @@ SCENES = (
 )
 
 
-def synthetic():
+MIXES = {
+    "balanced": ("cold", "repeat", "small", "ripple", "global"),
+    "no-repeat": ("cold", "cold", "small", "ripple", "global"),
+    "cold-heavy": ("cold",) * 4 + ("ripple",),
+    "cold-dominant": ("cold",) * 9 + ("ripple",),
+    "global-heavy": ("cold", "repeat", "global", "global", "global"),
+}
+
+
+def synthetic(mix="balanced"):
     for scene, count, cost in SCENES:
         shots = list(range(count))
         mid = count // 2
@@ -37,7 +46,7 @@ def synthetic():
                     else:
                         key = "/".join(frames)
                         if arm == "AVC-placed":
-                            key = f"{len(sequence)}:{pos}:{key}"
+                            key = f"{pos}:{key}"
                         pieces.append([key, cost * 6])
                 if arm == "HW":
                     pieces = [["/".join(key for key, _ in pieces), cost * 6 * len(sequence)]]
@@ -45,10 +54,11 @@ def synthetic():
                             pieces=pieces)
 
             first = export(shots, "cold")
-            for edit in ("cold", "repeat", "small", "ripple", "global"):
+            for slot, edit in enumerate(MIXES[mix]):
+                suffix = str(slot) if edit in MIXES[mix][:slot] else ""
                 sequence = shots[:mid] + [-1] + shots[mid:] if edit == "ripple" else shots
                 exports = [first] if edit == "cold" else [first, export(sequence, edit)]
-                yield dict(id=f"{scene}/{arm}/{edit}", scene=scene, exports=exports)
+                yield dict(id=f"{scene}/{arm}/{edit}{suffix}", scene=scene, exports=exports)
 
 
 def token(value):
@@ -113,7 +123,8 @@ def summary(rows):
         sensitivity[str(rate)] = dict(wait_pct=percent(rate * saved, wait),
                                       edited_pct=percent(expected, len(edited)))
     return dict(exports=len(rows), edited=len(edited), benefited=helped, wait=wait,
-                saved=saved, sensitivity=sensitivity)
+                saved=saved, sensitivity=sensitivity,
+                tenfold_ceiling=sum(10 * row[3] >= 9 * row[2] for row in rows))
 
 
 def report(traces):
@@ -153,13 +164,18 @@ def report(traces):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", nargs="?", type=Path, help="JSONL histories (default synthetic)")
+    parser.add_argument("--mix", choices=MIXES)
     args = parser.parse_args()
+    if args.input and args.mix:
+        parser.error("--mix applies only to synthetic histories")
     try:
         if args.input:
             with args.input.open(encoding="utf8") as stream:
                 result = report(json.loads(line) for line in stream)
         else:
-            result = report(synthetic())
+            mix = args.mix or "balanced"
+            result = report(synthetic(mix))
+            result["mix"] = mix
     except (KeyError, TypeError, ValueError, OSError) as error:
         parser.error(str(error))
     result["basis"] = "external, modelled savings" if args.input else "synthetic, modelled costs and savings"

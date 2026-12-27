@@ -2,14 +2,11 @@ import unittest
 
 from eligibility import replay, report, synthetic
 
-
 def job(kind, *keys, contract="video", wait=10):
     return dict(kind=kind, contract=contract, wait=wait, pieces=[[key, 1] for key in keys])
 
-
 def history(*jobs, name="sample"):
     return dict(id=name, scene="sample", exports=list(jobs))
-
 
 class Eligibility(unittest.TestCase):
     def test_only_prior_compatible_known_units(self):
@@ -46,7 +43,9 @@ class Eligibility(unittest.TestCase):
             self.assertFalse(result["groups"]["kind/" + kind]["saved"])
         histories = result["histories"]
         self.assertGreater(histories["cuts-only/HEVC-CQ/ripple"]["saved"], 0)
-        self.assertFalse(histories["cuts-only/AVC-placed/ripple"]["saved"])
+        prefix = histories["cuts-only/AVC-placed/ripple"]["saved"]
+        self.assertGreater(prefix, 0)
+        self.assertLess(prefix, histories["cuts-only/HEVC-CQ/ripple"]["saved"])
         self.assertFalse(histories["cuts-only/HW/small"]["saved"])
         self.assertGreater(histories["cuts-only/HW/repeat"]["saved"], 0)
 
@@ -56,3 +55,11 @@ class Eligibility(unittest.TestCase):
         half = result["totals"]["sensitivity"]["0.5"]
         self.assertEqual(half["edited_pct"], 75)
         self.assertEqual(half["wait_pct"], 7.5)
+
+    def test_shifted_mix_can_reverse_verdict(self):
+        cold = report(synthetic("cold-dominant"))
+        self.assertEqual(cold["model_gate"], "kill")
+        self.assertGreater(cold["totals"]["benefited"], cold["totals"]["edited"] / 2)
+        global_edits = report(synthetic("global-heavy"))
+        self.assertEqual(global_edits["model_gate"], "kill")
+        self.assertGreater(global_edits["totals"]["saved"] * 10, global_edits["totals"]["wait"])
