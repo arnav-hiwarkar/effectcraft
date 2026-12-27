@@ -258,6 +258,12 @@ impl Pixels {
 /// Write full chroma cells straight into a copy of the previous picture. The source
 /// rows are packed to the patch width, but the destination strides belong to the canvas.
 pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<Planes<u8>> {
+    let mut out = old.clone();
+    write_420_8(&mut out, part, rect, w)?;
+    Some(out)
+}
+
+fn write_420_8(out: &mut Planes<u8>, part: &[u8], rect: PxRect, w: u32) -> Option<()> {
     let PxRect { x0, y0, x1, y1 } = rect;
     if [x0, y0, x1, y1].iter().any(|n| !n.is_multiple_of(2)) || x0 >= x1 || y0 >= y1 || x1 > w {
         return None;
@@ -266,10 +272,9 @@ pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -
     let (x, pw) = (x0 as usize, (x1 - x0) as usize);
     let (top, end) = (y0 as usize, y1 as usize);
     let bytes = pw.checked_mul(8)?;
-    if part.len() != bytes.checked_mul((end - top) / 2)? || end.checked_mul(w)? > old.y.len() {
+    if part.len() != bytes.checked_mul((end - top) / 2)? || end.checked_mul(w)? > out.y.len() {
         return None;
     }
-    let mut out = old.clone();
     let y = out.y[top * w..end * w].par_chunks_exact_mut(2 * w);
     let chroma = top / 2 * cw..end / 2 * cw;
     let u = out.u.get_mut(chroma.clone())?.par_chunks_exact_mut(cw);
@@ -277,7 +282,24 @@ pub(crate) fn patch_420_8(old: &Planes<u8>, part: &[u8], rect: PxRect, w: u32) -
     y.zip(u.zip(v)).zip(part.par_chunks_exact(bytes)).for_each(|((y, (u, v)), rgba)| {
         effectcraft_raster::yuv::rgba_to_yuv420_pair(rgba, &mut y[x..], w, &mut u[x / 2..], &mut v[x / 2..]);
     });
-    Some(out)
+    Some(())
+}
+
+/// The caller owns one copy of the previous picture for all dirty regions.
+fn patch_planes(out: &mut Frame420, to: Yuv420, part: &[u8], rect: PxRect, w: u32) -> Option<()> {
+    fn planes<T: Copy>(frame: &mut Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) {
+        let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
+        crate::pipeline::patch(&mut frame.y, &new.y, rect, w, 1);
+        crate::pipeline::patch(&mut frame.u, &new.u, half, w.div_ceil(2), 1);
+        crate::pipeline::patch(&mut frame.v, &new.v, half, w.div_ceil(2), 1);
+    }
+    let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
+    match (out, &new) {
+        (Frame420::Bits8(old), Frame420::Bits8(new)) => planes(old, new, rect, w),
+        (Frame420::Bits10(old), Frame420::Bits10(new)) => planes(old, new, rect, w),
+        _ => return None,
+    }
+    Some(())
 }
 
 impl crate::pipeline::Picture for Pixels {
@@ -319,18 +341,25 @@ impl crate::pipeline::Picture for Pixels {
         self.patched(&part, rect, size.0).map(Arc::new)
     }
 
-    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
-        /// `frame` with `new` in place of `rect` (which covers whole chroma cells).
-        fn planes<T: Copy>(frame: &Planes<T>, new: &Planes<T>, rect: PxRect, w: u32) -> Planes<T> {
-            let half = PxRect { x0: rect.x0 / 2, y0: rect.y0 / 2, x1: rect.x1.div_ceil(2), y1: rect.y1.div_ceil(2) };
-            let plane = |old: &[T], new: &[T], rect, w| {
-                let mut out = old.to_vec();
-                crate::pipeline::patch(&mut out, new, rect, w, 1);
-                out
-            };
-            let cw = w.div_ceil(2);
-            Planes { y: plane(&frame.y, &new.y, rect, w), u: plane(&frame.u, &new.u, half, cw), v: plane(&frame.v, &new.v, half, cw) }
+    fn patched_pair(&self, parts: [(PxRect, Vec<u8>); 2], w: u32) -> Option<Self> {
+        match self {
+            Pixels::Rgba(rgba) => rgba.patched_pair(parts, w).map(Pixels::Rgba),
+            Pixels::Yuv420(to, frame) => {
+                let mut out = frame.clone();
+                for (rect, part) in parts {
+                    if let (Codes420::Eight, Frame420::Bits8(planes)) = (to.codes, &mut out) {
+                        write_420_8(planes, &part, rect, w)?;
+                    } else {
+                        patch_planes(&mut out, *to, &part, rect, w)?;
+                    }
+                }
+                Some(Pixels::Yuv420(*to, out))
+            }
+            _ => None,
         }
+    }
+
+    fn patched(&self, part: &[u8], rect: PxRect, w: u32) -> Option<Self> {
         match self {
             Pixels::Rgba(rgba) => rgba.patched(part, rect, w).map(Pixels::Rgba),
             Pixels::ByteSurface(layout, old) => layout.patch(old, part, rect, w).map(|bytes| Pixels::ByteSurface(*layout, bytes)),
@@ -340,13 +369,8 @@ impl crate::pipeline::Picture for Pixels {
                 {
                     return Some(Pixels::Yuv420(*to, Frame420::Bits8(out)));
                 }
-                let new = to.convert(part, (rect.x1 - rect.x0) as usize, (rect.y1 - rect.y0) as usize);
-                let patched = match (frame, &new) {
-                    (Frame420::Bits8(old), Frame420::Bits8(new)) => Frame420::Bits8(planes(old, new, rect, w)),
-                    (Frame420::Bits10(old), Frame420::Bits10(new)) => Frame420::Bits10(planes(old, new, rect, w)),
-                    // (`to` made both)
-                    (old, _) => old.clone(),
-                };
+                let mut patched = frame.clone();
+                patch_planes(&mut patched, *to, part, rect, w)?;
                 Some(Pixels::Yuv420(*to, patched))
             }
             Pixels::Held420(_) | Pixels::Vp9Alpha(..) | Pixels::Surface(..) | Pixels::Mapped(_) | Pixels::Hevc10(_) | Pixels::ProRes(_) => None,
