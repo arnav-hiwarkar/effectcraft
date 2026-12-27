@@ -78,3 +78,65 @@ fn mixed_avc_trims_copy_only_whole_groups_over_one_live_aac_edit() {
         assert!(!run(&edit, "solo.mp4", true).1.contains("samples copied"));
     }
 }
+
+#[test]
+fn cached_prefix_pays_its_aac_boundary_before_the_first_fresh_picture() {
+    use effectcraft_project::{Keyframe, Value, render_queue::RateControlMode};
+    use effectcraft_render::disk_cache::DiskCache;
+
+    // Force the cached-to-fresh transition at frame eight to land on a
+    // two-picture mux window regardless of runner CPU count.
+    rayon::ThreadPoolBuilder::new().num_threads(2).stack_size(8 << 20).build().unwrap().install(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().join("cache"), 32 << 20).unwrap();
+        let (mut project, id, _) = scene();
+        project.settings.gpu_acceleration = false;
+        let comp = project.comp_mut(id).unwrap();
+        comp.layers[1].switches.video = false;
+        // Make all groups distinct, with the edit inside the third group.
+        let layer = &mut comp.layers[0];
+        (layer.in_point, layer.out_point) = comp.work_area;
+        let pose = |i: i64| Keyframe::new(super::RATE.tick_of(1 + i), Value::Vec3([16.0 + i as f64, 24.0, 0.0])).hold();
+        layer.props.prop_mut("transform/position").unwrap().keys = (0..16).map(pose).collect();
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.rate_control = RateControlMode::Quality;
+        output.keyframe_interval = 4;
+        output.audio = AudioOutput::On;
+        output.audio_sample_rate = 44_100;
+        let settings = RenderSettings::default();
+        let run = |project: &Project, name: &str, cached: bool| {
+            let path = dir.path().join(name);
+            let mut target = job(project, id, &settings, &output, path.to_str().unwrap());
+            if cached {
+                target.options.kept = Some(cache.as_ref());
+            }
+            let report = crate::export(&target, &mut |_| true).unwrap();
+            assert!(report.audio);
+            cache.flush();
+            (path, report.timing.reused_frames)
+        };
+        assert_eq!(run(&project, "seed.mp4", true).1, 0);
+        project.comp_mut(id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys[10].value = Value::Vec3([45.0, 24.0, 0.0]);
+        let (fresh, _) = run(&project, "fresh.mp4", false);
+        let (mixed, reused) = run(&project, "mixed.mp4", true);
+        assert_eq!(reused, super::FRAMES - u64::from(output.keyframe_interval));
+        let sr = output.audio_sample_rate;
+        let actual = super::audio_track(&mixed, sr);
+        assert!(actual == super::audio_track(&fresh, sr));
+        for edge in [8, 12] {
+            assert_sweep(&actual.1, sr, super::boundary(1, sr), super::boundary(1 + edge, sr));
+        }
+        // Payload equality alone cannot detect an audio chunk written late.
+        let order = |path| {
+            let bytes = std::fs::read(path).unwrap();
+            let movie = open(bytes.as_slice()).unwrap();
+            let mut samples = Vec::new();
+            for (track, t) in movie.tracks.iter().enumerate() {
+                samples.extend(t.samples.iter().map(|s| (s.offset, track, s.pts)));
+            }
+            samples.sort_unstable();
+            samples.into_iter().map(|(_, track, pts)| (track, pts)).collect::<Vec<_>>()
+        };
+        assert_eq!(order(mixed), order(fresh));
+    });
+}
