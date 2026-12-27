@@ -14,7 +14,7 @@
 //! effectcraft-cli render-frame [--comp C] [--time S|--frame N] [--max-side PX|--scale K] [--out F.png] [--transparent]
 //! effectcraft-cli render [--comp C] --out FILE [--format h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff] [--start S] [--end S]
 //!     [--work-area] [--fps N] [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
-//!     [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
+//!     [--video-encoder auto|hardware|software] [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
 //!     [--jpeg-quality N] [--bitrate KBPS] [--prores proxy|lt|standard|hq|4444|4444xq] [--audio auto|on|off]
 //!     [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality 1-100]
 //!     [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
@@ -81,6 +81,7 @@ macro_rules! note {
 }
 
 mod deadline;
+mod video_choice;
 #[cfg(unix)]
 mod warm;
 
@@ -133,7 +134,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   render-frame [--comp C] [--time S | --frame N] [--max-side PX | --scale K] [--out F.png] [--transparent]
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
-         [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
+         [--video-encoder auto|hardware|software] [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
          [--deadline-ms N --proxy-out FILE ... [--proxy-half-rate] [--proxy-estimate-ms N] [--delivery-estimate-ms N]]
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
@@ -152,6 +153,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            optional positive floors. Preview-only exits 1. Inspect --json deadline.
                                            --allow-missing: render an item whose footage is missing or unreadable
                                            anyway (it fails with exit 1 otherwise)
+                                           --video-encoder selects the encoder independently of --gpu. Auto uses
+                                           calibrated bundled helpers when available. Software uses built-in codecs.
+                                           Hardware prefers explicit live-probe helpers for H.264 or HEVC bitrate
+                                           output. Quality may differ. Software fallback is possible before input.
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
                                            AV1 output (up to five). vt uses the separate macOS prototype. nvenc, amf,
                                            qsv and vaapi need external video protocol adapters. On Linux, svt-av1,
@@ -325,6 +330,7 @@ const VALUED: &[&str] = &[
     "--channels",
     "--jpeg-quality",
     "--bitrate",
+    "--video-encoder",
     "--video-helper",
     "--vt-quality-permille",
     "--prores",
@@ -833,6 +839,9 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
     if args.flag("--autosave") && cmd != "mcp" {
         return usage_err("--autosave is only supported by mcp");
     }
+    if args.flag("--video-encoder") && (cmd != "render" || args.flag("--deadline-ms")) {
+        return usage_err("--video-encoder requires render without deadline proxies");
+    }
     if (args.flag("--video-helper") || args.flag("--vt-quality-permille")) && (cmd != "render" || args.flag("--queue")) {
         return usage_err("video helpers require a single headless render with --out");
     }
@@ -1193,11 +1202,18 @@ fn diagnostic(text: String, progress: bool) -> String {
 fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
     use effectcraft_engine::project::render_queue::{OutputFormat, RateControlMode};
     use effectcraft_host::hardware::{HardwareExporter, VideoAdapter, VideoHelperEncoder};
+    use video_choice::Choice;
 
     let specs = args.opts("--video-helper");
     let points = args.opts("--vt-quality-permille");
-    if specs.is_empty() {
-        return if points.is_empty() { Ok(()) } else { usage_err("--vt-quality-permille requires --video-helper") };
+    let choice = video_choice::select(&args.opts("--video-encoder"), !specs.is_empty(), !points.is_empty()).map_err(|why| Failure::Usage(why.into()))?;
+    match choice {
+        Choice::Session => return Ok(()),
+        Choice::Software => {
+            s.exporter = Some(std::sync::Arc::new(effectcraft_host::FileExporter::default()));
+            return Ok(());
+        }
+        Choice::Hardware | Choice::Helpers => {}
     }
     let format = match args.opt("--format") {
         Some(f) => OutputFormat::from_name(f),
@@ -1228,6 +1244,15 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         return usage_err("--video-quality needs --rate-control quality and an integer from 1 to 100 for HEVC or AV1");
     }
     let adapters = specs.into_iter().map(str::parse::<VideoAdapter>).collect::<Result<Vec<_>, _>>().map_err(Failure::Usage)?;
+    if choice == Choice::Hardware {
+        if format == Some(OutputFormat::Av1) || control == Some(RateControlMode::Quality) || args.flag("--video-quality") {
+            return usage_err("--video-encoder hardware needs H.264 or HEVC bitrate output");
+        }
+        if !adapters.iter().all(VideoAdapter::requires_hardware_probe) {
+            return usage_err("--video-encoder hardware requires a live hardware probe for every helper, for example nvenc-probe=ABSOLUTE_PATH");
+        }
+        note!("Hardware encoding requested. Quality may differ and software may take over before input.");
+    }
     let mut encoder = VideoHelperEncoder::from_adapters(adapters).map_err(Failure::Usage)?;
     if !points.is_empty() {
         if format == Some(OutputFormat::Av1) {
@@ -1431,6 +1456,9 @@ fn render_receipt(
         return Err(Failure::Error(failed.join("; ")));
     }
     let mut receipt = json!({"rendered": results});
+    if let Some(choice) = args.opt("--video-encoder") {
+        receipt["requestedVideoEncoder"] = json!(choice);
+    }
     memory::finish(&mut receipt, args)?;
     // Encoding or finalizing the file can still fail after the last frame callback.
     if let Some(total) = total {
@@ -2225,6 +2253,25 @@ mod tests {
     }
 
     #[test]
+    fn hardware_choice_checks_every_adapter_and_preserves_legacy_helpers() {
+        let mut s = Session::default();
+        let other = format!("vt={}", std::env::temp_dir().join("unused-helper").display());
+        for options in [
+            &["--video-encoder", "hardware", "--video-helper", other.as_str()][..],
+            &["--video-encoder", "hardware", "--rate-control", "quality"],
+            &["--video-encoder", "software"],
+        ] {
+            assert!(matches!(video_helpers(&helper_args("vt-probe", "hevc", options), &mut s), Err(Failure::Usage(_))));
+            assert!(s.exporter.is_none());
+        }
+        video_helpers(&helper_args("vt-probe", "hevc", &["--video-encoder", "hardware"]), &mut s).map_err(Failure::message).unwrap();
+        let explicit = s.exporter.clone().unwrap();
+        video_helpers(&parse(&["render", "--queue", "--video-encoder", "software", "--gpu"]).unwrap(), &mut s).map_err(Failure::message).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&explicit, s.exporter.as_ref().unwrap()));
+        video_helpers(&helper_args("vt", "hevc", &[]), &mut s).map_err(Failure::message).unwrap();
+    }
+
+    #[test]
     fn helper_rates_and_render_quality_survive_a_saved_movie_template() {
         use effectcraft_engine::project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode, RenderQuality};
         use effectcraft_engine::project::render_templates::{TemplateKind, TemplateSlot};
@@ -2261,6 +2308,9 @@ mod tests {
         assert_eq!(fixed.output.codec.quality, 83);
         assert_eq!(fixed.output.bitrate_kbps, average.output.bitrate_kbps);
         assert_eq!(queue("amf-intent", &[]).output.codec, saved.codec);
+        // A saved quality request stays intact. The live bitrate probe must
+        // decline it rather than silently translating to its fallback kbps.
+        assert_eq!(queue("vt-probe", &["--video-encoder", "hardware"]).output.codec, saved.codec);
     }
 
     #[test]

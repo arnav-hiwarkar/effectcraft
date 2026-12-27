@@ -214,6 +214,12 @@ impl VideoAdapter {
         self.software.as_ref().and_then(software::Software::fixed_denom).is_some()
     }
 
+    /// Whether this adapter requires a live probe of a named hardware API.
+    /// This describes the request. Only a successful open can report the actual encoder.
+    pub fn requires_hardware_probe(&self) -> bool {
+        self.probe && self.provider.is_some()
+    }
+
     /// What the log calls it. `None` for the protocol example's helper, which has no name.
     fn label(&self) -> Option<&'static str> {
         #[cfg(target_os = "linux")]

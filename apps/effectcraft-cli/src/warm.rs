@@ -73,6 +73,7 @@ fn job(raw: &[String]) -> Result<Args, String> {
             | "--exr-depth"
             | "--gpu"
             | "--progress"
+            | "--video-encoder"
             | "--vt-quality-permille" => {}
             _ => return Err(format!("{key} is unavailable in a strict export batch")),
         }

@@ -9,6 +9,30 @@ Native sessions automatically consider calibrated bundled providers for
 eligible H.264 and HEVC movies. The standalone file exporter and browser
 path stay on software.
 
+## Choosing a video encoder for a CLI render
+
+The encoder and compositor are independent. For example,
+`render --demo --out movie.mp4 --gpu --video-encoder software` keeps GPU
+rendering available while selecting the built-in video encoder.
+
+- `--video-encoder auto` keeps the session default, including the installed
+  calibration and live probe checks. In the absence of a matching bundled
+  provider the built-in encoder remains available.
+- `--video-encoder software` bypasses video helpers. Both software and auto
+  also work with `render --queue`.
+- `--video-encoder hardware --video-helper vt-probe=/absolute/path/to/helper`
+  prefers a trusted, explicitly selected provider for one H.264 or HEVC
+  bitrate render. Every helper must require a live probe. This does not
+  certify quality parity. A saved HEVC quality setting stays in effect and
+  causes the bitrate probe to decline. Use `--bitrate` to request bitrate
+  control explicitly. Software fallback remains possible before input.
+
+The choice applies to this invocation. Omit the selector to keep existing
+helper commands, including external software encoders and raw VT trials.
+Deadline proxy renders use their own exporter and reject the selector.
+With `--json`, compare `requestedVideoEncoder` with each output's
+`timing.encoder` to see which path ran.
+
 ## What reaches an encoder
 
 The [video protocol](video-helper-protocol.md) separates a capability advertisement
