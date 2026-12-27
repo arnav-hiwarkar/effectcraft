@@ -92,15 +92,15 @@ impl Adapter {
         // A generic bridge hello can identify only the API. Manual probes
         // still work without sysfs, but cannot qualify automatic selection.
         #[cfg(target_os = "linux")]
-        let identified = if device.api.eq_ignore_ascii_case("qsv") || device.api.eq_ignore_ascii_case("vaapi") {
+        let (identified, physical) = if device.api.eq_ignore_ascii_case("qsv") || device.api.eq_ignore_ascii_case("vaapi") {
             let identity = self.render_node.as_deref().and_then(drm::identity);
-            identity.hash(&mut key);
-            identity.is_some()
+            identity.as_ref().map(|id| id.calibration).hash(&mut key);
+            (identity.is_some(), identity.map(|id| id.physical))
         } else {
-            true
+            (true, None)
         };
         #[cfg(not(target_os = "linux"))]
-        let identified = true;
+        let (identified, physical) = (true, None);
         let block_id = format!("{BLOCK_ID}-device-{:016x}", key.finish());
         if blocklist::video_blocked(&block_id) {
             return Err(VideoError::DeviceBlocked);
@@ -113,13 +113,14 @@ impl Adapter {
             blocklist::ProbeFailure::Unsupported => VideoError::CachedUnsupported,
             blocklist::ProbeFailure::TimedOut(_) => VideoError::CachedTimeout,
         })?;
-        Ok(Probe { block_id, plan, settings: identified.then_some(key.finish()) })
+        Ok(Probe { block_id, plan, physical, settings: identified.then_some(key.finish()) })
     }
 }
 
 pub(super) struct Probe {
     pub block_id: String,
     pub plan: blocklist::ProbeTicket,
+    pub physical: Option<u64>,
     settings: Option<u64>,
 }
 

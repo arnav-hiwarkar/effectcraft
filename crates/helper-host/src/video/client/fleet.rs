@@ -114,32 +114,52 @@ struct Lane {
 struct Pool {
     keys: Option<[u64; 2]>,
     busy: u8,
+    physical: [Option<u64>; 2],
 }
 
 impl Pool {
-    fn claim(&mut self, lane: Option<Lane>) -> Result<u8, VideoError> {
+    fn claim(&mut self, lane: Option<Lane>, physical: Option<u64>) -> Result<u8, VideoError> {
         let keys = lane.map(|l| l.keys);
         let mask = lane.map_or(3, |l| l.bit);
         if self.busy != 0 && (keys != self.keys || self.busy & mask != 0) {
             return Err(VideoError::EngineBusy);
         }
+        // Independent provider keys and different operator labels cannot
+        // override local evidence that both APIs address one DRM device.
+        if physical.is_some() && self.physical.contains(&physical) {
+            return Err(VideoError::EngineBusy);
+        }
         self.keys = keys;
         self.busy |= mask;
+        self.set_device(mask, physical);
         Ok(mask)
+    }
+
+    fn release(&mut self, mask: u8) {
+        self.busy &= !mask;
+        self.set_device(mask, None);
+    }
+
+    fn set_device(&mut self, mask: u8, physical: Option<u64>) {
+        for (index, slot) in self.physical.iter_mut().enumerate() {
+            if mask & (1 << index) != 0 {
+                *slot = physical;
+            }
+        }
     }
 }
 
-static POOL: Mutex<Pool> = Mutex::new(Pool { keys: None, busy: 0 });
+static POOL: Mutex<Pool> = Mutex::new(Pool { keys: None, busy: 0, physical: [None; 2] });
 
 pub(super) struct BridgePermit(u8);
 
 impl BridgePermit {
-    pub(super) fn acquire(key: Option<u64>) -> Result<Arc<Self>, VideoError> {
+    pub(super) fn acquire(key: Option<u64>, physical: Option<u64>) -> Result<Arc<Self>, VideoError> {
         let lane = key.and_then(|key| {
             let raw = std::env::var("EFFECTCRAFT_HW_PAIR_V1").ok()?;
             serde_json::from_str::<Profile>(&raw).ok()?.lane(key)
         });
-        let mask = POOL.lock().map_err(|_| VideoError::EngineBusy)?.claim(lane)?;
+        let mask = POOL.lock().map_err(|_| VideoError::EngineBusy)?.claim(lane, physical)?;
         Ok(Arc::new(Self(mask)))
     }
 }
@@ -147,7 +167,7 @@ impl BridgePermit {
 impl Drop for BridgePermit {
     fn drop(&mut self) {
         if let Ok(mut pool) = POOL.lock() {
-            pool.busy &= !self.0;
+            pool.release(self.0);
         }
     }
 }
@@ -190,15 +210,34 @@ mod tests {
     fn only_the_measured_peer_can_overlap() {
         let p = profile();
         let mut pool = Pool::default();
-        let first = pool.claim(p.lane(10)).unwrap();
-        assert!(pool.claim(p.lane(10)).is_err());
-        assert!(pool.claim(p.lane(12)).is_err());
-        let second = pool.claim(p.lane(11)).unwrap();
-        pool.busy &= !first;
-        assert!(pool.claim(None).is_err());
-        pool.busy &= !second;
-        assert!(pool.claim(None).is_ok());
-        assert!(pool.claim(p.lane(11)).is_err());
+        let first = pool.claim(p.lane(10), None).unwrap();
+        assert!(pool.claim(p.lane(10), None).is_err());
+        assert!(pool.claim(p.lane(12), None).is_err());
+        let second = pool.claim(p.lane(11), None).unwrap();
+        pool.release(first);
+        assert!(pool.claim(None, None).is_err());
+        pool.release(second);
+        assert!(pool.claim(None, None).is_ok());
+        assert!(pool.claim(p.lane(11), None).is_err());
+    }
+
+    #[test]
+    fn two_qualified_apis_cannot_share_the_same_render_device() {
+        let p = profile();
+        for (a, b) in [(10, 11), (11, 10)] {
+            let mut pool = Pool::default();
+            let first = pool.claim(p.lane(a), Some(42)).unwrap();
+            assert!(matches!(pool.claim(p.lane(b), Some(42)), Err(VideoError::EngineBusy)));
+            let second = pool.claim(p.lane(b), Some(53)).unwrap();
+            pool.release(first);
+            assert!(pool.claim(p.lane(a), Some(53)).is_err());
+            let replacement = pool.claim(p.lane(a), Some(42)).unwrap();
+            pool.release(second);
+            pool.release(replacement);
+            let exclusive = pool.claim(None, Some(53)).unwrap();
+            pool.release(exclusive);
+            assert!(pool.claim(p.lane(a), Some(53)).is_ok());
+        }
     }
 
     #[test]

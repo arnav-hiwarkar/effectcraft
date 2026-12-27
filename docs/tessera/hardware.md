@@ -175,7 +175,12 @@ locks still apply. Two VT sessions cannot qualify. MF stays exclusive.
 2. On the same machine confirm simultaneous work on distinct physical
    engines with device telemetry. Add `physical_engines` to `pair_trial` as
    an ordered array of two distinct local identifiers. Two API names alone
-   are insufficient. Reject thermal, memory or worst-frame regressions.
+   are insufficient. On Linux the host also refuses a second QSV or
+   VAAPI session when both render nodes resolve to the same sysfs device,
+   even with distinct labels and a passing throughput trial. This local
+   check cannot prove that different devices have independent engines.
+   It does not coordinate separate processes. Reject thermal, memory or
+   worst-frame regressions.
 3. Add a `quality` array in the same order. Each object needs its matching
    `key`, minimum measured RD `points` per scene (at least four),
    `worst_scene_bd_pct_yuv` (three numbers, one worst BD-rate percentage

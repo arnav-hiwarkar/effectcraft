@@ -209,13 +209,13 @@ impl Writer {
     // so the normal (time, track) ordering survives an early drain.
     fn write_slice<'a>(
         &mut self,
-        copies: &mut [Writer],
+        later: &mut [Writer],
         job: &Cx,
         video: impl Iterator<Item = WebmPacket<'a>>,
         until: Tick,
         last: bool,
         next_ms: Option<i64>,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
         let mut sound = match self.pending.take() {
             Some(sound) => sound,
             None => {
@@ -236,13 +236,18 @@ impl Writer {
         }
         // Identical tracks also have identical headers and segment lengths.
         // Each destination keeps its own file, journal and final seek.
-        let mut out = Broadcast { first: &mut self.file, copies: copies.iter_mut().map(|w| &mut w.file).collect() };
+        let copies = later.iter_mut().filter(|w| w.soundtrack == self.soundtrack).map(|w| &mut w.file).collect();
+        let mut out = Broadcast { first: &mut self.file, copies };
         write_clusters(&mut out, &mut self.len, &mut blocks, |b| *b)?;
         let copied = out.copies.len();
         drop(out);
-        for writer in copies.iter_mut().take(copied) {
+        // Broadcast reports a prefix of matching files. Translate the first
+        // failed copy back to its position among *all* later queue slots.
+        let mut matches = later.iter_mut().enumerate().filter(|(_, w)| w.soundtrack == self.soundtrack);
+        for (_, writer) in matches.by_ref().take(copied) {
             writer.len = self.len;
         }
+        let failed = matches.next().map(|(offset, _)| offset);
         if next_ms.is_some() {
             // Only a pressure split retains audio across sample calls. Bound
             // both payload and descriptors per follower, even at very low fps.
@@ -253,7 +258,7 @@ impl Writer {
             }
             self.pending = Some(sound.split_off(count));
         }
-        Ok(1 + copied)
+        Ok(failed)
     }
 
     fn finish(mut self, encoder: String, renderer: &str) -> Result<StagedWebm> {
@@ -364,21 +369,26 @@ impl Av1Muxes for Batch<'_> {
         let tail = WebmPacket { ms, track: 1, key: packet.is_sync, prev_ms: None, data: packet.data, alpha: None, discard_ns: 0 };
         // Writes consume the borrow here. Only the bounded file worker may
         // buffer output, never a task waiting on the encoder pool.
-        // The active list can only lose a suffix. Each run therefore keeps
-        // its first Opus state through every group, including early drains.
-        let mut keep = 0;
-        for run in self.active.chunk_by_mut(|a, b| a.soundtrack == b.soundtrack) {
-            let Some((writer, copies)) = run.split_first_mut() else { break };
+        // Only a suffix can disappear, so each soundtrack keeps the same
+        // first encoder across pressure splits. A failed copy still leaves
+        // intervening soundtracks to write before we truncate the queue.
+        let mut keep = self.active.len();
+        for i in 0..self.active.len() {
+            if i >= keep {
+                break;
+            }
+            let (prior, rest) = self.active[..keep].split_at_mut(i);
+            let Some((writer, later)) = rest.split_first_mut() else { break };
+            if prior.iter().any(|w| w.soundtrack == writer.soundtrack) {
+                continue;
+            }
             let video = self.group.iter().map(Block::packet).chain([tail]);
-            match writer.write_slice(copies, job, video, until, last, next_ms) {
-                Ok(n) => {
-                    keep += n;
-                    if n < run.len() {
-                        break;
-                    }
-                }
+            match writer.write_slice(later, job, video, until, last, next_ms) {
+                Ok(Some(offset)) => keep = i + 1 + offset,
+                Ok(None) => {}
                 Err(e) => {
                     log::info!("queue fanout abandoned a WebM group: {e}");
+                    keep = i;
                     break;
                 }
             }

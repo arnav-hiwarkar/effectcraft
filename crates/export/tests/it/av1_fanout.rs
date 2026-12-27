@@ -538,6 +538,11 @@ fn adjacent_matching_webms_mix_once_and_a_new_opus_rate_starts_a_new_stream() {
     export(&job((&source, id), &counted.pool, &settings, &different, &solo), &mut |_| true).unwrap();
     assert!(variants[2] == fs::read(solo).unwrap() && variants[2] == variants[3]);
     assert!(variants[0] != variants[2]);
+    let (interleaved, shuffled) = run("interleaved", &[&mono, &different, &copy, &different, &mono]);
+    assert_eq!(interleaved, distinct);
+    for (i, bytes) in shuffled.iter().enumerate() {
+        assert!(bytes == &variants[if i % 2 == 0 { 0 } else { 2 }]);
+    }
 }
 
 #[test]
