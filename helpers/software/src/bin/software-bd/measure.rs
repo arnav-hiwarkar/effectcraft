@@ -113,6 +113,10 @@ fn perceptual(source: &Source, reference: &Path, decoded: &Path, dir: &Path, hol
     Ok([vmaf(BufReader::new(File::open(dir.join("scores.csv"))?), source.frames)?, ssimulacra2(dir, source.frames, holds)?])
 }
 
+pub(super) fn planes(source: &Source, decoded: &str) -> io::Result<[f64; 3]> {
+    Ok(pooled(source, decoded)?.2)
+}
+
 fn pooled(source: &Source, distorted: &str) -> io::Result<(PathBuf, PathBuf, [f64; 3], Holds)> {
     let reference = source.reference.canonicalize()?;
     let decoded = Path::new(distorted).canonicalize()?;

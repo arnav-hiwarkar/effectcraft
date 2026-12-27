@@ -496,3 +496,28 @@ screen routes directly to isolate replay cost. With 600 frames, period
 40. This is a work count only. Startup, rendering, comparisons, packet
 copies and publication can erase the gain. All screen results are
 unmeasured.
+
+## Single-clip PSNR diagnostic
+
+Use this screen to investigate a size or decode change before collecting the
+full corpus. It needs no perceptual executables. Run once per scene and codec.
+
+```sh
+software-bd --psnr-screen WIDTH HEIGHT FRAMES reference.i420 < pair.tsv
+```
+
+Each tab-separated row holds an increasing sweep index, baseline bytes,
+baseline decode path, candidate bytes and candidate decode path. Use actual
+positive byte counts with the same framing convention on both sides. Supply
+independently decoded 8-bit planar I420 in presentation order, exactly the
+same geometry, duration and color interpretation as the source. Verify the
+stream identity, alignment and byte counts separately. Keep every point in
+sweep order. Aim for at least six levels to leave four inside each overlap.
+
+The point columns are arm, index, bytes and pooled Y, U, V PSNR in dB.
+Positive BD-rate means more candidate bytes at equal PSNR. Positive worst
+loss means lower candidate PSNR at equal bytes anywhere on the fitted
+overlap, including between samples. Exit 2 flags either regression on any
+plane above numerical tolerance (1e-10 in rate ratio or dB). Exit 1 holds
+invalid evidence. Exit 0 clears this diagnostic alone. It cannot establish
+perceptual parity, speed, corpus coverage or eligibility for a default.

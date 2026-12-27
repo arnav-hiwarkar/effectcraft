@@ -4,6 +4,7 @@
 mod curve;
 mod hw_table;
 mod measure;
+mod psnr_screen;
 mod vt_v1;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -376,6 +377,11 @@ fn report(args: &[String]) -> Result<Verdict, String> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--psnr-screen"
+    {
+        return psnr_screen::main(rest);
+    }
     if let [flag, rest @ ..] = args.as_slice()
         && flag == "--vt-v1"
     {
