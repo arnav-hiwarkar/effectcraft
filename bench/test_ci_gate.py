@@ -72,6 +72,26 @@ class GateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci_gate.verify_codec(receipt, "same", patched, patched)
 
+    def test_cpu_counts_per_export_exclude_previous_children_and_separate_wall_time(self):
+        from types import SimpleNamespace
+
+        def export(plan, root, side):
+            return dict(ns=2_000_000_000, timing={"frames": 20})
+
+        # The two exports have identical elapsed time. The baseline uses two
+        # cores, the candidate uses one, and unrelated work runs between them.
+        readings = [SimpleNamespace(ru_utime=u, ru_stime=s)
+                    for u, s in [(10, 4), (13, 5), (30, 15), (31, 16)]]
+        measure = ci_gate.with_cpu_usage(export)
+        with patch("resource.getrusage", side_effect=readings):
+            row = {side: measure(None, None, side) for side in census.SIDES}
+        work = ci_gate.cpu_cost([row])
+        self.assertEqual(work["base"]["cores"], 2 * work["plain"]["cores"])
+        self.assertAlmostEqual(work["base"]["ms_per_frame"], 200)
+        self.assertAlmostEqual(work["ratio"], 2)
+        del row["plain"]["child_cpu_ns"]
+        self.assertIsNone(ci_gate.cpu_cost([row]))
+
     def test_single_patch_profile_rejects_stack_stale_attempt_and_swapped_stock(self):
         import json
         from build_patched_cli import DIGEST, PIN, STACK
