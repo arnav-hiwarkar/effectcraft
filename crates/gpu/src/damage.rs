@@ -240,65 +240,85 @@ fn origin(i: usize, cols: u32) -> [f32; 2] {
     [(i % cols * SIDE) as f32, (i / cols * SIDE) as f32]
 }
 
-// Per layer, one list of origins for each of two private destination textures.
-// Every tile starts with the bottom warp over transparent black (including
-// vacated tiles). Alternate only for the layers that touch it. An even number
-// of draws remaining after this one means we must write texture zero now,
-// so the last write always lands there. No read of an uninitialized tile.
+// One layer can start a tile and continue a different tile, even when
+// both write the same target. Their backdrop bindings must stay separate.
+#[derive(Clone, Default)]
+struct LayerRoutes {
+    first: [Vec<f32>; 2],
+    over: [Vec<f32>; 2],
+}
+
+impl LayerRoutes {
+    fn batches(&self) -> impl Iterator<Item = (bool, usize, &[f32])> {
+        [(true, &self.first), (false, &self.over)].into_iter().flat_map(|(first, lists)| {
+            lists.iter().enumerate().filter(|(_, origins)| !origins.is_empty()).map(move |(dst, origins)| (first, dst, origins.as_slice()))
+        })
+    }
+}
+
 struct Routes {
-    layers: Vec<[Vec<f32>; 2]>,
+    layers: Vec<LayerRoutes>,
     warps: usize,
+    needs_scratch: bool,
 }
 
 fn routes(cols: u32, layers: usize, current: &[u32], patch: Option<&[usize]>) -> Option<Routes> {
     let count = patch.map_or(current.len(), <[usize]>::len);
     let index = |i: usize| patch.map_or(i, |ids| ids[i]);
-    let mask = |i| current[index(i)] | 1u32;
+    // Start at the first intersecting layer. Only an empty tile needs a
+    // synthetic bottom warp: it misses the entire tile and stores clear
+    // over the old footprint, including on a freshly vacated edge.
+    let mask = |i| current[index(i)].max(1);
     // Bound extra dispatch and origin-upload costs. Dense overlap keeps the
     // shared origin list (or the full-frame kernel on a cold frame).
     let warps: usize = (0..count).map(|i| mask(i).count_ones() as usize).sum();
     if warps * 2 >= count * layers {
         return None;
     }
-    let mut lists = vec![<[Vec<f32>; 2]>::default(); layers];
+    let mut lists = vec![LayerRoutes::default(); layers];
     for i in 0..count {
         let xy = origin(index(i), cols);
         let mut bits = mask(i);
+        let mut first = true;
         while bits != 0 {
-            let layer = bits.trailing_zeros() as usize;
+            let layer = &mut lists[bits.trailing_zeros() as usize];
             bits &= bits - 1;
-            lists[layer][(bits.count_ones() & 1) as usize].extend(xy);
+            // Even remaining parity lands this draw in the final target.
+            let outputs = if first { &mut layer.first } else { &mut layer.over };
+            outputs[(bits.count_ones() & 1) as usize].extend(xy);
+            first = false;
         }
     }
-    Some(Routes { layers: lists, warps })
+    // Each scheduled tile writes at least once. A second write is the
+    // only reason to allocate a second full-resolution texture.
+    Some(Routes { layers: lists, warps, needs_scratch: warps > count })
 }
 
 fn replay(e: &mut Enc, stack: &[Draw], sources: Vec<Arc<Buf>>, clear: GpuImage, prior: Option<&GpuImage>, routes: Routes) -> Option<GpuImage> {
     let (w, h) = (clear.width, clear.height);
-    let targets = [e.scratch(w, h), e.scratch(w, h)];
+    let canvas = e.scratch(w, h);
+    let scratch = routes.needs_scratch.then(|| e.scratch(w, h));
+    let targets = [Some(&canvas), scratch.as_ref()];
     if let Some(old) = prior {
-        e.copy_into(old, &targets[0], 0, 0);
+        e.copy_into(old, &canvas, 0, 0);
     }
-    for (i, ((draw, body), lists)) in stack.iter().zip(sources).zip(routes.layers).enumerate() {
-        if lists.iter().all(Vec::is_empty) {
+    for ((draw, body), lists) in stack.iter().zip(sources).zip(routes.layers) {
+        let mut batches = lists.batches().peekable();
+        if batches.peek().is_none() {
             continue;
         }
         e.g.check_health().ok()?;
         let src = e.g.upload_buf(&body)?;
         let mut reduced = Vec::new();
         let img = draw.plan.prefilter(e, &src, &mut reduced);
-        for (dst, origins) in lists.into_iter().enumerate() {
-            if origins.is_empty() {
-                continue;
-            }
-            let backdrop = if i == 0 { &clear } else { &targets[1 - dst] };
-            let images = KernelImages { src: img, aux: Some(backdrop), out: &targets[dst] };
-            let data = e.data(&origins);
+        for (first, dst, origins) in batches {
+            let backdrop = if first { &clear } else { targets[1 - dst]? };
+            let images = KernelImages { src: img, aux: Some(backdrop), out: targets[dst]? };
+            let data = e.data(origins);
             e.dispatch("warp_tiles", &draw.plan.params, images, Some(&data), ((origins.len() / 2) as u32, 1));
         }
         e.mem_gate();
     }
-    let [canvas, _] = targets;
     Some(canvas)
 }
 
@@ -598,7 +618,8 @@ mod tests {
         eprintln!("UHD cards: {} routed warp groups vs {} dense", plan.warps, stack.len() * current.len());
         let mut textures = [vec![None; current.len()], vec![None; current.len()]];
         for (i, lists) in plan.layers.iter().enumerate() {
-            for (target, origins) in lists.iter().enumerate() {
+            for (first, target, origins) in lists.batches() {
+                assert_eq!(first, i == 0, "the background covers the entire canvas");
                 for &[x, y] in origins.as_chunks::<2>().0 {
                     let id = ((y as u32 / SIDE) * cols + x as u32 / SIDE) as usize;
                     let previous = if i == 0 { 0 } else { textures[1 - target][id].expect("uninitialized tile") };
@@ -608,6 +629,98 @@ mod tests {
         }
         assert!(textures[0].iter().zip(current).all(|(result, mask)| *result == Some(mask)));
         assert!(routes(cols, stack.len(), &[u32::MAX; 8], None).is_none(), "dense overlap must decline");
+    }
+
+    #[test]
+    fn sparse_routes_start_at_each_tiles_first_contributor_and_clear_vacancies() {
+        // Layer 5 starts one tile and continues another with the same output
+        // texture. Unscheduled tiles contain dense masks to catch wrong indices.
+        let high = 1u32 << 31;
+        let masks = [u32::MAX, 1 << 5, 0, u32::MAX, (1 << 3) | (1 << 5), high | (1 << 5) | (1 << 2), high];
+        let patch = [6, 1, 5, 2, 4];
+        let plan = routes(4, 32, &masks, Some(&patch)).unwrap();
+        let forced: usize = patch.iter().map(|&i| (masks[i] | 1).count_ones() as usize).sum();
+        assert!(plan.warps < forced && plan.needs_scratch);
+        let mut written = [0u32; 7];
+        let mut last = [None; 7];
+        for (layer, lists) in plan.layers.iter().enumerate() {
+            for (first, target, origins) in lists.batches() {
+                for &[x, y] in origins.as_chunks::<2>().0 {
+                    let id = ((y as u32 / SIDE) * 4 + x as u32 / SIDE) as usize;
+                    assert_eq!(first, last[id].is_none());
+                    assert_ne!(last[id], Some(target), "read and write must alternate");
+                    let bit = 1u32 << layer;
+                    assert_eq!(written[id] & bit, 0, "duplicate draw");
+                    written[id] |= bit;
+                    last[id] = Some(target);
+                }
+            }
+        }
+        for (id, mask) in masks.into_iter().enumerate() {
+            if patch.contains(&id) {
+                assert_eq!(last[id], Some(0));
+                assert_eq!(written[id], if mask == 0 { 1 } else { mask });
+            } else {
+                assert_eq!(last[id], None);
+            }
+        }
+        let disjoint = routes(4, 32, &masks, Some(&[6, 2, 1])).unwrap();
+        assert!(!disjoint.needs_scratch);
+    }
+
+    #[test]
+    fn disjoint_edits_after_cancel_replay_against_the_last_submitted_canvas() {
+        let Some(g) = gpu() else { return };
+        let mut ctx = g.ctx.without_kernel("pointwise");
+        ctx.damage = Some(Default::default());
+        let tiled = Gpu::from_context(ctx);
+        let dense = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let history = || tiled.ctx.damage.as_ref().unwrap().lock().unwrap().clone().unwrap();
+        let mut s = Scene::new(BitDepth::Bpc16);
+        for (x, y) in [(7.5, 7.5), (39.5, 7.5), (71.5, 23.5), (23.5, 39.5)] {
+            let mut card = s.solid([0.1, 0.3, 0.71], 7, 5);
+            set(&mut card, "transform/opacity", Value::Scalar(53.0));
+            set(&mut card, "transform/position", v3(x, y));
+            s.push(card);
+        }
+        // The upper card straddles a covered and an empty tile initially.
+        // The other card vacates an isolated footprint when both move.
+        let time = Tick::from_seconds_f64;
+        for (from, to) in [(v3(48.5, 7.5), v3(96.5, 60.5)), (v3(71.5, 39.5), v3(7.5, 39.5))] {
+            let mut card = s.solid([0.83, 0.25, 0.501], 9, 7);
+            set(&mut card, "transform/opacity", Value::Scalar(42.0));
+            card.props.prop_mut("transform/position").unwrap().keys = vec![Keyframe::new(Tick::ZERO, from), Keyframe::new(time(0.5), to)];
+            s.push(card);
+        }
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        let first = tiled.render(&r, s.cid, Tick::ZERO).unwrap();
+        assert_eq!(first, dense.render(&r, s.cid, Tick::ZERO).unwrap());
+        let seed = history();
+        let snapshot = seed.snapshot();
+        {
+            let mut abandoned = Enc::new(&tiled.ctx);
+            crate::walk::render(&mut abandoned, &r, s.cid, time(0.25)).unwrap();
+            assert!(abandoned.damage.is_some());
+        }
+        assert!(Arc::ptr_eq(&seed, &history()));
+        let moved = tiled.render(&r, s.cid, time(0.5)).unwrap();
+        assert_eq!(moved, dense.render(&r, s.cid, time(0.5)).unwrap());
+        let frame = history();
+        assert!(frame.groups < seed.groups);
+        assert_eq!(frame.warps, frame.groups, "one write per disjoint or vacated tile");
+        assert!(first.data[first.idx(71, 39)][3] > 0.0 && moved.data[moved.idx(71, 39)][3] == 0.0);
+        assert_ne!(first.data.last(), moved.data.last());
+        let Change::Bounds([l, t, rgt, b]) = frame.changed_since(&snapshot) else { panic!("lost sparse ancestry") };
+        for (i, (old, new)) in first.data.iter().zip(&moved.data).enumerate() {
+            if old != new {
+                let (x, y) = (i as u32 % moved.width, i as u32 / moved.width);
+                assert!((l..rgt).contains(&x) && (t..b).contains(&y), "missed changed pixel {x},{y}");
+            }
+        }
+        assert_eq!(Enc::new(&tiled.ctx).download(&seed.image).unwrap(), first);
+        assert_eq!(tiled.render(&r, s.cid, Tick::ZERO).unwrap(), first);
     }
 
     #[test]
