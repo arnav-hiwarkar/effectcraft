@@ -1369,7 +1369,7 @@ fn draw_runs<S: AsRef<Image>>(
         let Some(pair) = warp.pair_columns(top) else { continue };
         let cols = &mut runs[usize::from(pair.start >= width / 2)];
         let start = pair.start & !1;
-        cols.start = if cols.is_empty() { start } else { cols.start.min(start) };
+        cols.start = if cols.start >= cols.end { start } else { cols.start.min(start) };
         cols.end = cols.end.max(pair.end.min(width).next_multiple_of(2));
     }
     scratch.clear();
