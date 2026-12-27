@@ -27,6 +27,25 @@ pub struct Contraction {
     pub peak_kib: u64,
 }
 
+/// Identify a missing observation independently of the error that ends the
+/// export. A monitor exit means lost coverage even if /proc is readable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checkpoint {
+    Startup,
+    Admission,
+    Render,
+    Monitor,
+    MonitorExit,
+    Drain,
+    ErrorReport,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Loss {
+    pub at: Checkpoint,
+    pub prior_peak_kib: Option<u64>,
+}
+
 /// RSS values are in KiB, as reported in /proc/self/status.
 #[derive(Clone, Copy, Debug)]
 pub struct Receipt {
@@ -37,6 +56,7 @@ pub struct Receipt {
     /// Later reads can raise the peak without rewriting the cause of a stop.
     pub first_excess_kib: Option<u64>,
     pub unavailable: bool,
+    pub first_loss: Option<Loss>,
     /// Effective limit used for the frame window, before the one-frame floor.
     pub batch_budget_bytes: Option<u64>,
     pub pressure: Pressure,
@@ -51,6 +71,7 @@ impl Receipt {
             peak_kib: None,
             first_excess_kib: None,
             unavailable: false,
+            first_loss: None,
             batch_budget_bytes: None,
             pressure: Pressure::default(),
         })
@@ -80,15 +101,15 @@ impl Receipt {
         limit
     }
 
-    fn sample(&mut self, reading: Option<u64>, pool: &credits::Pool) -> Result<()> {
-        let result = self.record(reading);
+    fn sample(&mut self, reading: Option<u64>, at: Checkpoint, pool: &credits::Pool) -> Result<()> {
+        let result = self.record(reading, at);
         // Update even on failure. The high-water mark and lost-telemetry
         // latch make this ceiling monotone after the first valid sample.
         pool.set_peak_room(self.headroom());
         result
     }
 
-    fn record(&mut self, reading: Option<u64>) -> Result<()> {
+    fn record(&mut self, reading: Option<u64>, at: Checkpoint) -> Result<()> {
         if let Some(peak) = reading {
             self.peak_kib = self.peak_kib.max(Some(peak));
             if !self.unavailable
@@ -102,6 +123,7 @@ impl Receipt {
                 self.first_excess_kib.get_or_insert(peak);
             }
         } else {
+            self.first_loss.get_or_insert(Loss { at, prior_peak_kib: self.peak_kib });
             self.unavailable = true;
         }
         if let Some(peak) = self.first_excess_kib {
@@ -138,9 +160,13 @@ pub(crate) fn batch_budget(budget: u64) -> u64 {
 /// Sticky on both lost telemetry and excess. The CLI also calls this while
 /// waiting for long batches, and again after joining the queue worker.
 pub fn enforce() -> Result<()> {
+    enforce_at(Checkpoint::Render)
+}
+
+pub fn enforce_at(at: Checkpoint) -> Result<()> {
     if let Some(guard) = GUARD.get() {
         let mut receipt = guard.lock().unwrap_or_else(PoisonError::into_inner);
-        receipt.sample(read_peak(), &credits::SHARED)?;
+        receipt.sample(read_peak(), at, &credits::SHARED)?;
     }
     Ok(())
 }
@@ -149,7 +175,7 @@ pub fn enforce() -> Result<()> {
 /// Use the same sticky failure and credit cutoff as a missing reading.
 pub fn monitor_lost() {
     if let Some(guard) = GUARD.get() {
-        let _ = guard.lock().unwrap_or_else(PoisonError::into_inner).sample(None, &credits::SHARED);
+        let _ = guard.lock().unwrap_or_else(PoisonError::into_inner).sample(None, Checkpoint::MonitorExit, &credits::SHARED);
     }
 }
 
@@ -165,18 +191,18 @@ fn parse_peak(status: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Receipt, parse_peak};
+    use super::{Checkpoint, Receipt, parse_peak};
 
     #[test]
     fn a_receding_or_missing_peak_cannot_turn_a_refusal_into_a_pass() {
         let mut guard = Receipt::new(1003).unwrap();
-        assert!(guard.record(Some(1203)).is_ok());
-        assert!(guard.record(Some(1204)).is_err());
-        assert!(guard.record(Some(900)).is_err());
+        assert!(guard.record(Some(1203), Checkpoint::Render).is_ok());
+        assert!(guard.record(Some(1204), Checkpoint::Render).is_err());
+        assert!(guard.record(Some(900), Checkpoint::Render).is_err());
         assert_eq!(guard.peak_kib, Some(1204));
         let mut guard = Receipt::new(1003).unwrap();
-        assert!(guard.record(None).is_err());
-        assert!(guard.record(Some(900)).is_err());
+        assert!(guard.record(None, Checkpoint::Render).is_err());
+        assert!(guard.record(Some(900), Checkpoint::Render).is_err());
         assert!(Receipt::new(0).is_none());
         assert!(Receipt::new(u64::MAX).is_none());
     }
@@ -186,9 +212,9 @@ mod tests {
         let pool = crate::credits::Pool::new(usize::MAX);
         for (first, second) in [(Some(1300), None), (None, Some(1300))] {
             let mut guard = Receipt::new(1000).unwrap();
-            let reason = guard.sample(first, &pool).unwrap_err().to_string();
+            let reason = guard.sample(first, Checkpoint::Render, &pool).unwrap_err().to_string();
             for reading in [second, Some(1500)] {
-                assert_eq!(guard.sample(reading, &pool).unwrap_err().to_string(), reason);
+                assert_eq!(guard.sample(reading, Checkpoint::Drain, &pool).unwrap_err().to_string(), reason);
             }
             assert_eq!(guard.first_excess_kib, first);
             assert!(guard.unavailable);
@@ -198,28 +224,46 @@ mod tests {
     }
 
     #[test]
+    fn later_cleanup_peaks_cannot_rewrite_the_last_observation_before_loss() {
+        for at in [Checkpoint::MonitorExit, Checkpoint::Drain] {
+            let mut guard = Receipt::new(1000).unwrap();
+            guard.record(Some(950), Checkpoint::Startup).unwrap();
+            guard.record(Some(1070), Checkpoint::Render).unwrap();
+            assert!(guard.record(None, at).is_err());
+            assert!(guard.record(Some(1300), Checkpoint::ErrorReport).is_err());
+            assert!(guard.record(None, Checkpoint::ErrorReport).is_err());
+            let loss = guard.first_loss.unwrap();
+            assert_eq!(loss.at, at);
+            assert_eq!(loss.prior_peak_kib, Some(1070));
+            assert_eq!(guard.peak_kib, Some(1300));
+            assert!(guard.first_excess_kib.is_none());
+            assert_eq!(guard.headroom(), 0);
+        }
+    }
+
+    #[test]
     fn batch_headroom_can_only_narrow_the_existing_budget() {
         let mut guard = Receipt::new(1000).unwrap();
-        guard.record(Some(1100)).unwrap();
+        guard.record(Some(1100), Checkpoint::Render).unwrap();
         assert_eq!(guard.batch_budget(50 * 1024), 50 * 1024);
         assert_eq!(guard.batch_budget(200 * 1024), 100 * 1024);
-        guard.record(Some(1200)).unwrap();
+        guard.record(Some(1200), Checkpoint::Render).unwrap();
         assert_eq!(guard.batch_budget(u64::MAX), 0);
     }
 
     #[test]
     fn distinguish_an_admission_cut_from_later_pressure_across_multiple_windows() {
         let mut guard = Receipt::new(1000).unwrap();
-        guard.record(Some(1000)).unwrap();
+        guard.record(Some(1000), Checkpoint::Render).unwrap();
         let first = guard.batch_budget(100 * 1024);
-        guard.record(Some(1100)).unwrap();
+        guard.record(Some(1100), Checkpoint::Render).unwrap();
         assert!(guard.pressure.first_contraction.is_none());
-        guard.record(Some(1101)).unwrap();
+        guard.record(Some(1101), Checkpoint::Render).unwrap();
         let smaller = guard.batch_budget(first);
         assert!(smaller < first);
-        guard.record(Some(900)).unwrap();
+        guard.record(Some(900), Checkpoint::Render).unwrap();
         assert_eq!(guard.headroom(), smaller);
-        guard.record(Some(1200)).unwrap();
+        guard.record(Some(1200), Checkpoint::Render).unwrap();
         assert_eq!(guard.headroom(), 0);
         assert_eq!(guard.pressure.rss_limited, 1);
         assert_eq!(guard.pressure.requests, 2);
@@ -233,10 +277,10 @@ mod tests {
     #[test]
     fn telemetry_loss_cuts_off_grants_without_inventing_memory_pressure() {
         let mut guard = Receipt::new(1000).unwrap();
-        guard.record(Some(1000)).unwrap();
+        guard.record(Some(1000), Checkpoint::Render).unwrap();
         let first = guard.batch_budget(100 * 1024);
-        assert!(guard.record(None).is_err());
-        assert!(guard.record(Some(1200)).is_err());
+        assert!(guard.record(None, Checkpoint::Render).is_err());
+        assert!(guard.record(Some(1200), Checkpoint::Render).is_err());
         assert_eq!(guard.batch_budget(first), 0);
         assert_eq!(guard.pressure.rss_limited, 0);
         assert!(guard.pressure.first_contraction.is_none());
@@ -247,7 +291,7 @@ mod tests {
         use crate::credits::{Pool, Stage};
         static POOL: Pool = Pool::new(usize::MAX);
         let mut guard = Receipt::new(1000).unwrap();
-        let mut sample = |reading| guard.sample(reading, &POOL);
+        let mut sample = |reading| guard.sample(reading, Checkpoint::Render, &POOL);
         let acquire = |bytes| POOL.acquire(&[(Stage::Mux, bytes)], usize::MAX);
         sample(Some(1100)).unwrap();
         let held = acquire(80 * 1024).unwrap();

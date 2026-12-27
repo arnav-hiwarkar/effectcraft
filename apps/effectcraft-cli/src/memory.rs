@@ -3,7 +3,7 @@
 use std::io::Write;
 
 #[cfg(target_os = "linux")]
-use effectcraft_host::{credits, peak};
+use effectcraft_host::{credits, peak, peak::Checkpoint};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use serde_json::json;
@@ -26,6 +26,32 @@ pub(super) fn enforce() -> Result<(), String> {
     Ok(())
 }
 
+// A measured baseline runs in a fresh process. Never replace a lost drain
+// sample with a successful read from the error-reporting path.
+#[cfg(target_os = "linux")]
+static BASELINE_LOSS: std::sync::OnceLock<Checkpoint> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn baseline_peak(loss: &std::sync::OnceLock<Checkpoint>, at: Checkpoint, read: impl FnOnce() -> Option<u64>) -> Result<u64, Checkpoint> {
+    if let Some(first) = loss.get() {
+        return Err(*first);
+    }
+    read().ok_or_else(|| *loss.get_or_init(|| at))
+}
+
+#[cfg(target_os = "linux")]
+fn checkpoint_name(at: Checkpoint) -> &'static str {
+    match at {
+        Checkpoint::Startup => "startup",
+        Checkpoint::Admission => "admission",
+        Checkpoint::Render => "render",
+        Checkpoint::Monitor => "monitor",
+        Checkpoint::MonitorExit => "monitor_exit",
+        Checkpoint::Drain => "drain",
+        Checkpoint::ErrorReport => "error_report",
+    }
+}
+
 pub(super) fn validate(cmd: &str, args: &Args) -> Result<(), Failure> {
     if !guarded() && !args.flag("--peak-rss") {
         return Ok(());
@@ -39,10 +65,11 @@ pub(super) fn validate(cmd: &str, args: &Args) -> Result<(), Failure> {
         return usage_err("peak RSS requires a single output without deadline proxies");
     }
     #[cfg(target_os = "linux")]
-    if !guarded() && peak::read_peak().is_none() {
+    if guarded() {
+        peak::enforce_at(Checkpoint::Startup).map_err(|e| Failure::Error(e.to_string()))?;
+    } else if baseline_peak(&BASELINE_LOSS, Checkpoint::Startup, peak::read_peak).is_err() {
         return Err(Failure::Error("process peak RSS unavailable".into()));
     }
-    enforce()?;
     Ok(())
 }
 
@@ -57,7 +84,8 @@ pub(super) fn admit(session: &Session, args: &Args) -> Result<(), Failure> {
         if segmented {
             return usage_err("peak guard requires unsegmented output");
         }
-        enforce()?;
+        #[cfg(target_os = "linux")]
+        peak::enforce_at(Checkpoint::Admission).map_err(|e| Failure::Error(e.to_string()))?;
     }
     Ok(())
 }
@@ -76,7 +104,7 @@ pub(super) fn supervise<T>(
             let (send, receive) = std::sync::mpsc::channel();
             let monitor = std::thread::Builder::new()
                 .name("export-rss".into())
-                .spawn_scoped(scope, move || watch(receive, || peak::enforce().is_err()))
+                .spawn_scoped(scope, move || watch(receive, || peak::enforce_at(Checkpoint::Monitor).is_err()))
                 .map_err(|e| Failure::Error(format!("cannot start peak RSS monitor: {e}")))?;
             submit(session)?;
             if let Some(job) = &session.render_job
@@ -142,7 +170,7 @@ fn credit_report() -> Value {
 }
 
 #[cfg(target_os = "linux")]
-fn report(args: &Args) -> Option<Value> {
+fn report(args: &Args, failed: bool) -> Option<Value> {
     if let Some(r) = peak::receipt() {
         let status = if r.first_excess_kib.is_some() {
             "exceeded"
@@ -158,6 +186,8 @@ fn report(args: &Args) -> Option<Value> {
         return Some(json!({
             "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
             "first_excess_kib": r.first_excess_kib, "telemetry_lost": r.unavailable,
+            "first_loss_at": r.first_loss.map(|loss| checkpoint_name(loss.at)),
+            "peak_before_loss_kib": r.first_loss.and_then(|loss| loss.prior_peak_kib),
             "batch_budget_bytes": r.batch_budget_bytes, "credits": credit_report(),
             "pressure": {
                 "budget_requests": pressure.requests, "rss_limited_requests": pressure.rss_limited,
@@ -168,25 +198,32 @@ fn report(args: &Args) -> Option<Value> {
         }));
     }
     args.flag("--peak-rss").then(|| {
-        let peak = peak::read_peak();
+        let at = if failed { Checkpoint::ErrorReport } else { Checkpoint::Drain };
+        let peak = baseline_peak(&BASELINE_LOSS, at, peak::read_peak);
+        let status = match peak {
+            Err(_) => "unavailable",
+            Ok(_) if failed => "failed_export",
+            Ok(_) => "baseline",
+        };
         json!({
-            "allocator": "system", "metric": "linux_process_vm_hwm", "peak_kib": peak,
-            "credits": credit_report(),
-            "status": if peak.is_some() { "baseline" } else { "unavailable" },
+            "allocator": "system", "metric": "linux_process_vm_hwm", "peak_kib": peak.ok(),
+            "telemetry_lost": peak.is_err(), "first_loss_at": peak.err().map(checkpoint_name),
+            "credits": credit_report(), "status": status,
         })
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn report(_: &Args) -> Option<Value> {
+fn report(_: &Args, _: bool) -> Option<Value> {
     None
 }
 
 // Snapshot both variants at the same point, after drain and cache flush
 // but before the final progress line. Keep guard failures in error JSON.
 pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
-    enforce().map_err(|e| Failure::Error(format!("{e} at queue drain. Output may already be published")))?;
-    if let Some(memory) = report(args) {
+    #[cfg(target_os = "linux")]
+    peak::enforce_at(Checkpoint::Drain).map_err(|e| Failure::Error(format!("{e} at queue drain. Output may already be published")))?;
+    if let Some(memory) = report(args, false) {
         if memory["peak_kib"].is_null() {
             return Err(Failure::Error("process peak RSS unavailable at queue drain. Output may already be published".into()));
         }
@@ -198,16 +235,17 @@ pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
 pub(super) fn on_error(response: &mut Value, args: &Args, message: &mut String) {
     // A worker that sees the stop flag first can report only "User Stopped".
     // Retain the worker's own error and any cleanup details alongside the cause.
-    if let Err(reason) = enforce()
+    #[cfg(target_os = "linux")]
+    let sampled = peak::enforce_at(Checkpoint::ErrorReport).map_err(|e| e.to_string());
+    #[cfg(not(target_os = "linux"))]
+    let sampled = enforce();
+    if let Err(reason) = sampled
         && !message.contains(&reason)
     {
         message.push_str(". ");
         message.push_str(&reason);
     }
-    if let Some(mut memory) = report(args) {
-        if !guarded() {
-            memory["status"] = "failed_export".into();
-        }
+    if let Some(memory) = report(args, true) {
         attach(response, args, memory);
     }
 }
@@ -225,6 +263,16 @@ mod tests {
     use std::sync::{Arc, atomic::Ordering, mpsc};
 
     use effectcraft_engine::render_queue::JobShared;
+
+    #[test]
+    fn failed_baseline_read_cannot_be_replaced_by_an_error_report_sample() {
+        use super::{Checkpoint, baseline_peak};
+
+        let loss = std::sync::OnceLock::new();
+        assert!(baseline_peak(&loss, Checkpoint::Startup, || Some(800)).is_ok());
+        assert_eq!(baseline_peak(&loss, Checkpoint::Drain, || None), Err(Checkpoint::Drain));
+        assert_eq!(baseline_peak(&loss, Checkpoint::ErrorReport, || Some(1500)), Err(Checkpoint::Drain));
+    }
 
     #[test]
     fn refusal_signals_the_worker_without_a_progress_poll() {
