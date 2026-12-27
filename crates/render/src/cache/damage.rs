@@ -121,6 +121,47 @@ fn even(r: PxRect, w: u32, h: u32) -> PxRect {
     PxRect { x0: r.x0 & !1, y0: r.y0 & !1, x1: r.x1.next_multiple_of(2).min(w), y1: r.y1.next_multiple_of(2).min(h) }
 }
 
+const MAX_BOUNDS: usize = 32;
+
+#[derive(Default)]
+struct Footprints {
+    rects: Vec<PxRect>,
+    wide: bool,
+}
+
+/// Try cuts at footprint edges on both axes. Never bisect a footprint, even
+/// its chroma padding. Bound the quadratic search and require a substantial
+/// saving to pay for visiting the layer stack twice.
+fn separate(full: PxRect, bounds: &[PxRect]) -> Option<[PxRect; 2]> {
+    if !(2..=MAX_BOUNDS).contains(&bounds.len()) || area(full) < 256 * 256 {
+        return None;
+    }
+    let mut best = None;
+    let mut cost = area(full) / 2;
+    for horizontal in [false, true] {
+        let edges = |r: PxRect| if horizontal { (r.y0, r.y1) } else { (r.x0, r.x1) };
+        'cut: for &edge in bounds {
+            let cut = edges(edge).1;
+            let mut sides: [Option<PxRect>; 2] = [None, None];
+            for &r in bounds {
+                let (lo, hi) = edges(r);
+                if lo < cut && cut < hi {
+                    continue 'cut;
+                }
+                let side = &mut sides[usize::from(lo >= cut)];
+                *side = Some(side.map_or(r, |a| crate::layers::join_rect(a, r)));
+            }
+            if let [Some(a), Some(b)] = sides
+                && area(a) + area(b) < cost
+            {
+                cost = area(a) + area(b);
+                best = Some([a, b]);
+            }
+        }
+    }
+    best
+}
+
 impl<'a> Renderer<'a> {
     /// Bound every listed shape at both samples, without pruning by cache key.
     /// The caller must separately establish that the rest of the stack is
@@ -152,10 +193,27 @@ impl<'a> Renderer<'a> {
     /// What of `comp`'s frame at `t` differs from its frame at `before`, in canvas pixels grown
     /// to even ones. Only for the CPU compositor.
     pub fn damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Damage {
-        self.find_damage(comp, before, t, rects).unwrap_or(Damage::Whole)
+        self.find_damage(comp, before, t, rects, None).unwrap_or(Damage::Whole)
     }
 
-    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> Option<Damage> {
+    /// The usual damage result and, where two independent clips suffice, a
+    /// cheaper cover of the same changed pixels. Only collect outer coordinates.
+    pub fn split_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects) -> (Damage, Option<[PxRect; 2]>) {
+        let mut bounds = Footprints::default();
+        let damage = self.find_damage(comp, before, t, rects, Some(&mut bounds)).unwrap_or(Damage::Whole);
+        let Damage::Rect(full) = damage else { return (damage, None) };
+        let pair = separate(full, &bounds.rects).filter(|_| bounds.wide || self.can_split(comp, full));
+        (if bounds.wide { Damage::Whole } else { damage }, pair)
+    }
+
+    // Each half revisits the stack. Require the fixed crop proof too,
+    // excluding stateful expressions, external reads and spatial effects.
+    fn can_split(&self, comp: effectcraft_project::ItemId, full: PxRect) -> bool {
+        let mut view = Renderer { ..*self };
+        view.clip_output(comp, full)
+    }
+
+    fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects, mut bounds: Option<&mut Footprints>) -> Option<Damage> {
         // (the frame before may lack a picture that can be read by now)
         if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
             return None;
@@ -182,9 +240,25 @@ impl<'a> Renderer<'a> {
         let mut add = |r: PxRect| -> Option<()> {
             if area(r) > 0 {
                 all = Some(all.map_or(r, |a| crate::layers::join_rect(a, r)));
+                // Keep one overflow entry so a prefix can never become a proof.
+                if let Some(b) = bounds.as_deref_mut()
+                    && b.rects.len() <= MAX_BOUNDS
+                {
+                    b.rects.push(even(r, w, h));
+                }
             }
-            // Copying the rest costs about as much as drawing it.
-            all.is_none_or(|a| area(a) * 4 < u64::from(w) * u64::from(h) * 3).then_some(())
+            // Two distant marks can span the canvas. Continue beyond the
+            // ordinary cutoff only for a local stack and a complete list.
+            if let Some(a) = all
+                && area(a) * 4 >= u64::from(w) * u64::from(h) * 3
+            {
+                let b = bounds.as_deref_mut()?;
+                if b.rects.len() > MAX_BOUNDS || (!b.wide && !self.can_split(comp, a)) {
+                    return None;
+                }
+                b.wide = true;
+            }
+            Some(())
         };
         for l in above {
             let present = below.iter().any(|b| b.id == l.id);
@@ -294,7 +368,7 @@ impl<'a> Renderer<'a> {
         if a.item != b.item || a.at != b.at || then.opacity(layer) != now.opacity(layer) {
             return None;
         }
-        let r = match b.sub.find_damage(b.item, a.time, b.time, rects)? {
+        let r = match b.sub.find_damage(b.item, a.time, b.time, rects, None)? {
             Damage::Nothing => PxRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             Damage::Rect(r) => r,
             Damage::Whole => return None,
@@ -521,6 +595,19 @@ mod tests {
     use effectcraft_effects::{EffectCtx, Params};
 
     use super::*;
+
+    #[test]
+    fn split_damage_rejects_a_bridge_or_an_incomplete_list() {
+        let left = PxRect { x0: 0, y0: 0, x1: 24, y1: 200 };
+        let right = PxRect { x0: 1000, y0: 0, x1: 1024, y1: 200 };
+        let full = crate::layers::join_rect(left, right);
+        let bridge = PxRect { x0: 18, y0: 56, x1: 1002, y1: 58 };
+        assert!(separate(full, &[left, right]).is_some());
+        assert!(separate(full, &[left, right, bridge]).is_none());
+        let mut crowded = vec![left; MAX_BOUNDS];
+        crowded.push(right);
+        assert!(separate(full, &crowded).is_none());
+    }
 
     /// An effect of the list gives a part of a picture what it gives that part of the whole.
     #[test]
