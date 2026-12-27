@@ -151,6 +151,82 @@ fn solid_repeats_follow_sampled_activity_across_subframe_trims() {
     }
 }
 
+/// Two translucent solids make both stack order and either edge observable.
+/// Retain pictures across the entire run, including undo into old revisions.
+#[test]
+fn repeat_solid_edits_preserve_only_matching_overlap_pictures() {
+    let (mut base, _, id) = nested();
+    let comp = base.comp(id).unwrap().clone();
+    let item = base.add_item("Green", Label::Red, None, ItemKind::Solid(Solid { color: [0.0, 1.0, 0.0], width: 40, height: 40, pixel_aspect: 1.0 }));
+    let green = build::layer(&mut base, &comp, "Green", LayerSource::Solid { item }, (40, 40), None);
+    base.comp_mut(id).unwrap().layers.push(green);
+    let mut history = HashMap::new();
+    let (mut equal, mut retained, mut ordinary) = (0usize, 0usize, 0usize);
+    let mut seed = 54_u32;
+    let rate = FrameRate::FPS_30;
+    for case in 0..64 {
+        for layer in &mut base.comp_mut(id).unwrap().layers {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            layer.in_point = rate.tick_of(i64::from(seed % 7));
+            layer.out_point = rate.tick_of(9 + i64::from((seed >> 8) % 7));
+            layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(30.0 + f64::from(seed % 41));
+        }
+        let mut revision = base.clone();
+        let mut original = Vec::new();
+        let mut previous = Vec::new();
+        for edit in ["seed", "trim front", "trim back", "swap", "cross", "fade", "undo"] {
+            let layers = &mut revision.comp_mut(id).unwrap().layers;
+            match edit {
+                "trim front" => layers[0].in_point.0 -= 1,
+                "trim back" => layers[1].out_point.0 -= 1,
+                "swap" => layers.swap(0, 1),
+                "cross" if case % 2 == 0 => layers[0].out_point.0 += 2,
+                "cross" => layers[1].in_point.0 += 2,
+                "fade" => layers[case % 2].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(15.0),
+                "undo" => revision = base.clone(),
+                _ => {}
+            }
+            let r = Renderer::new(&revision, &NoFootage, RenderOpts::default());
+            let keys = FrameKeys::export_plan(&r, id, 16, true);
+            assert!(keys.solid_spans);
+            let default_keys = FrameKeys::export_plan(&r, id, 16, false);
+            let mut current = Vec::new();
+            let mut changed = 0;
+            for slot in 0..16 {
+                let t = rate.tick_of(((slot * 7 + case) % 16) as i64);
+                let key = r.frame_key(id, t, &keys).unwrap();
+                let default_key = r.frame_key(id, t, &default_keys).unwrap();
+                let cold = r.comp_frame(id, t);
+                assert!(*history.entry(key).or_insert_with(|| cold.clone()) == cold, "stale hit {case} {edit} {t:?}");
+                if let Some(&(old, prior_default)) = previous.get(slot) {
+                    // Replaying the preceding revision must expose each visible edit.
+                    if history[&old] == cold {
+                        equal += 1;
+                        retained += usize::from(old == key);
+                        ordinary += usize::from(prior_default == default_key);
+                    } else {
+                        changed += 1;
+                    }
+                }
+                current.push((key, default_key));
+            }
+            match edit {
+                "seed" => original = current.clone(),
+                "trim front" | "trim back" => assert!(current.iter().zip(&previous).all(|(a, b)| a.0 == b.0), "lost replay {case} {edit}"),
+                "undo" => {
+                    assert!(changed > 0, "invisible undo {case}");
+                    assert_eq!(current, original);
+                }
+                "cross" => assert_eq!(changed, 1, "case {case}"),
+                _ => assert!(changed > 0, "invisible edit {case} {edit}"),
+            }
+            previous = current;
+        }
+    }
+    eprintln!("repeat overlap unchanged pictures {equal}, retained {retained}, ordinary {ordinary}");
+    assert!(equal > 0 && retained * 100 >= equal * 98);
+}
+
 #[test]
 fn export_keys_keep_a_single_tick_flash_between_identical_holds() {
     use std::sync::atomic::{AtomicBool, Ordering};
