@@ -75,6 +75,7 @@ enum Policy {
     Groups,
     Default,
     Continuous,
+    Stream,
     Even,
 }
 
@@ -106,7 +107,13 @@ fn run_with_settings(
         path,
         sink: None,
         nested_switches: true,
-        options: JobOptions { strict_footage: true, kept: kept.map(|c| &**c), ..Default::default() },
+        options: JobOptions {
+            strict_footage: true,
+            kept: kept.map(|c| &**c),
+            // Cross the streaming threshold with the same small movie.
+            cache_budget: matches!(policy, Policy::Stream).then_some(1),
+            ..Default::default()
+        },
     };
     let mut done = 0;
     let mut progress = |p: &effectcraft_export::Progress| {
@@ -119,10 +126,14 @@ fn run_with_settings(
         Policy::Groups => export_spliced(&job, &mut progress),
         Policy::Default => export(&job, &mut progress),
         Policy::Continuous => block_on(effectcraft_export::export_continuous_async(&job, &mut progress)),
+        Policy::Stream => block_on(effectcraft_export::export_continuous_spill_async(&job, &mut progress)),
         Policy::Even => block_on(effectcraft_export::export_even_groups_async(&job, &mut progress)),
     }
     .unwrap();
     assert_eq!((done, report.frames), (FRAMES, FRAMES));
+    if matches!(policy, Policy::Stream) && report.timing.reused_frames > 0 {
+        assert!(report.timing.encoder.contains("streamed complete video from disk"));
+    }
     if let Some(cache) = kept {
         cache.flush();
     }
@@ -239,6 +250,36 @@ fn default_export_rejects_mixed_histories_even_when_every_group_is_cached() {
         assert!(strict(&changed, Some(&cache)) == (fresh, FRAMES), "{name}: repeat");
         assert!(strict(&p, Some(&cache)) == (original.clone(), 0), "{name}: undo");
         assert!(run_with_policy(dir, (&p, comp), &om, Some(&cache), Policy::Continuous) == (original, FRAMES), "{name}: shared history");
+    }
+}
+
+#[test]
+fn a_cut_straddling_edit_cannot_borrow_the_old_avc_tail_even_with_an_idr_at_every_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let (mut p, comp) = project(dir);
+    let square = &mut p.comp_mut(comp).unwrap().layers[0];
+    (square.in_point, square.out_point) = (at(4), at(9));
+    let changed = edited(&p, comp);
+    for interval in [1, KEYINT] {
+        let om = OutputModule { keyframe_interval: interval, audio: AudioOutput::On, ..OutputModule::for_format(OutputFormat::H264) };
+        let cache = DiskCache::open(dir.join(format!("history-{interval}")), 1 << 30).unwrap();
+        let cached = |p: &Project, policy| run_with_policy(dir, (p, comp), &om, Some(&cache), policy);
+        let original = run_with_policy(dir, (&p, comp), &om, None, Policy::Default).0;
+        let fresh = run_with_policy(dir, (&changed, comp), &om, None, Policy::Default).0;
+        assert!(original != fresh);
+        assert!(cached(&p, Policy::Default) == (original.clone(), 0));
+        assert!(cached(&p, Policy::Stream) == (original.clone(), FRAMES));
+        // A visible edit invalidates even the unchanged suffix. Seed with
+        // the buffered writer so the test needs no private spill space.
+        assert!(cached(&changed, Policy::Default) == (fresh.clone(), 0));
+        assert!(cached(&changed, Policy::Stream) == (fresh, FRAMES));
+        assert!(cached(&p, Policy::Continuous) == (original, FRAMES));
+        if interval == 1 {
+            let first = cached(&changed, Policy::Groups);
+            assert_eq!(first.1, 0);
+            assert!(cached(&changed, Policy::Groups) == first);
+        }
     }
 }
 

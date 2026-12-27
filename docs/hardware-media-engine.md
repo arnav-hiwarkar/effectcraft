@@ -55,11 +55,12 @@ timelines, deferred readbacks and per-frame logs stay out. H.264 and bitrate-con
 HEVC or AV1 require a complete matching built-in video history. A miss encodes that
 whole video in software.
 
-On Unix a strict native helper export with a disk cache also allows larger,
-complete H.264 and bitrate-controlled HEVC or AV1 MP4 histories by default.
+On Unix the file exporter allows larger, complete H.264 and bitrate-controlled
+HEVC or AV1 MP4 histories by default for strict jobs with a disk cache.
+Direct software exports and permitted helper refusals share these histories.
 Set `EFFECTCRAFT_CONTINUOUS_SPILL=0` to keep only buffered histories or
-`EFFECTCRAFT_CONTINUOUS_SPILL=1` to enable streaming for direct software
-exports too. A configured helper must still decline at open and allow fallback
+`EFFECTCRAFT_CONTINUOUS_SPILL=1` to request streaming on other native
+platforms. A configured helper must still decline at open and allow fallback
 history. A successful helper continues to supply every packet.
 
 On Unix, capture moves to a private file once the video payload exceeds the smaller

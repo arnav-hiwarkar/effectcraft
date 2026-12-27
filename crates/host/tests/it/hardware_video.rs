@@ -661,6 +661,40 @@ fn streamed_fallback_keeps_the_previous_movie_on_stop_or_purge() {
     });
 }
 
+fn direct_software_history(streamed: bool) {
+    let (dir, path) = earlier();
+    let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
+    let (project, comp) = project();
+    let om = module(OutputFormat::H264);
+    let with = FileExporter::default();
+    let run = |budget| {
+        let result = export_with_budget(&with, &om, &path, None, &mut |_| true, (&project, comp), (Some(&cache), budget, true)).unwrap();
+        cache.flush();
+        result.timing.unwrap()
+    };
+    // The ordinary seed fits in RAM. Read it under a one-byte budget to
+    // exercise the large-video cursor without depending on free disk space.
+    assert_eq!(run(None).reused_frames, 0);
+    let reference = std::fs::read(&path).unwrap();
+    let replay = run(Some(1));
+    assert_eq!(replay.reused_frames, FRAMES);
+    assert_eq!(replay.encoder.contains("streamed complete video from disk"), streamed);
+    assert!(std::fs::read(&path).unwrap() == reference);
+}
+
+#[test]
+fn direct_software_streams_complete_histories_by_default_on_unix() {
+    let name = "direct_software_streams_complete_histories_by_default_on_unix";
+    isolated(name, None, &[("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0")], || direct_software_history(cfg!(unix)));
+}
+
+#[test]
+fn direct_software_still_honours_the_buffered_only_setting() {
+    let name = "direct_software_still_honours_the_buffered_only_setting";
+    let env = [("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"), ("EFFECTCRAFT_CONTINUOUS_SPILL", "0")];
+    isolated(name, None, &env, || direct_software_history(false));
+}
+
 fn native_refusal_uses_history(enabled: bool, streamed: bool) {
     let (dir, path) = earlier();
     let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();

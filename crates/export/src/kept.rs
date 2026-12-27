@@ -340,8 +340,14 @@ impl StreamPlan {
         Self { grid: Grid::Every(keyint.into()), placed: false, per_frame: 1, total, even: Some(TrackClock { step, delay }) }
     }
 
-    fn reusable(self) -> bool {
-        !matches!(self.grid, Grid::Every(0) | Grid::Cuts(0 | 1))
+    fn reusable(self, whole: bool) -> bool {
+        match self.grid {
+            Grid::Every(0) | Grid::Cuts(0) => false,
+            // Adjacent IDRs from different encoders can repeat an ID. A
+            // complete capture keeps the encoder's own order and rate state.
+            Grid::Cuts(1) => whole,
+            _ => true,
+        }
     }
 
     /// Read a batch of independent samples together, but only one group at a time.
@@ -386,7 +392,11 @@ fn only_reusable_streams_request_a_description_and_rate_control_binds_the_piece_
             nested_switches: true,
             options: crate::JobOptions { strict_footage: true, kept: enabled.then_some(&*cache), ..Default::default() },
         };
-        let cx = Cx::new(&job);
+        let mut cx = Cx::new(&job);
+        if format == OutputFormat::H264 && interval == 1 {
+            // Exercise the consecutive-IDR veto specifically in splice mode.
+            cx.rate_reuse = RateReuse::Groups;
+        }
         let comp = cx.comp().unwrap();
         let plan = StreamPlan::mp4(&output, output.keyint(25.0), 25);
         let mut described = false;
@@ -723,9 +733,9 @@ fn recurring_preflight_checks_every_distinct_file_and_declines_holes_or_stale_in
 impl<'c, 'a> Stream<'c, 'a> {
     /// Ask the encoder for its initial description only when the job can keep this stream.
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
-        let kept = cx.kept.get().filter(|_| plan.reusable())?;
         let StreamPlan { grid, placed, per_frame, total, even } = plan;
         let whole = placed && cx.rate_reuse != RateReuse::Groups;
+        let kept = cx.kept.get().filter(|_| plan.reusable(whole))?;
         let about = describe();
         // Where it is written and the sound beside it change no picture.
         let module = OutputModule {
