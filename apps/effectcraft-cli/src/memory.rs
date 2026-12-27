@@ -151,10 +151,19 @@ fn report(args: &Args) -> Option<Value> {
         } else {
             "within_limit"
         };
+        let pressure = r.pressure;
+        let contraction = pressure.first_contraction.map(|event| {
+            json!({"request": event.request, "budget_bytes": event.budget_bytes, "peak_kib": event.peak_kib})
+        });
         return Some(json!({
             "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
             "first_excess_kib": r.first_excess_kib, "telemetry_lost": r.unavailable,
             "batch_budget_bytes": r.batch_budget_bytes, "credits": credit_report(),
+            "pressure": {
+                "budget_requests": pressure.requests, "rss_limited_requests": pressure.rss_limited,
+                "last_request_bytes": pressure.last_request_bytes, "last_request_peak_kib": pressure.last_request_peak_kib,
+                "first_below_batch_budget": contraction, "rss_ceiling_bytes": r.headroom(),
+            },
             "peak_kib": r.peak_kib, "system_peak_kib": r.system_peak_kib, "limit_kib": r.limit_kib,
         }));
     }

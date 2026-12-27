@@ -7,6 +7,26 @@ use crate::{ExportError, Result, credits};
 
 static GUARD: OnceLock<Mutex<Receipt>> = OnceLock::new();
 
+/// Bounded history of frame-window budget decisions. A budget is a ceiling
+/// on estimates, not a measurement of allocated or resident bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pressure {
+    pub requests: u64,
+    pub rss_limited: u64,
+    pub last_request_bytes: Option<u64>,
+    pub last_request_peak_kib: Option<u64>,
+    pub first_contraction: Option<Contraction>,
+}
+
+/// First observed high-water mark leaving less room than the most recent
+/// batch budget. This can happen after the window's owners have retired.
+#[derive(Clone, Copy, Debug)]
+pub struct Contraction {
+    pub request: u64,
+    pub budget_bytes: u64,
+    pub peak_kib: u64,
+}
+
 /// RSS values are in KiB, as reported in /proc/self/status.
 #[derive(Clone, Copy, Debug)]
 pub struct Receipt {
@@ -19,6 +39,7 @@ pub struct Receipt {
     pub unavailable: bool,
     /// Effective limit used for the frame window, before the one-frame floor.
     pub batch_budget_bytes: Option<u64>,
+    pub pressure: Pressure,
 }
 
 impl Receipt {
@@ -31,10 +52,13 @@ impl Receipt {
             first_excess_kib: None,
             unavailable: false,
             batch_budget_bytes: None,
+            pressure: Pressure::default(),
         })
     }
 
-    fn headroom(&self) -> u64 {
+    /// RSS ceiling for new credit grants before existing charges and other
+    /// limits. Unavailable telemetry closes admission unconditionally.
+    pub fn headroom(&self) -> u64 {
         // The initial progress event samples the process before admission.
         // Conservatively count even pages that have since been released.
         let peak = self.peak_kib.unwrap_or(self.limit_kib);
@@ -44,6 +68,14 @@ impl Receipt {
 
     fn batch_budget(&mut self, budget: u64) -> u64 {
         let limit = budget.min(self.headroom());
+        let pressure = &mut self.pressure;
+        pressure.requests = pressure.requests.saturating_add(1);
+        pressure.last_request_bytes = Some(budget);
+        pressure.last_request_peak_kib = self.peak_kib;
+        // A closed gate on missing telemetry is not evidence of RSS pressure.
+        if !self.unavailable && self.peak_kib.is_some() && limit < budget {
+            pressure.rss_limited = pressure.rss_limited.saturating_add(1);
+        }
         self.batch_budget_bytes = Some(limit);
         limit
     }
@@ -59,6 +91,13 @@ impl Receipt {
     fn record(&mut self, reading: Option<u64>) -> Result<()> {
         if let Some(peak) = reading {
             self.peak_kib = self.peak_kib.max(Some(peak));
+            if !self.unavailable
+                && self.pressure.first_contraction.is_none()
+                && let Some(budget_bytes) = self.batch_budget_bytes
+                && self.headroom() < budget_bytes
+            {
+                self.pressure.first_contraction = Some(Contraction { request: self.pressure.requests, budget_bytes, peak_kib: peak });
+            }
             if !self.unavailable && peak > self.limit_kib {
                 self.first_excess_kib.get_or_insert(peak);
             }
@@ -166,6 +205,41 @@ mod tests {
         assert_eq!(guard.batch_budget(200 * 1024), 100 * 1024);
         guard.record(Some(1200)).unwrap();
         assert_eq!(guard.batch_budget(u64::MAX), 0);
+    }
+
+    #[test]
+    fn distinguish_an_admission_cut_from_later_pressure_across_multiple_windows() {
+        let mut guard = Receipt::new(1000).unwrap();
+        guard.record(Some(1000)).unwrap();
+        let first = guard.batch_budget(100 * 1024);
+        guard.record(Some(1100)).unwrap();
+        assert!(guard.pressure.first_contraction.is_none());
+        guard.record(Some(1101)).unwrap();
+        let smaller = guard.batch_budget(first);
+        assert!(smaller < first);
+        guard.record(Some(900)).unwrap();
+        assert_eq!(guard.headroom(), smaller);
+        guard.record(Some(1200)).unwrap();
+        assert_eq!(guard.headroom(), 0);
+        assert_eq!(guard.pressure.rss_limited, 1);
+        assert_eq!(guard.pressure.requests, 2);
+        assert_eq!(guard.pressure.last_request_peak_kib, Some(1101));
+        let crossed = guard.pressure.first_contraction.unwrap();
+        assert_eq!(crossed.request, 1);
+        assert_eq!(crossed.budget_bytes, first);
+        assert_eq!(crossed.peak_kib, 1101);
+    }
+
+    #[test]
+    fn telemetry_loss_cuts_off_grants_without_inventing_memory_pressure() {
+        let mut guard = Receipt::new(1000).unwrap();
+        guard.record(Some(1000)).unwrap();
+        let first = guard.batch_budget(100 * 1024);
+        assert!(guard.record(None).is_err());
+        assert!(guard.record(Some(1200)).is_err());
+        assert_eq!(guard.batch_budget(first), 0);
+        assert_eq!(guard.pressure.rss_limited, 0);
+        assert!(guard.pressure.first_contraction.is_none());
     }
 
     #[test]
