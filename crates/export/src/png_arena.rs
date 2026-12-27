@@ -1,29 +1,39 @@
 //! Opt-in, job-local RGB8 packing scratch. No buffer is shared with a writer
 //! or a held frame. The cap applies to idle capacity across all workers.
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use effectcraft_render::memory::MemoryHolder;
+
+use crate::reuse::Reservation;
 
 const IDLE_BYTES: usize = 64 << 20;
 
+struct Slot {
+    pixels: Vec<[u8; 3]>,
+    _reservation: Arc<dyn MemoryHolder>,
+}
+
 #[derive(Default)]
 struct Idle {
-    slots: Vec<Vec<[u8; 3]>>,
+    slots: Vec<Slot>,
     bytes: usize,
     hits: usize,
 }
 
 #[derive(Default)]
-pub(crate) struct Arena(Mutex<Idle>);
+pub(crate) struct Arena(Mutex<Idle>, Option<usize>);
 
 impl Arena {
-    pub fn configured() -> Option<Self> {
-        (!cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_PNG_RGB_ARENA").as_deref() == Some("1".as_ref())).then(Self::default)
+    pub fn configured(cache_budget: Option<usize>) -> Option<Self> {
+        (!cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_PNG_RGB_ARENA").as_deref() == Some("1".as_ref()))
+            .then(|| Self(Mutex::default(), cache_budget))
     }
 
     fn take(&self, count: usize) -> Vec<[u8; 3]> {
         if let Ok(mut idle) = self.0.lock()
-            && let Some(i) = idle.slots.iter().position(|v| v.capacity() == count)
+            && let Some(i) = idle.slots.iter().position(|v| v.pixels.capacity() == count)
         {
-            let v = idle.slots.swap_remove(i);
+            let v = idle.slots.swap_remove(i).pixels;
             idle.bytes -= v.capacity() * 3;
             idle.hits += 1;
             return v;
@@ -33,12 +43,17 @@ impl Arena {
 
     fn put(&self, v: Vec<[u8; 3]>) {
         let bytes = v.capacity() * 3;
+        // Only idle scratch is cached. Admission failure simply frees the
+        // finished writer's buffer. Serialize the aggregate check and insert.
+        let limit = self.1.unwrap_or(crate::CACHE_BUDGET).min(IDLE_BYTES);
         if bytes >= 64 << 10
+            && bytes <= limit
+            && let Some(reservation) = Reservation::admit(bytes, self.1)
             && let Ok(mut idle) = self.0.lock()
-            && bytes <= IDLE_BYTES - idle.bytes
+            && bytes <= limit.saturating_sub(idle.bytes)
         {
             idle.bytes += bytes;
-            idle.slots.push(v);
+            idle.slots.push(Slot { pixels: v, _reservation: reservation });
         }
     }
 
@@ -84,6 +99,32 @@ mod tests {
         });
         arena.with_rgb(&b, true, |next| assert_eq!(next, [5, 6, 7].repeat(n)));
         assert!(arena.0.lock().unwrap().hits > 0);
+    }
+
+    #[test]
+    fn idle_capacity_shares_one_job_limit_and_releases_credit_on_checkout() {
+        let pixels = vec![[1, 2, 3]; 256 * 128];
+        let count = pixels.capacity();
+        let bytes = count * 3;
+        let disabled = Arena(Mutex::default(), Some(0));
+        disabled.put(pixels.clone());
+        assert!(disabled.0.lock().unwrap().slots.is_empty());
+
+        let arena = Arena(Mutex::default(), Some(bytes));
+        arena.put(pixels);
+        arena.put(Vec::with_capacity(count));
+        {
+            let idle = arena.0.lock().unwrap();
+            assert_eq!(idle.slots.len(), 1);
+            assert_eq!(idle.slots[0]._reservation.bytes(), bytes);
+        }
+        let checked_out = arena.take(count);
+        assert_eq!(checked_out.capacity(), count);
+        // The global accountant may transiently borrow a reservation during a
+        // concurrent census. Check that the arena itself released its slot.
+        assert!(arena.0.lock().unwrap().slots.is_empty());
+        arena.put(checked_out);
+        assert_eq!(arena.take(count).capacity(), count);
     }
 
     #[test]

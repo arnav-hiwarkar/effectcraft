@@ -1113,7 +1113,7 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, px: &[
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
             if fmt == OutputFormat::PngSequence
                 && channels == Channels::Rgb
-                && let Some(arena) = cx.png_arena.get_or_init(png_arena::Arena::configured)
+                && let Some(arena) = cx.png_arena.get_or_init(|| png_arena::Arena::configured(cx.options.cache_budget))
             {
                 return arena.with_rgb(px, output.parallel, |rgb| write_samples(file, rgb, ExtendedColorType::Rgb8, output));
             }
