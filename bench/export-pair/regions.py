@@ -14,7 +14,7 @@ import numpy as np
 from run import decode, digest
 
 
-def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
+def parse_trace(lines, w, h, n, *, bands=False, cuts=(), reveal_tick=None):
     """One fresh export process. Workers can report frames in any order."""
     jobs, rows, culls = set(), {}, Counter()
     draws = {}
@@ -42,6 +42,8 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
                 raise ValueError("ambiguous split draw")
             draws[k] = (count, pixels)
         elif kind == "cpu_nested_warm":
+            if reveal_tick is not None and int(data["tick"]) < reveal_tick:
+                raise ValueError("precomp warmed behind the panel")
             culls["nested_warm_calls"] += 1
         elif kind == "cpu_nested_trim":
             before, after = int(data["before"]), int(data["after"])
@@ -66,6 +68,8 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
         elif kind == "cpu_footage":
             culls["footage"] += int(data["hidden"])
         elif kind == "cpu_skip":
+            if reveal_tick is not None and data["reason"] == "nested_covered" and int(data["tick"]) >= reveal_tick:
+                raise ValueError("precomp still hidden after panel exit")
             culls[data["reason"]] += 1
         else:
             jobs.add(data["job"])
@@ -204,7 +208,10 @@ def main():
         ], timeout=90)
         if json.loads(probe)["streams"] != [info]:
             raise ValueError("candidate video format differs from baseline")
-        rows, culls = parse_trace(trace.splitlines(), w, h, n, bands=args.bands, cuts=args.cuts)
+        # The panel ends at composition frame 15 (30 fps), independent of
+        # export start. The marker changes every frame, even under cover.
+        reveal = 254_016_000_000 // 2 if args.scene == "pre-reveal" else None
+        rows, culls = parse_trace(trace.splitlines(), w, h, n, bands=args.bands, cuts=args.cuts, reveal_tick=reveal)
         shots = inspect(decoded(head, hashes, w, h), rows, args.cuts)
         if identities != [digest(exe) for exe in (args.base, args.candidate)]:
             raise ValueError("binary changed during census")
@@ -212,7 +219,7 @@ def main():
             raise ValueError("hidden precomp was warmed or the proof never ran")
         if args.scene == "pre-translucent" and (culls["nested_covered"] or not culls["nested_warm_calls"]):
             raise ValueError("translucent panel must retain nested demand")
-        if args.scene == "pre-reveal" and n >= 6 and (not culls["nested_covered"] or not culls["nested_warm_calls"] or hashes[2] == hashes[3]):
+        if args.scene == "pre-reveal" and n >= 6 and (not culls["nested_covered"] or not culls["nested_warm_calls"]):
             raise ValueError("missing covered samples or reveal")
         if args.scene in ("pre-blur", "pre-echo") and w >= 640 and h >= 360 and not culls["nested_reductions"]:
             raise ValueError("precomp trim failed to reduce any buffer")
