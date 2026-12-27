@@ -1,8 +1,9 @@
 //! Event boundaries for long runs of independent generated artwork.
 //! No bit mask or per-frame pose table. The movie caller owns codec eligibility.
 
-use effectcraft_project::keyframe::Interp;
+use effectcraft_project::keyframe::{Interp, spatial_tangents};
 use effectcraft_project::render_queue::OutputFormat;
+use effectcraft_project::{Property, Value};
 
 use super::{
     BitDepth, Comp, ExportPlan, ItemKind, Job, LayerSource, Tick, cancelled, fixed_filters, fixed_shape, fixed_title, generated_canvas, independent,
@@ -10,6 +11,30 @@ use super::{
 };
 
 pub(crate) struct StillSpans<'a>(&'a Comp);
+
+/// The transform schema has already ruled out expressions, muted keys and
+/// nonfinite values. A linear scalar uses a + (b - a) * t. A position can
+/// instead leave and return to the same point along a curved path.
+fn constant_segment(property: &Property, left: usize) -> bool {
+    let keys = &property.keys;
+    let Some([a, b, ..]) = keys.get(left..) else { return false };
+    if a.out_interp == Interp::Hold {
+        return true;
+    }
+    if a.out_interp != Interp::Linear || b.in_interp != Interp::Linear {
+        return false;
+    }
+    // Even adding a zero delta can change the sign of negative zero.
+    let same = |x: f64, y: f64| x.to_bits() == y.to_bits() && x.to_bits() != (-0.0_f64).to_bits();
+    match (&a.value, &b.value) {
+        (Value::Scalar(x), Value::Scalar(y)) => same(*x, *y),
+        (Value::Vec3(x), Value::Vec3(y)) => {
+            x.iter().zip(y).all(|(&u, &v)| same(u, v))
+                && (!property.spatial || (spatial_tangents(keys, left).1 == [0.0; 3] && spatial_tangents(keys, left + 1).0 == [0.0; 3]))
+        }
+        _ => false,
+    }
+}
 
 impl<'a> StillSpans<'a> {
     pub(crate) fn new(job: &Job<'_>, comp: &'a Comp) -> Option<Self> {
@@ -82,8 +107,11 @@ impl<'a> StillSpans<'a> {
     }
 
     /// Intersect each layer's half-open interval so a sparse pass can also
-    /// reuse a later reference. An interpolated segment grants no interval.
+    /// reuse a later reference. Never round key boundaries to output frames.
     pub(crate) fn interval(&self, at: Tick) -> Option<std::ops::Range<Tick>> {
+        if at < Tick::ZERO || at >= self.0.duration {
+            return None;
+        }
         let mut start = Tick::ZERO;
         let mut end = self.0.duration;
         for layer in &self.0.layers {
@@ -103,7 +131,8 @@ impl<'a> StillSpans<'a> {
             // Independent layers have 100% stretch. Key times are layer-relative.
             let local = layer.layer_time(at);
             for node in &layer.transform()?.children {
-                let keys = &node.as_prop()?.keys;
+                let property = node.as_prop()?;
+                let keys = &property.keys;
                 let next = keys.partition_point(|key| key.time <= local);
                 if next > 0 {
                     // An earlier key below the tick range cannot shorten the
@@ -111,7 +140,7 @@ impl<'a> StillSpans<'a> {
                     start = start.max(Tick(layer.start_time.0.saturating_add(keys[next - 1].time.0)));
                 }
                 let Some(boundary) = keys.get(next) else { continue };
-                if next != 0 && keys[next - 1].out_interp != Interp::Hold {
+                if next != 0 && !constant_segment(property, next - 1) {
                     return Some(at..at);
                 }
                 end = end.min(Tick(layer.start_time.0.checked_add(boundary.time.0)?));
