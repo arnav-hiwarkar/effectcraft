@@ -314,6 +314,12 @@ impl Canvas {
         if self.window != clip {
             self.expand_window();
         }
+        // A prepared backdrop holds exact 8 bpc pixels. Detach before
+        // flushing byte warps so the grade and movie sink can keep bytes.
+        // A pending full-precision draw still needs the float path.
+        if self.shared.is_some() && self.waiting.iter().all(Warp::draws_bytes) {
+            self.px = self.shared.take().map(Arc::unwrap_or_clone);
+        }
         self.draw_waiting(None);
         let window = self.window;
         let pixels = match self {
