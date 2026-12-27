@@ -3127,6 +3127,7 @@ dependencies = [
  "exr",
  "gif",
  "image",
+ "lastpng",
  "log",
  "rayon",
  "rustix 1.1.6",
@@ -5602,6 +5603,22 @@ dependencies = [
  "serde",
  "smallvec",
 ]
+
+[[package]]
+name = "lastpng"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e96125db9f634c71ce90bef9cd1416f89dceb38d5edbc7e17250f95e9e9098bd"
+dependencies = [
+ "crc32fast",
+ "lastpng-deflate",
+]
+
+[[package]]
+name = "lastpng-deflate"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8762c227096fe5af7e989172e5b052b1f7bdf2e63471b786d57447cb39cdb63a"
 
 [[package]]
 name = "lazy_static"

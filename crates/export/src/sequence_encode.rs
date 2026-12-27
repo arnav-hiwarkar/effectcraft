@@ -11,6 +11,8 @@ pub(crate) enum Png {
     #[default]
     Fast,
     Level(u8),
+    #[cfg(not(target_arch = "wasm32"))]
+    Exact(lastpng::Level),
 }
 
 impl Png {
@@ -27,7 +29,13 @@ impl Png {
     fn parse(value: &str) -> Result<Self> {
         match value.as_bytes() {
             [n @ b'0'..=b'9'] => Ok(Self::Level(n - b'0')),
-            _ => Err(ExportError::Unsupported("EFFECTCRAFT_PNG_LEVEL must be a digit from 0 to 9".into())),
+            #[cfg(not(target_arch = "wasm32"))]
+            b"draft" => Ok(Self::Exact(lastpng::Level::Ultrafast)),
+            #[cfg(not(target_arch = "wasm32"))]
+            b"balanced" => Ok(Self::Exact(lastpng::Level::Fast)),
+            #[cfg(not(target_arch = "wasm32"))]
+            b"quality" => Ok(Self::Exact(lastpng::Level::Balance)),
+            _ => Err(ExportError::Unsupported("EFFECTCRAFT_PNG_LEVEL must be 0 to 9, draft, balanced or quality".into())),
         }
     }
 
@@ -35,6 +43,8 @@ impl Png {
     pub fn description(self) -> String {
         match self {
             Self::Fast => String::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Exact(level) => format!("PNG lastpng 0.6.0 exact {level:?}"),
             Self::Level(n) => format!("PNG lossless level {n}"),
         }
     }
@@ -42,12 +52,43 @@ impl Png {
     pub fn write(self, file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: ExtendedColorType) -> Result<()> {
         let encoder = match self {
             Self::Fast => PngEncoder::new(file),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Exact(level) => return write_exact(file, data, w, h, ct, level),
             // Filtering stored blocks costs time but cannot reduce their size.
             Self::Level(0) => PngEncoder::new_with_quality(file, CompressionType::Uncompressed, FilterType::NoFilter),
             Self::Level(n) => PngEncoder::new_with_quality(file, CompressionType::Level(n), FilterType::Adaptive),
         };
         encoder.write_image(data, w, h, ct).map_err(|e| ExportError::Encode(e.to_string()))
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_exact(file: impl std::io::Write, data: &[u8], w: u32, h: u32, ct: ExtendedColorType, level: lastpng::Level) -> Result<()> {
+    use lastpng::{BitDepth, ColorType, Encoder, EncoderOptions, PixelFormat, PixelLayout};
+    let (color, depth) = match ct {
+        ExtendedColorType::L8 => (ColorType::Grayscale, BitDepth::Eight),
+        ExtendedColorType::Rgb8 => (ColorType::Rgb, BitDepth::Eight),
+        ExtendedColorType::Rgba8 => (ColorType::Rgba, BitDepth::Eight),
+        ExtendedColorType::L16 => (ColorType::Grayscale, BitDepth::Sixteen),
+        ExtendedColorType::Rgb16 => (ColorType::Rgb, BitDepth::Sixteen),
+        ExtendedColorType::Rgba16 => (ColorType::Rgba, BitDepth::Sixteen),
+        _ => return Err(ExportError::Unsupported(format!("Unsupported PNG sample format {ct:?}"))),
+    };
+    // The still packer supplies native-endian samples. Only deep LE needs a copy.
+    let mut network;
+    let pixels = if cfg!(target_endian = "little") && depth == BitDepth::Sixteen {
+        network = data.to_vec();
+        for pair in network.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        &network[..]
+    } else {
+        data
+    };
+    let format = PixelFormat::new(color, depth, PixelLayout::Packed);
+    // By default the optimizer may discard RGB under zero alpha.
+    let options = EncoderOptions { level, preserve_color_space: true, exact: true };
+    Encoder::from_buffer(w, h, format, pixels, options).and_then(|encoder| encoder.write_png(file)).map_err(|e| ExportError::Encode(e.to_string()))
 }
 
 /// EXR owns the finished render. Reuse its allocation when no cropping or padding
@@ -360,6 +401,25 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn exact_tiers_keep_hidden_rgb_and_propagate_short_writes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (w, h) = (257, 19);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, (i / w) as u8, 123, if i % 3 == 0 { 0 } else { 213 }]).collect();
+        let mut keys = std::collections::HashSet::from([Png::Fast.description(), Png::Level(1).description()]);
+        for tier in ["draft", "balanced", "quality"] {
+            let png = Png::parse(tier)?;
+            assert!(keys.insert(png.description()));
+            let mut buf = Vec::new();
+            png.write(&mut buf, &rgba, w, h, ExtendedColorType::Rgba8)?;
+            let decoded = image::load_from_memory(&buf)?.into_rgba8();
+            assert_eq!(decoded.dimensions(), (w, h));
+            assert_eq!(decoded.into_raw(), rgba);
+            assert!(png.write(&mut [0; 12][..], &rgba, w, h, ExtendedColorType::Rgba8).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn png_effort_preserves_odd_rgba16_and_rejects_out_of_range_levels() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (w, h) = (67, 33);
@@ -371,7 +431,10 @@ mod tests {
             Ok(buf)
         };
         let stored = encode("0")?;
-        for level in ["0", "1", "9"] {
+        let levels = ["0", "1", "9"];
+        #[cfg(not(target_arch = "wasm32"))]
+        let levels = levels.into_iter().chain(["draft", "balanced", "quality"]);
+        for level in levels {
             let bytes = encode(level)?;
             let decoded = image::load_from_memory(&bytes)?.into_rgba16();
             assert_eq!(decoded.dimensions(), (w, h));
