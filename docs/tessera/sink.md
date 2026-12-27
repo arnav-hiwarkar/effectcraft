@@ -7,9 +7,10 @@ encoder selection, so a rejected provider can still use software rows.
 Set `EFFECTCRAFT_TESSERA_SINK=0` to disable the offer. An explicit sink
 setting wins over `EFFECTCRAFT_TESSERA=0`, which also disables this default.
 
-The broader geometry and codec experiment remains opt-in on native CPU
-exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar encoder input
-also uses bounded row pairs independently of that switch when it receives
+Native Main10 geometry also defaults on for eligible crops and high-quality
+resizes unless explicitly disabled. The broader experiments remain opt-in
+on native CPU exports with `EFFECTCRAFT_TESSERA_SINK=1`. The common planar
+encoder input also uses bounded row pairs independently of that switch when it receives
 a float image for opaque RGB output, including VP9 mean-colour chroma.
 Both are unmeasured.
 
@@ -178,6 +179,25 @@ to the corresponding display indices.
 * Semiplanar output fills missing cells from the two Y pairs and one
   UV pair of the converted background. It no longer constructs templates
   three pitches long or copies them underneath active pixels.
+
+## Finished float images in strict CPU jobs
+
+Shared movie frames and cold planar references can finish on a float canvas
+after styles, mattes or an output transform. For 8-bpc RGB output the
+renderer now offers that image to the movie writer just before flattening.
+The writer rounds through byte RGB for planar 4:2:0, NV12 and P010. Ten-bit
+codes here still have an eight-bit source. This avoids a 33,177,600-byte
+RGBA temporary at 3840×2160. The original image and output planes remain.
+Byte draws keep their own path. If the writer declines, the same draw is
+packed normally. Partial damage and straight alpha still use the old path.
+
+For equal-size undithered planar output, two probes can select bands of
+up to 16 row pairs. Compare every float component of both rows before
+copying the cached luma and chroma. A single last row always converts.
+Identical horizontal gradients can skip 15 out of 16 conversions per
+full band. Reading two float pairs costs 32 bytes per pixel
+compared, plus plane copies. Measure dense footage and letterboxed frames
+alongside titles before drawing conclusions about throughput.
 
 ## Repeating packed input
 

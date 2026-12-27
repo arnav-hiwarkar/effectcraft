@@ -299,6 +299,17 @@ impl crate::pipeline::Picture for Pixels {
         }
     }
 
+    fn from_byte_image(input: Input, img: &effectcraft_raster::Image, bg: [f32; 3], (w, h): (u32, u32)) -> Option<Self> {
+        if (img.width, img.height) != (w, h) {
+            return None;
+        }
+        match input {
+            Input::Yuv420(to) if !to.dither => Some(Pixels::Yuv420(to, to.over_movie_fitted(img, bg, w, h)?)),
+            Input::ByteSurface(layout) => Some(Pixels::ByteSurface(layout, layout.pack_over(img, bg, w, h)?)),
+            _ => None,
+        }
+    }
+
     fn patch_frame(self: &Arc<Self>, part: Vec<u8>, rect: PxRect, size: (u32, u32), k: u64, history: &mut Self::History) -> Option<Arc<Self>> {
         if !matches!(self.as_ref(), Pixels::Yuv420(..)) {
             *history = Self::History::default();
