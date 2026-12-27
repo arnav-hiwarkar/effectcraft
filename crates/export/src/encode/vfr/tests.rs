@@ -547,3 +547,49 @@ fn refused_hardware_preserves_a_hidden_matte_pulse_after_deep_crop() {
         assert_eq!(pixel[0] > pixel[2], k == RED);
     }
 }
+
+#[test]
+fn a_certified_opacity_expression_still_samples_the_single_frame_change() {
+    use effectcraft_project::{Expression, Keyframe, Layer, Property, Value};
+    use effectcraft_render::{EvalCtx, ExprHost};
+
+    struct Identity(bool);
+    impl ExprHost for Identity {
+        fn preserves_scalar(&self, prop: &Property) -> bool {
+            self.0 && prop.expr.as_ref().is_some_and(|e| e.text == "value")
+        }
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
+            Ok(value.clone())
+        }
+    }
+
+    let (mut project, comp) = pulse();
+    let layer = &mut project.comp_mut(comp).unwrap().layers[0];
+    (layer.in_point, layer.out_point) = (RATE.tick_of(0), RATE.tick_of(FRAMES));
+    let opacity = layer.props.prop_mut("transform/opacity").unwrap();
+    opacity.expr = Some(Expression { text: "value".into(), enabled: true });
+    opacity.keys = [(RED - 1, 0.0), (RED, 100.0), (RED + 1, 0.0)].map(|(k, v)| Keyframe::new(RATE.tick_of(k), Value::Scalar(v))).to_vec();
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let lengths = |host: &dyn ExprHost| {
+        let job = Job {
+            project: &project,
+            comp,
+            settings: &settings,
+            output: &output,
+            path: "pulse.mp4",
+            expr: Some(host),
+            footage: &NoFootage,
+            accel: None,
+            nested_switches: true,
+            sink: None,
+            options: JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = crate::Cx::new(&job);
+        assert!(super::event_runs(&cx, FRAMES as u64, 16).is_none());
+        super::sampled_runs(&cx, FRAMES as u64, 16)
+    };
+    assert!(lengths(&Identity(false)).is_none(), "matching syntax alone is not a host proof");
+    assert_eq!(lengths(&Identity(true)).unwrap(), [RED as u32, 1, (FRAMES - RED - 1) as u32]);
+}

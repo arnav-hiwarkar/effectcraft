@@ -60,6 +60,13 @@ pub trait ExprHost: Send + Sync {
         None
     }
 
+    /// True only when evaluating this property's unmodified scalar curve
+    /// always preserves its value, including on error, without side effects
+    /// or external reads. Excludes overrides. Never infer this from probes.
+    fn preserves_scalar(&self, _prop: &Property) -> bool {
+        false
+    }
+
     /// Evaluate the expression of `prop` (on `layer`, comp time `t`), given the keyframed value.
     fn eval(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String>;
     /// Whether evaluating the expression of `prop` (on `layer`, at `ctx.time`) meets a cycle through
