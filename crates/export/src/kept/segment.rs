@@ -190,8 +190,7 @@ impl Stream<'_, '_> {
         if self.cx.choice()?.renderer != plan.on {
             return None;
         }
-        let planned = plan.actions.as_ref().and_then(|memo| memo.address(&(start..end), self.kept.cache));
-        if planned.unwrap_or_else(|| self.piece_key(start..end, &plan.frames, plan.on))? != key {
+        if self.group_key(start..end, plan)? != key {
             return None;
         }
         let packets = usize::try_from(frames).ok()?.checked_mul(self.per_frame)?;
@@ -390,6 +389,56 @@ mod tests {
         }
         stream.finish();
         stream.kept.cache.flush();
+    }
+
+    #[test]
+    fn off_grid_repeats_keep_the_shot_boundary_even_when_the_original_is_lost() {
+        for known in [true, false] {
+            with_frames(13, |original, _| {
+                let cx = original.cx;
+                let mut stream = Stream::new(cx, cx.comp().unwrap(), StreamPlan::mp4(cx.output, 3, 13), || "test".into()).unwrap();
+                stream.anchors = Some(crate::kept::anchors::Anchors::for_test(vec![0, 2, 10, 13]));
+                let mut runs = Runs::new(Some(&stream), 13, 1);
+                // The short opening shot matches the tail at 8, never the
+                // three-picture groups at 2, 5 and 10.
+                runs.plan_repeats(1);
+                for (start, end) in [(0, 2), (2, 5)] {
+                    let part = runs.next(start);
+                    assert!(part.fresh);
+                    assert_eq!((part.start, part.end), (start, end));
+                    for k in start..end {
+                        if known || k != 3 {
+                            stream.kept.note(k, ReadFiles::default());
+                        }
+                        stream.add(&[k as u8 + 1], None, k == start, 0, k + 1);
+                    }
+                    assert!(runs.ended(end));
+                    stream.finish();
+                }
+                stream.kept.cache.flush();
+                if known {
+                    for (start, expected) in [(5, vec![3, 4, 5]), (8, vec![1, 2]), (10, vec![3, 4, 5])] {
+                        let mut bytes = Vec::new();
+                        let mut part = runs.next(start);
+                        assert_eq!((part.start, part.end), (start, start + expected.len() as u64));
+                        part.write_packets(|_, packet| {
+                            bytes.extend_from_slice(&packet.data);
+                            Ok(())
+                        })
+                        .unwrap();
+                        assert_eq!(bytes, expected);
+                    }
+                } else {
+                    let miss = runs.next(5);
+                    assert!(miss.fresh);
+                    assert_eq!((miss.start, miss.end), (5, 10));
+                    assert!(runs.ended(10));
+                    let last = runs.next(10);
+                    assert!(last.fresh);
+                    assert_eq!((last.start, last.end), (10, 13));
+                }
+            });
+        }
     }
 
     /// Groups of three frames that all show the same picture. Only the first is made, unless

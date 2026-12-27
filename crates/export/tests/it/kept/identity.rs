@@ -3,6 +3,8 @@
 
 use effectcraft_export::render_queue::{AlphaMode, ColorDepth, H264Preset, StillBitDepth};
 use effectcraft_project::{ColorSpace, Expression, GroupKind};
+use effectcraft_render::disk_cache::Kind;
+use effectcraft_render::reads::ReadFiles;
 use effectcraft_render::{EvalCtx, ExprHost};
 
 use super::*;
@@ -376,6 +378,7 @@ fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
             expression: None,
         };
         let before = original.run(root, Some(&cache));
+        let original_keys = cache.keys(Kind::Encoded);
         let mut edit = original.clone();
         edit.project.comp_mut(comp).unwrap().layers[1].props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(25.0);
         // Both the reference and the candidate must use the same GOP layout.
@@ -390,6 +393,28 @@ fn cut_cache_reencodes_the_off_grid_middle_shot_and_rebuilds_audio() {
         assert_eq!(warm.hits, fresh.frames);
         assert!(warm.bytes == fresh.bytes);
         assert_cut_clock(&joined.bytes[0], joined.frames, rate);
+
+        // Replace each edited group in turn with a sealed, correctly sized
+        // entry whose second packet falsely claims to start a new GOP.
+        // Reject it before muxing anything and keep both adjacent hits.
+        for count in [6, 3] {
+            let edited = cache.keys(Kind::Encoded).into_iter().filter(|key| !original_keys.contains(key));
+            let mut changed = edited.filter_map(|key| {
+                let unit = cache.get_encoded(key)?;
+                (unit.packets.len() == count).then_some((key, unit))
+            });
+            let (key, mut unit) = changed.next().expect("missing edited group");
+            assert!(changed.next().is_none());
+            unit.packets[1].key = true;
+            assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(cache.get_encoded(key).unwrap().packets[1].key);
+            let repaired = edit.run(root, Some(&cache));
+            assert_eq!(repaired.hits, fresh.frames - count as u64);
+            assert!(repaired.bytes == fresh.bytes, "{format:?} failed to isolate a damaged group of {count} frames");
+            assert_cut_clock(&repaired.bytes[0], repaired.frames, rate);
+            assert!(!cache.get_encoded(key).unwrap().packets[1].key);
+        }
 
         // Keep the video closure unchanged. A stale whole-movie hit would
         // deliver the stereo mix again instead of rebuilding mono AAC.

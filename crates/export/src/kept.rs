@@ -1111,14 +1111,20 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
     }
 
+    /// Planning and replay share the same stable-input address. A memoized
+    /// unknown stays unknown. A stale generation requires a fresh walk.
+    fn group_key(&self, frames: Range<u64>, plan: &StreamKeys) -> Option<u128> {
+        let planned = plan.actions.as_ref().and_then(|memo| memo.address(&frames, self.kept.cache));
+        planned.unwrap_or_else(|| self.piece_key(frames, &plan.frames, plan.on))
+    }
+
     /// `pieces` with the groups to make that show what an earlier one does set apart, to be taken
     /// from the cache once that one is in it. `lanes`: the groups encoded side by side.
     fn with_repeats(&self, pieces: Vec<Piece>, lanes: usize) -> Vec<Piece> {
         let Grid::Every(n) = self.grid else { return pieces };
         // (what a private or staged job stores is not for itself)
-        if self.anchors.is_some()
-            || !self.independent()
-            || self.total <= n
+        if !self.independent()
+            || (self.anchors.is_none() && self.total <= n)
             || self.total > MAX_FRAMES
             || self.cx.job.sink.is_some()
             || self.cx.job.options.staged_timeline
@@ -1128,14 +1134,14 @@ impl<'c, 'a> Stream<'c, 'a> {
         // Do not change the renderer trial batch or turn a parallel GPU
         // pass into a serial pass that may pack on another device.
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return pieces };
-        if self.even.is_some() || (on == JobRenderer::Gpu && lanes > 1) {
+        if self.even.is_some() || (on == JobRenderer::Gpu && (lanes > 1 || self.anchors.is_some())) {
             return pieces;
         }
         let made;
         let keys = match self.keys.get().filter(|keys| keys.on == on) {
-            Some(keys) => &keys.frames,
+            Some(keys) => keys,
             None => {
-                made = self.frame_keys(on);
+                made = StreamKeys { on, frames: self.frame_keys(on), actions: None, recurring_files: false };
                 &made
             }
         };
@@ -1146,8 +1152,15 @@ impl<'c, 'a> Stream<'c, 'a> {
                 out.push(piece);
                 continue;
             };
-            let groups: Vec<Option<u128>> =
-                (start / n..end.div_ceil(n)).into_par_iter().map(|g| self.piece_key(g * n..((g + 1) * n).min(end), keys, on)).collect();
+            // A make run starts at a complete group, possibly off the global
+            // grid. Its short last group belongs to this shot alone.
+            let groups: Vec<Option<u128>> = (0..(end - start).div_ceil(n))
+                .into_par_iter()
+                .map(|g| {
+                    let first = start + g * n;
+                    self.group_key(first..(first + n).min(end), keys)
+                })
+                .collect();
             let again: Vec<bool> = groups.into_iter().map(|key| key.is_some_and(|key| !seen.insert(key))).collect();
             cut_repeats(start..end, n, &again, lanes, &mut out);
         }
@@ -1158,7 +1171,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn again(&self, frames: Range<u64>) -> Result<Piece, GroupMissStage> {
         let on = self.cx.choice().ok_or(GroupMissStage::KeyUnavailable)?.renderer;
         let keys = self.keys.get().filter(|keys| keys.on == on).ok_or(GroupMissStage::KeyUnavailable)?;
-        let key = self.piece_key(frames.clone(), &keys.frames, on).ok_or(GroupMissStage::KeyUnavailable)?;
+        let key = self.group_key(frames.start..frames.end, keys).ok_or(GroupMissStage::KeyUnavailable)?;
         if !lock(&self.kept.done).contains(&key) {
             return Err(GroupMissStage::NotStored);
         }
@@ -1547,7 +1560,10 @@ fn cut_repeats(range: Range<u64>, n: u64, again: &[bool], lanes: usize, out: &mu
             if make < at {
                 out.push(Piece::Make { start: make, end: at });
             }
-            out.extend((at / n..end.div_ceil(n)).map(|g| Piece::Again { start: g * n, end: ((g + 1) * n).min(end) }));
+            out.extend((0..run.len()).map(|g| {
+                let start = at + g as u64 * n;
+                Piece::Again { start, end: (start + n).min(end) }
+            }));
             make = end;
         }
         at = end;
@@ -1766,12 +1782,12 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             fresh = self.unit.is_none() && !self.uses_file();
             let again = matches!(piece, Piece::Again { .. });
             // The earlier group was not kept, and those after it may not be either: make them all
-            // in one run, side by side, as without the plan.
-            while again
-                && fresh
-                && let Some(next) = self.pieces.pop_front_if(|p| !matches!(p, Piece::Kept { .. }))
-            {
-                self.now.end = next.range().end;
+            // in one run, preserving the next shot's encoder restart.
+            if again && fresh {
+                let limit = self.stream.and_then(|s| s.anchors.as_ref()?.next_cut(self.now.start)).unwrap_or(u64::MAX);
+                while let Some(next) = self.pieces.pop_front_if(|p| p.range().end <= limit && !matches!(p, Piece::Kept { .. })) {
+                    self.now.end = next.range().end;
+                }
             }
             self.making = fresh;
             match (self.stream, fresh) {
