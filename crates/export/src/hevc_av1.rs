@@ -197,6 +197,15 @@ impl CachedFrame {
     }
 }
 
+/// Exact comparison against the last complete input during capture. Local
+/// to one submission so a miss can never survive a rotation or prefix repair.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Predecessor {
+    Unchecked,
+    Equal,
+    Different,
+}
+
 /// Just the preceding complete GOP, replaced in place on a miss. All settings and the
 /// sample entry are fixed for this encoder's lifetime.
 struct GopCache {
@@ -255,16 +264,13 @@ impl GopCache {
 
     /// Only while filling this group is the last slot the lane predecessor.
     /// A complete group belongs to a different interval. A patch base alone
-    /// does not describe its slot. The probe can only reject a candidate.
-    fn same_full_input(&self, p: &Planes<u16>) -> Option<Arc<Planes<u16>>> {
+    /// does not describe its slot.
+    fn last_full(&self) -> Option<&CachedFrame> {
         let last = self.frames.last()?;
-        if self.frames.len() >= self.interval as usize || last.changes.is_some() {
-            return None;
-        }
-        (std::ptr::eq(last.input.as_ref(), p) || last.matches_probe(p, recurrent::Probe::read(p))).then(|| Arc::clone(&last.input))
+        (self.frames.len() < self.interval as usize && last.changes.is_none()).then_some(last)
     }
 
-    fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize, source: Option<still::Source>) -> bool {
+    fn remember(&mut self, picture: HevcPlanes<'_>, packet: &Packet, budget: usize, source: Option<still::Source>, prior: Predecessor) -> bool {
         if packet.key != self.frames.is_empty() {
             return false;
         }
@@ -283,7 +289,11 @@ impl GopCache {
             .filter(|f| f.changes.is_none() && std::ptr::eq(f.input.as_ref(), p))
             .or_else(|| source.as_ref().and_then(|owner| self.bound_frame(owner)));
         let probe = bound.map_or_else(|| recurrent::Probe::read(p), |f| f.probe);
-        let held = bound.or_else(|| last.filter(|f| f.matches_probe(p, probe))).or_else(|| if tight { self.recurrent(p, probe) } else { None });
+        // An equal input already borrows the last allocation. On a verified
+        // miss, only older pictures can still match this submission.
+        let held = bound
+            .or_else(|| last.filter(|f| prior == Predecessor::Unchecked && f.matches_probe(p, probe)))
+            .or_else(|| if tight { self.recurrent(p, probe) } else { None });
         let (input, changes) = if let Some(held) = held {
             (Arc::clone(&held.input), held.changes.clone())
         } else if let Some(first) = self.frames.first()
@@ -462,6 +472,7 @@ impl Hevc<'_> {
         });
         let frame;
         let matched;
+        let mut prior = Predecessor::Unchecked;
         let picture = match (pixels, &retained) {
             (_, Some(p)) => HevcPlanes::Shared(p),
             (Pixels::Hevc10(p), _) if self.bits == 10 => HevcPlanes::Shared(p),
@@ -487,17 +498,15 @@ impl Hevc<'_> {
                 // During group fill the last full picture is also the input
                 // remember() would compare against. Verify it once, even if
                 // scratch is older because a retained owner bypassed widening.
-                let last_full = self.gop.as_ref().filter(|_| still_input).and_then(|gop| {
-                    let last = gop.frames.last()?;
-                    (gop.frames.len() < gop.interval as usize && last.changes.is_none()).then_some(&last.input)
-                });
-                if let Some(last) = last_full {
-                    if recurrent::same_main(&frame, last) {
-                        matched = Arc::clone(last);
+                if let Some(last) = self.gop.as_ref().filter(|_| still_input).and_then(GopCache::last_full) {
+                    if recurrent::same_main(&frame, &last.input) {
+                        prior = Predecessor::Equal;
+                        matched = Arc::clone(&last.input);
                         log::debug!(target: "effectcraft_export", "HEVC still prior matched retained input");
                         HevcPlanes::Shared(&matched)
                     } else {
                         // Do not scan stale scratch as well on a miss.
+                        prior = Predecessor::Different;
                         HevcPlanes::Borrowed(self.planes.prepare(&frame, shared))
                     }
                 } else if still_input {
@@ -518,8 +527,20 @@ impl Hevc<'_> {
         // A failed lookup can abandon the group below. That repair is
         // never an uncached comparison opportunity on this submission.
         let uncached_deep = deep_candidate && self.gop.is_none();
-        let verified = self.gop.as_ref().filter(|_| deep_candidate).and_then(|gop| gop.same_full_input(picture.planes()));
-        let picture = if let Some(full) = &verified { HevcPlanes::Shared(full) } else { picture };
+        let matched_deep;
+        let picture = if let Some(last) = self.gop.as_ref().filter(|_| deep_candidate).and_then(GopCache::last_full) {
+            let p = picture.planes();
+            if std::ptr::eq(last.input.as_ref(), p) || last.matches_probe(p, recurrent::Probe::read(p)) {
+                prior = Predecessor::Equal;
+                matched_deep = Arc::clone(&last.input);
+                HevcPlanes::Shared(&matched_deep)
+            } else {
+                prior = Predecessor::Different;
+                picture
+            }
+        } else {
+            picture
+        };
         let p = picture.planes();
         // CQ IDRs reset picture order and references. With no lookahead, an exact
         // prefix can go straight to the mux on its usual schedule. Only a whole GOP
@@ -547,7 +568,7 @@ impl Hevc<'_> {
         }
         let regions = hints.map_or(&[][..], |h| h.regions((self.w, self.h), index, previous, self.enc.config().keyint));
         let still_source = if self.still.is_some() { source.clone() } else { None };
-        let packet = if let Some(still) = self.still.as_mut().filter(|_| verified.is_some()) {
+        let packet = if let Some(still) = self.still.as_mut().filter(|_| prior == Predecessor::Equal && p.fits(self.w, self.h)) {
             still.encode(&mut self.enc, p, regions, still_source, true)?
         } else if let Some(still) = self.still.as_mut().filter(|_| uncached_deep) {
             still.deep_candidate(&mut self.enc, p, regions, still_source)?
@@ -556,7 +577,7 @@ impl Hevc<'_> {
         };
         self.previous = Some(index);
         if let Some(gop) = &mut self.gop
-            && !gop.remember(picture, &packet, GopCache::MAX_BYTES, source)
+            && !gop.remember(picture, &packet, GopCache::MAX_BYTES, source, prior)
         {
             self.gop = None;
         }
@@ -809,11 +830,11 @@ mod tests {
         let mut edit = base.as_ref().clone();
         edit.v[17] += 1;
         let mut packet = Packet { data: vec![1], key: true, cto: 0 };
-        assert!(gop.remember(HevcPlanes::Shared(&base), &packet, budget, None));
+        assert!(gop.remember(HevcPlanes::Shared(&base), &packet, budget, None, Predecessor::Unchecked));
         packet.key = false;
-        assert!(gop.remember(HevcPlanes::Borrowed(&edit), &packet, budget, None));
+        assert!(gop.remember(HevcPlanes::Borrowed(&edit), &packet, budget, None, Predecessor::Unchecked));
         assert!(gop.frames[1].changes.is_some() && Arc::ptr_eq(&base, &gop.frames[1].input));
-        assert!(gop.remember(HevcPlanes::Shared(&base), &packet, budget, None));
+        assert!(gop.remember(HevcPlanes::Shared(&base), &packet, budget, None, Predecessor::Unchecked));
         assert!(gop.frames[2].matches(&base));
         assert!(!gop.frames[2].matches(&edit));
     }
@@ -1010,10 +1031,10 @@ mod tests {
         let input = || Planes { y: vec![16; 256], u: vec![128; 64], v: vec![128; 64] };
         let mut packet = Packet { data: vec![0; 10], key: true, cto: 0 };
         let budget = 16 * 16 * 3 + 2 * packet.data.len();
-        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None));
+        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None, Predecessor::Unchecked));
         packet.key = false;
-        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None));
-        assert!(!cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None));
+        assert!(cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None, Predecessor::Unchecked));
+        assert!(!cache.remember(HevcPlanes::Borrowed(&input()), &packet, budget, None, Predecessor::Unchecked));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1032,7 +1053,7 @@ mod tests {
         let owner = |p: &Arc<Planes<u16>>| still::Source::Deep(Arc::downgrade(p));
         for (i, p) in [&a, &b, &b, &c].into_iter().enumerate() {
             let packet = Packet { data: vec![i as u8], key: i == 0, cto: 0 };
-            assert!(cache.remember(HevcPlanes::Shared(p), &packet, 3 * 64 * 32 * 3, Some(owner(p))));
+            assert!(cache.remember(HevcPlanes::Shared(p), &packet, 3 * 64 * 32 * 3, Some(owner(p)), Predecessor::Unchecked));
         }
         assert!(cache.frames[1..].iter().all(|slot| slot.changes.is_some() && Arc::ptr_eq(&slot.input, &a)));
         assert!(cache.known_hit(4, &owner(&c)).is_none());
@@ -1069,7 +1090,7 @@ mod tests {
             let actual = &packets[0];
             assert_eq!((&actual.data, actual.key, actual.cto), (&expected.data, expected.keyframe, 0), "picture {i}");
             if i < 6 {
-                assert!(cache.remember(HevcPlanes::Shared(&p), actual, budget, None));
+                assert!(cache.remember(HevcPlanes::Shared(&p), actual, budget, None, Predecessor::Unchecked));
                 if i == 5 {
                     std::mem::swap(movie.gop.as_mut().unwrap(), &mut cache);
                 }

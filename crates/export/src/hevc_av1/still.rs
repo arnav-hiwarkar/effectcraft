@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
     }
 
-    fn compare_main10(trial: &mut Hevc<'_>, plain: &mut Hevc<'_>, pixels: &Arc<Pixels>, index: u64, candidate: bool) {
+    fn compare_with_prior(trial: &mut Hevc<'_>, plain: &mut Hevc<'_>, pixels: &Arc<Pixels>, index: u64, candidate: bool) {
         let hints = crate::encode::priors::Priors {
             index,
             size: (16, 16),
@@ -336,6 +336,52 @@ mod tests {
         let ([a], [b]) = (actual.as_slice(), expected.as_slice()) else { panic!("expected one sample") };
         assert_eq!((&a.data, a.key, a.cto), (&b.data, b.key, b.cto), "display index {index}");
         assert_eq!(trial.enc.last_reconstruction(), plain.enc.last_reconstruction());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fresh_main_capture_replays_only_the_immediate_input_and_repairs_a_late_miss() {
+        let profile = CodecProfile::Main;
+        let mut trial = movie(profile, 12, 36);
+        let mut plain = movie(profile, 12, 12);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        let first = input(profile, 0);
+        for index in 0..36 {
+            let slot = index % 12;
+            let pixels = match slot {
+                0 | 5 => Arc::clone(&first),
+                4 => input(profile, 80),
+                9 if index >= 24 => {
+                    // A one-code edit outside the probe, after two groups
+                    // with a retained A, B, A rotation and fresh equal As.
+                    let mut p = Planes { y: vec![128; 256], u: vec![128; 64], v: vec![128; 64] };
+                    p.v[62] += 1;
+                    Arc::new(Pixels::Yuv420(Yuv420::default(), Frame420::Bits8(p)))
+                }
+                _ => input(profile, 0),
+            };
+            let before = trial.still.as_ref().unwrap().coded;
+            let candidate = slot != 7;
+            if (12..33).contains(&index) {
+                // Whole-group hits do not advance the live reconstruction.
+                let actual = trial.encode_shared(&pixels, index, None).unwrap();
+                let expected = plain.encode(&pixels, index).unwrap();
+                assert_eq!((&actual[0].data, actual[0].key, actual[0].cto), (&expected[0].data, expected[0].key, expected[0].cto));
+            } else {
+                compare_with_prior(&mut trial, &mut plain, &pixels, index, candidate);
+            }
+            let state = trial.still.as_ref().unwrap();
+            match index {
+                3 | 12..=32 => assert_eq!(state.coded, before, "encoded a verified repeat at {index}"),
+                4 | 5 | 7 => assert!(state.coded > before, "reused across a rotation or cut at {index}"),
+                33 => assert_eq!(state.coded, state.shown, "did not rebuild the prefix"),
+                _ => {}
+            }
+            if index == 33 || index == 34 {
+                let slot = &trial.gop.as_ref().unwrap().frames[slot as usize];
+                assert!(recurrent::same_main(&pixels.planes(8, 16, 16).unwrap(), &slot.input));
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -361,7 +407,7 @@ mod tests {
             };
             let before = trial.still.as_ref().unwrap().coded;
             let index = if i < 13 { i } else { i + 16 };
-            compare_main10(&mut trial, &mut plain, &Arc::new(pixels), index, i != 12);
+            compare_with_prior(&mut trial, &mut plain, &Arc::new(pixels), index, i != 12);
             let after = trial.still.as_ref().unwrap().coded;
             match i {
                 3 => assert_eq!(before, after, "stable reference was encoded again"),
@@ -381,7 +427,7 @@ mod tests {
             // Each allocation dies before the next comparison. A verified
             // exact reference can still witness this flat source.
             let before = trial.still.as_ref().unwrap().coded;
-            compare_main10(&mut trial, &mut plain, &input(profile, 0), i, true);
+            compare_with_prior(&mut trial, &mut plain, &input(profile, 0), i, true);
             if i == 3 {
                 assert_eq!(trial.still.as_ref().unwrap().coded, before);
             }
@@ -389,8 +435,8 @@ mod tests {
         // This single-code change reconstructs as flat. Keep its first
         // owner alive just long enough to prove an equal fresh allocation.
         let pulse = input(profile, 1);
-        compare_main10(&mut trial, &mut plain, &pulse, 4, true);
-        compare_main10(&mut trial, &mut plain, &input(profile, 1), 5, true);
+        compare_with_prior(&mut trial, &mut plain, &pulse, 4, true);
+        compare_with_prior(&mut trial, &mut plain, &input(profile, 1), 5, true);
         drop(pulse);
         let state = trial.still.as_ref().unwrap();
         assert!(state.stable.is_some() && !state.input_is_reference);
@@ -399,11 +445,11 @@ mod tests {
         // the input that generated the stable slice. It must encode afresh.
         let [y, u, v] = trial.enc.last_reconstruction().unwrap().clone();
         let replacement = Arc::new(Pixels::Hevc10(Arc::new(Planes { y, u, v })));
-        compare_main10(&mut trial, &mut plain, &replacement, 6, true);
+        compare_with_prior(&mut trial, &mut plain, &replacement, 6, true);
         assert!(trial.still.as_ref().unwrap().coded > before);
         for i in 7..12 {
             let before = trial.still.as_ref().unwrap().coded;
-            compare_main10(&mut trial, &mut plain, &input(profile, 0), i, i != 9);
+            compare_with_prior(&mut trial, &mut plain, &input(profile, 0), i, i != 9);
             let state = trial.still.as_ref().unwrap();
             if i == 9 {
                 assert!(state.coded > before, "crossed a cut without a candidate");

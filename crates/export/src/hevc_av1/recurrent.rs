@@ -65,7 +65,7 @@ impl GopCache {
 mod tests {
     use super::*;
     use crate::encode::{Codes, Packet, Pixels, VideoEncoder};
-    use crate::hevc_av1::{Hevc, HevcPlanes};
+    use crate::hevc_av1::{Hevc, HevcPlanes, Predecessor};
     use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode};
     use effectcraft_time::FrameRate;
     use std::sync::Arc;
@@ -116,9 +116,9 @@ mod tests {
             let p = input(if i % 2 == 0 { 96 } else { 800 });
             let packet = Packet { data: vec![i as u8], key: i == 0, cto: 0 };
             if i == 5 {
-                assert!(!cache.remember(HevcPlanes::Borrowed(&p), &packet, budget - 1, None));
+                assert!(!cache.remember(HevcPlanes::Borrowed(&p), &packet, budget - 1, None, Predecessor::Unchecked));
             }
-            assert!(cache.remember(HevcPlanes::Borrowed(&p), &packet, budget, None));
+            assert!(cache.remember(HevcPlanes::Borrowed(&p), &packet, budget, None, Predecessor::Unchecked));
             assert!(cache.frames[i].same_picture(&cache.frames[i % 2]));
         }
         let renewed = Arc::new(input(96));
@@ -146,7 +146,7 @@ mod tests {
             p.v[17] += pulse;
             assert!(Probe::read(&base) == Probe::read(&p));
             let packet = Packet { data: vec![i as u8], key: i == 0, cto: 0 };
-            assert!(cache.remember(HevcPlanes::Borrowed(&p), &packet, 3 * FULL, None));
+            assert!(cache.remember(HevcPlanes::Borrowed(&p), &packet, 3 * FULL, None, Predecessor::Unchecked));
             assert!(cache.frames[i].matches(&p));
         }
         assert!(cache.frames[1].same_picture(&cache.frames[5]));
@@ -169,7 +169,7 @@ mod tests {
             assert_eq!((&actual.data, actual.key, actual.cto), (&expected.data, expected.keyframe, 0), "picture {i}");
             if i < 6 {
                 // Force the same admission pressure as a long UHD group.
-                assert!(tight.remember(HevcPlanes::Shared(&p), actual, 2 * FULL + FULL / 2, None));
+                assert!(tight.remember(HevcPlanes::Shared(&p), actual, 2 * FULL + FULL / 2, None, Predecessor::Unchecked));
                 if i == 5 {
                     std::mem::swap(trial.gop.as_mut().unwrap(), &mut tight);
                 }
