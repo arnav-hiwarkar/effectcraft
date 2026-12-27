@@ -32,6 +32,28 @@ settings and independent cold caches. Record application changes versus a prior
 stock build separately. A change in coded bytes requires decoded quality, size,
 timing and seek checks before any performance result can be accepted.
 
+## Four-build experiment
+
+For a separate manual run, select `compare_stack` alone on the fork's export
+regression workflow. Use two clean, distinct revisions with the same locked
+encoder pin. The 0.27.1 reference is `2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`.
+A baseline needing source repairs is ineligible. Both runners receive one
+identical set of patches from the candidate, in order from the base patch
+through H.264 early exits, AV1 partition search and HEVC render hints. The
+experiment measures the compiled changes. It cannot prove that a project
+exercised an optional hint or fast path.
+
+The stock base/head comparison runs first. On the same measurement runner
+the two `*-codec` reports isolate the stack at each revision, `application`
+holds the stack fixed, and `combined` measures stock base against patched
+head directly. Each comparison starts fresh processes for five alternating
+pairs per scene. Do not multiply speed ratios. All comparisons retain the
+full correctness and regression screen. The run fails on any hold or error.
+
+To verify patch application alone use
+`python3 bench/build_patched_cli.py --stack --prepare-only`. No Cargo build
+runs in that mode.
+
 ## In this branch (effectcraft code)
 - Everything up to 69e226fa9 (05:05Z): byte canvas, grade, tiles/parts/skip,
   flat-area grading, render-log lock fix.

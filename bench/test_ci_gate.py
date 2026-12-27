@@ -21,6 +21,33 @@ def digest(value):
 
 
 class GateTest(unittest.TestCase):
+    def test_four_binary_receipts_bind_order_and_attempt(self):
+        import json
+        from build_patched_cli import STACK, DIGEST, PIN
+        from codec_matrix import inputs
+
+        revisions = dict(base="older", head="newer")
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            for side, rev in revisions.items():
+                stock = dist / side
+                stock.write_text(side)
+                stock.with_suffix(".sha256").write_text(digest(side))
+                stock.with_suffix(".rev").write_text(rev)
+                stock.with_suffix(".run").write_text("1.2")
+                path = dist / (side + "-stack")
+                path.mkdir()
+                (path / "effectcraft-cli").write_text(path.name)
+                patches = [dict(name=p.name, sha256=d) for p, d in STACK]
+                receipt = dict(compiled=True, head=rev, codec_rev=PIN, patch_sha256=DIGEST,
+                               attempt="1.2", cli_sha256=digest(path.name), patches=patches)
+                (path / "receipt.json").write_text(json.dumps(receipt))
+            self.assertEqual(inputs(dist, revisions, "1.2")["base-stack"]["revision"], "older")
+            for invalid in (dict(patches=patches[::-1]), dict(patches=patches[:1]), dict(attempt="1.1")):
+                (path / "receipt.json").write_text(json.dumps(receipt | invalid))
+                with self.subTest(change=invalid), self.assertRaises(ValueError):
+                    inputs(dist, revisions, "1.2")
+
     def test_elimination_preserves_overlapping_stages_and_process_overhead(self):
         timing = dict(wall_seconds=9, render_seconds=6, encode_seconds=8, audio_seconds=2, write_seconds=1)
         row = {"plain": dict(ns=10_000_000_000, timing=timing)}

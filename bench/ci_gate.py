@@ -294,7 +294,7 @@ def summary(report):
     return "\n".join(lines) + "\n"
 
 
-def run(holds_profile=False, codec_profile=False):
+def run(holds_profile=False, codec_profile=False, *, comparison_label=None):
     require(list(REGIMES) == list(FRAMES) and census.REPS == 5, "wrong census matrix")
     scenes, held, errors, sources, decodes = {}, {}, {}, set(), {}
     for scene in FRAMES:
@@ -318,8 +318,9 @@ def run(holds_profile=False, codec_profile=False):
             errors[scene] = f"{type(exc).__name__}: {exc}"
     status = "INCOMPLETE" if errors else "HOLD" if held else "PASS"
     report = dict(status=status, mode="fresh-process CPU, disk cache off",
-                  comparison=("same head, stock vs patched craft-video" if codec_profile else
-                              "same head, exact and card holds off/on" if holds_profile else "base/head"),
+                  comparison=comparison_label or (
+                      "same head, stock vs patched craft-video" if codec_profile else
+                      "same head, exact and card holds off/on" if holds_profile else "base/head"),
                   max_increase_pct=LIMITS, ratio="median paired base/candidate",
                   scenes=scenes, held=held, errors=errors)
     if not errors:
