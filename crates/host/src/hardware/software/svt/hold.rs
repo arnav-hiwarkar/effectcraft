@@ -133,6 +133,11 @@ impl Hold<'_> {
             Input::Retained(_) => return Err(invalid("stale planar generation")),
         }
         if i < r.keyint {
+            if i == 2 && !self.job.ffmpeg {
+                // Both uploads are proven identical. The SVT1 child can
+                // queue reads without waiting for writable slot credit.
+                self.job.ring.freeze_pair().map_err(|e| invalid(&e.to_string()))?;
+            }
             if i >= 2 {
                 self.job.repeat_planar(u64::from(i - 2))?;
             }
@@ -153,10 +158,17 @@ impl Hold<'_> {
                 }
             }
         } else {
-            let mut packet = self.seed.get((i % r.keyint) as usize).ok_or_else(|| invalid("missing seed packet"))?.clone();
-            packet.pts = i64::from(i) * self.job.den;
-            packet.dts = packet.pts;
-            self.ready.push(packet);
+            let seed = self.seed.get_mut((i % r.keyint) as usize).ok_or_else(|| invalid("missing seed packet"))?;
+            // Only a later occurrence of this exact ordinal needs the bytes.
+            // A short final prefix can still need the key after the last full
+            // group, while the other payloads are already on their last use.
+            let data = if !self.job.ffmpeg && r.frames - i <= r.keyint {
+                std::mem::take(&mut seed.data)
+            } else {
+                seed.data.clone()
+            };
+            let pts = i64::from(i) * self.job.den;
+            self.ready.push(HardwarePacket { data, pts, dts: pts, key: seed.key });
         }
         self.submitted += 1;
         Ok(())

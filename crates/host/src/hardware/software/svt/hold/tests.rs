@@ -186,3 +186,91 @@ fn a_key_heavy_prefix_can_exceed_the_target_even_when_whole_groups_fit() {
     assert!(movie_fits(request, &seed));
     assert!(!movie_fits(Request { frames: 7, ..request }, &seed));
 }
+
+#[test]
+fn static_reads_reach_the_peer_before_any_release_and_still_require_an_ordered_tail() -> io::Result<()> {
+    let request =
+        Request { provider: Provider::SvtAv1P10, width: 64, height: 64, frames: 11, keyint: 5, fps_num: 30, fps_den: 1, target_kbps: 1000, threads: 1 };
+    for wrong_release in [false, true] {
+        let (job, mut wire) = super::super::tests::session(request.keyint)?;
+        let mut hold = Plan { request, remaining: 8192, _grant: None }.start(job);
+        // Withhold replies until every command has arrived. The final
+        // submission must still wait for all imports, packets, END and EOF.
+        let peer = std::thread::spawn(move || -> io::Result<()> {
+            wire.set_read_timeout(Some(STALL))?;
+            let mut commands = [0; 20];
+            wire.read_exact(&mut commands)?;
+            assert_eq!(commands.as_slice(), (0u32..5).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+            let mut cfg = EncoderConfig::new(64, 64, 30, 1);
+            cfg.keyint = 5;
+            cfg.rate = av1::RateControl::ConstantQ(80);
+            let mut encoder = av1::Encoder::new(cfg).unwrap();
+            let picture = av1::Frame { y: &Y, u: &U, v: &V, y_stride: 64, uv_stride: 32 };
+            for i in 0u32..5 {
+                let index = if wrong_release && i == 3 { 4 } else { i };
+                wire.write_all(&0u32.to_le_bytes())?;
+                wire.write_all(&index.to_le_bytes())?;
+                if index != i {
+                    return Ok(());
+                }
+                let packet = encoder.encode(&picture).unwrap();
+                wire.write_all(&1u32.to_le_bytes())?;
+                wire.write_all(&i.to_le_bytes())?;
+                wire.write_all(&(packet.data.len() as u32).to_le_bytes())?;
+                wire.write_all(&packet.data)?;
+            }
+            wire.write_all(&2u32.to_le_bytes())?;
+            wire.write_all(&5u32.to_le_bytes())
+        });
+        prime(&mut hold);
+        for i in 2..4 {
+            assert!(hold.repeat_planar(i - 2).unwrap());
+            assert!(hold.take_packets().unwrap().is_empty());
+        }
+        let last = hold.repeat_planar(2);
+        peer.join().unwrap()?;
+        if wrong_release {
+            assert!(last.is_err());
+            assert!(hold.take_packets().is_err());
+            assert!(hold.finish().is_err());
+        } else {
+            assert!(last.unwrap());
+            let mut packets = hold.take_packets().unwrap();
+            for i in 5..11 {
+                assert!(hold.repeat_planar(i - 2).unwrap());
+                packets.extend(hold.take_packets().unwrap());
+            }
+            packets.extend(hold.finish().unwrap());
+            assert_eq!(packets.len(), 11);
+            assert_eq!(packets[10].data, packets[0].data);
+            assert!(packets[10].key);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_last_use_of_each_svt_payload_takes_the_seed_allocation() -> io::Result<()> {
+    for frames in [6, 7, 8, 9] {
+        let (mut hold, _wire) = session(true, 8192)?;
+        hold.plan.request.frames = frames;
+        prime(&mut hold);
+        assert!(hold.repeat_planar(0).unwrap());
+        let original = hold.take_packets().unwrap();
+        let storage: Vec<_> = hold.seed.iter().map(|packet| packet.data.as_ptr()).collect();
+        let mut replay = Vec::new();
+        for i in 3..frames {
+            assert!(hold.repeat_planar(u64::from(i - 2)).unwrap());
+            replay.extend(hold.take_packets().unwrap());
+        }
+        replay.extend(hold.finish().unwrap());
+        assert_eq!(replay.len(), frames as usize - original.len());
+        for (i, packet) in replay.iter().enumerate() {
+            let position = i % original.len();
+            assert_eq!(packet.data, original[position].data);
+            assert_eq!(packet.key, original[position].key);
+            assert_eq!(packet.data.as_ptr() == storage[position], i + original.len() >= replay.len());
+        }
+    }
+    Ok(())
+}
