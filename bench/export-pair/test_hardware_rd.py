@@ -114,3 +114,72 @@ class Offload(unittest.TestCase):
         result = resources([row] * 9 + [dict(row, child_cpu_us=None)])
         self.assertIsNone(result["average_cores"])
         self.assertEqual(result["pictures_per_output"], 2)
+
+
+class WindowsComparison(unittest.TestCase):
+    def test_one_slow_rate_or_one_chroma_regression_holds_native_replacement(self):
+        from hardware_rd import native_summary
+
+        rows = [f"{name} 20 40 0 0 1 1" for name in ("Y", "U", "V", "VMAF", "VMAF-worst-5pct")]
+        self.assertFalse(native_summary("\n".join(rows), [1, 1], [1, 1])["hold"])
+        rows[1] = "U 20 40 0.01 0.01 2 1"
+        result = native_summary("\n".join(rows), [2, .999], [1, 1])
+        self.assertEqual(set(result["hold"]), {"U", "same-target wall time"})
+
+    def test_pooled_medians_can_hide_a_slowdown_in_three_of_five_blocks(self):
+        from hardware_rd import native_summary, paired_speed
+        from statistics import median
+
+        base = [10, 20, 30, 40, 50]
+        head = [11, 21, 5, 41, 45]
+        self.assertGreater(median(base) / median(head), 1)
+        def runs(times):
+            return [dict(wall_us=t) for t in times for _ in range(2)]
+        paired = paired_speed(runs(base), runs(head))
+        self.assertLess(paired, 1)
+        report = "\n".join(f"{name} 20 40 0 0 1 1" for name in ("Y", "U", "V", "VMAF", "VMAF-worst-5pct"))
+        self.assertIn("paired wall time", native_summary(report, [median(base) / median(head)], [paired])["hold"])
+        with self.assertRaises(ValueError):
+            paired_speed(runs(base), runs(head)[:-1])
+
+    def test_native_capture_rejects_substitution_on_replay(self):
+        import argparse
+        import json
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from hardware_rd import capture, read_capture
+
+        def fake(command, timeout, env):
+            api = command[2].split("-")[0].upper()
+            mode = env["EFFECTCRAFT_HW_RATE"].upper()
+            Path(command[5]).write_bytes(api.encode())
+            label = (f"HEVC, external encoder (hardware execution unverified): {api} "
+                     f"(helper reported forced IDR, 3 checked packets, device #1), {mode} request {command[-1]} kbps,")
+            return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=label,
+                                   choice="LiveProbeAccepted", probe={"pair_key": 3}))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "original"
+            source.write_bytes(bytes(6))
+            args = argparse.Namespace(size=[2, 2], frames=1, kbps=[100, 200, 300, 400], codec="hevc",
+                                      comp="Comp", project=source, reference=source, hardware=source,
+                                      software=source, probe=f"d3d12va-probe={source}", native="qsv")
+            (root / "ffmpeg.exe").touch()
+            for native in ("nvenc", "amf", "qsv"):
+                for mode in ("cbr", "vbr"):
+                    directory = root / f"{native}-{mode}"
+                    directory.mkdir()
+                    args.native, args.native_rate = native, mode
+                    with patch("hardware_rd.subprocess.check_output", fake):
+                        capture(args, directory)
+                    job, _, samples = read_capture(directory, source)
+                    self.assertEqual(job.native_rate, mode)
+                    self.assertEqual({movie.read_bytes() for _, _, movie, _ in samples}, {native.upper().encode(), b"D3D12VA"})
+            manifest = directory / "capture.jsonl"
+            text = manifest.read_text()
+            for original, replacement in [("QSV", "D3D12VA"), ("VBR", "CBR"), ("100 kbps", "200 kbps")]:
+                manifest.write_text(text.replace(original, replacement))
+                with self.assertRaises(ValueError):
+                    read_capture(directory, source)

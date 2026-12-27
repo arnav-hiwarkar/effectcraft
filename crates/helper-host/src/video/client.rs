@@ -767,10 +767,11 @@ impl<'a> VideoHelper<'a> {
         // A request that can't be written is found before the job, the ids and the regions exist.
         let job = self.jobs.next_id();
         let open_line = request_line(&VideoRequest::EncodeOpen(EncodeOpen { job, ..plan.clone() })).map_err(VideoError::Request)?;
-        let process_bridge =
-            self.adapter.is_some() && device.api.eq_ignore_ascii_case(&p.device) && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
+        let process_bridge = self.adapter.is_some()
+            && device.api.eq_ignore_ascii_case(&p.device)
+            && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf" | "d3d12va");
         let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
-        let reject_picture_claims = nvenc || patch_api || device.api.eq_ignore_ascii_case("vaapi");
+        let reject_picture_claims = nvenc || patch_api || device.api.eq_ignore_ascii_case("vaapi") || device.api.eq_ignore_ascii_case("d3d12va");
         let known_pipe = reject_picture_claims && device.api.eq_ignore_ascii_case(&p.device);
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &plan, self.start_wait())).transpose()?;
         let over_budget =

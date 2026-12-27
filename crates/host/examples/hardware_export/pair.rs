@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn adapter(spec: &str) -> Result<VideoAdapter, String> {
-    if !matches!(spec.split_once('='), Some(("nvenc-probe" | "qsv-probe" | "amf-probe" | "vaapi-probe" | "mf-probe" | "vt-probe", _))) {
+    if !matches!(spec.split_once('='), Some(("nvenc-probe" | "qsv-probe" | "amf-probe" | "vaapi-probe" | "mf-probe" | "d3d12va-probe" | "vt-probe", _))) {
         return Err("expected a single hardware API-probe=ABSOLUTE_PATH".into());
     }
     spec.parse()

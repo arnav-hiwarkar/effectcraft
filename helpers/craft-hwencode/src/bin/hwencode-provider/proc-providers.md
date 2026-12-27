@@ -356,3 +356,24 @@ inside the helper. Inspect `requested_vaapi` in the raw `encode.opened` reply
 for the requested depth, extra frames, visible bytes and surface. Driver
 support for asynchronous buffer synchronization is required for overlap.
 The receipt cannot confirm concurrency, power use or physical memory savings.
+
+## Windows D3D12 Video Encode trial (H101)
+
+Use a trusted Windows installation with the D3D12VA encoders, hardware upload,
+tee, framecrc and raw H.264/HEVC muxers. Set `EFFECTCRAFT_HW_FFMPEG` to the
+absolute drive path of ffmpeg.exe. The host pins the provider for these
+explicit selectors. Output bytes may change.
+
+* `d3d12va-probe` requires bitrate and a matching live forced-IDR probe.
+  Select `EFFECTCRAFT_HW_RATE=vbr` (default) or `cbr`.
+* `d3d12va-intent` uses the existing guarded rate plan.
+* `d3d12va-cqp` requires HEVC and the existing fixed-QP guard. Leave
+  `EFFECTCRAFT_HW_RATE` unset. The host checks probe and movie slices.
+
+Use zero B pictures. The supported requests are High NV12, Main NV12 and
+Main10 P010, limited BT.709. The helper uploads CPU pictures to adapter
+index zero. It cannot identify the adapter by LUID, share a renderer
+texture, read back driver RC, or substitute QVBR for NVENC target quality.
+An unsupported encoder or rejected session must decline. The host reports
+unverified hardware execution and excludes this provider from automatic
+selection. A successful export alone cannot qualify a replacement.

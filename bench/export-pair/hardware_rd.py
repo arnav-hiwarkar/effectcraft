@@ -1,4 +1,4 @@
-"""Whole-process hardware vs software, one 30 fps 8-bit BT.709 composition."""
+"""Whole-process hardware vs software or Windows native encode, one 30 fps 8-bit BT.709 composition."""
 import argparse
 import json
 import math
@@ -183,6 +183,42 @@ def resources(rows):
         model_free_encoder_speed=observed([encoder_ceiling(r) for r in rows]))
 
 
+def verify_pair(row, arm, index, args, renderer, target, native):
+    if native is None:
+        return verify_run(row, arm, index, args.frames, renderer)
+    if native not in ("nvenc", "amf", "qsv") or args.adapter != "d3d12va-probe":
+        raise ValueError("expected native Windows control and D3D12VA candidate")
+    verify_run(row, "head", index, args.frames, renderer)
+    api = native if arm == "base" else "d3d12va"
+    label = row["encoder"]
+    if (f": {api.upper()} (helper reported forced IDR," not in label
+            or f"{args.native_rate.upper()} request {target} kbps," not in label):
+        raise ValueError("wrong provider or rate in hardware comparison")
+
+
+def paired_speed(base, head):
+    # read_capture has checked five complete ABBA blocks. Compare the two
+    # exports per arm within each block before taking the median across blocks.
+    if len(base) != len(head) or len(base) != len(ORDER) // 2:
+        raise ValueError("incomplete paired comparison")
+    def elapsed(rows, i):
+        return rows[i]["wall_us"] + rows[i + 1]["wall_us"]
+    return median(elapsed(base, i) / elapsed(head, i) for i in range(0, len(base), 2))
+
+
+def native_summary(report, speeds, paired):
+    metrics = curves(report)["curves"]
+    failures = [name for name, row in metrics.items()
+                if row["bd_pct"] > 0 or row["worst_speed"] < 1]
+    if min(speeds) < 1:
+        failures.append("same-target wall time")
+    if min(paired) < 1:
+        failures.append("paired wall time")
+    return dict(curves=metrics, hold=failures, regime="cold/HW", minimum_target_speed=min(speeds),
+                minimum_paired_speed=min(paired),
+                device_and_rate_readback="unverified", automatic=False)
+
+
 def capture(args, directory, *, env=None, calibration=None, observe=None):
     validate(args)
     helper = Path(args.probe.partition("=")[2])
@@ -190,9 +226,27 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
         raise ValueError("expected API-probe=ABSOLUTE_PATH")
 
     def inputs():
-        return {k: digest(path) for k, path in dict(software=args.software, hardware=args.hardware,
-                project=args.project, reference=args.reference, helper=helper).items()}
+        paths = dict(software=args.software, hardware=args.hardware, project=args.project,
+                     reference=args.reference, helper=helper)
+        if native:
+            paths["ffmpeg"] = helper.with_name("ffmpeg.exe")
+        return {k: digest(path) for k, path in paths.items()}
 
+    native = getattr(args, "native", None)
+    args.adapter = args.probe.partition("=")[0]
+    if native is not None and (args.adapter != "d3d12va-probe" or args.software.resolve() != args.hardware.resolve()
+                               or native not in ("nvenc", "amf", "qsv") or calibration is not None):
+        raise ValueError("use the same hardware_export binary twice and a D3D12VA probe")
+    if getattr(args, "native_rate", None) and not native:
+        raise ValueError("native rate requires a native comparison")
+    if native:
+        import os
+        args.native_rate = getattr(args, "native_rate", None) or "vbr"
+        if args.native_rate not in ("vbr", "cbr"):
+            raise ValueError("unsupported native comparison mode")
+        env = dict(os.environ if env is None else env, EFFECTCRAFT_HW_FFMPEG=str(helper.with_name("ffmpeg.exe")),
+                   EFFECTCRAFT_HW_RATE=args.native_rate, EFFECTCRAFT_HW_BFRAMES="0")
+        env.pop("EFFECTCRAFT_NVENC_TRIAL", None)
     hashes = inputs()
     renderer = None
     with (directory / "capture.jsonl").open("x") as output:
@@ -200,7 +254,7 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
             print(json.dumps(data, allow_nan=False), file=output, flush=True)
 
         emit(sha256=hashes, comp=args.comp, codec=args.codec, size=args.size, frames=args.frames,
-             kbps=args.kbps, clock=CLOCK, schema=1, adapter=args.probe.partition("=")[0],
+             kbps=args.kbps, clock=CLOCK, schema=2 if native else 1, adapter=args.adapter, **({"native": native, "native_rate": args.native_rate} if native else {}),
              calibration=calibration)
         for target in args.kbps:
             runs = {"base": [], "head": []}
@@ -208,6 +262,8 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
                 movie = directory / f"{target}-{index}.mp4"
                 cmd = ([args.software.resolve(), "--control", "-"] if arm == "base"
                        else [args.hardware.resolve(), "--probe", args.probe])
+                if native and arm == "base":
+                    cmd = [args.hardware.resolve(), "--probe", f"{native}-probe={helper}"]
                 cmd += [args.project.resolve(), args.comp, movie, args.codec, str(target)]
                 before = child_cpu()
                 start = time.monotonic_ns()
@@ -218,7 +274,7 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
                 row["child_cpu_us"] = after - before if before is not None and after is not None and after > before else None
                 renderer = renderer or row["renderer_identity"]
                 row.update(wall_us=wall, movie_sha256=digest(movie), index=index)
-                verify_run(row, arm, index, args.frames, renderer)
+                verify_pair(row, arm, index, args, renderer, target, native)
                 emit(arm=arm, target=target, run=row)
                 if observe is not None:
                     observe(target, arm, row)
@@ -240,7 +296,12 @@ def read_capture(directory, reference):
     header = records[0]
     args = argparse.Namespace(reference=reference, **header)
     validate(args)
-    if args.schema != 1 or args.clock != CLOCK or digest(reference) != args.sha256["reference"]:
+    native = header.get("native")
+    if native is not None and header.get("native_rate") not in ("vbr", "cbr"):
+        raise ValueError("missing or unsupported comparison mode")
+    if native is not None and (args.sha256["hardware"] != args.sha256["software"] or not args.sha256.get("ffmpeg") or args.calibration is not None):
+        raise ValueError("different builds or unexpected calibration")
+    if args.schema != (2 if native is not None else 1) or args.clock != CLOCK or digest(reference) != args.sha256["reference"]:
         raise ValueError("capture schema, clock or reference mismatch")
     if len(records) != 2 + len(args.kbps) * len(ORDER):
         raise ValueError("missing or extra runs")
@@ -253,7 +314,7 @@ def read_capture(directory, reference):
             if record["arm"] != arm or record["target"] != target:
                 raise ValueError("out-of-order capture")
             row = record["run"]
-            verify_run(row, arm, index, args.frames, renderer)
+            verify_pair(row, arm, index, args, renderer, target, native)
             runs[arm].append(row)
         for arm, rows in runs.items():
             wall = point(rows)
@@ -304,10 +365,21 @@ def evaluate(directory, reference, reducer, receipt, planes=None, expected=None)
                  resources=resources(groups[arm, target]), **result)
             points.append(" ".join(map(str, [arm, target, result["video_bytes"], wall, *result["quality"]])))
         # A clipped or nonmonotone BD curve must not erase the per-target evidence.
+        if args.schema == 2:
+            for target, row in screens.items():
+                row.pop("candidate", None)
+                row["paired_speed"] = paired_speed(groups["base", target], groups["head", target])
         emit(same_target=screens)
         report = subprocess.check_output([reducer.resolve(), "--wall-us"], text=True,
                                          input="\n".join(points) + "\n", timeout=30)
-        summary = curves(report)
+        if args.schema == 2:
+            walls = {(arm, target): wall for arm, target, _, wall in samples}
+            summary = native_summary(report, [walls["base", t] / walls["head", t] for t in args.kbps],
+                                     [screens[t]["paired_speed"] for t in args.kbps])
+            if any("reason" in row for row in screens.values()):
+                summary["hold"].append("inconclusive frame comparison")
+        else:
+            summary = curves(report)
         if before != identities():
             raise ValueError("manifest, reference or reducer changed during scoring")
         read_capture(directory, reference)  # Recheck every retained movie before completion.
@@ -337,6 +409,8 @@ def main():
         parser.add_argument("reducer", type=Path)
     for name in ("project", "reference", "directory" if mode == "capture" else "receipt"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--native", choices=["nvenc", "amf", "qsv"], help="Windows native control for a D3D12VA comparison")
+    parser.add_argument("--native-rate", choices=["vbr", "cbr"], help="paired bitrate mode (default vbr)")
     parser.add_argument("--probe", required=True)
     parser.add_argument("--comp", required=True)
     parser.add_argument("--codec", choices=["h264", "hevc"], required=True)

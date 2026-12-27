@@ -21,7 +21,10 @@ fn providers(program: &Path, bytes: &[u8]) -> Option<Vec<VideoAdapter>> {
     let mut adapters = Vec::new();
     for table in tables {
         let provider = VideoProvider::advertised(&table.api)?;
-        if provider == VideoProvider::MediaFoundation || !table.qualified() || adapters.iter().any(|a: &VideoAdapter| a.provider == Some(provider)) {
+        if matches!(provider, VideoProvider::MediaFoundation | VideoProvider::D3d12Va)
+            || !table.qualified()
+            || adapters.iter().any(|a: &VideoAdapter| a.provider == Some(provider))
+        {
             return None;
         }
         let node = table.render_node;

@@ -92,3 +92,26 @@ make the check inconclusive, including harmless mux variation. The helper
 and installed table are hashed after the render call. Keep the installation
 fixed during the check. These three jobs verify routing on this point only.
 They provide no speed estimate and never qualify another rate or device.
+
+### Windows native control against D3D12VA
+
+For an 8-bit cold/HW trial use the same hardware_export.exe for both
+runner arguments. Put ffmpeg.exe beside the provider. Verify both APIs
+use the same physical adapter and driver with external engine telemetry.
+A probe's device number alone cannot establish that on hybrid machines.
+
+```text
+python hardware_rd.py capture C:\bin\hardware_export.exe C:\bin\hardware_export.exe scene.ec scene.i420 trial --native qsv --probe d3d12va-probe=C:\bin\hwencode-provider.exe --comp Main --codec hevc --size 1920 1080 --frames 300 --kbps 2000 4000 8000 16000
+```
+
+Repeat with the matching native API (nvenc, amf or qsv) for each scene
+and size above, on H.264 and HEVC. Score with the ordinary hardware_rd.py
+score command using the capture digest. Five ABBA blocks per target use
+fresh processes with zero B pictures. Run both the default VBR sweep
+and a separate `--native-rate cbr` sweep. The comparison holds on
+any slowdown in pooled medians or the median of five within-block speed
+ratios, worst matched-quality slowdown or
+positive BD-rate on any measured curve. Unstable bytes or invalid curves
+leave no qualifying result. The comparison never builds a calibration
+table. Separately verify engine fps, HEVC fixed QP, Main10 depth
+and driver readback. Missing required modes disqualify replacement.
