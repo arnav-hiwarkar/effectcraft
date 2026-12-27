@@ -16,6 +16,11 @@ const MAX_SEEK_OUTPUTS: usize = 16;
 
 impl Route {
     pub(super) fn native_long_seek(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize) -> Option<Batch> {
+        let pool = self.ready.as_ref().is_some_and(|(_, install)| install.pool);
+        self.native_window(format, track, target, room, slots, pool)
+    }
+
+    pub(super) fn native_window(&mut self, format: Format, track: &Track, target: usize, room: usize, slots: usize, pool: bool) -> Option<Batch> {
         let start = track.sync_sample_before(target);
         if !(MAX_FRAMES..MAX_SEEK_INPUTS).contains(&target.checked_sub(start)?) {
             return None;
@@ -36,7 +41,11 @@ impl Route {
             run.target = run.end.checked_sub(capacity)?.max(run.start);
             run.download = run.target;
         }
+        // Do not trade a single new picture for speculative reuse. Only
+        // park the adjacent edge that fits after charging the full run.
+        let edge = if pool { self.native_edge(run, room, slots) } else { None };
         self.clear();
+        self.parked.extend(edge);
         self.descending = reverse;
         Some(run)
     }

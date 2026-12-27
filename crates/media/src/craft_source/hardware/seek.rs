@@ -114,6 +114,34 @@ impl Batch {
 }
 
 impl Route {
+    // Keep the end nearest a contiguous native miss. A turn may need only
+    // one of these pictures to avoid replaying hundreds of compressed inputs.
+    // Native windows are dense, so slicing also shifts the source ordinal
+    // and the corresponding bits in the distinct-use mask.
+    pub(super) fn native_edge(&mut self, batch: Batch, room: usize, slots: usize) -> Option<Window> {
+        let capacity = slots.min(room.min(4 * WINDOW_LIMIT) / batch.format.bytes());
+        let len = self.frames.len();
+        let keep = len.min(capacity.saturating_sub(batch.retained().len()));
+        if keep == 0 || self.sync_scan.is_some() {
+            return None;
+        }
+        let skip = if batch.end == self.first {
+            0
+        } else if batch.target == self.first + len {
+            len - keep
+        } else {
+            return None;
+        };
+        let mut edge = Window::default();
+        edge.exchange(&mut self.first, &mut self.used, &mut self.frames);
+        edge.frames.drain(..skip);
+        edge.frames.truncate(keep);
+        edge.first += skip;
+        edge.used = (edge.used >> skip) & (u64::MAX >> (u64::BITS as usize - keep));
+        stats::evicted((len - keep) as u64);
+        Some(edge)
+    }
+
     pub(super) fn mac_transfer(&self, target: usize, pool: bool) -> Transfer {
         let transfer = Transfer::surface(self.first, self.frames.len(), self.used, target);
         if pool && !(self.forward && matches!(transfer, Transfer::SequentialSurface)) { Transfer::PooledSurface } else { transfer }
@@ -370,7 +398,12 @@ impl Route {
         if !pool {
             self.parked.clear();
         } else {
-            if !self.frames.is_empty() && !reverse && !exhausted {
+            // Stepping back across the long-seek threshold uses the ordinary
+            // planner. Protect the same edge without displacing other layers.
+            if reverse && self.parked.is_empty() && self.ready.as_ref().is_some_and(|(_, install)| install.native) {
+                let edge = self.native_edge(batch, room, slots);
+                self.parked.extend(edge);
+            } else if !self.frames.is_empty() && !reverse && !exhausted {
                 let mut window = Window::default();
                 window.exchange(&mut self.first, &mut self.used, &mut self.frames);
                 self.parked.insert(0, window);
@@ -455,6 +488,64 @@ mod tests {
         check(track, 122, &route.lookup(122, false).unwrap().0);
         assert!(route.lookup(121, false).is_none());
         assert!(route.native_long_seek(format, track, 128, WINDOW_LIMIT, 16).is_none());
+    }
+
+    #[test]
+    fn native_turns_reuse_verified_neighbors_without_shortening_the_decode() {
+        let movie = generated_h264_movie(160, 160, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let bytes = format.bytes();
+        let trace = |pool, slots, room| {
+            let mut route = Route::default();
+            let mut inputs = 0;
+            let mut starts = 0;
+            let mut original = None;
+            for target in [135, 134, 135, 134, 135] {
+                let frame = if let Some((hit, _)) = route.lookup(target, pool) {
+                    if target == 135 {
+                        assert!(Arc::ptr_eq(&hit, original.as_ref().unwrap()));
+                    }
+                    hit
+                } else {
+                    let run = route.native_window(format, track, target, room, slots, pool).unwrap();
+                    let retained: usize = route.parked.iter().map(|w| w.frames.len()).sum();
+                    let total = retained + run.retained().len();
+                    assert!(total <= slots && total * bytes <= room);
+                    assert_eq!(run.downloads().len(), super::INITIAL_FRAMES);
+                    starts += 1;
+                    inputs += run.end - run.start;
+                    publish(&mut route, track, run, target)
+                };
+                check(track, target, &frame);
+                original.get_or_insert(frame);
+            }
+            (starts, inputs)
+        };
+        let baseline = trace(false, 18, 18 * bytes);
+        for (slots, room) in [(17, 18 * bytes), (18, 17 * bytes)] {
+            let (starts, inputs) = trace(true, slots, room);
+            assert!(starts < baseline.0 && inputs < baseline.1);
+        }
+        assert_eq!(trace(true, 16, 18 * bytes), baseline);
+        assert_eq!(trace(true, 18, 17 * bytes - 1), baseline);
+
+        // On a forward miss retain the *last* ordinals of the old run.
+        // An unrequested picture must not inherit a clipped use bit.
+        let mut route = Route::default();
+        let first = route.native_window(format, track, 120, WINDOW_LIMIT, 18, true).unwrap();
+        let far = Arc::downgrade(&publish(&mut route, track, first, 120));
+        let near = Arc::downgrade(&route.lookup(135, true).unwrap().0);
+        let next = route.native_window(format, track, 136, WINDOW_LIMIT, 18, true).unwrap();
+        assert!(far.upgrade().is_none());
+        check(track, 136, &publish(&mut route, track, next, 136));
+        assert!(route.lookup(133, true).is_none());
+        assert!(Arc::ptr_eq(&near.upgrade().unwrap(), &route.lookup(135, true).unwrap().0));
+        assert_eq!(route.used.count_ones(), 1);
+        check(track, 134, &route.lookup(134, true).unwrap().0);
+        route.clear();
+        assert!(near.upgrade().is_none());
     }
 
     #[test]
