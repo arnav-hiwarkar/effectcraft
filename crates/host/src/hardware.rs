@@ -2,8 +2,9 @@
 //! software encoder the operator installed (`hardware/software.rs`).
 //!
 //! Native CLI renders can explicitly name trusted executables in preference order.
-//! Normal sessions use [`crate::FileExporter`]. Projects cannot supply programs.
+//! Native sessions can use a calibrated bundled helper. Projects cannot supply programs.
 
+pub(crate) mod automatic;
 mod hold;
 mod intel;
 mod intent;
@@ -81,6 +82,7 @@ enum RatePolicy {
 /// A trusted native helper. The command must name an absolute path and speak
 /// the video helper protocol. No executable is discovered or fetched.
 pub struct VideoAdapter {
+    calibration: Option<std::sync::Arc<effectcraft_helper_host::video::client::InstalledCalibration>>,
     probe: bool,
     mf_compact: bool,
     mf_b1: bool,
@@ -111,6 +113,7 @@ impl VideoAdapter {
 
     fn unnamed(command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         Self {
+            calibration: None,
             probe: false,
             mf_compact: false,
             mf_b1: false,
@@ -206,6 +209,7 @@ impl VideoAdapter {
             VideoError::Stopped => return HardwareRefusal::Stopped,
             e if self.provider.is_none() => e.to_string(),
             VideoError::Job { code, .. } => format!("refused ({code:?})"),
+            VideoError::Uncalibrated => "no matching hardware quality calibration".into(),
             VideoError::EngineBusy => "hardware video bridge already reserved".into(),
             VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
             VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
@@ -478,6 +482,9 @@ impl VideoHelperEncoder {
         hints: SceneHints<'_>,
     ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
+        if self.adapters.is_empty() {
+            return Err(HardwareRefusal::Declined("bundled video helper lacks a valid quality calibration".into()));
+        }
         // A packed layout or a host-readable lease proves neither device
         // identity nor a release fence. Decline before even probing a helper.
         if self.require_device_surface {
@@ -592,6 +599,9 @@ impl VideoHelperEncoder {
         }
         if adapter.movie_hold {
             job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
+        }
+        if adapter.calibration.is_some() {
+            job.description.push_str(", automatic selection with installed BD-rate calibration");
         }
         job.description.push_str(earlier);
         job.helper.dedicate_to_export(job.opened.job);
@@ -738,6 +748,9 @@ impl VideoHelperEncoder {
         .map_err(|e| adapter.refusal(e))?;
         if adapter.probe && adapter.provider != Some(VideoProvider::MediaFoundation) {
             helper.set_pair_frames(r.frames);
+        }
+        if let Some(table) = &adapter.calibration {
+            helper.require_calibration(table.clone());
         }
         // encode.open addresses only an id. Duplicate ids could combine one
         // device's advertised API with a different device's capabilities.
@@ -1141,13 +1154,14 @@ impl HardwareJob for Job<'_> {
 
 /// [`FileExporter`] with H.264, HEVC and AV1 through `hardware` where it takes the whole request.
 pub struct HardwareExporter {
+    automatic: bool,
     files: FileExporter,
     hardware: VideoHelperEncoder,
 }
 
 impl HardwareExporter {
     pub fn new(hardware: VideoHelperEncoder) -> Self {
-        Self { files: FileExporter::default(), hardware }
+        Self { files: FileExporter::default(), hardware, automatic: false }
     }
 }
 
@@ -1161,7 +1175,21 @@ impl Exporter for HardwareExporter {
     fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
         effectcraft_engine::render::passes::block_on(self.export_async(job, progress))
     }
+    fn export_fanout(
+        &self,
+        job: &ExportJob,
+        followers: &[effectcraft_engine::render_queue::PlannedOutput],
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Option<Result<(ExportResult, Vec<effectcraft_engine::render_queue::Publication>), String>> {
+        if !self.automatic {
+            return None;
+        }
+        self.files.export_fanout(job, followers, progress)
+    }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
+        if self.automatic && (job.staged_timeline || !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc)) {
+            return self.files.export_async(job, progress);
+        }
         #[cfg(target_os = "linux")]
         let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
         #[cfg(not(target_os = "linux"))]

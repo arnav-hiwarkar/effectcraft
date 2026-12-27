@@ -1,4 +1,52 @@
-# Explicit hardware video helpers
+# Hardware video helpers
+
+## Automatic selection for native sessions
+
+The desktop app, CLI and native automation sessions look for the bundled
+`effectcraft-helper-video` executable in the application’s `helpers`
+directory or macOS `Contents/Helpers`. Windows uses the `.exe` suffix.
+With a matching local calibration, ordinary bitrate H.264 and HEVC exports
+try a live probe by default. Set `EFFECTCRAFT_AUTO_HARDWARE=0` to stay on
+software. Explicit CLI providers override automatic selection. Browser
+exports, private timelines, other codecs and the standalone file exporter
+retain their existing paths. No helper is downloaded. Discovery cannot
+read a project-specified program or search PATH.
+
+The installer must place a regular `effectcraft-hardware-v1.json` file
+next to the installed helper. Limit it to 256 KiB. Supply an array of
+one to five objects in preference order, with each API listed once.
+
+- `api` is one of `VideoToolbox`, `nvenc`, `amf`, `qsv` or `vaapi`.
+  The last four use the bundled `hwencode-provider` installed under the
+  helper name and the adjacent `ffmpeg` or `ffmpeg.exe`. For Linux QSV
+  and VAAPI, `render_node` can supply the numeric suffix of the calibrated
+  DRM render node. The provider checks its vendor before opening.
+- `generation` identifies the machine, driver, host build, render path
+  and tested workload. During calibration set `EFFECTCRAFT_HW_PAIR_GENERATION`
+  to this value. Run `hardware_export --probe` on the final installation
+  with the same encoder path, driver revision, node and controls. Use the
+  emitted hex `calibration_key` for each tested request. The installed
+  generation supplies the default at runtime. A conflicting override
+  invalidates the table.
+- `quality` holds one to 256 measured objects in the same format as the
+  [pair quality evidence](#admit-a-measured-pair-for-independent-exports).
+  Use the key for the requested bitrate, depth, geometry, timing and frame
+  count. Require a matching four-point curve against patched software,
+  all three worst-scene plane losses at most +2%, at least 1.5× median
+  throughput and successful independent decode and metadata checks.
+  Never infer these results from a provider name or a packet probe.
+
+An absent or malformed table prevents helper launch. After hello, a changed
+installation, advertised device or encode request declines before the live
+open. Successful selection reports installed calibration and the live probe.
+Unsupported quality modes stay on the original software settings. Each
+movie still uses one encoder through drain. The pair gate is separate.
+
+**Unmeasured.** No device calibration ships with this source change. A local
+installation must qualify before selection can succeed. The installer must
+regenerate the evidence when a driver or workload changes without changing
+the advertised device information. The bridge can report a generic driver
+name. Its receipt cannot independently detect every external driver update.
 
 ## Hypothesis before implementation
 

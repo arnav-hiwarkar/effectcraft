@@ -385,6 +385,10 @@ pub fn session() -> Session {
         plugins_dir: config_dir().map(|d| d.join("Plug-ins")),
         ..Default::default()
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(exporter) = hardware::automatic::installed() {
+        s.exporter = Some(Arc::new(exporter));
+    }
     effectcraft_script::install(&mut s);
     // The caches' common budget from the start (#3298): the CLI and the MCP server never load
     // the settings, and the caches have no limits of their own below it. Without a memory

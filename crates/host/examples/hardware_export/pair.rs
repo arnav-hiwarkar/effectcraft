@@ -25,7 +25,9 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, decoded: u64, seeks: u
     {
         return Err(format!("refusing fallback, reuse or missing live evidence: {}", timing.encoder));
     }
+    let calibration_key = movie.probe.and_then(|p| p.pair_key).map(|key| format!("{key:016x}"));
     let row = json!({
+        "calibration_key":calibration_key,
         "frames":timing.frames, "render_call_s":elapsed, "encoder":timing.encoder, "renderer":timing.renderer,
         "choice":movie.choice, "probe":movie.probe, "decoded":decoded, "seeks":seeks, "decoded_per_output":decoded as f64 / timing.frames as f64
     });
