@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
 
-    use effectcraft_software::ladder::{Policy, encode};
+    use effectcraft_software::ladder::{Delivery, Policy, encode};
     use effectcraft_software::{Install, Provider, Request};
 
     fn digest(hex: &str) -> io::Result<[u8; 32]> {
@@ -23,9 +23,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(result)
     }
 
+    let mut args = std::env::args().collect::<Vec<_>>();
+    let cuts = if args.len() == 16 && args[14] == "--cuts" {
+        let values = args[15].split(',').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>()?;
+        args.truncate(14);
+        values
+    } else {
+        Vec::new()
+    };
     let [_, mode, program, pin, source, destination, width, height, num, den, count, kbps, gop, threads]: [String; 14] =
-        std::env::args().collect::<Vec<_>>().try_into().map_err(
-            |_| "expected uniform|adaptive|screen|screen-control AOMENC SHA256 INPUT.i420 OUTPUT.ivf WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES KBPS GOP THREADS",
+        args.try_into().map_err(
+            |_| "expected uniform|adaptive|screen|screen-control AOMENC SHA256 INPUT.i420 OUTPUT.ivf WIDTH HEIGHT FPS_NUM FPS_DEN FRAMES KBPS GOP THREADS [--cuts END,END,...]",
         )?;
     let policy = match mode.as_str() {
         "uniform" => Policy::Uniform,
@@ -59,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&stage)?;
     let result = (|| {
         let mut out = BufWriter::new(file);
-        let runs = encode(request, install, hash, &AtomicBool::new(false), policy, &mut input, &mut out)?;
+        let runs = encode(request, install, hash, &AtomicBool::new(false), Delivery { policy, cuts: &cuts }, &mut input, &mut out)?;
         out.get_ref().sync_all()?;
         fs::hard_link(&stage, &destination)?;
         Ok::<_, io::Error>(runs)
