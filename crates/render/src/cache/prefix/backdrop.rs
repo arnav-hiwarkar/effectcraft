@@ -26,6 +26,7 @@ pub(super) struct Backdrop {
 /// No per-frame entries and no waiting for another batch to finish.
 pub(super) struct Additional {
     common: Trim,
+    inserts: Vec<Trim>,
     room: usize,
     window: Duration,
     guides: bool,
@@ -33,14 +34,31 @@ pub(super) struct Additional {
     backdrop: OnceLock<Backdrop>,
 }
 
-impl Backdrop {
-    pub(super) fn reserve(&self, visible: &[&Layer], room: usize, window: Duration, guides: bool) -> Additional {
+impl Renderer<'_> {
+    pub(super) fn reserve_backdrop(&self, ctx: &EvalCtx, primary: &Backdrop, visible: &[&Layer], room: usize, window: Duration) -> Additional {
         let mut common = Tick(i64::MIN)..Tick(i64::MAX);
-        for layer in visible.iter().take(self.layers.len()) {
+        for layer in visible.iter().take(primary.layers.len()) {
             common.start = common.start.max(layer.in_point);
             common.end = common.end.min(layer.out_point);
         }
-        Additional { common, room, window, guides, started: AtomicBool::new(false), backdrop: OnceLock::new() }
+        // A card can enter below the adjustment without any held layer
+        // leaving. Only generated inserts can themselves extend the proof.
+        // An inactive solo layer still participates in the switch policy.
+        let mut inserts = Vec::new();
+        let solo = ctx.comp.any_solo();
+        for layer in ctx.comp.layers.iter().rev() {
+            if primary.layers.last().is_some_and(|(owner, _)| std::ptr::eq(owner.as_ptr(), layer)) {
+                break;
+            }
+            if !layer.is_active_at(ctx.time)
+                && layer.in_point < layer.out_point
+                && self.includes_video(layer, solo)
+                && matches!(layer.source, LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape)
+            {
+                inserts.push(layer.in_point..layer.out_point);
+            }
+        }
+        Additional { common, inserts, room, window, guides: self.opts.guides, started: AtomicBool::new(false), backdrop: OnceLock::new() }
     }
 }
 
@@ -182,10 +200,11 @@ impl Renderer<'_> {
         if slot.started.load(Ordering::Relaxed) || slot.guides != self.opts.guides {
             return;
         }
-        // Only probe a bounded number of actual demands. The common span
-        // predicts demand only. Hits always revalidate the live bottom stack.
+        // Probe actual demands only, with at most one span per stack position.
+        // These spans predict demand. Hits revalidate the live bottom stack.
         let Some(pair) = times.windows(2).take(32).find(|pair| {
-            pair[0] != pair[1] && !slot.common.contains(&pair[0]) && !slot.common.contains(&pair[1])
+            let (a, b) = (&pair[0], &pair[1]);
+            a != b && ((!slot.common.contains(a) && !slot.common.contains(b)) || slot.inserts.iter().any(|span| span.contains(a) && span.contains(b)))
         }) else { return };
         let started = web_time::Instant::now();
         let (Some(primary), Some(cache), Some(ctx)) = (plan.backdrop.get(), self.cache, self.eval_ctx(comp, pair[0])) else { return };

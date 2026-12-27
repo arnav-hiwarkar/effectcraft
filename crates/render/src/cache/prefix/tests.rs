@@ -685,6 +685,75 @@ fn a_cut_between_equal_length_backgrounds_never_shares_damage_across_the_cut() {
 }
 
 #[test]
+fn remapped_children_stay_live_and_only_a_visible_card_spends_the_insert_slot() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    let comp = p.comp(id).unwrap().clone();
+    let at = |i: i64| Tick(i * comp.frame_duration().0);
+    let mut inner = Comp::new(73, 49, FrameRate::FPS_30, comp.duration);
+    inner.preserve_frame_rate = true;
+    let mut dot = build::layer(&mut p, &inner, "Dot", comp.layers[0].source.clone(), (9, 7), None);
+    dot.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(at(0), Value::Vec3([18.5, 17.5, 0.0])), Keyframe::new(at(2), Value::Vec3([35.5, 30.5, 0.0]))];
+    inner.layers.push(dot);
+    let item = p.add_item("Nested", Label::Red, None, ItemKind::Comp(inner.into()));
+    let mut nested = build::layer(&mut p, &comp, "Nested", LayerSource::Comp { item }, (73, 49), None);
+    nested.in_point = at(2);
+    nested.out_point = at(5);
+    let mut remap = build::Ids(&mut p.next_id).prop("timeRemap", "Time Remap", Value::Scalar(0.0));
+    remap.keys = vec![Keyframe::new(at(0), Value::Scalar(0.0)).hold(), Keyframe::new(at(4), Value::Scalar(at(2).seconds()))];
+    nested.props.children.push(effectcraft_project::Node::Prop(remap));
+    let mut insert = build::layer(&mut p, &comp, "Visible card", comp.layers[0].source.clone(), (9, 7), None);
+    insert.in_point = at(5);
+    insert.out_point = at(7);
+    let layers = &mut p.comp_mut(id).unwrap().layers;
+    layers.insert(2, nested);
+    layers.insert(2, insert);
+    for layer in layers.iter_mut() {
+        layer.switches.solo = true;
+    }
+    for i in 0..3 {
+        let mut ignored = build::layer(&mut p, &comp, "Excluded", comp.layers[0].source.clone(), (9, 7), None);
+        ignored.in_point = at(2);
+        ignored.out_point = at(5);
+        ignored.switches.solo = i == 0;
+        ignored.switches.video = i != 0;
+        p.comp_mut(id).unwrap().layers.push(ignored);
+    }
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &[at(0), at(1)]);
+    ADJUSTMENT_PASSES.set(0);
+    r.prepare_effects(id, &[at(2), at(3)]);
+    assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+    r.prepare_effects(id, &[at(5), at(6)]);
+    assert!(ADJUSTMENT_PASSES.get() > 0);
+    let reference = Renderer::new(&p, &NoFootage, r.opts);
+    for i in [6, 2, 3, 4, 5, 7, 0] {
+        let ctx = r.eval_ctx(id, at(i)).unwrap();
+        let visible = r.visible_layers(&ctx);
+        assert_eq!(visible, reference.visible_layers(&ctx));
+        assert_eq!(r.planned_backdrop(&ctx, &visible).is_some(), !(2..5).contains(&i));
+        assert_eq!(r.comp_frame(id, at(i)), reference.comp_frame(id, at(i)));
+    }
+    assert_ne!(r.comp_frame(id, at(3)), r.comp_frame(id, at(4)));
+
+    // Both edits preserve every layer ID and the number of stack entries.
+    for solo in [false, true] {
+        let mut edited = p.clone();
+        let switches = &mut edited.comp_mut(id).unwrap().layers[2].switches;
+        switches.solo = solo;
+        switches.video = !solo;
+        let r = renderer(&edited, &cache, &plan);
+        let ctx = r.eval_ctx(id, at(5)).unwrap();
+        assert!(r.planned_visible(&ctx).is_none());
+        assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+        assert_eq!(r.comp_frame(id, ctx.time), Renderer::new(&edited, &NoFootage, r.opts).comp_frame(id, ctx.time));
+    }
+}
+
+#[test]
 fn late_motion_and_clock_effects_cannot_be_baked_into_a_background() {
     for tail in ["ec.channel.invert", "ec.noise.noise"] {
         let (mut p, id) = adjusted(tail);

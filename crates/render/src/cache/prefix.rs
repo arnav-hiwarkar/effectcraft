@@ -406,7 +406,7 @@ impl Renderer<'_> {
             && let Some(primary) = plan.backdrop.get()
             && let Some(window) = PLAN_WINDOW.checked_sub(started.elapsed())
         {
-            let _ = plan.additional.set(primary.reserve(&visible, room, window, self.opts.guides));
+            let _ = plan.additional.set(self.reserve_backdrop(&ctx, primary, &visible, room, window));
             self.prepare_additional(plan, comp, times);
         }
     }
