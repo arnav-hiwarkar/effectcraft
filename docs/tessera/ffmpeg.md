@@ -298,7 +298,7 @@ retry, automatic fallback or backend selection occurs here.
 **Unmeasured, Linux, opt-in.** The host's `hardware::HelperLinker` takes
 one independently rendered editorial shot per call. A linker instance
 owns a specific operator-approved executable pin, provider, worker
-budget, bitrate, colour, size, depth, clock and keyframe limit. Keep its
+budget, rate policy, colour, size, depth, clock and keyframe limit. Keep its
 runtime libraries immutable and drop the instance when any installation
 or policy changes. Nothing is shared across instances, on disk, with
 ordinary continuous rate histories or with the quality-mode cache.
@@ -352,6 +352,36 @@ input, then change just the last chroma byte of the second A. Check
 Any stale hit or changed reconstruction against independent encodes
 kills reuse. Cache speed, decoder interoperability and rate-control
 effects remain unmeasured.
+
+### Offline quality shots
+
+For the pinned SVT random-access path use a quality token in the rate
+position. The ordinary bitrate recipes still require decimal kbps.
+
+```sh
+helper_link "svt-av1-offline@sha256:$PIN" /opt/SvtAv1EncApp master.i420 result.mp4 1280 720 30000 1001 120 q70 60 39,79
+```
+
+Each shot must fit one closed group, last at least a second and have
+at least 33 pictures. Group shorter shots at editorial boundaries before
+submission. The driver never changes the cuts. Every miss runs an
+independent pinned quality session. Validate the complete group with
+fresh reference slots before admission, including the first key, exact
+sample clock, hidden references and matching sequence. No separate
+disposable trial is needed for this private video-only driver. The
+continuous Export path retains its own preflight and fallback rules.
+
+Use `check_joins.py --recipe svt-av1-offline` with the same trusted
+tools as above. Its 22 independent controls and 51-shot sequence use
+33–40 pictures per group. Compare packets and decodes for the original,
+trimmed, shifted and chroma-edited shots. The JSON records whole driver
+wall and child CPU time including startup, encoding, mux and sync.
+It excludes decoding and cannot isolate startup cost. A mixed run
+includes repeated shots and cannot stand in for cold throughput.
+
+Unmeasured. Hold on any wrong hit, changed configuration or decoder
+disagreement. Compare cold independent sessions against continuous
+quality export separately. Hold above 3% extra bytes or 5% extra CPU.
 
 ### Measuring the actual CLI pipe
 

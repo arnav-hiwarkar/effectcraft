@@ -18,15 +18,15 @@ pub(super) fn adapter(spec: &str) -> Result<VideoAdapter, String> {
     spec.parse()
 }
 
-pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, after: GopStats) -> Result<(), String> {
+pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, after: GopStats, control: bool) -> Result<(), String> {
     let movie = timing.movie.as_deref().ok_or("missing movie evidence")?;
-    if timing.frames == 0
-        || timing.reused_frames != 0
-        || timing.gpu_fallback_frames != 0
-        || !matches!(movie.choice, EncoderChoice::LiveProbeAccepted | EncoderChoice::PreparedSettingsAccepted)
-        || movie.probe.is_none()
-    {
-        return Err(format!("refusing fallback, reuse or missing live evidence: {}", timing.encoder));
+    let expected = if control {
+        movie.choice == EncoderChoice::BuiltInDefault && movie.probe.is_none()
+    } else {
+        matches!(movie.choice, EncoderChoice::LiveProbeAccepted | EncoderChoice::PreparedSettingsAccepted) && movie.probe.is_some()
+    };
+    if timing.frames == 0 || timing.reused_frames != 0 || timing.gpu_fallback_frames != 0 || !expected {
+        return Err(format!("refusing fallback, reuse or unexpected encoder evidence: {}", timing.encoder));
     }
     let packets = after.decoded.checked_sub(before.decoded).ok_or("packet counter reset")?;
     let pictures = after.frames.checked_sub(before.frames).ok_or("picture counter reset")?;
@@ -41,6 +41,7 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, afte
     // for existing consumers and name the two counters explicitly going forward.
     let packets_per_output = packets as f64 / timing.frames as f64;
     let row = json!({
+        "renderer_identity":renderer_identity(&timing.renderer),
         "calibration_key":calibration_key, "range_key":range_key,
         "frames":timing.frames, "render_call_s":elapsed, "encoder":timing.encoder, "renderer":timing.renderer,
         "choice":movie.choice, "probe":movie.probe, "seeks":seeks,
@@ -96,8 +97,20 @@ fn fingerprint(path: &Path) -> Result<String, String> {
     }
 }
 
+// describe_choice embeds measured milliseconds in the display label.
+// Keep the decision, reason and adapter stable while retaining raw timings in the receipt.
+fn renderer_identity(label: &str) -> String {
+    if let Some((decision, measurements)) = label.split_once(": GPU ")
+        && let Some((times, suffix)) = measurements.split_once(')')
+        && times.contains(", CPU ")
+    {
+        return format!("{decision}){suffix}");
+    }
+    label.to_owned()
+}
+
 fn identity(row: &Value) -> Value {
-    json!([row["frames"], row["renderer"], row["encoder"], row["choice"], row["probe"]])
+    json!([row["frames"], renderer_identity(row["renderer"].as_str().unwrap_or_default()), row["encoder"], row["choice"], row["probe"]])
 }
 
 fn compare(solo: [&Value; 2], pair: [&Value; 2], wall: f64) -> Result<f64, String> {
@@ -190,6 +203,15 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_noise_is_not_a_renderer_change() {
+        let label = "Software Rendering (measured on the first frames: GPU 11.2 ms/frame, CPU 5.2 ms/frame); attached GPU adapter: A";
+        let key = renderer_identity(label);
+        assert_eq!(key, renderer_identity(&label.replace("11.2", "12.6")));
+        assert_ne!(key, renderer_identity(&label.replace("adapter: A", "adapter: B")));
+        assert_ne!(key, renderer_identity(&label.replace("Software Rendering", "GPU Acceleration")));
+    }
 
     #[test]
     fn slower_provider_cannot_inflate_the_gain_or_hide_missing_work() {

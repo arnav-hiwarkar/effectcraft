@@ -32,19 +32,23 @@ fn planar_plane(codes: &[u16], max: u16) -> bool {
     })
 }
 
-/// NV12 has separate luma and interleaved chroma limits. Reduce in blocks
-/// so a bad mapping can be abandoned without scanning the rest of it.
+// The planar pressure fallback must preserve both NV12 range limits.
+fn byte_plane(bytes: &[u8], max: u8) -> bool {
+    bytes.chunks(BLOCK_WORDS).all(|block| {
+        let mut invalid = 0_u8;
+        for &code in block {
+            invalid |= u8::from(!(16..=max).contains(&code));
+        }
+        invalid == 0
+    })
+}
+
 pub(super) fn nv12(y: &[u8], uv: &[u8]) -> bool {
-    let valid = |bytes: &[u8], max: u8| {
-        bytes.chunks(BLOCK_WORDS).all(|block| {
-            let mut invalid = 0_u8;
-            for &code in block {
-                invalid |= u8::from(!(16..=max).contains(&code));
-            }
-            invalid == 0
-        })
-    };
-    valid(y, 235) && valid(uv, 240)
+    byte_plane(y, 235) && byte_plane(uv, 240)
+}
+
+pub(super) fn planar8(y: &[u8], u: &[u8], v: &[u8]) -> bool {
+    byte_plane(y, 235) && byte_plane(u, 240) && byte_plane(v, 240)
 }
 
 pub(super) fn p010(y: &[u8], uv: &[u8]) -> bool {

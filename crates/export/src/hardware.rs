@@ -258,6 +258,12 @@ pub enum HardwareRefusal {
 }
 
 pub trait HardwareVideo: Send + Sync {
+    /// Only automatic selection may prefer an already complete built-in
+    /// movie before opening a provider. Explicit choices always open first.
+    fn prefer_complete_history(&self) -> bool {
+        false
+    }
+
     /// Only planar AV1 adapters with independent ceil-sized chroma strides.
     fn accepts_odd_av1(&self) -> bool {
         false

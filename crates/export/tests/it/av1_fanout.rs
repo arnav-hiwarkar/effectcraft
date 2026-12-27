@@ -797,3 +797,62 @@ fn staged_queue_slot_rejects_independent_graph_clock_and_delivery_mutations() {
     assert!(master.exists() && !path.exists());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn continuous_mp4_mirrors_share_aac_and_one_provider_negotiation() {
+    use effectcraft_export::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, export_mp4_copies};
+
+    struct Busy(AtomicUsize);
+    impl HardwareVideo for Busy {
+        fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(HardwareRefusal::Declined("mirror test busy".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("audio.wav");
+    write_tone(&tone, 1.2);
+    let (source, id) = project(Some(&tone));
+    let rate = FrameRate::FPS_29_97;
+    let settings = RenderSettings {
+        frame_rate: Some(rate),
+        time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(8) + Tick::from_units(17, 44_100) },
+        ..Default::default()
+    };
+    for format in [OutputFormat::H264, OutputFormat::Hevc] {
+        let module = OutputModule { audio: AudioOutput::On, audio_sample_rate: 44_100, ..OutputModule::for_format(format) };
+        let copy = OutputModule { name: "Archive".into(), output: "archive.mp4".into(), ..module.clone() };
+        let changed = OutputModule { audio_sample_rate: 48_000, ..copy.clone() };
+        let counted = Reads::default();
+        let solo = dir.path().join(format!("{format:?}-solo.mp4"));
+        let reference = export(&job((&source, id), &counted, &settings, &module, &solo), &mut |_| true).unwrap();
+        let mixed = counted.frames.swap(0, Ordering::Relaxed);
+        assert!(mixed > 0);
+        let provider = Busy(AtomicUsize::new(0));
+        let path = dir.path().join(format!("{format:?}-leader.mp4"));
+        let mut leader = job((&source, id), &counted, &settings, &module, &path);
+        leader.options.hardware = Some(&provider);
+        let paths = ["first", "second", "different", "later"].map(|name| dir.path().join(format!("{format:?}-{name}.mp4")));
+        let targets = [&copy, &copy, &changed, &copy].into_iter().zip(&paths).map(|(om, p)| (om, p.to_str().unwrap())).collect::<Vec<_>>();
+        let start = std::time::Instant::now();
+        let (report, stages) = block_on(export_mp4_copies(&leader, &targets, &mut |_| true)).unwrap();
+        assert_eq!(provider.0.load(Ordering::Relaxed), 1);
+        assert!(report.timing.encoder.contains("mirror test busy"));
+        assert_eq!(stages.len(), 2);
+        assert!(paths.iter().all(|p| !p.exists()));
+        for (stage, target) in stages.into_iter().zip(&paths) {
+            let receipt = stage.publish_for(&job((&source, id), &counted, &settings, &copy, target)).unwrap();
+            assert!(receipt.audio && receipt.bytes == report.bytes && receipt.frames == reference.frames);
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(counted.frames.load(Ordering::Relaxed), mixed);
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes == fs::read(solo).unwrap());
+        for file in &paths[..2] {
+            assert!(fs::read(file).unwrap() == bytes);
+        }
+        assert!(!paths[2].exists() && !paths[3].exists());
+        eprintln!("{format:?} one export {:?}s, three deliveries with provider refusal and publication {elapsed:?}", reference.timing.wall_seconds);
+    }
+}

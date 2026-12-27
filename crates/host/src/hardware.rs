@@ -369,6 +369,8 @@ impl std::str::FromStr for VideoAdapter {
 }
 
 pub struct VideoHelperEncoder {
+    // Set only by the trusted installed-fleet loader.
+    automatic_history: bool,
     adapters: Vec<VideoAdapter>,
     pub options: Options,
     /// Restrict helper admission to direct imports from the render device.
@@ -407,6 +409,7 @@ impl VideoHelperEncoder {
         let fallback_history = std::env::var_os("EFFECTCRAFT_FALLBACK_HISTORY").is_none_or(|v| v == "1");
         Self {
             adapters,
+            automatic_history: false,
             require_device_surface: std::env::var_os("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE").is_some_and(|v| v == "1"),
             options: Options { load_timeout, ..Options::default() },
             start_timeout: Duration::from_secs(30),
@@ -428,6 +431,10 @@ fn failure(e: VideoError) -> ExportError {
 }
 
 impl HardwareVideo for VideoHelperEncoder {
+    fn prefer_complete_history(&self) -> bool {
+        self.automatic_history && self.fallback_history && !self.require_device_surface
+    }
+
     #[cfg(target_os = "linux")]
     fn accepts_odd_av1(&self) -> bool {
         self.adapters.iter().any(VideoAdapter::accepts_odd_av1)
@@ -1194,6 +1201,16 @@ pub struct HardwareExporter {
 }
 
 impl HardwareExporter {
+    // Both normal and mirrored exports negotiate through the same
+    // calibrated provider. Never open a new session for a copy.
+    fn movie_policy(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
+        #[cfg(not(target_os = "linux"))]
+        let auto_screen = false;
+        (auto_screen || self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto)).then_some(auto_screen)
+    }
+
     pub fn new(hardware: VideoHelperEncoder) -> Self {
         Self { files: FileExporter::default(), hardware, automatic: false }
     }
@@ -1218,7 +1235,26 @@ impl Exporter for HardwareExporter {
         if !self.automatic {
             return None;
         }
-        self.files.export_fanout(job, followers, progress)
+        if !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc) {
+            return self.files.export_fanout(job, followers, progress);
+        }
+        if job.staged_timeline {
+            return None;
+        }
+        if self.hardware.adapters.is_empty() && self.hardware.prefer_complete_history() {
+            let result = self.files.export_fanout(job, followers, progress)?;
+            return Some(result.map(|(mut leader, copies)| {
+                if let Some(timing) = &mut leader.timing {
+                    timing.encoder.push_str(", automatic hardware unavailable (no valid bundled quality calibration)");
+                }
+                (leader, copies)
+            }));
+        }
+        let Some(auto_screen) = self.movie_policy() else {
+            return self.files.fanout_with(job, followers, Some(&self.hardware), progress);
+        };
+        let movie = nvenc::Movie::new(&self.hardware, job, auto_screen);
+        self.files.fanout_with(job, followers, Some(&movie), progress)
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
         // Automatic selection must not replace an explicit request for
@@ -1230,13 +1266,19 @@ impl Exporter for HardwareExporter {
         {
             return self.files.export_async(job, progress);
         }
-        #[cfg(target_os = "linux")]
-        let auto_screen = self.hardware.adapters.iter().any(|a| a.software.as_ref().is_some_and(|s| s.auto_screen));
-        #[cfg(not(target_os = "linux"))]
-        let auto_screen = false;
-        if !auto_screen && !self.hardware.adapters.iter().any(|adapter| adapter.nvenc_auto) {
-            return self.files.export_with(job, None, Some(&self.hardware), progress);
+        if self.automatic && self.hardware.adapters.is_empty() && self.hardware.prefer_complete_history() {
+            return Box::pin(async move {
+                log::info!("automatic hardware unavailable (no valid bundled quality calibration)");
+                let mut result = self.files.export_async(job, progress).await?;
+                if let Some(timing) = &mut result.timing {
+                    timing.encoder.push_str(", automatic hardware unavailable (no valid bundled quality calibration)");
+                }
+                Ok(result)
+            });
         }
+        let Some(auto_screen) = self.movie_policy() else {
+            return self.files.export_with(job, None, Some(&self.hardware), progress);
+        };
         Box::pin(async move {
             let movie = nvenc::Movie::new(&self.hardware, job, auto_screen);
             self.files.export_with(job, None, Some(&movie), progress).await

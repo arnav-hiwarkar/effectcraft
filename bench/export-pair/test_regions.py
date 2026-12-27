@@ -75,6 +75,29 @@ class Regions(unittest.TestCase):
         self.assertLess(stats["grouped_px"], stats["box_px"])
         self.assertGreaterEqual(stats["grouped_px"], 2 * 512 * 512)
 
+    def test_nested_demand_is_separate_from_warm_calls_and_actual_trim(self):
+        _, counts = parse_trace([
+            "cpu_skip job=Some(3) comp=4 tick=42 reason=nested_covered",
+            "cpu_nested_warm job=Some(3) comp=4 tick=84",
+            "cpu_nested_trim job=Some(3) before=256 after=256",
+            "cpu_nested_trim job=Some(3) before=512 after=64",
+        ], 640, 360, 6)
+        self.assertEqual(counts["nested_covered"], 1)
+        self.assertEqual(counts["nested_warm_calls"], 1)
+        self.assertEqual(counts["nested_trim_calls"], 2)
+        self.assertEqual(counts["nested_reductions"], 1)
+        self.assertEqual(counts["nested_trim_pixels"], 448)
+        with self.assertRaises(ValueError):
+            parse_trace(["cpu_nested_trim job=Some(3) before=8 after=16"], 640, 360, 6)
+
+    def test_reveal_checks_sample_time_even_when_workers_finish_out_of_order(self):
+        warm = "cpu_nested_warm job=Some(3) comp=4 tick=84"
+        skip = "cpu_skip job=Some(3) comp=4 tick=42 reason=nested_covered"
+        parse_trace([warm, skip], 640, 360, 6, reveal_tick=84)
+        for boundary in (42, 85):
+            with self.assertRaises(ValueError):
+                parse_trace([warm, skip], 640, 360, 6, reveal_tick=boundary)
+
     def test_truncated_or_duplicate_proofs_are_not_holds(self):
         row = "split_census job=1 frame=1 box_px=0 planned_px=0 size=8x4 rects=Some([])"
         for lines in ([row, row], [row[:-1]], []):

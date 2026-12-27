@@ -1185,3 +1185,76 @@ fn queued_webm_only_starts_other_rates_on_a_complete_live_history() {
         }
     }
 }
+
+#[test]
+fn automatic_selection_can_bypass_open_only_for_a_whole_verified_movie() {
+    use effectcraft_export::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, export_continuous_async};
+    use effectcraft_render::passes::block_on;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CountOpens {
+        automatic: bool,
+        opens: AtomicUsize,
+    }
+    impl HardwareVideo for CountOpens {
+        fn prefer_complete_history(&self) -> bool {
+            self.automatic
+        }
+
+        fn fallback_history(&self) -> bool {
+            true
+        }
+
+        fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Err(HardwareRefusal::Declined("test provider declined".into()))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (p, comp) = project(dir);
+    let changed = edited(&p, comp);
+    let path = dir.join("auto.mp4");
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    for format in [OutputFormat::H264, OutputFormat::Hevc] {
+        let mut om = OutputModule::for_format(format);
+        om.keyframe_interval = KEYINT;
+        om.codec.rate_control = RateControlMode::Bitrate;
+        let cache = DiskCache::open(dir.join(format!("auto-{format:?}")), 1 << 28).unwrap();
+        let automatic = CountOpens { automatic: true, opens: AtomicUsize::new(0) };
+        let explicit = CountOpens { automatic: false, opens: AtomicUsize::new(0) };
+        let run = |project: &Project, provider: &CountOpens| {
+            let job = Job {
+                project,
+                footage: &MediaPool::new(),
+                expr: None,
+                accel: None,
+                comp,
+                settings: &settings,
+                output: &om,
+                path: path.to_str().unwrap(),
+                sink: None,
+                nested_switches: true,
+                options: JobOptions { strict_footage: true, kept: Some(&cache), hardware: Some(provider), ..Default::default() },
+            };
+            let result = block_on(export_continuous_async(&job, &mut |_| true)).unwrap();
+            cache.flush();
+            (result.timing, std::fs::read(&path).unwrap())
+        };
+        let (cold, first) = run(&p, &automatic);
+        assert_eq!(cold.reused_frames, 0);
+        assert_eq!(automatic.opens.load(Ordering::Relaxed), 1);
+        let (warm, second) = run(&p, &automatic);
+        assert_eq!(warm.reused_frames, FRAMES);
+        assert_eq!(automatic.opens.load(Ordering::Relaxed), 1);
+        assert!(warm.encoder.contains("before automatic hardware selection"));
+        assert!(first == second);
+        let _ = run(&p, &explicit);
+        assert_eq!(explicit.opens.load(Ordering::Relaxed), 1);
+        let (miss, third) = run(&changed, &automatic);
+        assert_eq!(automatic.opens.load(Ordering::Relaxed), 2);
+        assert_eq!(miss.reused_frames, 0);
+        assert!(third != first);
+    }
+}

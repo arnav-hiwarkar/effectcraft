@@ -38,7 +38,10 @@ def adjustments(scene):
         x = 192 * (2 * row + 1)
         name = "Union" if scene == "rigunion" else f"Patch {row}"
         if scene == "rigsmall":
-            yield "layer.newAdjustment", dict(name=name, width=192, height=144)
+            # The pinned CLI accepts only a name on newAdjustment. Size the
+            # backing solid first, then enable the same adjustment switch.
+            yield "layer.newSolid", dict(name=name, color="#ffffff", width=192, height=144)
+            yield "layer.setSwitch", dict(layer=name, switch="adjustment", value=True)
             yield "prop.set", dict(layer=name, path="transform/position", value=[x + 96, y, 0])
         elif scene != "rigunion" or row == 0:
             yield "layer.newAdjustment", dict(name=name)

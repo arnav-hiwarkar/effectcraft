@@ -624,6 +624,9 @@ impl PlaneSource {
     }
 
     fn accepts(self, frame: &Frame420) -> bool {
+        if let (Self::Surface(SurfaceFormat::Nv12 { .. }), Frame420::Bits8(p)) = (self, frame) {
+            return limited::planar8(&p.y, &p.u, &p.v);
+        }
         match (self.planar(), frame) {
             (Self::Main10, Frame420::Bits10(p)) => {
                 // Reject full-range or high-aligned samples before the encoder sees them.
@@ -945,6 +948,18 @@ impl<'a> Cx<'a> {
 
     fn with_sink_setting(job: &'a Job<'a>, sink: Option<bool>) -> Cx<'a> {
         let project = render_project(job.project, job.settings, job.options.project_snapshot);
+        Self::configured(job, sink, job.options.caches, project)
+    }
+
+    // Dropping a context forgets job-local cache entries. A speculative
+    // software lookup must never retire entries in the real export's caches.
+    pub(crate) fn history_candidate(&self) -> Cx<'a> {
+        // Expression specialization checks the exact composition address.
+        // Resolving queue overrides twice could detach the two compositions.
+        Self::configured(self.job, std::env::var_os("EFFECTCRAFT_TESSERA_SINK").map(|v| v == "1"), None, Arc::clone(&self.project))
+    }
+
+    fn configured(job: &'a Job<'a>, sink: Option<bool>, run_caches: Option<crate::JobCaches<'a>>, project: Arc<Project>) -> Cx<'a> {
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
         let resize = job.output.resize;
         // The native Main10 writer can apply geometry in the final float-to-code
@@ -953,7 +968,7 @@ impl<'a> Cx<'a> {
             && sink.is_none()
             && (job.output.crop.enabled || resize.enabled)
             && (!resize.enabled || resize.quality == ResizeQuality::High);
-        let caches = match job.options.caches {
+        let caches = match run_caches {
             Some(c) => Caches::Run(c),
             None => {
                 // (in the memory accountant's common budget: they give way with the other caches)
@@ -1134,6 +1149,9 @@ impl<'a> Cx<'a> {
     }
 
     fn describe_reuse(&self, label: &mut String, frames: u64, reused_frames: u64) {
+        if frames > 0 && reused_frames == frames && self.hardware.get().is_none() && self.options.hardware.is_some_and(|p| p.prefer_complete_history()) {
+            label.push_str(", complete cached software video reused before automatic hardware selection");
+        }
         if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
             if reused_frames == frames {
                 label.push_str(", complete cached software video reused");
@@ -4259,7 +4277,17 @@ mod tests {
             drop(cx);
             let mut other = (*source).clone();
             other.settings.bit_depth = BitDepth::Bpc32;
-            let derived = Job { project: &other, ..job };
+            let changed = RenderSettings { motion_blur: false, ..best.clone() };
+            let mut blurred = other.clone();
+            blurred.comp_mut(main).unwrap().enable_motion_blur = true;
+            let overridden = Job { project: &blurred, settings: &changed, ..job };
+            {
+                let live = Cx::new(&overridden);
+                let candidate = live.history_candidate();
+                assert!(!live.comp().unwrap().enable_motion_blur);
+                assert!(std::ptr::eq(live.comp().unwrap(), candidate.comp().unwrap()));
+            }
+            let derived = Job { project: &other, settings: &best, ..overridden };
             let other_cx = Cx::new(&derived);
             assert!(!Arc::ptr_eq(&other_cx.project, &source));
             assert_eq!(*other_cx.project, other, "an inherited owner must never override the job's actual project");
@@ -5241,7 +5269,11 @@ mod tests {
                     if k == 4 {
                         return None;
                     }
-                    Some(Frame420::Bits8(effectcraft_raster::yuv::Planes { y: vec![k; 128], u: vec![0; 32], v: vec![0; 32] }))
+                    let mut v = vec![128; 32];
+                    if k == 15 {
+                        v[31] = 241;
+                    }
+                    Some(Frame420::Bits8(effectcraft_raster::yuv::Planes { y: vec![16 + k; 128], u: vec![128; 32], v }))
                 }))
             }
             fn comp_frame_surface(
@@ -5253,7 +5285,7 @@ mod tests {
                 format: SurfaceFormat,
             ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
                 let k = FrameRate::FPS_25.frame_at(t) as u8;
-                if matches!(k, 7 | 10 | 13) {
+                if matches!(k, 7 | 10 | 13 | 15) {
                     return None;
                 }
                 // Keep frame markers inside video range except for the two
@@ -5370,7 +5402,7 @@ mod tests {
                 PlaneSource::Rgb8(Yuv420::default()),
                 |p| {
                     let Pixels::Yuv420(_, Frame420::Bits8(p)) = p else { panic!("wrong depth") };
-                    p.y[0]
+                    p.y[0] - 16
                 },
                 |k, _| {
                     assert_eq!(k, 4);
@@ -5395,7 +5427,7 @@ mod tests {
                     assert_eq!(maps.busy.load(Ordering::Relaxed) > 0, depth > 1);
                 }
                 let Pixels::Yuv420(_, Frame420::Bits8(p)) = &*px else { panic!("wrong depth") };
-                assert_eq!(u64::from(p.y[0]), k);
+                assert_eq!(u64::from(p.y[0] - 16), k);
                 sent.push(k);
                 true
             })
@@ -5408,7 +5440,7 @@ mod tests {
                 let value = match &*px {
                     Pixels::Mapped(surface) if k != 7 && k != 10 => surface.bytes()[0] - 16,
                     Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, bytes) if k == 10 => bytes[0] - 16,
-                    Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0],
+                    Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0] - 16,
                     _ => panic!("a single surface decline must retain planar acceleration"),
                 };
                 sent.push((k, u64::from(value)));
@@ -5417,19 +5449,19 @@ mod tests {
             .unwrap();
             assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11)]);
             let mut retried = Vec::new();
-            cx.send_planes(comp, &[12, 13, 14], &Held::new(), (16, 8), input, |k, px| {
+            cx.send_planes(comp, &[12, 13, 14, 15, 16], &Held::new(), (16, 8), input, |k, px| {
                 match px.as_ref() {
-                    Pixels::Surface(format, bytes) if k < 14 => {
+                    Pixels::Surface(format, bytes) if matches!(k, 12 | 13 | 15) => {
                         assert!(valid_surface_bytes(bytes, *format, (16, 8)));
                         retried.push(k);
                     }
-                    Pixels::Mapped(surface) if k == 14 => assert_eq!(surface.bytes()[0], 30),
+                    Pixels::Mapped(surface) if k == 14 || k == 16 => assert_eq!(surface.bytes()[0], 16 + k as u8),
                     _ => panic!("incorrect GPU fallback at {k}"),
                 }
                 true
             })
             .unwrap();
-            assert_eq!(retried, [12, 13]);
+            assert_eq!(retried, [12, 13, 15]);
             maps.high.store(0, Ordering::Relaxed);
         }
 

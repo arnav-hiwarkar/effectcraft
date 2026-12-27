@@ -514,3 +514,25 @@ fn a_mover_over_a_fixed_blur_only_replaces_its_old_and_new_footprints() {
     assert!(ADJUSTMENT_PASSES.get() > 0);
     assert_eq!(r.damage(id, Tick::ZERO, t, &rects), Damage::Whole);
 }
+
+#[test]
+fn a_cover_does_not_spend_the_effect_budget_before_a_reveal() {
+    let (mut p, id) = sparse_blur();
+    let comp = p.comp(id).unwrap().clone();
+    let size = (comp.width, comp.height);
+    let solid = Solid { color: [0.2, 0.1, 0.8], width: size.0, height: size.1, pixel_aspect: 1.0 };
+    let item = p.add_item("Panel", Label::Red, None, ItemKind::Solid(solid));
+    let mut cover = build::layer(&mut p, &comp, "Panel", LayerSource::Solid { item }, size, None);
+    let t = comp.frame_duration();
+    cover.out_point = t;
+    p.comp_mut(id).unwrap().layers.insert(0, cover);
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    MASKED_SOURCE_BUILDS.set(0);
+    r.prepare_effects(id, &[Tick::ZERO, t]);
+    assert_eq!(MASKED_SOURCE_BUILDS.get(), 0);
+    let reference = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let frames = [Tick::ZERO, t].map(|at| r.comp_frame_cpu(id, at));
+    assert_ne!(frames[0], frames[1]);
+    assert_eq!(frames, [Tick::ZERO, t].map(|at| reference.comp_frame_cpu(id, at)));
+}

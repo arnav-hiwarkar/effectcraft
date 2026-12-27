@@ -243,19 +243,29 @@ impl Prepared {
         let Some(comp) = job.project.comp(job.comp) else { return false };
         let origin = job.settings.first_frame(comp);
         let total = job.settings.frame_count(comp);
-        // A shorter requested span can start at a later prepared shot. Map
-        // only complete ranges into the new clock, then pay for one action
-        // walk. Position alone never authorizes a hit. The foreground planner
-        // independently derives each ordered closure and reopens its seal.
+        // Prefer a complete group at its original time. Repeated shots
+        // have only one spool record, so a trim can remove every recorded
+        // position while retaining another occurrence. In that case probe
+        // the new opening group. Pay for at most one ordered action walk.
         let candidate = self.session.groups.iter().find_map(|group| {
             let absolute = self.first_frame.checked_add(i64::try_from(group.frames.start).ok()?)?;
             let start = u64::try_from(absolute.checked_sub(origin)?).ok()?;
             let end = start.checked_add(group.frames.end - group.frames.start)?;
-            (end <= total && self.spool.cache.holds_encoded(group.action)).then_some((start..end, group.action))
+            (end <= total && self.spool.cache.encoded_bytes(group.action).is_some()).then_some(start..end)
         });
-        let Some((frames, expected)) = candidate else { return false };
-        eligible(job, frames.start).as_ref() == Some(&frames)
-            && action(job, &self.spool.cache, frames).ok().flatten() == Some(expected)
+        let frames = candidate.filter(|range| eligible(job, range.start).as_ref() == Some(range)).or_else(|| eligible(job, 0));
+        let Some(frames) = frames else { return false };
+        let width = frames.end - frames.start;
+        let matches_width = |g: &Group| g.frames.end - g.frames.start == width;
+        if !self.session.groups.iter().any(matches_width) {
+            return false;
+        }
+        // A position or matching length never authorizes delivery. Require
+        // a sealed action admitted after writer drain. The foreground reader
+        // independently verifies the action, packets and live sources.
+        let Ok(Some(key)) = action(job, &self.spool.cache, frames) else { return false };
+        self.session.groups.iter().any(|g| matches_width(g) && g.action == key)
+            && self.spool.cache.holds_encoded(key)
             && self.started.elapsed() <= MAX_AGE
             && self.session.current()
     }

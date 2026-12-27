@@ -1981,7 +1981,75 @@ impl MovieEncoders {
     }
 }
 
+// Inspect only continuous histories. Do not expose the candidate cache,
+// software preset or worker grant to an automatic provider on a miss.
+fn preferred_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) -> Option<(MovieSetup<'a>, MovieOpening<'a>, crate::kept::Preferred)> {
+    let provider = job.options.hardware?;
+    if !provider.prefer_complete_history()
+        || !provider.fallback_history()
+        || job.even_groups
+        || job.cut_groups.is_some()
+        || job.source_link.is_some()
+        || job.intermediate.is_some()
+        || job.kept.get().is_some()
+        || job.frame_times.is_some()
+        || !(job.output.format == OutputFormat::H264
+            || (job.output.format == OutputFormat::Hevc && job.output.codec.rate_control == crate::render_queue::RateControlMode::Bitrate))
+        || !job.options.kept?.has_encoded()
+    {
+        return None;
+    }
+    let mut trial = job.history_candidate();
+    trial.rate_reuse = job.rate_reuse;
+    if let Some(host) = job.job.expr {
+        let plan = crate::ExportPlan::resolve(comp, job.settings, job.output, job.project.settings.bit_depth);
+        trial.planned_expr.get_or_init(|| plan.expression_graph(&trial.project, trial.job.comp, host));
+    }
+    if !crate::kept::enable_fallback_history(&trial) {
+        return None;
+    }
+    let setup = prepare_movie(&trial, comp, w, h, total, false).ok()?;
+    let rate = setup.tracks.rate;
+    let threads = setup.limits.h264;
+    crate::preset::admit(&trial, comp, (w, h), rate, total, threads, false);
+    let encoders = MovieEncoders {
+        w,
+        h,
+        rate,
+        codes: setup.codes,
+        channels: setup.channels,
+        keyint: setup.keyint,
+        even: false,
+        threads,
+        gop_pool: setup.limits.gop_pool,
+    };
+    let opening = encoders.start(&trial, comp, &setup.tracks, 1, None).ok()?;
+    let initial = opening.first().ok()?;
+    let (_, stream) = movie_stream(&trial, comp, &setup.tracks, setup.keyint, false, initial.as_ref());
+    let ready = stream?.preferred(rate.den, initial.media_start().unwrap_or(0))?;
+    let on = trial.choice()?.renderer;
+    if job.choice().is_some_and(|choice| choice.renderer != on) {
+        return None;
+    }
+    job.kept.set(trial.kept.take()?).ok()?;
+    if let Some(decision) = trial.h264_auto.take() {
+        let _ = job.h264_auto.set(decision);
+    }
+    job.decide_as_kept(on);
+    Some((setup, opening, ready))
+}
+
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
+    check_movie_stop(job)?;
+    // AVC and HEVC companions mirror the leader's MP4 writes, including
+    // on a whole-history replay. AV1 has its own packet fanout policy.
+    if let Some((setup, opening, ready)) = preferred_movie(job, comp, w, h, st.total) {
+        // A damaged or cancelled replay is terminal. Never open hardware
+        // after choosing even one stored packet.
+        return write_movie_stream(job, comp, st, &mut companions, setup, Some((opening, ready)))
+            .await?
+            .ok_or_else(|| enc("cached video unexpectedly declined"));
+    }
     // A declined attempt has dropped the provider, grants, speculative frames
     // and GPU leases. Readmit from scratch for the built-in encoder's input.
     for try_external in [true, false] {
@@ -2065,7 +2133,7 @@ async fn movie_attempt<'a>(
     {
         return holds.write(job, comp, st, setup).await.map(Some);
     }
-    write_movie_stream(job, comp, st, companions, setup).await
+    write_movie_stream(job, comp, st, companions, setup, None).await
 }
 
 /// Finalize the primary output before recording reuse and finishing its
@@ -2093,6 +2161,7 @@ async fn write_movie_stream<'a>(
     st: &mut State<'_>,
     companions: &mut Option<&mut dyn Av1Muxes>,
     setup: MovieSetup<'a>,
+    preferred: Option<(MovieOpening<'a>, crate::kept::Preferred)>,
 ) -> Result<Option<Report>> {
     check_movie_stop(job)?;
     let fmt = job.output.format;
@@ -2104,13 +2173,22 @@ async fn write_movie_stream<'a>(
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
-    let opening = encoders.start(job, comp, &tracks, workers, external)?;
+    let (opening, ready) = match preferred {
+        Some((opening, ready)) => (opening, Some(ready)),
+        None => (encoders.start(job, comp, &tracks, workers, external)?, None),
+    };
     let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
     check_movie_stop(job)?;
     let initial = opening.first()?;
     let delay = initial.media_start().unwrap_or(0);
     let link = job.source_link.as_deref().filter(|link| link.compatible(&initial.sample_entry(), delay));
-    let mut runs = Runs::movie(stream.as_ref(), total, plan.ahead(window.frames), rate.den, delay);
+    let mut runs = match ready {
+        Some(ready) => stream
+            .as_ref()
+            .and_then(|s| Runs::preferred(s, rate.den, delay, ready))
+            .ok_or_else(|| enc("cached video entry or clock changed during selection"))?,
+        None => Runs::movie(stream.as_ref(), total, plan.ahead(window.frames), rate.den, delay),
+    };
     runs.repeat(opening.lanes());
     let runs_plan = movie_runs(job, comp, &tracks, keyint, initial.as_ref(), &mut runs)?;
     let MovieRuns { first_run, mut fresh_end, mut capture } = runs_plan.with_source(link);

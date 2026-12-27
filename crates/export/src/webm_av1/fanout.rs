@@ -3,7 +3,7 @@
 
 mod copies;
 mod ladder;
-pub use copies::export_av1_copies;
+pub use copies::{export_av1_copies, export_mp4_copies};
 pub use ladder::{export_av1_ladder, export_av1_superres_ladder};
 
 use std::io::Write;
@@ -427,9 +427,11 @@ fn file_targets<'a>(
         && options.log == RenderLog::ErrorsOnly
         && !job.settings.skip_existing
         && !options.staged_timeline
-        && options.hardware.is_none()
+        // AVC and HEVC only mirror the final MP4 byte stream. Their
+        // hardware packets never enter a separate muxer or encoder.
+        && (options.hardware.is_none() || matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc))
         // The WebM ladder gates independent rates on a fully live stream.
-        && (options.kept.is_none() || matches!(job.output.format, OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
+        && (options.kept.is_none() || matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM) || job.output.format.is_audio_only())
         && job.sink.is_none()
         && fresh(job.path)
     {

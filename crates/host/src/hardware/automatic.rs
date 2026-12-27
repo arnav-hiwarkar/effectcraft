@@ -67,9 +67,10 @@ pub(crate) fn installed() -> Option<HardwareExporter> {
     if !program.is_absolute() || !program.symlink_metadata().ok()?.is_file() {
         return None;
     }
-    // A missing or invalid table keeps the refusal visible without launching
-    // the helper. Only a successful live probe may supply video packets.
+    // Keep the absence of calibration visible to the exporter. An empty
+    // fleet never participates in movie planning or suppresses software reuse.
     let mut hardware = VideoHelperEncoder::configured(load(&program).unwrap_or_default());
+    hardware.automatic_history = true;
     hardware.start_timeout = std::time::Duration::from_secs(5);
     Some(HardwareExporter { files: Default::default(), hardware, automatic: true })
 }

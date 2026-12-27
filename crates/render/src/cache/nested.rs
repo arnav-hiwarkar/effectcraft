@@ -141,22 +141,56 @@ impl Renderer<'_> {
         // Only precomp sources can yield either nested key. Choose the
         // candidates once, before asking any layer for animated values.
         let any_solo = c.any_solo();
-        let candidate = |l: &&Layer| {
+        let candidate = |l: &Layer| {
             matches!(l.source, LayerSource::Comp { .. })
                 && self.includes_video(l, any_solo)
                 && !l.switches.adjustment
                 && self.quality(l) != Quality::Wireframe
                 && !crate::fx_host::has_essential_overrides(l)
         };
-        let candidates: Vec<_> = c.layers.iter().rev().filter(candidate).collect();
-        if candidates.is_empty() {
-            return vec![];
-        }
+        let candidates: Vec<_> = c.layers.iter().enumerate().rev().filter(|(_, l)| candidate(l)).collect();
+        let Some(&(lowest, _)) = candidates.first() else { return vec![] };
+        // A solid below all candidates cannot hide any of them. Keep the
+        // ordinary sparse candidate walk in that common case.
+        let possible = c.layers.iter().take(lowest).any(|l| matches!(l.source, LayerSource::Solid { .. }) && self.includes_video(l, any_solo));
+        let size = crate::frame_size(c.width, c.height, self.opts.scale);
         let shown = |t: &Tick| -> Vec<(u64, Tick, LayerId)> {
             let ctx = self.ctx(comp, c, *t);
-            let drawn = |l: &&Layer| l.is_active_at(*t) && ctx.opacity(l) as f32 > 0.0 && self.collapsed(&ctx, l).is_none();
-            let layers = candidates.iter().copied().filter(drawn);
-            layers.filter_map(|l| Some((self.nested_content_key(&ctx, l).or_else(|| self.nested_source_key(&ctx, l))?, *t, l.id))).collect()
+            // The cover may enter or leave between the two field samples.
+            // Visible is bottom first, while the project is top first. Use
+            // the actual layer address so duplicate IDs cannot move the cut.
+            let mut end = c.layers.len();
+            if possible {
+                let visible = self.visible_layers(&ctx);
+                let hidden = self.covered_below(&ctx, &visible, size);
+                if hidden > 0
+                    && let Some(&cover) = visible.get(hidden)
+                    && let Some(index) = c.layers.iter().position(|l| std::ptr::eq(l, cover))
+                {
+                    end = index;
+                }
+            }
+            candidates
+                .iter()
+                .filter_map(|&(index, l)| {
+                    if !l.is_active_at(*t) {
+                        return None;
+                    }
+                    if index >= end {
+                        log::trace!(target: "effectcraft_cover", "cpu_skip job={:?} comp={} tick={} reason=nested_covered", self.job, comp.0, t.0);
+                        return None;
+                    }
+                    let paints = ctx.opacity(l) as f32 > 0.0;
+                    if !paints || self.collapsed(&ctx, l).is_some() {
+                        return None;
+                    }
+                    let key = self.nested_content_key(&ctx, l).or_else(|| {
+                        let r = Renderer { compact: self.compact_for(&ctx, l), ..*self };
+                        r.nested_buf_key(&ctx, l)
+                    })?;
+                    Some((key, *t, l.id))
+                })
+                .collect()
         };
         let mut wanted: HashMap<u64, u32> = HashMap::new();
         let shown: Vec<_> = times.par_iter().flat_map_iter(shown).collect();
@@ -172,6 +206,7 @@ impl Renderer<'_> {
             && let Some(l) = c.layer(layer)
         {
             let ctx = self.ctx(comp, c, t);
+            log::trace!(target: "effectcraft_cover", "cpu_nested_warm job={:?} comp={} tick={}", self.job, comp.0, t.0);
             if self.nested_content_key(&ctx, l).is_some() {
                 self.content_buf(&ctx, l);
             } else if let LayerSource::Comp { item } = l.source {
@@ -201,7 +236,7 @@ impl Renderer<'_> {
     pub(crate) fn nested_buf(&self, ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<Buf> {
         let mut buf = self.nested_source(ctx, layer, item)?;
         if self.compacts(ctx, layer) {
-            buf.trim();
+            self.trim_effect_input(layer, &mut buf);
         }
         Some(buf)
     }

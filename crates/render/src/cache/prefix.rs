@@ -224,14 +224,19 @@ impl Renderer<'_> {
         let next = ctx.at(*b);
         let mut prepared = Vec::new();
         let visible = self.visible_layers(&ctx);
+        // Do not spend the one-shot budget building a background that the
+        // first sample overwrites. Later reveals use the normal live draw.
+        let hidden = self.covered_below(&ctx, &visible, (w, h));
         let mut attempts = 0;
-        if let Some(end) = self.backdrop_end(&ctx, &next, &visible, room) {
+        if let Some(end) = self.backdrop_end(&ctx, &next, &visible, room)
+            && end > hidden
+        {
             attempts += 1;
             if let Some(backdrop) = self.prepare_backdrop(&ctx, &snapshot, &visible[..end], &mut room) {
                 let _ = plan.backdrop.set(backdrop);
             }
         }
-        for layer in visible {
+        for layer in visible.into_iter().skip(hidden) {
             if attempts == MAX_ATTEMPTS || room < estimate || started.elapsed() >= PLAN_WINDOW {
                 break;
             }

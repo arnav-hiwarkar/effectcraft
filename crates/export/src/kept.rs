@@ -967,6 +967,14 @@ impl<'c, 'a> Stream<'c, 'a> {
         Some(Self::ended(h, count))
     }
 
+    pub(crate) fn preferred(&self, step: i64, delay: i64) -> Option<Preferred> {
+        if !self.whole {
+            return None;
+        }
+        let clock = TrackClock { step, delay };
+        Some(Preferred { key: self.key, clock, hit: self.history(Some(clock))? })
+    }
+
     /// Read once, before choosing a renderer or sending any samples to the muxer.
     /// A full set of hits from different encodes could still splice rate histories.
     fn history(&self, clock: Option<TrackClock>) -> Option<(Piece, History)> {
@@ -1527,6 +1535,14 @@ fn cut_repeats(range: Range<u64>, n: u64, again: &[bool], lanes: usize, out: &mu
     }
 }
 
+/// Owns a checked full payload or an open spill cursor, never an address
+/// to look up a second time after the provider decision.
+pub(crate) struct Preferred {
+    key: u128,
+    clock: TrackClock,
+    hit: (Piece, History),
+}
+
 enum History {
     Memory(EncodedUnit),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1599,22 +1615,35 @@ pub(crate) struct Runs<'s, 'c, 'a> {
 
 impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     pub fn new(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize) -> Self {
-        Self::planned(stream, total, ahead, None)
+        Self::planned(stream, total, ahead, None, None)
     }
 
     /// The initial encoder supplies the same clock used for the MP4 track
     /// edit. Never infer its reorder delay from the cached first packet.
     pub fn movie(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize, step: i64, delay: i64) -> Self {
-        Self::planned(stream, total, ahead, Some(TrackClock { step, delay }))
+        Self::planned(stream, total, ahead, Some(TrackClock { step, delay }), None)
     }
 
-    fn planned(stream: Option<&'s Stream<'c, 'a>>, total: u64, ahead: usize, clock: Option<TrackClock>) -> Self {
+    pub(crate) fn preferred(stream: &'s Stream<'c, 'a>, step: i64, delay: i64, ready: Preferred) -> Option<Self> {
+        if !stream.whole || stream.key != ready.key || ready.clock.step != step || ready.clock.delay != delay || ready.hit.0.range() != (0..stream.total) {
+            return None;
+        }
+        Some(Self::planned(Some(stream), stream.total, 1, Some(ready.clock), Some(ready.hit)))
+    }
+
+    fn planned(
+        stream: Option<&'s Stream<'c, 'a>>,
+        total: u64,
+        ahead: usize,
+        clock: Option<TrackClock>,
+        ready: Option<(Piece, History)>,
+    ) -> Self {
         let mut read = VecDeque::new();
         #[cfg(not(target_arch = "wasm32"))]
         let mut file = None;
         let make = || vec![Piece::Make { start: 0, end: total }];
         let pieces = match stream {
-            Some(s) if s.whole => match s.history(clock) {
+            Some(s) if s.whole => match ready.or_else(|| s.history(clock)) {
                 Some((piece, unit)) => {
                     match unit {
                         History::Memory(unit) => read.push_back(Some(unit)),

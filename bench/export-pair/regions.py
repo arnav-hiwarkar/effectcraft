@@ -14,13 +14,13 @@ import numpy as np
 from run import decode, digest
 
 
-def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
+def parse_trace(lines, w, h, n, *, bands=False, cuts=(), reveal_tick=None):
     """One fresh export process. Workers can report frames in any order."""
     jobs, rows, culls = set(), {}, Counter()
     draws = {}
     batches = []
     for line in lines:
-        if not line.startswith(("split_census ", "cpu_regions ", "cpu_band_batch ", "cpu_cover ", "cpu_footage ", "cpu_skip ", "cpu_hold ", "cpu_grade ")):
+        if not line.startswith(("split_census ", "cpu_regions ", "cpu_band_batch ", "cpu_cover ", "cpu_footage ", "cpu_skip ", "cpu_hold ", "cpu_grade ", "cpu_nested_warm ", "cpu_nested_trim ")):
             continue
         kind, fields = line.split(" ", 1)
         fields, _, regions = fields.partition(" rects=")
@@ -41,6 +41,18 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
             if k in draws or not 0 < k < n or not 2 <= count <= 4:
                 raise ValueError("ambiguous split draw")
             draws[k] = (count, pixels)
+        elif kind == "cpu_nested_warm":
+            if reveal_tick is not None and int(data["tick"]) < reveal_tick:
+                raise ValueError("precomp warmed behind the panel")
+            culls["nested_warm_calls"] += 1
+        elif kind == "cpu_nested_trim":
+            before, after = int(data["before"]), int(data["after"])
+            if not 0 <= after <= before:
+                raise ValueError("invalid precomp trim")
+            culls["nested_trim_calls"] += 1
+            if after < before:
+                culls["nested_reductions"] += 1
+                culls["nested_trim_pixels"] += before - after
         elif kind == "cpu_cover":
             culls["passes"] += 1
             for key in ("candidates", "overwritten", "solid"):
@@ -56,6 +68,8 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=()):
         elif kind == "cpu_footage":
             culls["footage"] += int(data["hidden"])
         elif kind == "cpu_skip":
+            if reveal_tick is not None and data["reason"] == "nested_covered" and int(data["tick"]) >= reveal_tick:
+                raise ValueError("precomp still hidden after panel exit")
             culls[data["reason"]] += 1
         else:
             jobs.add(data["job"])
@@ -194,10 +208,21 @@ def main():
         ], timeout=90)
         if json.loads(probe)["streams"] != [info]:
             raise ValueError("candidate video format differs from baseline")
-        rows, culls = parse_trace(trace.splitlines(), w, h, n, bands=args.bands, cuts=args.cuts)
+        # The panel ends at composition frame 15 (30 fps), independent of
+        # export start. The marker changes every frame, even under cover.
+        reveal = 254_016_000_000 // 2 if args.scene == "pre-reveal" else None
+        rows, culls = parse_trace(trace.splitlines(), w, h, n, bands=args.bands, cuts=args.cuts, reveal_tick=reveal)
         shots = inspect(decoded(head, hashes, w, h), rows, args.cuts)
         if identities != [digest(exe) for exe in (args.base, args.candidate)]:
             raise ValueError("binary changed during census")
+        if args.scene == "pre-covered" and (not culls["nested_covered"] or culls["nested_warm_calls"]):
+            raise ValueError("hidden precomp was warmed or the proof never ran")
+        if args.scene == "pre-translucent" and (culls["nested_covered"] or not culls["nested_warm_calls"]):
+            raise ValueError("translucent panel must retain nested demand")
+        if args.scene == "pre-reveal" and n >= 6 and (not culls["nested_covered"] or not culls["nested_warm_calls"]):
+            raise ValueError("missing covered samples or reveal")
+        if args.scene in ("pre-blur", "pre-echo") and w >= 640 and h >= 360 and not culls["nested_reductions"]:
+            raise ValueError("precomp trim failed to reduce any buffer")
         if args.bands and args.scene == "moving" and (w, h) == (1920, 1080) and not args.cuts and not culls["regions_4"]:
             raise ValueError("four-row positive control did not draw four regions")
         if args.covered_holds and args.scene in ("hidden", "graded-cover") and not culls["cover_keys"]:

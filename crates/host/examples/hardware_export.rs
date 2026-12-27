@@ -41,11 +41,15 @@ fn run() -> Result<(), String> {
         return pair::run(rest);
     }
     let probe = args.first().is_some_and(|arg| arg == "--probe");
-    let args = if probe { &args[1..] } else { &args[..] };
+    let control = args.first().is_some_and(|arg| arg == "--control");
+    let args = if probe || control { &args[1..] } else { &args[..] };
     let usage = "usage: hardware_export HELPER|- PROJECT COMP OUTPUT h264|hevc [KBPS [--vt-quality-permille=1..1000]]";
     let [helper, project, comp, output, format, rest @ ..] = args else { return Err(usage.into()) };
     if !matches!(format.as_str(), "h264" | "hevc") {
         return Err(usage.into());
+    }
+    if control && (helper != "-" || rest.len() != 1) {
+        return Err("expected --control - PROJECT COMP OUTPUT h264|hevc KBPS".into());
     }
     let quality = match rest {
         [] | [_] => None,
@@ -89,11 +93,11 @@ fn run() -> Result<(), String> {
     s.execute("renderQueue.render", json!({"wait": true})).map_err(|e| e.to_string())?;
     let item = s.project.render_queue.iter().find(|i| Some(i.id) == id).ok_or("the item is gone")?;
     match &item.status {
-        RenderStatus::Done if probe => {
+        RenderStatus::Done if probe || control => {
             let elapsed = start.elapsed().as_secs_f64();
             let after = effectcraft_media::gop_stats();
             let timing = item.last_timing.as_ref().ok_or("missing export receipt")?;
-            pair::report(timing, elapsed, before, after)
+            pair::report(timing, elapsed, before, after, control)
         }
         RenderStatus::Done => {
             let timing = item.last_timing.as_ref().map(|t| format!("{}\n{}", t.encoder, t.summary())).unwrap_or_default();
