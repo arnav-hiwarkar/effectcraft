@@ -29,7 +29,7 @@ impl Layout {
 }
 
 impl YuvPipe {
-    fn surface_pipeline(&self, device: &wgpu::Device, resize: Option<SurfaceResize>) -> Option<&wgpu::ComputePipeline> {
+    pub(super) fn surface_pipeline(&self, device: &wgpu::Device, resize: Option<SurfaceResize>) -> Option<&wgpu::ComputePipeline> {
         self.packing_pipeline(device, resize, true)
     }
 
@@ -134,7 +134,7 @@ impl Pending<'_> {
     }
 }
 
-fn conversion(format: Format) -> Conversion {
+pub(super) fn conversion(format: Format) -> Conversion {
     match format {
         Format::Nv12 { dither } => Conversion::Rgb8(Yuv420 { codes: Codes420::Eight, dither }),
         Format::P010Le => Conversion::Main10,

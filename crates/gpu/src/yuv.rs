@@ -262,6 +262,12 @@ struct Output {
     params: [u8; 32],
 }
 
+impl Output {
+    fn uniform(device: &wgpu::Device, params: &[u8; 32]) -> wgpu::Buffer {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("yuv420 params"), contents: params, usage: wgpu::BufferUsages::UNIFORM })
+    }
+}
+
 struct Buffers {
     packed: Option<damage::Packed>,
     output: Output,
@@ -284,11 +290,7 @@ impl Buffers {
             other => other.map(|b| (b.output.storage, b.staging)),
         };
         crate::context::init_resource(device, "yuv420 buffers", || {
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("yuv420 params"),
-                contents: &params,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let uniform = Output::uniform(device, &params);
             if let Some((storage, staging)) = cached {
                 return Self { packed: None, output: Output { storage, uniform, params }, staging };
             }
@@ -649,6 +651,12 @@ struct Composite {
     bytes_per_load: u64,
 }
 
+impl Composite {
+    fn read_bytes(&self) -> u64 {
+        (self.loads - self.float_inputs) * self.bytes_per_load + self.float_inputs * 16
+    }
+}
+
 impl From<GpuImage> for MovieInput {
     fn from(canvas: GpuImage) -> Self {
         Self { canvas, composite: None }
@@ -698,7 +706,7 @@ fn submit<'a, I: Into<MovieInput>>(
     }
     let reused = cached.is_some();
     let (pipe, extra, read_bytes) = match &composite {
-        Some(c) => (&c.pipeline, Some(c), (c.loads - c.float_inputs) * c.bytes_per_load + c.float_inputs * 16),
+        Some(c) => (&c.pipeline, Some(c), c.read_bytes()),
         None => (pipe, None, loads * 16),
     };
     // Only the native, unresized, byte NV12 path already rounds to RGB8.

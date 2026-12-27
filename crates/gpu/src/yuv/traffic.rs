@@ -39,6 +39,8 @@ pub(super) enum Path {
     Surface,
     #[cfg(not(target_arch = "wasm32"))]
     TemporarySurface,
+    #[cfg(not(target_arch = "wasm32"))]
+    DeviceSurface,
     Rgba,
     Vp9Alpha,
     Master422,
@@ -53,7 +55,7 @@ pub struct PackedTraffic {
     pub submissions: u64,
     /// Full output pixels of submitted frames, including their clean regions.
     pub submitted_pixels: u64,
-    /// Pixels mapped again without a packing dispatch or staging copy.
+    /// Pixels reused without a packing dispatch or staging copy.
     pub held_pixels: u64,
     /// Logical bytes from BGRA8, RGBA8 or RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,
@@ -93,6 +95,8 @@ pub struct PackedTraffic {
     pub resized_planar: PackedPathTraffic,
     pub surface: PackedPathTraffic,
     pub temporary_surface: PackedPathTraffic,
+    /// Same-device semiplanar producer only, including abandoned tickets.
+    pub device_surface: PackedPathTraffic,
     pub rgba: PackedPathTraffic,
     pub vp9_alpha: PackedPathTraffic,
     pub master_422: PackedPathTraffic,
@@ -108,6 +112,8 @@ impl PackedTraffic {
             Path::Surface => &mut self.surface,
             #[cfg(not(target_arch = "wasm32"))]
             Path::TemporarySurface => &mut self.temporary_surface,
+            #[cfg(not(target_arch = "wasm32"))]
+            Path::DeviceSurface => &mut self.device_surface,
             Path::Rgba => &mut self.rgba,
             Path::Vp9Alpha => &mut self.vp9_alpha,
             Path::Master422 => &mut self.master_422,
@@ -143,6 +149,13 @@ impl crate::GpuContext {
 }
 
 impl YuvPipe {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn device_packed(&self, layout: super::Layout, bytes: u64, extra: Option<&super::Composite>) {
+        let pixels = u64::from(layout.w) * u64::from(layout.h);
+        let reads = extra.map_or(pixels * 16, super::Composite::read_bytes);
+        self.submitted(Path::DeviceSurface, bytes, bytes, reads, pixels, 0);
+    }
+
     pub(super) fn submitted(&self, path: Path, size: u64, active: u64, read_bytes: u64, pixels: u64, staged: u64) {
         let mut t = self.traffic.lock().unwrap_or_else(PoisonError::into_inner);
         t.submissions = t.submissions.saturating_add(1);
