@@ -24,6 +24,11 @@ decodes, the fraction of canvas touched by a difference on any plane was
 | moving | 10.44% | 13.97% | 18.77% | 52.40% |
 | title | 3.97% | 4.83% | 5.24% | 8.23% |
 
+A dense grain control touched 100% of all four grids across 59 pairs.
+The 239-pair mixed sequence, which reuses the four scenes and includes
+cuts, touched 13.54% of pack groups versus 32.54% for their rectangle.
+Do not count this sequence as independent scene evidence.
+
 These post-render measurements include the partial last row. They give
 neither a semantic hit rate nor a GPU timing. Require zero missed pixels,
 at least 1.1× geometric mean speedup on sparse draws, at most 2% dense
