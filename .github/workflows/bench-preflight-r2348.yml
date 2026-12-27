@@ -1,0 +1,38 @@
+name: Export benchmark preflight controls
+on:
+  push:
+    branches: [10wh/astra20b-process-ci-bench-gate-r2348]
+
+permissions:
+  contents: read
+
+jobs:
+  controls:
+    if: github.repository == 'arnav-hiwarkar/effectcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 486c019cdd8cf24e9835091876913c64e688c9b6
+          path: generator
+          sparse-checkout: bench
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: b37afe02cf29146e8a8a12b7387a45f8f9a58d0e
+          path: census
+          sparse-checkout: bench
+          persist-credentials: false
+      - name: Check CLI identity, stock receipts and seeded regression verdicts
+        env:
+          BENCH: ${{ runner.temp }}/bench
+          PYTHONPATH: ${{ github.workspace }}/census/bench:${{ github.workspace }}/generator/bench
+        shell: bash
+        run: |
+          python3 bench/test_ci_gate.py 2>&1 | tee "$RUNNER_TEMP/controls.log"
+          grep -E '^Ran [1-9][0-9]* tests? in ' "$RUNNER_TEMP/controls.log"
