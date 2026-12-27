@@ -1113,6 +1113,13 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
     }
 
+    /// Planning and replay share the same stable-input address. A memoized
+    /// unknown stays unknown. A stale generation requires a fresh walk.
+    fn group_key(&self, frames: Range<u64>, plan: &StreamKeys) -> Option<u128> {
+        let planned = plan.actions.as_ref().and_then(|memo| memo.address(&frames, self.kept.cache));
+        planned.unwrap_or_else(|| self.piece_key(frames, &plan.frames, plan.on))
+    }
+
     /// `pieces` with the groups to make that show what an earlier one does set apart, to be taken
     /// from the cache once that one is in it. `lanes`: the groups encoded side by side.
     fn with_repeats(&self, pieces: Vec<Piece>, lanes: usize) -> Vec<Piece> {
@@ -1134,9 +1141,9 @@ impl<'c, 'a> Stream<'c, 'a> {
         }
         let made;
         let keys = match self.keys.get().filter(|keys| keys.on == on) {
-            Some(keys) => &keys.frames,
+            Some(keys) => keys,
             None => {
-                made = self.frame_keys(on);
+                made = StreamKeys { on, frames: self.frame_keys(on), actions: None, recurring_files: false };
                 &made
             }
         };
@@ -1153,7 +1160,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 .into_par_iter()
                 .map(|g| {
                     let first = start + g * n;
-                    self.piece_key(first..(first + n).min(end), keys, on)
+                    self.group_key(first..(first + n).min(end), keys)
                 })
                 .collect();
             let again: Vec<bool> = groups.into_iter().map(|key| key.is_some_and(|key| !seen.insert(key))).collect();
@@ -1166,7 +1173,7 @@ impl<'c, 'a> Stream<'c, 'a> {
     fn again(&self, frames: Range<u64>) -> Result<Piece, GroupMissStage> {
         let on = self.cx.choice().ok_or(GroupMissStage::KeyUnavailable)?.renderer;
         let keys = self.keys.get().filter(|keys| keys.on == on).ok_or(GroupMissStage::KeyUnavailable)?;
-        let key = self.piece_key(frames.clone(), &keys.frames, on).ok_or(GroupMissStage::KeyUnavailable)?;
+        let key = self.group_key(frames.start..frames.end, keys).ok_or(GroupMissStage::KeyUnavailable)?;
         if !lock(&self.kept.done).contains(&key) {
             return Err(GroupMissStage::NotStored);
         }

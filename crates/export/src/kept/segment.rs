@@ -170,8 +170,7 @@ impl Stream<'_, '_> {
         if self.cx.choice()?.renderer != plan.on {
             return None;
         }
-        let planned = plan.actions.as_ref().and_then(|memo| memo.address(&(start..end), self.kept.cache));
-        if planned.unwrap_or_else(|| self.piece_key(start..end, &plan.frames, plan.on))? != key {
+        if self.group_key(start..end, plan)? != key {
             return None;
         }
         let packets = usize::try_from(frames).ok()?.checked_mul(self.per_frame)?;
