@@ -90,3 +90,27 @@ class DeferredEvidence(unittest.TestCase):
                 (root / "capture.jsonl").write_text("".join(json.dumps(row) + "\n" for row in change))
                 with self.assertRaises(ValueError):
                     read_capture(root, source)
+
+
+class Offload(unittest.TestCase):
+    def test_render_overlap_limits_encoder_savings(self):
+        from hardware_rd import encoder_ceiling
+
+        row = dict(wall_us=12_000_000, stages_s=dict(job=10, render=9, encode=8, write=1))
+        self.assertAlmostEqual(encoder_ceiling(row), 12 / 11)
+        row["stages_s"]["render"] = 1
+        self.assertAlmostEqual(encoder_ceiling(row), 12 / 4)
+        for update in (dict(job=13), dict(write=None), dict(encode_write=1), dict(encode=float("nan"))):
+            self.assertIsNone(encoder_ceiling(dict(row, stages_s=dict(row["stages_s"], **update))))
+
+    def test_missing_cpu_sample_cannot_become_an_idle_core_claim(self):
+        from hardware_rd import resources
+
+        row = dict(wall_us=500_000, frames=100, child_cpu_us=1_500_000, pictures_per_output=2)
+        result = resources([row] * 10)
+        self.assertEqual(result["average_cores"], 3)
+        self.assertEqual(result["child_cpu_ms_per_frame"], 15)
+        self.assertIsNone(result["model_free_encoder_speed"])
+        result = resources([row] * 9 + [dict(row, child_cpu_us=None)])
+        self.assertIsNone(result["average_cores"])
+        self.assertEqual(result["pictures_per_output"], 2)

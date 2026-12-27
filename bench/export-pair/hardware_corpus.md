@@ -47,3 +47,20 @@ refusal cannot write a candidate. VideoToolbox additionally keeps only
 admitted rates meeting the same-target screen on **every** scene.
 `candidate.json` is an offline result. The driver never installs it,
 enables a device, or relaxes automatic selection.
+
+### CPU demand alongside hardware timings
+
+Each run on a host with child resource accounting records user plus system
+CPU microseconds for the synchronous export and reaped descendants. The
+scoring pass reports median CPU milliseconds per frame, average occupied
+cores, packets fed and pictures emitted per output. Missing child CPU time
+on any repeat leaves the CPU fields unknown. Driver work outside the child
+tree and physical engine occupancy require independent device telemetry.
+
+The hardware example also reports stage busy seconds. For process wall P,
+job wall J, encoder time E and the largest rendering, writing or audio time
+R, the free-encoder model estimates P / (P − min(E, J − R)). This assumes
+unchanged work outside the encoder and allows the retained stages to overlap.
+It excludes missing, fused or inconsistent timers. The median of these
+conditional estimates is diagnostic only. Neither it nor the CPU counters
+can qualify a calibration row.

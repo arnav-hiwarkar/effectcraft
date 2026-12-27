@@ -137,6 +137,52 @@ def verify_run(row, arm, index, frames, renderer):
         raise ValueError("unexpected encoder choice, probe or passthrough")
 
 
+def child_cpu():
+    # One synchronous export at a time. Include descendants reaped by the
+    # exporter. Scoring, source hashing and the Python parent are outside.
+    try:
+        import resource
+    except ImportError:
+        return None
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return round((usage.ru_utime + usage.ru_stime) * 1e6)
+
+
+def encoder_ceiling(row):
+    """Conditional process speed with free encoding, unchanged other stages."""
+    stages = row.get("stages_s")
+    if not stages or stages.get("encode_write") is not None:
+        return None
+    elapsed = row["wall_us"] / 1e6
+    job, render, encode, write = (stages.get(key) for key in ("job", "render", "encode", "write"))
+    audio = stages.get("audio")
+    if audio is None:
+        audio = 0
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
+           for v in (elapsed, job, render, encode, write, audio)):
+        return None
+    if not 0 < max(render, encode, write, audio) <= job <= elapsed:
+        return None
+    # Savings cannot exceed encoder busy time. Overlapping retained stages
+    # must still fit within the job. Never sum concurrent stage durations.
+    saved = min(encode, job - max(render, write, audio))
+    return elapsed / (elapsed - saved) if saved < elapsed else None
+
+
+def resources(rows):
+    def observed(values):
+        return median(values) if all(v is not None for v in values) else None
+
+    cpu = [r.get("child_cpu_us") for r in rows]
+    counted = all(type(v) is int and v > 0 for v in cpu)
+    return dict(
+        child_cpu_ms_per_frame=median(v / r["frames"] / 1000 for v, r in zip(cpu, rows)) if counted else None,
+        average_cores=median(v / r["wall_us"] for v, r in zip(cpu, rows)) if counted else None,
+        pictures_per_output=observed([r.get("pictures_per_output") for r in rows]),
+        packets_per_output=observed([r.get("packets_per_output") for r in rows]),
+        model_free_encoder_speed=observed([encoder_ceiling(r) for r in rows]))
+
+
 def capture(args, directory, *, env=None, calibration=None, observe=None):
     validate(args)
     helper = Path(args.probe.partition("=")[2])
@@ -163,10 +209,13 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
                 cmd = ([args.software.resolve(), "--control", "-"] if arm == "base"
                        else [args.hardware.resolve(), "--probe", args.probe])
                 cmd += [args.project.resolve(), args.comp, movie, args.codec, str(target)]
+                before = child_cpu()
                 start = time.monotonic_ns()
                 receipt = subprocess.check_output(cmd, timeout=3600, env=env)
                 wall = (time.monotonic_ns() - start) // 1000
+                after = child_cpu()
                 row = json.loads(receipt)
+                row["child_cpu_us"] = after - before if before is not None and after is not None and after > before else None
                 renderer = renderer or row["renderer_identity"]
                 row.update(wall_us=wall, movie_sha256=digest(movie), index=index)
                 verify_run(row, arm, index, args.frames, renderer)
@@ -241,6 +290,9 @@ def evaluate(directory, reference, reducer, receipt, planes=None, expected=None)
         emit(**header, capture_sha256=before[0], model="vmaf_v0.6.1")
         for record in records[1:-1]:
             emit(**record)
+        groups = {}
+        for record in records[1:-1]:
+            groups.setdefault((record["arm"], record["target"]), []).append(record["run"])
         for arm, target, movie, wall in samples:
             retained = planes / f"{target}-{arm}.i420" if planes else None
             result = score(movie, args, Path(td), retained)
@@ -248,7 +300,8 @@ def evaluate(directory, reference, reducer, receipt, planes=None, expected=None)
                 control = result, wall
             else:
                 screens[target] = screen(*control, result, wall)
-            emit(arm=arm, target=target, median_wall_us=wall, **result)
+            emit(arm=arm, target=target, median_wall_us=wall,
+                 resources=resources(groups[arm, target]), **result)
             points.append(" ".join(map(str, [arm, target, result["video_bytes"], wall, *result["quality"]])))
         # A clipped or nonmonotone BD curve must not erase the per-target evidence.
         emit(same_target=screens)

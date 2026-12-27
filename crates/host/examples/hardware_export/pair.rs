@@ -41,6 +41,11 @@ pub(super) fn report(timing: &RenderTiming, elapsed: f64, before: GopStats, afte
     let packets_per_output = packets as f64 / timing.frames as f64;
     let row = json!({
         "renderer_identity":renderer_identity(&timing.renderer),
+        "stages_s": {
+            "job": timing.wall_seconds, "render": timing.render_seconds,
+            "encode": timing.encode_seconds, "write": timing.write_seconds,
+            "audio": timing.audio_seconds, "encode_write": timing.encode_write_seconds
+        },
         "calibration_key":calibration_key,
         "frames":timing.frames, "render_call_s":elapsed, "encoder":timing.encoder, "renderer":timing.renderer,
         "choice":movie.choice, "probe":movie.probe, "seeks":seeks,
