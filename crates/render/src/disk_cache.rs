@@ -2297,6 +2297,14 @@ impl DiskCache {
         self.index.lock().is_ok_and(|index| index.encoded != 0)
     }
 
+    /// Before copying a speculative input, leave half the encoded queue for
+    /// completed streams. This is a hint only. Admission checks the queue
+    /// again under its lock after the caller has assembled the entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spare_encoded_room(&self, bytes: usize) -> bool {
+        self.queue.0.lock().is_ok_and(|q| q.purges == 0 && q.job_bytes.saturating_add(bytes) <= ENCODED_QUEUE_BYTES / 2)
+    }
+
     /// Size hint for scheduling encoded reads. A replacement can change this
     /// before the read, so the reader also checks its own open file.
     pub fn encoded_bytes(&self, key: u128) -> Option<u64> {

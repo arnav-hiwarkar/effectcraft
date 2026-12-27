@@ -63,12 +63,8 @@ impl<'c, 'a> Stream<'c, 'a> {
         if bytes == 0 || bytes > cx.options.cache_budget.unwrap_or(usize::MAX).min(16 << 20) {
             return None;
         }
-        let keys = self.keys.get_or_init(|| StreamKeys {
-            on: JobRenderer::Cpu,
-            frames: self.frame_keys(JobRenderer::Cpu),
-            actions: None,
-            recurring_files: false,
-        });
+        let on = JobRenderer::Cpu;
+        let keys = self.keys.get_or_init(|| StreamKeys { on, frames: self.frame_keys(on), actions: None, recurring_files: false });
         if keys.on != JobRenderer::Cpu || !keys.frames.stable_inputs() {
             return None;
         }
@@ -128,6 +124,9 @@ impl Inputs<'_, '_, '_> {
             return;
         }
         try_keep(&kept.room, &kept.done, key, cost, || {
+            if !kept.cache.spare_encoded_room(self.bytes) {
+                return false;
+            }
             let packet = |data: &[u8], after| EncodedPacket { data: data.to_vec(), key: true, offset: 0, after };
             let unit = EncodedUnit { packets: vec![packet(&p.y, 1), packet(&p.u, 2), packet(&p.v, 3)] };
             kept.cache.put_encoded_with_limit(key, unit, &ReadFiles::default(), kept.cache.drop_generation(), kept.started, cost)
