@@ -62,6 +62,7 @@ mod out;
 pub mod peak;
 mod pipeline;
 pub mod plan;
+mod png_arena;
 mod png_cycle;
 mod preset;
 mod prior;
@@ -852,7 +853,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
                             slot.packed(&px, &cx.matte_hits)?
                         } else {
                             let mut buf = std::io::Cursor::new(Vec::new());
-                            write_pixels(&mut buf, &px, output)?;
+                            write_pixels(cx, &mut buf, &px, output)?;
                             std::borrow::Cow::Owned(buf.into_inner())
                         };
                         let n = write_all(run_of(*k), &data)?;
@@ -1021,7 +1022,7 @@ fn write_still<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, img: Im
                 let matte: Vec<u8> = img.data.par_iter().with_min_len(16 * 1024).map(sequence_matte::coverage8).collect();
                 return write_samples(file, &matte, image::ExtendedColorType::L8, output);
             }
-            write_pixels(file, &cx.pixels(&img, comp, channels, w, h), output)
+            write_pixels(cx, file, &cx.pixels(&img, comp, channels, w, h), output)
         }
     }
 }
@@ -1037,7 +1038,7 @@ fn pixel_channels(output: StillOutput) -> Option<Channels> {
 }
 
 /// Write one image file from its pixels ([`pixel_channels`]).
-fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], output: StillOutput) -> Result<()> {
+fn write_pixels<W: std::io::Write + std::io::Seek>(cx: &Cx, file: &mut W, px: &[u8], output: StillOutput) -> Result<()> {
     let StillOutput { format: fmt, channels, size: (w, h), quality, .. } = output;
     use image::{ExtendedColorType, ImageEncoder};
     match fmt {
@@ -1048,6 +1049,12 @@ fn write_pixels<W: std::io::Write + std::io::Seek>(file: &mut W, px: &[u8], outp
                 .map_err(|e| ExportError::Encode(e.to_string()))
         }
         OutputFormat::PngSequence | OutputFormat::TiffSequence | OutputFormat::TargaSequence => {
+            if fmt == OutputFormat::PngSequence
+                && channels == Channels::Rgb
+                && let Some(arena) = cx.png_arena.get_or_init(png_arena::Arena::configured)
+            {
+                return arena.with_rgb(px, output.parallel, |rgb| write_samples(file, rgb, ExtendedColorType::Rgb8, output));
+            }
             let (data, ct) = match channels {
                 Channels::Rgba => return write_samples(file, px, ExtendedColorType::Rgba8, output),
                 Channels::Rgb if output.parallel => {

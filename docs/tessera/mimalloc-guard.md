@@ -94,3 +94,49 @@ For each regime alternate the two process orders, measure external elapsed time,
 | Odd geometry | Check crop, padding, stride and the final row against the same format on the ordinary CLI. |
 
 A tenfold gain from page reuse alone would require eliminating at least 90% of baseline elapsed time. Look for that only in a demonstrated page-fault or reclaim bottleneck. More retained pages can worsen reclaim. No broad cold-export speedup is established.
+
+## H04 three-arm screen
+
+Use a clean Linux checkout and both executables from the same build above.
+Record the source commit and executable hashes at build time. Keep input
+projects and their media immutable. The runner checks the executable and
+project hashes before every launch. It trusts the builder's commit attribution
+and does not fingerprint external media.
+
+```sh
+dir=target/release
+printf '{"commit":"%s","stock":{"file":"effectcraft-cli","sha256":"%s"},"mi":{"file":"effectcraft-export-mi","sha256":"%s"}}\n' \
+  "$(git rev-parse HEAD)" "$(sha256sum "$dir/effectcraft-cli" | cut -d' ' -f1)" \
+  "$(sha256sum "$dir/effectcraft-export-mi" | cut -d' ' -f1)" > "$dir/build.json"
+python3 -B bench/allocator_ab.py "$dir/build.json" corpus/*.ecproj > h04.jsonl
+```
+
+Use the full generated census, including cards4k, moving4k, demo, title,
+grid, footage, mattes, motion blur, odd dimensions and heavy scenes. Provide
+one default composition per project. Retain rejected rows. Every project runs
+RGB PNG, RGBA PNG and H.264 separately. Each of six repetitions starts with
+empty per-arm disk caches, then repeats each job against its own cache.
+Both use fresh processes. Cold refers to the application cache only.
+Iterative means an unchanged project with a primed cache. Check reused frame
+counts before inferring cache hits. Cuts-only and hardware are unmeasured.
+
+The third arm runs the stock CLI with `EFFECTCRAFT_PNG_RGB_ARENA=1`.
+Only 8-bit RGB PNG packing can reuse scratch. Idle capacity is bounded to
+64 MiB per job, in addition to live buffers. This experiment does not reserve
+stage credits for retained pages. Inspect stderr hits, process peaks and
+minor faults. A 3840×2160 RGB buffer holds 24,883,200 bytes. Two fit at
+that capacity. Reuse still writes every pixel. RGBA PNG and H.264 are
+negative controls. The stock run always precedes mimalloc to seed its
+guard. Arena position rotates. Guard overhead and admission changes are
+part of the measured executable comparison. Order and filesystem warmth
+can bias small differences.
+
+Require identical file names, counts and bytes across arms, repeats and
+cache states. Process wall includes startup and drain. Faults cover waited
+children. VmHWM covers only the CLI. Evaluate each scene and regime separately.
+A qualifying arm needs at least five trials, median paired stock/arm wall
+ratio ≥1.15 and every arm/stock peak ratio ≤1.10. Prefer qualifying mimalloc.
+Otherwise divide the median fractional stock wall saved by arena by the
+corresponding mimalloc saving. Kill arena below 50%. Withhold promotion
+without a positive denominator or observed reuse in every trial. A guard
+refusal invalidates the comparison. No automatic change to defaults.
