@@ -26,6 +26,38 @@ struct Quality {
     independent_decode_and_metadata_passed: bool,
 }
 
+impl Quality {
+    fn qualifies(&self) -> bool {
+        self.points >= 4
+            && self.independent_decode_and_metadata_passed
+            && self.median_speed_vs_patched_sw >= 1.5
+            && self.worst_scene_bd_pct_yuv.iter().all(|&v| v > -100.0 && v <= 2.0)
+    }
+}
+
+/// Trusted installation data. Never selects a program or supplies arguments.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledCalibration {
+    pub api: String,
+    pub generation: String,
+    pub render_node: Option<u16>,
+    quality: Vec<Quality>,
+}
+
+impl InstalledCalibration {
+    pub fn qualified(&self) -> bool {
+        !self.generation.trim().is_empty()
+            && self.render_node.is_none_or(|n| (100..=999).contains(&n))
+            && (1..=256).contains(&self.quality.len())
+            && self.quality.iter().all(|q| q.key.len() == 16 && u64::from_str_radix(&q.key, 16).is_ok() && q.qualifies())
+    }
+
+    pub fn accepts(&self, key: u64) -> bool {
+        self.qualified() && self.quality.iter().filter(|q| u64::from_str_radix(&q.key, 16) == Ok(key)).count() == 1
+    }
+}
+
 impl Profile {
     fn lane(&self, key: u64) -> Option<Lane> {
         let keys = [u64::from_str_radix(&self.keys[0], 16).ok()?, u64::from_str_radix(&self.keys[1], 16).ok()?];
@@ -35,12 +67,7 @@ impl Profile {
             return None;
         }
         for (i, q) in self.quality.iter().enumerate() {
-            if q.key != self.keys[i]
-                || q.points < 4
-                || !q.independent_decode_and_metadata_passed
-                || q.median_speed_vs_patched_sw < 1.5
-                || q.worst_scene_bd_pct_yuv.iter().any(|&v| v <= -100.0 || v > 2.0)
-            {
+            if q.key != self.keys[i] || !q.qualifies() {
                 return None;
             }
         }
@@ -120,6 +147,20 @@ mod tests {
                 independent_decode_and_metadata_passed: true,
             }),
         }
+    }
+
+    #[test]
+    fn automatic_admission_requires_one_exact_qualified_point() {
+        let [mut q, _] = profile().quality;
+        q.key = "000000000000000a".into();
+        let mut table = InstalledCalibration { api: "qsv".into(), generation: "test".into(), render_node: None, quality: vec![q] };
+        assert!(table.accepts(10));
+        assert!(!table.accepts(11));
+        table.quality[0].points = 3;
+        assert!(!table.accepts(10));
+        table.quality[0].points = 4;
+        table.quality[0].independent_decode_and_metadata_passed = false;
+        assert!(!table.accepts(10));
     }
 
     #[test]

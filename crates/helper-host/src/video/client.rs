@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::time::{Duration, Instant};
 
 mod fleet;
+pub use fleet::InstalledCalibration;
 mod isolation;
 mod patch;
 mod pressure;
@@ -83,6 +84,8 @@ pub enum VideoError {
     },
     /// Another process bridge in this host owns the hardware session.
     EngineBusy,
+    /// The complete live request differs from installed quality evidence.
+    Uncalibrated,
     /// This device and driver have repeatedly stopped a named helper.
     DeviceBlocked,
     /// The same plan was recently refused by this device.
@@ -101,6 +104,7 @@ impl std::fmt::Display for VideoError {
         match self {
             VideoError::Job { code, message } => write!(f, "the video encoder refused the job ({code:?}): {message}"),
             VideoError::Helper(why) | VideoError::Request(why) => f.write_str(why),
+            VideoError::Uncalibrated => f.write_str("no matching hardware quality calibration"),
             VideoError::EngineBusy => f.write_str("hardware video bridge already reserved"),
             VideoError::DeviceBlocked => f.write_str("video device blocked after repeated helper failures, retry in Settings"),
             VideoError::CachedUnsupported => f.write_str("video probe recently refused these settings as unsupported"),
@@ -423,6 +427,7 @@ pub struct VideoHelper<'a> {
     conn: Option<Conn>,
     adapter: Option<isolation::Adapter>,
     active_device: Option<String>,
+    calibration: Option<Arc<InstalledCalibration>>,
     pair_frames: Option<u64>,
     pair_key: Option<u64>,
     shared: Option<Shared>,
@@ -517,6 +522,7 @@ impl<'a> VideoHelper<'a> {
             conn: Some(conn),
             adapter,
             active_device: None,
+            calibration: None,
             pair_frames: None,
             pair_key: None,
             shared,
@@ -550,6 +556,11 @@ impl<'a> VideoHelper<'a> {
     /// Only the host's explicit live bitrate probe routes opt into paired dispatch.
     pub fn set_pair_frames(&mut self, frames: u64) {
         self.pair_frames = Some(frames);
+    }
+
+    /// Require installation evidence for the exact device and wire plan before encode.open.
+    pub fn require_calibration(&mut self, calibration: Arc<InstalledCalibration>) {
+        self.calibration = Some(calibration);
     }
 
     /// Opaque settings generation for the operator's paired throughput trial.
@@ -714,7 +725,13 @@ impl<'a> VideoHelper<'a> {
         // The process bridge runs its hardware probe on encode.open.
         // Reserve before allocating the exchange or sending the request.
         let paired_vt = videotoolbox && vt.is_some();
-        let key = self.pair_frames.and_then(|frames| probe.as_ref()?.pair_key(frames));
+        let generation = self.calibration.as_ref().map(|c| c.generation.as_str());
+        let key = self.pair_frames.and_then(|frames| probe.as_ref()?.pair_key(frames, generation));
+        if let Some(c) = &self.calibration
+            && (!device.api.eq_ignore_ascii_case(&c.api) || !key.is_some_and(|k| c.accepts(k)))
+        {
+            return Err(VideoError::Uncalibrated);
+        }
         let gated = process_bridge || (paired_vt && std::env::var_os("EFFECTCRAFT_HW_PAIR_V1").is_some());
         let engine = gated.then(|| fleet::BridgePermit::acquire(key)).transpose()?;
         self.pair_key = key;

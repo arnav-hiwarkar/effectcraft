@@ -1,5 +1,5 @@
 //! Export a composition through a video helper program, for people who write or test one
-//! (`docs/video-helper-protocol.md`). EffectCraft itself never starts a video helper.
+//! (`docs/video-helper-protocol.md`). The software control bypasses automatic hardware selection.
 //!
 //! `hardware_export HELPER PROJECT COMP OUTPUT h264|hevc [KBPS [--vt-quality-permille=Q]]`; with `-` for HELPER the built-in
 //! encoder runs, to compare. It prints which encoder ran and, when it was not the helper, why.
@@ -56,13 +56,15 @@ fn run() -> Result<(), String> {
         _ => return Err(usage.into()),
     };
     let mut s = effectcraft_host::headless_session();
-    if probe {
+    if helper == "-" && !probe {
+        s.exporter = Some(Arc::new(effectcraft_host::FileExporter::default()));
+    } else if probe {
         if quality.is_some() || rest.len() != 1 {
             return Err("the pair trial requires explicit bitrate control".into());
         }
         let encoder = VideoHelperEncoder::from_adapters(vec![pair::adapter(helper)?])?;
         s.exporter = Some(Arc::new(HardwareExporter::new(encoder)));
-    } else if helper != "-" {
+    } else {
         let program = std::path::absolute(helper).map_err(|e| e.to_string())?;
         let mut encoder = VideoHelperEncoder::new(move || {
             let mut c = Command::new(&program);
