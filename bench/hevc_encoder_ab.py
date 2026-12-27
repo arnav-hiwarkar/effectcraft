@@ -86,18 +86,19 @@ def summarize(rows, base, test):
         cells.setdefault(row["clip"], {}).setdefault(row["qp"], {}).setdefault(row["arm"], []).append(row)
     clips = []
     for clip, qps in cells.items():
-        cpu, wall, curves = [], [], {base: [], test: []}
+        cpu, wall, same, curves = [], [], 0, {base: [], test: []}
         for qp, arms in sorted(qps.items()):
             pairs = list(zip(sorted(arms[base], key=lambda r: r["rep"]), sorted(arms[test], key=lambda r: r["rep"]), strict=True))
             cpu.append(median(a["cpu_s"] / b["cpu_s"] for a, b in pairs))
             wall.append(median(a["wall_s"] / b["wall_s"] for a, b in pairs))
+            same += arms[base][0]["sha256"] == arms[test][0]["sha256"]
             for arm in (base, test):
                 if len({r["sha256"] for r in arms[arm]}) != 1:
                     raise ValueError(f"{clip} QP {qp}: {arm} is not deterministic")
                 first = next(r for r in arms[arm] if "psnr" in r)
                 curves[arm].append((first["bytes"], first["psnr"]))
         bd = [bd_rate(*([(r, q[plane]) for r, q in curves[arm]] for arm in (base, test))) for plane in range(3)]
-        clips.append(dict(clip=clip, cpu=geomean(cpu), worst_cpu=min(cpu), wall=geomean(wall), bd=bd))
+        clips.append(dict(clip=clip, cpu=geomean(cpu), worst_cpu=min(cpu), wall=geomean(wall), bd=bd, same=same, cells=len(qps)))
     return clips
 
 
@@ -116,6 +117,8 @@ def report(clips, base, test):
     means = [[c["bd"][p] for c in clips if c["bd"][p] is not None] for p in range(3)]
     print(f"{'geometric mean':28}{geomean(c['cpu'] for c in clips):7.3f}{min(c['worst_cpu'] for c in clips):7.3f}"
           f"{geomean(c['wall'] for c in clips):7.3f}  " + " ".join(percent(sum(m) / len(m) if m else None) for m in means))
+    same, cells = (sum(c[k] for c in clips) for k in ("same", "cells"))
+    print(f"same bytes in {same} of {cells} cells" + ("; unless the change is meant to be exact, check the builds" if same == cells else ""))
     print("BD-rate means cover", " / ".join(f"{len(m)} of {len(clips)}" for m in means), "clips")
 
 

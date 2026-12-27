@@ -28,6 +28,7 @@ class HevcEncoderAb(unittest.TestCase):
         clip, = summarize(rows("old", 100, 4.0) + rows("new", 101, 2.0), "old", "new")
         self.assertAlmostEqual(clip["cpu"], 2)
         self.assertGreater(clip["bd"][0], 0)
+        self.assertEqual(clip["same"], 4)
 
     def test_an_encoder_that_changes_its_mind_is_refused(self):
         again = [dict(r, rep=1, sha256="b") for r in rows("new", 100, 2.0)]

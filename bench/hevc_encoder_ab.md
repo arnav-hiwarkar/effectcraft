@@ -15,6 +15,8 @@ revision, the same source as 0.27.1. The other builds exist only through
 ## Build
 
 Copy `hevc_encoder_ab.rs` into `crates/video/examples/` of each craft-libs tree.
+**Give each tree its own `CARGO_TARGET_DIR`.** In a shared one Cargo takes the
+library of the first tree for all of them, and every arm is the same encoder.
 The workspace's ordinary `dev` profile already compiles `craft-video` at
 opt-level 3 and keeps its debug assertions, which check that the decision and
 the arithmetic coder end every block in the same state. Both sides pay for them.
