@@ -342,25 +342,28 @@ impl Cx<'_> {
     /// or reordered. Each requested sample has its own certified geometry.
     pub(super) fn tile_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input) -> Option<Vec<Pixels>> {
         let (_, pictures) = self.tile_movie(comp, ks, None, size, input)?;
-        let mut out = Vec::with_capacity(ks.len());
-        let mut pictures = pictures.into_iter().peekable();
-        while let Some(first) = pictures.next() {
-            let mut count = 1;
-            while pictures.next_if(|p| Arc::ptr_eq(&first, p)).is_some() {
-                count += 1;
-            }
-            // The movie path shares consecutive equal pictures. Move each
-            // allocation once, keeping one encoder input per requested index.
-            match Arc::try_unwrap(first).ok()? {
-                Pixels::Yuv420(_, frame) => {
-                    let shared = Arc::new(frame);
-                    out.extend((0..count).map(|_| Pixels::Held420(Arc::clone(&shared))));
-                }
-                Pixels::Hevc10(p) => out.extend((0..count).map(|_| Pixels::Hevc10(Arc::clone(&p)))),
-                _ => return None,
+        // A pulse can separate two owners of the same allocation. Drop
+        // all duplicates before moving any planes. The certificate bounds
+        // the identity search to at most 64 pictures.
+        let mut unique = Vec::new();
+        let mut slots = Vec::with_capacity(ks.len());
+        for picture in pictures {
+            if let Some(i) = unique.iter().position(|p| Arc::ptr_eq(p, &picture)) {
+                slots.push(i);
+            } else {
+                slots.push(unique.len());
+                unique.push(picture);
             }
         }
-        Some(out)
+        let mut inputs = Vec::with_capacity(unique.len());
+        for picture in unique {
+            inputs.push(match Arc::try_unwrap(picture).ok()? {
+                Pixels::Yuv420(_, frame) => Pixels::Held420(Arc::new(frame)),
+                Pixels::Hevc10(p) => Pixels::Hevc10(p),
+                _ => return None,
+            });
+        }
+        slots.into_iter().map(|i| inputs[i].share()).collect()
     }
 
     pub(super) fn tile_movie(
@@ -391,6 +394,9 @@ impl Cx<'_> {
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
+        // Index only pictures already held by this pass. Never pin a
+        // released tail or remember its pose after donating its storage.
+        let mut earlier: Option<(&[Card], usize)> = None;
         let mut held = 0;
         let mut converted = 0;
         for now in poses.iter().skip(usize::from(old.is_some())) {
@@ -398,10 +404,18 @@ impl Cx<'_> {
                 return None;
             }
             if old != Some(now.as_slice()) {
-                let (cells, next, same) = Grid::convert(self, comp, (w, h), old.zip(picture.take()), now, mode, input)?;
-                converted += cells;
-                held += usize::from(same);
-                picture = Some(next);
+                if let Some((pose, i)) = earlier
+                    && pose == now.as_slice()
+                {
+                    picture = Some(Arc::clone(&out[i]));
+                    held += 1;
+                } else {
+                    let (cells, next, same) = Grid::convert(self, comp, (w, h), old.zip(picture.take()), now, mode, input)?;
+                    converted += cells;
+                    held += usize::from(same);
+                    picture = Some(next);
+                }
+                earlier = old.zip(out.len().checked_sub(1));
             } else {
                 held += 1;
             }
@@ -491,6 +505,44 @@ mod tests {
             nested_switches: true,
             sink: None,
             options: JobOptions { strict_footage: true, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn a_return_after_a_pulse_shares_nonadjacent_movie_and_gop_planes_in_sample_order() {
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (depth, input, a, b) in [
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::Eight.into()), 0, 2),
+            // The second pose adds just one sub-byte pixel.
+            (BitDepth::Bpc32, Input::Main10 { share_with_gop: false }, 2, 3),
+            (BitDepth::Bpc16, Input::Main10 { share_with_gop: true }, 2, 3),
+        ] {
+            let (project, id) = scene(depth);
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let order = [a, a, b, b, a, b, a];
+            let (_, movie) = cx.tile_movie(comp, &order, None, size, input).unwrap();
+            let gop = cx.tile_gop(comp, &order, size, input).unwrap();
+            assert_eq!(gop.len(), order.len());
+            assert!(!Arc::ptr_eq(&movie[0], &movie[2]));
+            for (i, k) in order.into_iter().enumerate() {
+                let slot = if k == a { 0 } else { 2 };
+                assert!(Arc::ptr_eq(&movie[i], &movie[slot]));
+                match (&gop[i], &gop[slot], movie[slot].as_ref()) {
+                    (Pixels::Held420(p), Pixels::Held420(q), Pixels::Yuv420(_, frame)) => {
+                        assert!(Arc::ptr_eq(p, q));
+                        assert_eq!(p.as_ref(), frame);
+                    }
+                    (Pixels::Hevc10(p), Pixels::Hevc10(q), Pixels::Hevc10(frame)) => {
+                        assert!(Arc::ptr_eq(p, q));
+                        assert_eq!(p, frame);
+                    }
+                    _ => panic!(),
+                }
+            }
         }
     }
 
