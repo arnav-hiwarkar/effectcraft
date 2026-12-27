@@ -1,5 +1,6 @@
 //! One process per measured export. The ordinary CLI only samples on request.
 
+#[cfg(target_os = "linux")]
 use std::io::Write;
 
 #[cfg(target_os = "linux")]
@@ -193,100 +194,144 @@ fn credit_report() -> Value {
     })
 }
 
+// Prepare the nested maps and success strings before the drain observation.
+// Moving the stage receipt avoids serializing its Value tree a second time.
 #[cfg(target_os = "linux")]
-fn report(args: &Args, failed: bool) -> Option<Value> {
-    if guarded() {
-        return peak::receipt().map(guarded_report);
-    }
-    args.flag("--peak-rss").then(|| {
-        let at = if failed { Checkpoint::ErrorReport } else { Checkpoint::Drain };
-        let peak = baseline_peak(&BASELINE_LOSS, at, peak::read_peak);
-        let status = match peak {
-            Err(_) => "unavailable",
-            Ok(_) if failed => "failed_export",
-            Ok(_) => "baseline",
-        };
+fn prepare(guard: bool) -> Value {
+    let mut memory = if guard {
         json!({
-            "allocator": "system", "metric": "linux_process_vm_hwm", "peak_kib": peak.ok(),
-            "telemetry_lost": peak.is_err(), "first_loss_at": peak.err().map(checkpoint_name),
-            "credits": credit_report(), "status": status,
+            "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": "within_limit",
+            "first_excess_kib": null, "telemetry_lost": false,
+            "first_loss_at": null, "peak_before_loss_kib": null,
+            "batch_budget_bytes": null,
+            "pressure": {
+                "budget_requests": null, "rss_limited_requests": null,
+                "last_request_bytes": null, "last_request_peak_kib": null,
+                "first_below_batch_budget": {"request": null, "budget_bytes": null, "peak_kib": null},
+                "rss_ceiling_bytes": null,
+            },
+            "peak_kib": null, "system_peak_kib": null, "limit_kib": null,
         })
-    })
+    } else {
+        json!({
+            "allocator": "system", "metric": "linux_process_vm_hwm", "peak_kib": null,
+            "telemetry_lost": false, "first_loss_at": null, "status": "baseline",
+        })
+    };
+    memory["credits"] = credit_report();
+    memory
+}
+
+// Value's mutable string index can allocate a key even for an occupied entry.
+// Only fill existing slots on the successful path after observing VmHWM.
+#[cfg(target_os = "linux")]
+fn slot<'a>(obj: &'a mut Value, key: &str) -> Result<&'a mut Value, &'static str> {
+    obj.get_mut(key).ok_or("incomplete peak RSS receipt")
 }
 
 #[cfg(target_os = "linux")]
-fn guarded_report(r: peak::Receipt) -> Value {
-    let status = if r.first_excess_kib.is_some() {
-        "exceeded"
-    } else if r.unavailable || r.peak_kib.is_none() {
-        "unavailable"
+fn stamp_guard(memory: &mut Value, r: peak::Receipt) -> Result<(), &'static str> {
+    *slot(memory, "peak_kib")? = json!(r.peak_kib);
+    *slot(memory, "system_peak_kib")? = r.system_peak_kib.into();
+    *slot(memory, "limit_kib")? = r.limit_kib.into();
+    *slot(memory, "batch_budget_bytes")? = json!(r.batch_budget_bytes);
+    let pressure = slot(memory, "pressure")?;
+    *slot(pressure, "budget_requests")? = r.pressure.requests.into();
+    *slot(pressure, "rss_limited_requests")? = r.pressure.rss_limited.into();
+    *slot(pressure, "last_request_bytes")? = json!(r.pressure.last_request_bytes);
+    *slot(pressure, "last_request_peak_kib")? = json!(r.pressure.last_request_peak_kib);
+    *slot(pressure, "rss_ceiling_bytes")? = r.headroom().into();
+    let crossing = slot(pressure, "first_below_batch_budget")?;
+    if let Some(event) = r.pressure.first_contraction {
+        *slot(crossing, "request")? = event.request.into();
+        *slot(crossing, "budget_bytes")? = event.budget_bytes.into();
+        *slot(crossing, "peak_kib")? = event.peak_kib.into();
     } else {
-        "within_limit"
-    };
-    let pressure = r.pressure;
-    let contraction = pressure.first_contraction.map(|event| {
-        json!({"request": event.request, "budget_bytes": event.budget_bytes, "peak_kib": event.peak_kib})
-    });
-    json!({
-        "allocator": "mimalloc", "metric": "linux_process_vm_hwm", "status": status,
-        "first_excess_kib": r.first_excess_kib, "telemetry_lost": r.unavailable,
-        "first_loss_at": r.first_loss.map(|loss| checkpoint_name(loss.at)),
-        "peak_before_loss_kib": r.first_loss.and_then(|loss| loss.prior_peak_kib),
-        "batch_budget_bytes": r.batch_budget_bytes, "credits": credit_report(),
-        "pressure": {
-            "budget_requests": pressure.requests, "rss_limited_requests": pressure.rss_limited,
-            "last_request_bytes": pressure.last_request_bytes, "last_request_peak_kib": pressure.last_request_peak_kib,
-            "first_below_batch_budget": contraction, "rss_ceiling_bytes": r.headroom(),
-        },
-        "peak_kib": r.peak_kib, "system_peak_kib": r.system_peak_kib, "limit_kib": r.limit_kib,
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn report(_: &Args, _: bool) -> Option<Value> {
-    None
-}
-
-// Snapshot both variants at the same point, after drain and cache flush
-// but before the final progress line. Keep guard failures in error JSON.
-pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
-    #[cfg(target_os = "linux")]
-    if guarded() {
-        peak::enforce_at(Checkpoint::Drain).map_err(|e| Failure::Error(format!("{e} at queue drain. Output may already be published")))?;
+        *crossing = Value::Null;
     }
-    if let Some(memory) = report(args, false) {
-        if memory["peak_kib"].is_null() {
-            return Err(Failure::Error("process peak RSS unavailable at queue drain. Output may already be published".into()));
-        }
-        attach(response, args, memory);
+    if r.unavailable || r.peak_kib.is_none() {
+        memory["status"] = json!("unavailable");
+        memory["telemetry_lost"] = json!(r.unavailable);
+        memory["first_loss_at"] = json!(r.first_loss.map(|loss| checkpoint_name(loss.at)));
+        memory["peak_before_loss_kib"] = json!(r.first_loss.and_then(|loss| loss.prior_peak_kib));
+    }
+    if let Some(peak) = r.first_excess_kib {
+        memory["first_excess_kib"] = json!(peak);
+        memory["status"] = json!("exceeded");
     }
     Ok(())
 }
 
-pub(super) fn on_error(response: &mut Value, args: &Args, message: &mut String) {
-    // A worker that sees the stop flag first can report only "User Stopped".
-    // Retain the worker's own error and any cleanup details alongside the cause.
+#[cfg(target_os = "linux")]
+fn sample_report(memory: &mut Value, at: Checkpoint) -> Result<(), String> {
+    if guarded() {
+        let result = peak::enforce_at(at);
+        let r = peak::receipt().ok_or("missing process peak guard")?;
+        stamp_guard(memory, r)?;
+        result.map_err(|e| e.to_string())?;
+        if r.unavailable || r.peak_kib.is_none() || r.first_excess_kib.is_some() {
+            return Err("process peak RSS guard refused final receipt".into());
+        }
+        return Ok(());
+    }
+    match baseline_peak(&BASELINE_LOSS, at, peak::read_peak) {
+        Ok(peak) => {
+            *slot(memory, "peak_kib")? = peak.into();
+            if at == Checkpoint::ErrorReport {
+                memory["status"] = json!("failed_export");
+            }
+            Ok(())
+        }
+        Err(first) => {
+            memory["telemetry_lost"] = json!(true);
+            memory["first_loss_at"] = json!(checkpoint_name(first));
+            memory["status"] = json!("unavailable");
+            Err("process peak RSS unavailable".into())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn finalize(response: &mut Value, args: &Args, at: Checkpoint, observe: impl FnOnce(&mut Value, Checkpoint) -> Result<(), String>) -> Result<(), String> {
+    let guard = guarded();
+    if !guard && !args.flag("--peak-rss") {
+        return Ok(());
+    }
+    let mut memory = prepare(guard);
+    let destination = if args.flag("--json") { Some(&mut response["memory"]) } else { None };
+    let result = observe(&mut memory, at);
+    // An unsuccessful drain is followed by a separate error report. Only
+    // that report may publish a receipt for a refused export.
+    if result.is_ok() || at == Checkpoint::ErrorReport {
+        if let Some(slot) = destination {
+            *slot = memory;
+        } else {
+            let _ = writeln!(std::io::stderr(), "memory: {memory}");
+        }
+    }
+    result
+}
+
+pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
     #[cfg(target_os = "linux")]
-    let sampled = if guarded() { peak::enforce_at(Checkpoint::ErrorReport).map_err(|e| e.to_string()) } else { Ok(()) };
+    finalize(response, args, Checkpoint::Drain, sample_report)
+        .map_err(|e| Failure::Error(format!("{e} at queue drain. Output may already be published")))?;
     #[cfg(not(target_os = "linux"))]
-    let sampled = enforce();
-    if let Err(reason) = sampled
+    let _ = (response, args);
+    Ok(())
+}
+
+pub(super) fn on_error(response: &mut Value, args: &Args, message: &mut String) {
+    // Preserve the worker failure and cleanup details alongside the cause.
+    #[cfg(target_os = "linux")]
+    if let Err(reason) = finalize(response, args, Checkpoint::ErrorReport, sample_report)
         && !message.contains(&reason)
     {
         message.push_str(". ");
         message.push_str(&reason);
     }
-    if let Some(memory) = report(args, true) {
-        attach(response, args, memory);
-    }
-}
-
-fn attach(response: &mut Value, args: &Args, memory: Value) {
-    if args.flag("--json") {
-        response["memory"] = memory;
-    } else {
-        let _ = writeln!(std::io::stderr(), "memory: {memory}");
-    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (response, args, message);
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -306,6 +351,50 @@ mod tests {
         // The ordinary CLI can still execute an entire saved queue.
         let args = super::Args::parse(vec!["--queue".into(), "saved.ecproj".into()]).unwrap();
         assert!(super::validate("render", &args).is_ok());
+    }
+
+    #[test]
+    fn a_late_refusal_suppresses_success_but_keeps_the_error_receipt() {
+        use super::{Checkpoint, finalize};
+
+        let args = super::Args::parse(vec!["--peak-rss".into(), "--json".into()]).unwrap();
+        let mut response = serde_json::json!({"rendered": []});
+        let refuse = |memory: &mut serde_json::Value, _| {
+            assert!(memory["credits"]["stage_peak_bytes"]["composite"].is_number());
+            memory["status"] = serde_json::json!("unavailable");
+            Err(String::from("lost at drain"))
+        };
+        assert!(finalize(&mut response, &args, Checkpoint::Drain, refuse).is_err());
+        assert!(response["memory"].is_null());
+        assert!(finalize(&mut response, &args, Checkpoint::ErrorReport, refuse).is_err());
+        assert_eq!(response["memory"]["status"], "unavailable");
+    }
+
+    #[test]
+    fn the_last_sample_can_be_the_first_to_cut_the_batch_budget() {
+        use super::{peak, prepare, stamp_guard};
+
+        let mut receipt = peak::Receipt {
+            system_peak_kib: 1000,
+            limit_kib: 1200,
+            peak_kib: Some(1100),
+            first_excess_kib: None,
+            unavailable: false,
+            first_loss: None,
+            batch_budget_bytes: Some(80 * 1024),
+            pressure: peak::Pressure { requests: 1, last_request_bytes: Some(80 * 1024), last_request_peak_kib: Some(1100), ..Default::default() },
+        };
+        let mut prior = prepare(true);
+        stamp_guard(&mut prior, receipt).unwrap();
+        assert!(prior["pressure"]["first_below_batch_budget"].is_null());
+        let mut memory = prepare(true);
+        receipt.peak_kib = Some(1150);
+        receipt.pressure.first_contraction = Some(peak::Contraction { request: 1, budget_bytes: 80 * 1024, peak_kib: 1150 });
+        stamp_guard(&mut memory, receipt).unwrap();
+        let pressure = &memory["pressure"];
+        assert_eq!(pressure["first_below_batch_budget"]["peak_kib"], memory["peak_kib"]);
+        assert_eq!(pressure["last_request_peak_kib"], prior["peak_kib"]);
+        assert!(pressure["rss_ceiling_bytes"].as_u64().unwrap() < memory["batch_budget_bytes"].as_u64().unwrap());
     }
 
     #[test]
