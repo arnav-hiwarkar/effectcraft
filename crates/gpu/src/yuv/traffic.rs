@@ -55,7 +55,7 @@ pub struct PackedTraffic {
     pub submissions: u64,
     /// Full output pixels of submitted frames, including their clean regions.
     pub submitted_pixels: u64,
-    /// Pixels mapped again without a packing dispatch or staging copy.
+    /// Pixels reused without a packing dispatch or staging copy.
     pub held_pixels: u64,
     /// Logical bytes from BGRA8, RGBA8 or RGBA32F taps including repeated mean-colour edges and transparent filter taps.
     pub texture_reads: u64,

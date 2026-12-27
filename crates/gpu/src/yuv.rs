@@ -262,6 +262,12 @@ struct Output {
     params: [u8; 32],
 }
 
+impl Output {
+    fn uniform(device: &wgpu::Device, params: &[u8; 32]) -> wgpu::Buffer {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("yuv420 params"), contents: params, usage: wgpu::BufferUsages::UNIFORM })
+    }
+}
+
 struct Buffers {
     packed: Option<damage::Packed>,
     output: Output,
@@ -284,11 +290,7 @@ impl Buffers {
             other => other.map(|b| (b.output.storage, b.staging)),
         };
         crate::context::init_resource(device, "yuv420 buffers", || {
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("yuv420 params"),
-                contents: &params,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let uniform = Output::uniform(device, &params);
             if let Some((storage, staging)) = cached {
                 return Self { packed: None, output: Output { storage, uniform, params }, staging };
             }

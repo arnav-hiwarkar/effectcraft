@@ -13,7 +13,7 @@ use effectcraft_raster::yuv::{Yuv420, surface::Format};
 use effectcraft_render::Renderer;
 use effectcraft_time::Tick;
 
-use super::{Buffers, Conversion, Layout, MovieInput, Slot, Target, YuvPipe, surface};
+use super::{Buffers, Conversion, Layout, MovieInput, MovieKernel, Path, Slot, Target, YuvPipe, damage, surface};
 use crate::context::{Enc, init_resource};
 use crate::{FrameError, Gpu, GpuContext, walk};
 
@@ -227,11 +227,46 @@ impl Gpu {
                 }
                 consumer.validate(pipe, cancel)?;
                 let params = super::parameters(layout, bg, consumer.conversion);
-                let buffers = Buffers::prepare(&g.device, consumer.input_bytes, params, cached, target).map_err(PackedError::Device)?;
-                let dispatch = super::Dispatch { extent: layout, readers: 1, bgra: None };
                 let extra = input.composite.as_ref();
                 let pipeline = extra.map_or(packer, |c| &c.pipeline);
-                let enc = super::record(&mut e, pipe, img, dispatch, &buffers.output, pipeline, extra);
+                let pixels = u64::from(layout.w) * u64::from(layout.h);
+                let (stamp, work) = if consumer.surface && extra.is_none() {
+                    let kernel = MovieKernel {
+                        path: Path::DeviceSurface,
+                        patch: Some(damage::Footprint::Yuv420 { codes: consumer.conversion.output().codes, interleaved: true }),
+                        input_size: size,
+                        pipe: pipeline,
+                        layout,
+                        params,
+                        size: consumer.input_bytes,
+                        active: consumer.input_bytes,
+                        loads: pixels,
+                    };
+                    damage::plan(crate::damage::Frame::for_canvas(&e, img), cached.as_ref(), &kernel)
+                } else {
+                    // A canvas stamp cannot describe a separately bound final layer.
+                    (None, damage::Work::Full)
+                };
+                let mut buffers = Buffers::prepare(&g.device, consumer.input_bytes, params, cached, target).map_err(PackedError::Device)?;
+                buffers.packed = stamp;
+                let enc = match &work {
+                    damage::Work::Hold => e.record(&[]),
+                    damage::Work::Full => {
+                        let dispatch = super::Dispatch { extent: layout, readers: 1, bgra: None };
+                        super::record(&mut e, pipe, img, dispatch, &buffers.output, pipeline, extra)
+                    }
+                    damage::Work::Patch(patch) => {
+                        // Only the packer sees the dispatch offset. The consumer always
+                        // receives the canonical flags and reads the entire surface.
+                        let output = super::Output {
+                            storage: buffers.output.storage.clone(),
+                            uniform: super::Output::uniform(&g.device, &patch.params),
+                            params: patch.params,
+                        };
+                        let dispatch = super::Dispatch { extent: patch.extent, readers: 1, bgra: None };
+                        super::record(&mut e, pipe, img, dispatch, &output, pipeline, None)
+                    }
+                };
                 let result = consumer.record(enc, &buffers);
                 let done = Arc::new(AtomicBool::new(false));
                 let signal = Arc::clone(&done);
@@ -243,7 +278,11 @@ impl Gpu {
                 consumer.validate(pipe, cancel)?;
                 e.submit();
                 if consumer.surface {
-                    pipe.device_packed(layout, consumer.input_bytes, extra);
+                    match work {
+                        damage::Work::Full => pipe.device_packed(layout, consumer.input_bytes, extra),
+                        damage::Work::Hold => pipe.held(Path::DeviceSurface, pixels),
+                        damage::Work::Patch(p) => pipe.submitted(Path::DeviceSurface, p.writes, p.active, p.loads * 16, pixels, 0),
+                    }
                 }
                 g.check_health().map_err(PackedError::Device)?;
                 Ok(Flight { buffers, slot, result, done })

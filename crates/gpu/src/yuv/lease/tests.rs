@@ -331,3 +331,48 @@ fn compiled_surface_consumer_recycles_only_after_delivery() {
         assert_ne!(black[4..], red[4..]);
     }
 }
+
+#[test]
+fn sparse_device_surface_matches_a_fresh_pack_and_replays_the_consumer_on_hold() {
+    use crate::tests::v3;
+    use effectcraft_keyframe::Keyframe;
+    use effectcraft_raster::yuv::surface::Format;
+    use effectcraft_render::{Backend, LayerCache, RenderOpts};
+    let Some(g) = gpu() else { return };
+    let mut ctx = g.ctx.without_kernel("pointwise");
+    ctx.damage = Some(Default::default());
+    let tiled = Gpu::from_context(ctx);
+    let mut s = Scene::new(BitDepth::Bpc32);
+    s.comp.width = 100;
+    s.comp.height = 62;
+    *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+    let mut card = s.solid([0.95, 0.32, 0.14], 5, 5);
+    let moved = Tick::from_seconds_f64(0.5);
+    card.props.prop_mut("transform/position").unwrap().keys = vec![Keyframe::new(Tick::ZERO, v3(72.5, 55.5)), Keyframe::new(moved, v3(96.5, 60.5))];
+    s.push(card);
+    let cache = LayerCache::new(8 << 20);
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+    r.cache = Some(&cache);
+    let cancel = AtomicBool::new(false);
+    for format in [Format::Nv12 { dither: true }, Format::P010Le] {
+        tiled.ctx.clear_uploads();
+        let bytes = 100 * 62 * 3 / if format == Format::P010Le { 1 } else { 2 };
+        let reader = tiled.surface_consumer((100, 62), format, DIAGNOSTIC, bytes).unwrap();
+        let render = |time| {
+            let mut ticket = tiled.submit_packed(&r, s.cid, time, [0.1, 0.4, 0.6], &reader, &cancel).unwrap();
+            let result = finish(&tiled, &mut ticket);
+            read_result(&tiled, &result)
+        };
+        let first = render(Tick::ZERO);
+        let before = tiled.ctx.packed_movie_traffic();
+        let second = render(moved);
+        let after = tiled.ctx.packed_movie_traffic();
+        assert_ne!(first, second);
+        let written = after.device_surface.storage_writes - before.device_surface.storage_writes;
+        assert!(written > 0 && written < bytes);
+        assert_eq!(second, render(moved));
+        assert_eq!(after.submissions, tiled.ctx.packed_movie_traffic().submissions);
+        tiled.ctx.clear_uploads();
+        assert_eq!(second, render(moved));
+    }
+}
