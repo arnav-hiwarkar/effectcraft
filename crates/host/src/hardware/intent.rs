@@ -96,6 +96,7 @@ impl Plan {
         if let Some(q) = self.vt {
             value["bitrate_kbps"] = 0.into();
             value["vt_quality_permille"] = q.into();
+            value["quality_first"] = true.into();
             value["project_quality"] = r.quality.into();
         }
         serde_json::from_value(value).map_err(|_| HardwareRefusal::Declined("could not encode the VT intent".into()))

@@ -1065,7 +1065,7 @@ mod tests {
 
     #[test]
     fn only_a_pinned_scene_recipe_queries_graphics_and_the_trial_follows_the_movie() {
-        let parse = |name| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
+        let parse = |name: &str| Software::parse(name, "/opt/SvtAv1EncApp").unwrap();
         assert!(parse("svt-av1-scene").is_err());
         let scene = parse(&format!("svt-av1-scene@sha256:{}", "ab".repeat(32))).unwrap();
         let plain = parse("svt-av1").unwrap();

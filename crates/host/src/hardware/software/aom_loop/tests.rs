@@ -214,7 +214,7 @@ fn screen_rebuilds_partial_blocks_in_each_plane_without_a_second_full_picture() 
 fn screen_loop_rebuilds_the_changed_group_from_its_first_picture() {
     use craft_video::hevc;
 
-    let parse = |name| Software::parse(name, "/opt/kvazaar").unwrap();
+    let parse = |name: &str| Software::parse(name, "/opt/kvazaar").unwrap();
     let input = HardwareRequest {
         codec: HardwareCodec::Hevc,
         width: 64,

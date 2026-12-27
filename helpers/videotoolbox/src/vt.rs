@@ -565,7 +565,7 @@ impl VtEncoder {
         if actual != Some(f64::from(self.config.keyframe_interval)) {
             return Err("VideoToolbox did not confirm the keyframe interval".into());
         }
-        if let Some(qp) = self.config.max_frame_qp {
+        if self.config.prefer_quality() {
             // SAFETY: reading an immutable framework constant.
             let realtime = unsafe { kVTCompressionPropertyKey_RealTime };
             let speed = speed_key();
@@ -575,6 +575,8 @@ impl VtEncoder {
                     return Err(format!("VideoToolbox did not confirm {name}=false (read back {actual:?})"));
                 }
             }
+        }
+        if let Some(qp) = self.config.max_frame_qp {
             let actual = self.property(&maximum_qp_key()).and_then(|v| v.downcast_ref::<CFNumber>()?.as_f64());
             if actual != Some(f64::from(qp)) {
                 return Err(format!("VideoToolbox did not confirm maximum frame QP {qp} (read back {actual:?})"));
@@ -596,7 +598,7 @@ impl VtEncoder {
         let (realtime, reorder, open_gop) =
             unsafe { (kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AllowOpenGOP) };
         require(set_bool(session, realtime, false), "offline encoding")?;
-        if c.max_frame_qp.is_some() {
+        if c.prefer_quality() {
             require(set_bool(session, &speed_key(), false), "PrioritizeEncodingSpeedOverQuality=false")?;
         }
         // The host negotiated zero reorder lead-in. Do not change the timing contract

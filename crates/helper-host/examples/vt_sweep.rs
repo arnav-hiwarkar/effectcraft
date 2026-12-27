@@ -32,7 +32,7 @@ fn sweep(program: &str, reference: &str, quality: Option<&str>) -> Result<Vec<St
     use serde_json::{Value, json};
 
     let mut row: Value = serde_json::from_str(reference).map_err(|e| e.to_string())?;
-    if !row.is_object() || ["bitrate_kbps", "max_frame_qp", "vt_quality_permille"].iter().any(|&k| row.get(k).is_some()) {
+    if !row.is_object() || ["bitrate_kbps", "max_frame_qp", "vt_quality_permille", "quality_first"].iter().any(|&k| row.get(k).is_some()) {
         return Err("provide one reference row without encoder targets".into());
     }
     let [num, den]: [u32; 2] = serde_json::from_value(row["rate"].clone()).map_err(|_| "expected rate [num, den]")?;
@@ -55,6 +55,7 @@ fn sweep(program: &str, reference: &str, quality: Option<&str>) -> Result<Vec<St
         // isolated so the host cannot select a different point on refusal.
         let mut seen = std::collections::BTreeSet::new();
         row["bitrate_kbps"] = json!(0);
+        row["quality_first"] = json!(true);
         return list
             .split(',')
             .map(|value| {
@@ -73,7 +74,7 @@ fn sweep(program: &str, reference: &str, quality: Option<&str>) -> Result<Vec<St
     let base = bytes * u128::from(num);
     let unit = frames * 125 * u128::from(den);
     let min = base.div_ceil(unit);
-    let max = base * 3 / (2 * unit);
+    let max = (base * 3 / (2 * unit)).min(count("max_kbps")?).min(u128::from(i32::MAX as u32 / 1000));
     if min > max {
         return Err("no whole kbps lies inside the software byte window".into());
     }
@@ -117,6 +118,7 @@ mod tests {
             let table: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             let mut exact = row.clone();
             exact["bitrate_kbps"] = json!(0);
+            exact["quality_first"] = json!(true);
             exact["vt_quality_permille"] = json!(q);
             assert_eq!(table["points"], json!([exact]));
         }
@@ -154,6 +156,17 @@ mod tests {
         assert!(rates.iter().any(|&(_, n)| n == 12001));
         assert!(rates.iter().any(|&(_, n)| n == 18000));
         assert!(rates.iter().all(|&(_, n)| (12001..=18000).contains(&n)));
+        row["max_kbps"] = json!(13000);
+        let limited = sweep("helper", &row.to_string(), None)?;
+        assert!(!limited.is_empty() && limited.len() < rates.len());
+        for arg in limited {
+            let raw = arg.strip_prefix("vt-rate-v1=").ok_or("missing selector")?;
+            let table: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            assert!((12001..=13000).contains(&table["points"][0]["bitrate_kbps"].as_u64().ok_or("missing average")?));
+        }
+        row["max_kbps"] = json!(12000);
+        assert!(sweep("helper", &row.to_string(), None).is_err());
+        row["max_kbps"] = json!(54000);
         row["match_video_bytes"] = json!(1);
         assert!(sweep("helper", &row.to_string(), None).is_err());
         Ok(())

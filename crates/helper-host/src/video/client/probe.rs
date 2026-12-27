@@ -251,7 +251,7 @@ impl Opened {
 
     // Compare the entire request against the operator's launch setting.
     // A self-consistent CBR echo cannot stand in for a VBR request.
-    pub(super) fn matches_mf_rate(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams) -> bool {
+    pub(super) fn matches_bridge_rate(&self, requested: Option<&std::ffi::OsStr>, p: &EncodeParams, depth: u8) -> bool {
         let Some(bridge) = self.bridge.as_ref() else { return false };
         let expected = match requested {
             None => "VBR",
@@ -259,7 +259,15 @@ impl Opened {
             Some(mode) if mode == "cbr" => "CBR",
             _ => return false,
         };
-        bridge.confirmed_request("mf", &p.profile, 8, p.bitrate_kbps) == Some(expected)
+        // Held VAAPI has a separate duration check after open, but its
+        // requested rate must still agree with the launch environment.
+        bridge.bitrate_request(&p.device, &p.profile, depth, p.bitrate_kbps) == Some(expected)
+    }
+
+    /// An old helper can lack a probe. A contradictory live claim from
+    /// the selected device is instead a protocol failure.
+    pub fn reported_live_probe(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|b| b.live_probe.is_some())
     }
 
     /// Return the requested rate mode and number of validated probe packets.
@@ -269,6 +277,7 @@ impl Opened {
         let bridge = self.bridge.as_ref()?;
         // Compact and cloned probes have separate input contracts.
         if bridge.mf_b_pts.is_some()
+            || bridge.requested_mode.is_some()
             || bridge.b1_probe.is_some()
             || bridge.mf_compact.is_some()
             || bridge.nvenc_tail.is_some()
@@ -851,8 +860,8 @@ mod tests {
             vt_quality_permille: None,
         };
         let mut full = session(&receipt);
-        assert!(full.matches_mf_rate(None, &params));
-        assert!(!full.matches_mf_rate(Some("cbr".as_ref()), &params));
+        assert!(full.matches_bridge_rate(None, &params, 8));
+        assert!(!full.matches_bridge_rate(Some("cbr".as_ref()), &params, 8));
         assert!(full.confirmed_probe("MF", &params, 8).is_some());
         assert!(full.take_mf_b1_probe(&params).is_none());
         let mut paired = receipt.clone();
@@ -885,8 +894,8 @@ mod tests {
             assert!(reordered(&bad).take_mf_b1_probe(&params).is_none());
         }
         paired["requested_rate"] = json!({"mode":"cbr","average_kbps":4000,"peak_kbps":4000,"buffer_kbits":4000,"driver_readback":false});
-        assert!(reordered(&paired).matches_mf_rate(Some("cbr".as_ref()), &params));
-        assert!(!reordered(&paired).matches_mf_rate(None, &params));
+        assert!(reordered(&paired).matches_bridge_rate(Some("cbr".as_ref()), &params, 8));
+        assert!(!reordered(&paired).matches_bridge_rate(None, &params, 8));
         assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
         assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
         receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
@@ -1032,6 +1041,12 @@ mod tests {
         };
         assert_eq!(opened.confirmed_probe("QSV", &params, 10), Some(("VBR", 4)));
         assert!(opened.confirmed_probe("QSV", &params, 8).is_none());
+        assert!(opened.matches_bridge_rate(None, &params, 10));
+        assert!(!opened.matches_bridge_rate(Some("cbr".as_ref()), &params, 10));
+        let mut tuned = receipt.clone();
+        tuned["requested_mode"] = json!("lp7-vbr");
+        opened.bridge = Some(serde_json::from_value(tuned).unwrap());
+        assert!(opened.confirmed_probe("QSV", &params, 10).is_none());
         for (field, value) in [
             ("codec", json!("h264")),
             ("rate", json!([30, 1])),

@@ -94,7 +94,8 @@ vt_sweep /absolute/path/to/helper '{"codec":"hevc","profile":"main10","bit_depth
 The example holds the peak fixed while crossing QP ceilings 30, 26, 22
 and 18 with 100%, 110%, 120%, 125%, 135% and 150% of measured bytes.
 It rounds to whole kbps inside the window and drops duplicate rates.
-A peak below the largest requested average invalidates the sweep. Keep the
+The upper endpoint is also capped by the peak and the helper's representable
+average. The sweep refuses a window with no feasible whole kbps. Keep the
 original bitrate and quality trials as separate controls.
 
 Both sides require the nominal payload
@@ -265,6 +266,14 @@ or device. The sweep checks inputs and generates trials only. It cannot
 measure or select a winner. Reject software fallback, compare successful
 points against the original planes, and refine around the best measured
 match. A nonmonotonic response can defeat a binary search.
+
+Scalar sweeps and quality-mode `vt-intent` set `quality_first: true`.
+This launch-only option requires a peak, a matched payload and scalar
+quality with zero bitrate. It requests and verifies both `RealTime=false`
+and `PrioritizeEncodingSpeedOverQuality=false` at preparation, after the
+first submission and at drain. The host checks both flags in the open and
+flush receipts. Omit the option on a manual row for the original scalar
+control. Neither trial enables reordering or claims lookahead or spatial AQ.
 
 Rebuild the standalone helper for exact quality rows and quality-mode
 `vt-intent`. Before advertising or reusing a disposable probe, the helper

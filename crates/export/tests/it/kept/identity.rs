@@ -193,8 +193,24 @@ fn mutation_gate_compares_edits_to_uncached_exports() {
     let mut mixed = 0;
     let mut changed = 0;
     for family in [
-        "cut", "nested", "timing", "keyframe", "expression", "seed", "font", "asset", "colour", "alpha", "resolution", "fps", "bitrate", "preset", "interval",
-        "codec", "depth", "precision",
+        "cut",
+        "nested",
+        "timing",
+        "keyframe",
+        "expression",
+        "seed",
+        "font",
+        "asset",
+        "colour",
+        "alpha",
+        "resolution",
+        "fps",
+        "bitrate",
+        "preset",
+        "interval",
+        "codec",
+        "depth",
+        "precision",
     ] {
         for i in 0..16 {
             let salt = (i * 11 + 7) % 16;
