@@ -275,13 +275,58 @@ enum Request {
     #[serde(rename = "encode.open")]
     Open(Open),
     #[serde(rename = "encode.frame")]
-    Frame { job: u64, frame: u64, slot: usize, planes: [Plane; 3] },
+    Frame {
+        job: u64,
+        frame: u64,
+        slot: usize,
+        planes: [Plane; 3],
+        #[serde(default, deserialize_with = "requested")]
+        roi: bool,
+        #[serde(default, deserialize_with = "requested")]
+        qp_map: bool,
+        #[serde(default, deserialize_with = "requested")]
+        picture_qp: bool,
+    },
     #[serde(rename = "encode.surface")]
-    Surface { job: u64, frame: u64, slot: usize, layout: Surface },
+    Surface {
+        job: u64,
+        frame: u64,
+        slot: usize,
+        layout: Surface,
+        #[serde(default, deserialize_with = "requested")]
+        roi: bool,
+        #[serde(default, deserialize_with = "requested")]
+        qp_map: bool,
+        #[serde(default, deserialize_with = "requested")]
+        picture_qp: bool,
+    },
     #[serde(rename = "encode.repeat_surface")]
-    Repeat { job: u64, frame: u64, slot: usize, previous: u64 },
+    Repeat {
+        job: u64,
+        frame: u64,
+        slot: usize,
+        previous: u64,
+        #[serde(default, deserialize_with = "requested")]
+        roi: bool,
+        #[serde(default, deserialize_with = "requested")]
+        qp_map: bool,
+        #[serde(default, deserialize_with = "requested")]
+        picture_qp: bool,
+    },
     #[serde(rename = "encode.surface_patch")]
-    Patch { job: u64, frame: u64, slot: usize, previous: u64, spans: Vec<[u32; 2]> },
+    Patch {
+        job: u64,
+        frame: u64,
+        slot: usize,
+        previous: u64,
+        spans: Vec<[u32; 2]>,
+        #[serde(default, deserialize_with = "requested")]
+        roi: bool,
+        #[serde(default, deserialize_with = "requested")]
+        qp_map: bool,
+        #[serde(default, deserialize_with = "requested")]
+        picture_qp: bool,
+    },
     #[serde(rename = "encode.flush")]
     Flush { job: u64, out: Region },
     #[serde(rename = "cancel")]
@@ -290,6 +335,30 @@ enum Request {
     Close { job: u64 },
     #[serde(rename = "shutdown")]
     Shutdown,
+}
+
+impl Request {
+    // Keep deny_unknown_fields on every transport. Only the three known
+    // picture controls get a recoverable protocol response, even if empty.
+    fn picture_refusal(&self, expected: u64) -> Result<Option<Value>> {
+        let (job, frame, requested) = match self {
+            Self::Frame { job, frame, roi, qp_map, picture_qp, .. }
+            | Self::Surface { job, frame, roi, qp_map, picture_qp, .. }
+            | Self::Repeat { job, frame, roi, qp_map, picture_qp, .. }
+            | Self::Patch { job, frame, roi, qp_map, picture_qp, .. } => (*job, *frame, *roi || *qp_map || *picture_qp),
+            _ => return Ok(None),
+        };
+        if !requested {
+            return Ok(None);
+        }
+        if frame != expected {
+            return Err(invalid("out-of-order picture control"));
+        }
+        Ok(Some(json!({
+            "op":"error", "job":job, "frame":frame, "code":"unsupported",
+            "message":"the raw video pipe cannot apply or verify per-picture ROI or QP controls"
+        })))
+    }
 }
 
 enum Headers {
@@ -836,6 +905,13 @@ pub fn run() -> Result<()> {
                 if job == id && id != 0 && !ended =>
             {
                 let Some(j) = active.as_mut() else { continue };
+                // Retire the job before reading a slot, reusing a held
+                // picture or submitting bytes. Never retry at scalar QP.
+                if let Some(reply) = req.picture_refusal(j.sent)? {
+                    active = None;
+                    say(reply)?;
+                    continue;
+                }
                 let (frame, result) = match req {
                     Request::Frame { frame, slot, planes, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Planar(&planes))),
                     Request::Surface { frame, slot, layout, .. } => (Some(frame), j.frame(&file, frame, slot, Input::Surface(layout))),
@@ -988,6 +1064,37 @@ mod tests {
                     assert_eq!(reply["code"], "unsupported");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn late_picture_controls_refuse_the_exact_input_on_all_transports() {
+        let plane = json!({"offset":0, "len":64, "stride":8, "size":[8,8]});
+        for mut raw in [
+            json!({"op":"encode.frame","planes":[plane,plane,plane]}),
+            json!({"op":"encode.surface","layout":"p010le"}),
+            json!({"op":"encode.repeat_surface","previous":16}),
+            json!({"op":"encode.surface_patch","previous":16,"spans":[[0,8]]}),
+        ] {
+            raw["job"] = json!(31);
+            raw["frame"] = json!(17);
+            raw["slot"] = json!(1);
+            let parse = |value: &Value| request(&mut io::Cursor::new(format!("{value}\n"))).unwrap().unwrap();
+            assert!(parse(&raw).picture_refusal(17).unwrap().is_none());
+            for (name, value) in [("roi", json!([{"delta":-1}])), ("roi", Value::Null), ("qp_map", json!([])), ("picture_qp", json!(false))] {
+                let mut controlled = raw.clone();
+                controlled[name] = value;
+                let req = parse(&controlled);
+                assert!(req.picture_refusal(16).is_err());
+                let reply = req.picture_refusal(17).unwrap().unwrap();
+                assert_eq!(reply["op"], "error");
+                assert_eq!(reply["code"], "unsupported");
+                assert_eq!(reply["job"], raw["job"]);
+                assert_eq!(reply["frame"], raw["frame"]);
+                assert!(reply.get("packets").is_none());
+            }
+            raw["unknown"] = json!(1);
+            assert!(serde_json::from_value::<Request>(raw).is_err());
         }
     }
 
