@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 import subprocess
 import tempfile
+import time
 
 from run import decode, digest, job_env
 
@@ -60,6 +61,11 @@ def counters(output, spans, artwork=None, control=False):
     wall = float(row["wall_seconds"])
     if not math.isfinite(wall) or wall <= 0:
         raise ValueError("invalid export wall time")
+    # Older archived binaries do not have a decoder clock.
+    if "decode_ns" in row:
+        counts["decode_ns"] = int(row["decode_ns"])
+        if counts["decode_ns"] < 0:
+            raise ValueError("decoder clock reset")
     return dict(**counts, requested_positions=demand, pictures_per_output=counts["pictures"] / frames,
                 pictures_per_position=counts["pictures"] / demand if demand else None,
                 packets_per_output=counts["packets"] / frames,
@@ -106,6 +112,43 @@ def decision(rows):
     elif head == "seek_storm_candidate" and states.get("base") == "seek_storm_candidate":
         verdict = "seek_storm_persists"
     return dict(regimes=states, verdict=verdict)
+
+
+def decode_ceiling(rows, arm):
+    """Optimistic process speed if timed decoder calls vanished and all other work stayed fixed."""
+    estimates = []
+    for pair in rows:
+        elapsed = pair[arm]["process_ns"]
+        decode = pair[arm].get("decode_ns", 0)
+        if not 0 < decode < elapsed:
+            return None
+        estimates.append(elapsed / (elapsed - decode))
+    return median(estimates)
+
+
+def abba(rows):
+    if [tuple(pair) for pair in rows] != [("base", "head"), ("head", "base")] * 5:
+        raise ValueError("expected five complete ABBA blocks")
+    demand = {(r["output"], r["requested_positions"]) for pair in rows for r in pair.values()}
+    if len(demand) != 1:
+        raise ValueError("different output or demand")
+    metrics = {}
+    for key in ("process_ns", "wall_seconds", "pictures", "packets"):
+        if any(not math.isfinite(r[key]) or r[key] <= 0 for pair in rows for r in pair.values()):
+            raise ValueError(f"invalid {key}")
+        blocks = []
+        for i in range(0, len(rows), 2):
+            a, b = rows[i:i+2]
+            blocks.append((a["base"][key] + b["base"][key]) / (a["head"][key] + b["head"][key]))
+        orders = {first: median(pair["base"][key] / pair["head"][key] for pair in rows
+                                if next(iter(pair)) == first) for first in ("base", "head")}
+        metrics[key] = dict(blocks=blocks, median=median(blocks), by_first=orders)
+    # The smaller order median prevents one launch order from carrying the claim.
+    floor = min(min(metrics[k]["median"], *metrics[k]["by_first"].values())
+                for k in ("process_ns", "wall_seconds"))
+    ceilings = {arm: decode_ceiling(rows, arm) for arm in ("base", "head")}
+    return dict(base_over_head=metrics, model_remove_timed_decode=ceilings,
+                tenfold_both_clocks_and_orders=floor >= 10, order_floor=floor)
 
 
 def probe(path):
@@ -157,6 +200,8 @@ def main():
     parser.add_argument("results", type=Path)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--abba", action="store_true",
+                        help="run five ABBA blocks per case and compare both process and export clocks")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--long-gop", action="store_true",
                        help="compare two 600-frame GOPs with separate reads of each interval")
@@ -164,6 +209,9 @@ def main():
     args = parser.parse_args()
     if min(args.threads, args.repeat) < 1:
         parser.error("expected positive threads and repeat")
+    if args.abba and (args.repeat != 5 or args.base is None):
+        parser.error("--abba requires a baseline and exactly five blocks, omit --repeat")
+    trials = 10 if args.abba else args.repeat
     source = args.source.resolve(strict=True)
     binaries = {k: getattr(args, k).resolve(strict=True) for k in ("base", "head") if getattr(args, k)}
     ids = {k: digest(v) for k, v in binaries.items()}
@@ -184,27 +232,33 @@ def main():
             print(json.dumps(data, allow_nan=False), file=out, flush=True)
 
         emit(binary_sha256=ids, source_sha256=source_id, source=stream, sync_frames=sync,
-             threads=args.threads, repeats=args.repeat, cases=cases, driver_sha256=digest(Path(__file__)),
+             threads=args.threads, repeats=trials, abba=args.abba, cases=cases, driver_sha256=digest(Path(__file__)),
              thresholds=dict(near_unit=NEAR_UNIT, excess=EXCESS, seeks_per_added_position=RESTART_RATE))
         summary, controls, suffixes, decisions = {}, {}, {}, {}
         separate, pictures = {}, {}
         linear = None
+        comparisons = {}
         for index, (scene, spans) in enumerate(cases.items()):
             artwork = scene.split("-")[0] if scene in SCENE_CASES else None
             control = scene.endswith("-control")
             flags = ["--control" if control else "--scene", artwork] if artwork else []
             reference, rows = None, []
-            for rep in range(args.repeat):
+            for rep in range(trials):
                 pair = {}
-                order = list(binaries) if (index + rep) % 2 == 0 else list(reversed(binaries))
+                order = list(binaries) if (rep + (0 if args.abba else index)) % 2 == 0 else list(reversed(binaries))
                 for arm in order:
                     exe = binaries[arm]
                     with tempfile.TemporaryDirectory(dir=args.results.parent) as tmp:
                         dest = Path(tmp) / "job"
                         if digest(exe) != ids[arm] or digest(source) != source_id:
                             raise ValueError("input changed during comparison")
+                        started = time.monotonic_ns()
                         raw = subprocess.check_output([exe, source, dest, *flags, *spans], text=True, env=env, timeout=900)
+                        elapsed = time.monotonic_ns() - started
                         row = counters(raw, spans, artwork, control)
+                        if elapsed < row["wall_seconds"] * 1e9:
+                            raise ValueError("process interval shorter than the enclosed export")
+                        row["process_ns"] = elapsed
                         movie = dest / ("export.mov" if artwork else "export.mp4")
                         verified = verify(movie, stream, row["output"], artwork, control)
                         if artwork:
@@ -243,6 +297,8 @@ def main():
                         emit(scene=scene, arm=arm, rep=rep, movie_sha256=digest(movie), **row)
                         pair[arm] = row
                 rows.append(pair)
+            if args.abba and not control:
+                comparisons[scene] = abba(rows)
             summary[scene] = {arm: {k: median(pair[arm][k] for pair in rows) if rows[0][arm][k] is not None else None
                                     for k in ("pictures_per_output", "pictures_per_position", "packets_per_output",
                                               "packets_per_position", "seeks")}
@@ -263,7 +319,7 @@ def main():
                         suffixes[scene][arm][key] = None if None in values else median(values)
         if digest(source) != source_id or any(digest(exe) != ids[arm] for arm, exe in binaries.items()):
             raise ValueError("input changed during comparison")
-        emit(complete=True, medians=summary, marginal_medians=suffixes, decisions=decisions)
+        emit(complete=True, medians=summary, marginal_medians=suffixes, matched_abba=comparisons, decisions=decisions)
 
 
 if __name__ == "__main__":

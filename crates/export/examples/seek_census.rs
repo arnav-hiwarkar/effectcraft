@@ -129,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let delta = |a: u64, b: u64| b.checked_sub(a).ok_or("decoder counter reset");
     let pictures = delta(before.frames, after.frames)?;
     let packets = delta(before.decoded, after.decoded)?;
+    let decode_ns = delta(before.decode_ns, after.decode_ns)?;
     let seeks = delta(before.seeks, after.seeks)?;
     let hits = delta(before.hits, after.hits)?;
     let misses = delta(before.misses, after.misses)?;
@@ -139,9 +140,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mode = if control { "generated" } else if scene.is_some() { "overlay" } else { "timeline" };
     let name = scene.as_deref().unwrap_or("footage");
-    println!("output,pictures,packets,seeks,hits,misses,evictions,pictures_per_output,packets_per_output,wall_seconds,scene,mode");
+    println!("output,pictures,packets,seeks,hits,misses,evictions,pictures_per_output,packets_per_output,wall_seconds,decode_ns,scene,mode");
     println!(
-        "{},{pictures},{packets},{seeks},{hits},{misses},{evictions},{:.6},{:.6},{:.9},{name},{mode}",
+        "{},{pictures},{packets},{seeks},{hits},{misses},{evictions},{:.6},{:.6},{:.9},{decode_ns},{name},{mode}",
         report.frames,
         pictures as f64 / report.frames as f64,
         packets as f64 / report.frames as f64,
