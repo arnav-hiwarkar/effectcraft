@@ -217,8 +217,19 @@ pub fn gaussian_is_exact(sigma_x: f64, sigma_y: f64) -> bool {
 /// Pixels per tile of [`gauss_pass`]'s vertical pass.
 const TILE: usize = 128;
 
+// Equal f32 values suffice for finite taps: either sign of zero added to
+// the initial +0 produces +0. Never share NaNs or infinities.
+fn flat_span(span: &[Px]) -> bool {
+    let Some(first) = span.first() else { return false };
+    first.iter().all(|c| c.is_finite()) && span[1..].iter().all(|p| p == first)
+}
+
 /// One separable pass of a sampled Gaussian (radius 3 sigma) along x or y.
 fn gauss_pass(img: &Image, sigma: f64, vertical: bool, repeat: bool) -> Image {
+    sampled_pass(img, sigma, vertical, repeat, cfg!(feature = "coarse-gaussian"))
+}
+
+fn sampled_pass(img: &Image, sigma: f64, vertical: bool, repeat: bool, coarse: bool) -> Image {
     // Below 1e-3 the kernel is the identity in f64; tiny sigmas would also make 2σ² underflow to 0 (NaN taps).
     if sigma.is_nan() || sigma <= 1e-3 || img.is_empty() {
         return img.clone();
@@ -240,6 +251,10 @@ fn gauss_pass(img: &Image, sigma: f64, vertical: bool, repeat: bool) -> Image {
             for (t, out_tile) in row.chunks_mut(TILE).enumerate() {
                 let x0 = t * TILE;
                 let mut acc = [[0.0f64; 4]; TILE];
+                // Each tap row may have a different colour. Accumulate one
+                // lane until a varying row forces the whole tile to full rate.
+                let mut shared = coarse;
+                let mut lane = [0.0f64; 4];
                 for (i, &wt) in k.iter().enumerate() {
                     let sy = y as i64 + i as i64 - r;
                     let sy = if repeat {
@@ -251,11 +266,25 @@ fn gauss_pass(img: &Image, sigma: f64, vertical: bool, repeat: bool) -> Image {
                     };
                     let start = sy as usize * w + x0;
                     let Some(src) = img.data.get(start..start + out_tile.len()) else { continue };
+                    if shared {
+                        if flat_span(src) {
+                            for c in 0..4 {
+                                lane[c] += src[0][c] as f64 * wt;
+                            }
+                            continue;
+                        }
+                        acc[..out_tile.len()].fill(lane);
+                        shared = false;
+                    }
                     for (a, p) in acc.iter_mut().zip(src) {
                         for c in 0..4 {
                             a[c] += p[c] as f64 * wt;
                         }
                     }
+                }
+                if shared {
+                    out_tile.fill(lane.map(|v| v as f32));
+                    continue;
                 }
                 for (o, a) in out_tile.iter_mut().zip(acc.iter()) {
                     *o = a.map(|v| v as f32);
@@ -266,26 +295,46 @@ fn gauss_pass(img: &Image, sigma: f64, vertical: bool, repeat: bool) -> Image {
     }
     let n = k.len();
     out.data.par_chunks_mut(w).zip(img.data.par_chunks(w)).for_each(|(row, src)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let mut acc = [0.0f64; 4];
-            // Inside the row: the taps are one slice (no per-tap edge checks).
-            if let Some(taps) = x.checked_sub(r as usize).and_then(|x0| src.get(x0..x0 + n)) {
-                for (p, wt) in taps.iter().zip(&k) {
-                    for c in 0..4 {
-                        acc[c] += p[c] as f64 * wt;
+        let shade = |start: usize, dst: &mut [Px]| {
+            for (dx, o) in dst.iter_mut().enumerate() {
+                let x = start + dx;
+                let mut acc = [0.0f64; 4];
+                // Inside the row: the taps are one slice (no per-tap edge checks).
+                if let Some(taps) = x.checked_sub(r as usize).and_then(|x0| src.get(x0..x0 + n)) {
+                    for (p, wt) in taps.iter().zip(&k) {
+                        for c in 0..4 {
+                            acc[c] += p[c] as f64 * wt;
+                        }
+                    }
+                } else {
+                    for (i, wt) in k.iter().enumerate() {
+                        let sx = x as i64 + i as i64 - r;
+                        let at = if repeat { Some(sx.clamp(0, w as i64 - 1)) } else { Some(sx) };
+                        let Some(p) = at.and_then(|i| usize::try_from(i).ok()).and_then(|i| src.get(i)) else { continue };
+                        for c in 0..4 {
+                            acc[c] += p[c] as f64 * wt;
+                        }
                     }
                 }
-            } else {
-                for (i, wt) in k.iter().enumerate() {
-                    let sx = x as i64 + i as i64 - r;
-                    let at = if repeat { Some(sx.clamp(0, w as i64 - 1)) } else { Some(sx) };
-                    let Some(p) = at.and_then(|i| usize::try_from(i).ok()).and_then(|i| src.get(i)) else { continue };
-                    for c in 0..4 {
-                        acc[c] += p[c] as f64 * wt;
-                    }
-                }
+                *o = acc.map(|v| v as f32);
             }
-            *o = acc.map(|v| v as f32);
+        };
+        if !coarse {
+            return shade(0, row);
+        }
+        const SPAN: usize = 32;
+        for (i, dst) in row.chunks_mut(SPAN).enumerate() {
+            let start = i * SPAN;
+            // Only interior tiles have identical tap coverage. Check the entire
+            // halo, including hidden RGB. Keep the original f64 tap order.
+            let footprint = start.checked_sub(r as usize).and_then(|lo| src.get(lo..start + dst.len() + r as usize));
+            if footprint.is_some_and(flat_span) {
+                shade(start, &mut dst[..1]);
+                let first = dst[0];
+                dst[1..].fill(first);
+            } else {
+                shade(start, dst);
+            }
         }
     });
     out
@@ -555,6 +604,26 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn coarse_gaussian_keeps_halo_and_late_tap_detail() {
+        let mut img = Image::new(291, 23);
+        for (y, row) in img.data.chunks_mut(291).enumerate() {
+            row.fill([y as f32 / 23.0, -0.0, 1.125, 0.0]);
+        }
+        // Outside the second horizontal tile, and late in a vertical window.
+        img.set(64, 14, [0.0, -0.25, 1.125, 0.0]);
+        img.set(255, 17, [0.0, 0.0, 0.0, 0.75]);
+        for vertical in [false, true] {
+            for repeat in [false, true] {
+                let want = gauss_pass_per_pixel(&img, 2.5, vertical, repeat);
+                let got = sampled_pass(&img, 2.5, vertical, repeat, true);
+                for (a, b) in got.data.iter().zip(&want.data) {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                }
+            }
+        }
     }
 
     #[test]
