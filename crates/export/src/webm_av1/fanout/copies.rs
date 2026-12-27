@@ -1,6 +1,8 @@
 //! Independent MP4 files with one render, video encoder, audio mix and mux.
 //! No public path is reopened. A copy cannot outlive a failed leader.
 
+use std::sync::atomic::AtomicBool;
+
 use super::{Av1Muxes, Channels, Cx, Job, Ordering, Out, OutputFormat, OutputModule, Progress, Report, Result, StagedMovie, Window, WriteSample};
 use crate::ExportError;
 
@@ -13,8 +15,9 @@ pub(super) fn identical(leader: &OutputModule, other: &OutputModule) -> bool {
 
 pub(super) struct Copies<'a> {
     targets: &'a [(&'a OutputModule, &'a str)],
-    stages: Vec<StagedMovie>,
-    closed: usize,
+    stop: Option<&'a AtomicBool>,
+    mirrors: Vec<StagedMovie>,
+    ready: Vec<StagedMovie>,
 }
 
 impl Copies<'_> {
@@ -37,7 +40,7 @@ impl Copies<'_> {
             match StagedMovie::open(job, report, output) {
                 Ok((file, stage)) => {
                     files.push(file);
-                    self.stages.push(stage);
+                    self.mirrors.push(stage);
                 }
                 Err(e) => {
                     log::info!("queue fanout declined MP4 staging: {e}");
@@ -47,6 +50,39 @@ impl Copies<'_> {
         }
         files
     }
+
+    // The primary has closed. A shorter broadcast or a failed seek, flush
+    // or sync ends the prefix across *both* containers. Do not finish a
+    // later file just to discard it at publication. Drop the remaining file
+    // handles before their stage guards remove the private names.
+    pub(super) fn finish_with(&mut self, copies: Vec<Out<'static>>, bytes: u64, mut webm: impl FnMut() -> Option<Result<StagedMovie>>) {
+        let mut stages = self.mirrors.drain(..);
+        let mut files = copies.into_iter();
+        for &(output, _) in self.targets {
+            if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
+            let stage = if output.format == OutputFormat::WebM {
+                match webm() {
+                    Some(Ok(stage)) => stage,
+                    Some(Err(e)) => {
+                        log::info!("queue fanout abandoned a WebM trailer: {e}");
+                        break;
+                    }
+                    None => break,
+                }
+            } else {
+                let Some(file) = files.next() else { break };
+                if !matches!(file.finish(), Ok(n) if n == bytes) {
+                    log::info!("queue fanout abandoned an incomplete MP4 copy");
+                    break;
+                }
+                let Some(stage) = stages.next() else { break };
+                stage
+            };
+            self.ready.push(stage);
+        }
+    }
 }
 
 impl Av1Muxes for Copies<'_> {
@@ -55,14 +91,7 @@ impl Av1Muxes for Copies<'_> {
     }
 
     fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
-        for file in copies {
-            // The optional file worker can still fail after accepting writes.
-            if !matches!(file.finish(), Ok(n) if n == bytes) {
-                log::info!("queue fanout abandoned an incomplete MP4 copy");
-                break;
-            }
-            self.closed += 1;
-        }
+        self.finish_with(copies, bytes, || None);
     }
 
     fn sample(&mut self, _: &Cx, _: WriteSample<'_>, _: &Window<'_>) {}
@@ -115,7 +144,7 @@ pub async fn export_mp4_copies(
         crate::kept::RateReuse::Whole
     };
     let admitted = !targets.is_empty();
-    let mut batch = Copies::new(&targets);
+    let mut batch = Copies::new(&targets, job.options.stop);
     let muxes = admitted.then_some(&mut batch as &mut dyn Av1Muxes);
     let mut leader = crate::export_with_policy(job, progress, policy, false, muxes, |_| {}).await?;
     let stages = batch.completed(&leader);
@@ -126,14 +155,16 @@ pub async fn export_mp4_copies(
 }
 
 impl<'a> Copies<'a> {
-    pub(super) fn new(targets: &'a [(&'a OutputModule, &'a str)]) -> Self {
-        Self { targets, stages: vec![], closed: 0 }
+    pub(super) fn new(targets: &'a [(&'a OutputModule, &'a str)], stop: Option<&'a AtomicBool>) -> Self {
+        Self { targets, stop, mirrors: vec![], ready: vec![] }
     }
 
     pub(super) fn completed(mut self, leader: &Report) -> Vec<StagedMovie> {
         // Only successful leader validation and publication reach this point.
-        self.stages.truncate(self.closed);
-        for stage in &mut self.stages {
+        for stage in &mut self.ready {
+            if stage.recipe.format == OutputFormat::WebM {
+                continue;
+            }
             if let Some(report) = &mut stage.report {
                 report.frames = leader.frames;
                 report.width = leader.width;
@@ -150,6 +181,6 @@ impl<'a> Copies<'a> {
                 .into();
             }
         }
-        self.stages
+        self.ready
     }
 }
