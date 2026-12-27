@@ -73,16 +73,24 @@ def patch(snapshot, revision, output):
     return dict(size=size, dirty=dirty, reusable=size - dirty, runs=runs)
 
 
-def shifted_bytes(old, new, delta):
+def shifted_bytes(old, new, delta, delivery=None):
     """Count dirty full blocks matching the old movie at the EOF displacement.
 
     Diagnostic only. A single insertion can shift an entire matching suffix
     by an unaligned amount that a range clone cannot normally represent.
     """
-    if not delta:
+    if not delta and delivery is None:
         return 0
     recovered = offset = 0
-    while window := new.read(WINDOW):
+    # Reuse the reference scan for verification, including both EOFs.
+    while True:
+        window = new.read(WINDOW)
+        if delivery is not None and delivery.read(WINDOW) != window:
+            raise ValueError("delivery differs from reference")
+        if not window:
+            break
+        if not delta:
+            continue
         old.seek(offset)
         same = old.read(len(window))
         start = offset - delta
@@ -112,7 +120,13 @@ def write_bytes():
     return None
 
 
+def version(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def probe(previous, revision, folder):
+    inputs = version(previous), version(revision)
     with tempfile.TemporaryDirectory(dir=folder) as scratch:
         target = Path(scratch) / "delivery"
         before = write_bytes()
@@ -137,16 +151,11 @@ def probe(previous, revision, folder):
             with previous.open("rb") as old, revision.open("rb") as src:
                 stats = patch(old, src, None)
             stats["clone_errno"] = failure
-        with target.open("rb") as actual, revision.open("rb") as expected:
-            while True:
-                chunk = expected.read(WINDOW)
-                if actual.read(WINDOW) != chunk:
-                    raise ValueError("delivery differs from reference")
-                if not chunk:
-                    break
         delta = stats["size"] - previous.stat().st_size
-        with previous.open("rb") as old, revision.open("rb") as new:
-            stats["shifted"] = shifted_bytes(old, new, delta)
+        with previous.open("rb") as old, revision.open("rb") as new, target.open("rb") as actual:
+            stats["shifted"] = shifted_bytes(old, new, delta, actual)
+        if inputs != (version(previous), version(revision)):
+            raise ValueError("input changed during delivery probe")
         return dict(stats, delta=delta, method=method, delivery_ns=elapsed, task_write_bytes=stats_io,
                     written=stats["size"] if method == "copy" else stats["dirty"])
 

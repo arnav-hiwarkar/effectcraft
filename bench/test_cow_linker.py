@@ -43,6 +43,29 @@ class CowTest(unittest.TestCase):
         self.assertEqual(shifted_bytes(BytesIO(new), BytesIO(old), -1),
                          (len(old) // BLOCK - 1) * BLOCK)
 
+    def test_replaced_prior_cannot_supply_diagnostics_for_an_older_clone(self):
+        def replace_after_clone(previous, target):
+            shutil.copyfile(previous, target)
+            replacement = previous.with_name("replacement")
+            replacement.write_bytes(b"b" * BLOCK)
+            replacement.replace(previous)
+            return "simulated"
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            old, new = root / "old", root / "new"
+            old.write_bytes(b"a" * BLOCK)
+            new.write_bytes(b"x" + old.read_bytes())
+            with mock("cow_linker.clone", replace_after_clone):
+                with self.assertRaisesRegex(ValueError, "input changed"):
+                    probe(old, new, root)
+
+    def test_verification_checks_extra_tail_even_without_displacement(self):
+        for delta in (0, 1):
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "delivery differs"):
+                shifted_bytes(BytesIO(b"a" * WINDOW), BytesIO(b"a" * WINDOW),
+                              delta, BytesIO(b"a" * WINDOW + b"x"))
+
     def test_clone_and_partial_failure_have_distinct_receipts(self):
         def snapshot(previous, target):
             shutil.copyfile(previous, target)
