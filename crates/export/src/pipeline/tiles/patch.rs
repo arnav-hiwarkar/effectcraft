@@ -98,7 +98,7 @@ impl Grid {
                 }
             }
         }
-        log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={} written={} copied=false", dst.u.len(), src.u.len(), dirty.cells);
+        log::trace!(target: "effectcraft_export", "tiles420 cells={} representatives={} written={} copied=false", dst.u.len(), src.u.len(), dirty.cells);
     }
 }
 

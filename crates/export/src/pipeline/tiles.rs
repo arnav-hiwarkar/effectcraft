@@ -11,6 +11,7 @@
 //! the old right edge differs by a code. Require fresh expansion in this
 //! case. Any plane difference from a full draw rejects the optimisation.
 
+mod local;
 mod patch;
 
 use std::borrow::Cow;
@@ -171,21 +172,23 @@ impl Grid {
         rgba
     }
 
-    fn compact((w, h): (u32, u32), old: Option<&[Card]>, now: &[Card], pipe: Pipe, dither_bg: Option<[f32; 3]>) -> Option<(Self, Image)> {
+    fn compact((w, h): (u32, u32), old: Option<&[Card]>, now: &[Card], pipe: Pipe, dither_bg: Option<[f32; 3]>) -> Option<(Self, Option<Image>)> {
         let mut grid = Self::new(w, h, old.unwrap_or_default(), now);
         // A direction change across a cut can split both axes. Bound
         // the product before creating even the first compact picture.
         if (grid.x.len() - 1).checked_mul(grid.y.len() - 1)? > Self::MAX_CELLS {
             return None;
         }
-        let mut img = grid.image(now, pipe);
+        // Defer drawing until we know the affected cells. Dither admission
+        // still needs both complete coarse poses, even outside the edit.
         if let Some(bg) = dither_bg {
+            let img = grid.image(now, pipe);
             let prior = old.map(|cards| grid.image(cards, pipe));
-            if grid.refine(&img, prior.as_ref(), bg)? {
-                img = grid.image(now, pipe);
+            if !grid.refine(&img, prior.as_ref(), bg)? {
+                return Some((grid, Some(img)));
             }
         }
-        Some((grid, img))
+        Some((grid, None))
     }
 
     fn convert(
@@ -199,25 +202,35 @@ impl Grid {
     ) -> Option<(usize, Arc<Pixels>, bool)> {
         let pipe = Pipe::of(&cx.project.settings);
         let bg = matches!(mode, Mode::Dithered(_)).then_some(comp.background);
-        // The old edges and dither cuts are needed only for comparison.
-        // Drop the old picture with those cuts, before any equality probe.
-        let (grid, img, prior) = if let Some((old, picture)) = previous
+        // Drop the old picture with its cuts. Only a joint proof can
+        // certify an unchanged region or compare representative codes.
+        let (grid, coarse, prior, window) = if let Some((old, picture)) = previous
             && let Some((grid, img)) = Self::compact(size, Some(old), now, pipe, bg)
         {
-            (grid, img, Some(picture))
+            let window = local::Window::changed(&grid, old, now);
+            (grid, img, Some(picture), window)
         } else {
             let (grid, img) = Self::compact(size, None, now, pipe, bg)?;
-            (grid, img, None)
+            (grid, img, None, None)
+        };
+        let active = window.as_ref().map_or(&grid, |w| &w.grid);
+        let img = match (coarse, &window) {
+            (Some(img), None) => img,
+            _ => active.image(now, pipe),
         };
         let small = if let Some(bg) = bg {
-            input.of_rgba8(grid.dithered(&img, bg), img.width, img.height)
+            input.of_rgba8(active.dithered(&img, bg), img.width, img.height)
         } else {
             input.pack(cx, comp, &img, Channels::Rgb, img.width, img.height)
         };
         if !mode.accepts(&small, img.width, img.height) {
             return None;
         }
-        let converted = (grid.x.len() - 1) * (grid.y.len() - 1);
+        let converted = img.data.len() / 4;
+        let small = match window {
+            Some(w) => w.restore(&grid, small, prior.as_deref()?)?,
+            None => small,
+        };
         let (picture, held) = grid.deliver(small, prior)?;
         Some((converted, picture, held))
     }
@@ -277,7 +290,7 @@ impl Grid {
                 return Some(Cow::Borrowed(old));
             }
         }
-        log::trace!(target: "effectcraft_export", "tiles420 cells={} converted={} written={} copied=false", cw * ch, src.u.len(), cw * ch);
+        log::trace!(target: "effectcraft_export", "tiles420 cells={} representatives={} written={} copied=false", cw * ch, src.u.len(), cw * ch);
         Some(Cow::Owned(Planes {
             y: self.plane(src.y.as_chunks::<2>().0, 2, cw, ch).into_flattened(),
             u: self.plane(&src.u, 1, cw, ch),
@@ -329,25 +342,28 @@ impl Cx<'_> {
     /// or reordered. Each requested sample has its own certified geometry.
     pub(super) fn tile_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input) -> Option<Vec<Pixels>> {
         let (_, pictures) = self.tile_movie(comp, ks, None, size, input)?;
-        let mut out = Vec::with_capacity(ks.len());
-        let mut pictures = pictures.into_iter().peekable();
-        while let Some(first) = pictures.next() {
-            let mut count = 1;
-            while pictures.next_if(|p| Arc::ptr_eq(&first, p)).is_some() {
-                count += 1;
-            }
-            // The movie path shares consecutive equal pictures. Move each
-            // allocation once, keeping one encoder input per requested index.
-            match Arc::try_unwrap(first).ok()? {
-                Pixels::Yuv420(_, frame) => {
-                    let shared = Arc::new(frame);
-                    out.extend((0..count).map(|_| Pixels::Held420(Arc::clone(&shared))));
-                }
-                Pixels::Hevc10(p) => out.extend((0..count).map(|_| Pixels::Hevc10(Arc::clone(&p)))),
-                _ => return None,
+        // A pulse can separate two owners of the same allocation. Drop
+        // all duplicates before moving any planes. The certificate bounds
+        // the identity search to at most 64 pictures.
+        let mut unique = Vec::new();
+        let mut slots = Vec::with_capacity(ks.len());
+        for picture in pictures {
+            if let Some(i) = unique.iter().position(|p| Arc::ptr_eq(p, &picture)) {
+                slots.push(i);
+            } else {
+                slots.push(unique.len());
+                unique.push(picture);
             }
         }
-        Some(out)
+        let mut inputs = Vec::with_capacity(unique.len());
+        for picture in unique {
+            inputs.push(match Arc::try_unwrap(picture).ok()? {
+                Pixels::Yuv420(_, frame) => Pixels::Held420(Arc::new(frame)),
+                Pixels::Hevc10(p) => Pixels::Hevc10(p),
+                _ => return None,
+            });
+        }
+        slots.into_iter().map(|i| inputs[i].share()).collect()
     }
 
     pub(super) fn tile_movie(
@@ -378,6 +394,9 @@ impl Cx<'_> {
         let mut old = if tail.is_some() { Some(poses.first()?.as_slice()) } else { None };
         let mut picture = tail.map(|b| b.picture);
         let mut out = Vec::with_capacity(ks.len());
+        // Index only pictures already held by this pass. Never pin a
+        // released tail or remember its pose after donating its storage.
+        let mut earlier: Option<(&[Card], usize)> = None;
         let mut held = 0;
         let mut converted = 0;
         for now in poses.iter().skip(usize::from(old.is_some())) {
@@ -385,10 +404,18 @@ impl Cx<'_> {
                 return None;
             }
             if old != Some(now.as_slice()) {
-                let (cells, next, same) = Grid::convert(self, comp, (w, h), old.zip(picture.take()), now, mode, input)?;
-                converted += cells;
-                held += usize::from(same);
-                picture = Some(next);
+                if let Some((pose, i)) = earlier
+                    && pose == now.as_slice()
+                {
+                    picture = Some(Arc::clone(&out[i]));
+                    held += 1;
+                } else {
+                    let (cells, next, same) = Grid::convert(self, comp, (w, h), old.zip(picture.take()), now, mode, input)?;
+                    converted += cells;
+                    held += usize::from(same);
+                    picture = Some(next);
+                }
+                earlier = old.zip(out.len().checked_sub(1));
             } else {
                 held += 1;
             }
@@ -478,6 +505,44 @@ mod tests {
             nested_switches: true,
             sink: None,
             options: JobOptions { strict_footage: true, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn a_return_after_a_pulse_shares_nonadjacent_movie_and_gop_planes_in_sample_order() {
+        let settings = RenderSettings::default();
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        for (depth, input, a, b) in [
+            (BitDepth::Bpc8, Input::Yuv420(Codes420::Eight.into()), 0, 2),
+            // The second pose adds just one sub-byte pixel.
+            (BitDepth::Bpc32, Input::Main10 { share_with_gop: false }, 2, 3),
+            (BitDepth::Bpc16, Input::Main10 { share_with_gop: true }, 2, 3),
+        ] {
+            let (project, id) = scene(depth);
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let size = (Channels::Rgb, comp.width, comp.height);
+            let order = [a, a, b, b, a, b, a];
+            let (_, movie) = cx.tile_movie(comp, &order, None, size, input).unwrap();
+            let gop = cx.tile_gop(comp, &order, size, input).unwrap();
+            assert_eq!(gop.len(), order.len());
+            assert!(!Arc::ptr_eq(&movie[0], &movie[2]));
+            for (i, k) in order.into_iter().enumerate() {
+                let slot = if k == a { 0 } else { 2 };
+                assert!(Arc::ptr_eq(&movie[i], &movie[slot]));
+                match (&gop[i], &gop[slot], movie[slot].as_ref()) {
+                    (Pixels::Held420(p), Pixels::Held420(q), Pixels::Yuv420(_, frame)) => {
+                        assert!(Arc::ptr_eq(p, q));
+                        assert_eq!(p.as_ref(), frame);
+                    }
+                    (Pixels::Hevc10(p), Pixels::Hevc10(q), Pixels::Hevc10(frame)) => {
+                        assert!(Arc::ptr_eq(p, q));
+                        assert_eq!(p, frame);
+                    }
+                    _ => panic!(),
+                }
+            }
         }
     }
 
@@ -853,6 +918,58 @@ mod tests {
         }
         let input = Input::Yuv420(Codes420::Eight.into());
         assert!(cx.tile_movie(comp, &[0], None, (Channels::Rgb, comp.width, comp.height), input).is_none());
+    }
+
+    #[test]
+    fn local_move_and_removal_over_a_stationary_strip_match_full_canvas_codes() {
+        use effectcraft_render::color::PxRect;
+
+        let pose = |left: Option<u32>| {
+            let mut stack = Vec::new();
+            if let Some(x) = left {
+                stack.push(Card { rect: PxRect { x0: x, x1: x + 5, y0: 17, y1: 22 }, paint: Paint::Flat([0.421, 0.017, 0.137, 0.56]) });
+            }
+            let strip = (0..256).map(|x| [0.5001 + x as f32 * 0.000005, 0.17, 0.27, 1.0]).collect();
+            stack.push(Card { rect: PxRect { x0: 0, x1: 256, y0: 16, y1: 24 }, paint: Paint::Row(strip) });
+            stack
+        };
+        let output = OutputModule::for_format(OutputFormat::Hevc);
+        let (project, id) = shallow_ramp();
+        for (color_depth, input) in [
+            (ColorDepth::Bpc8, Input::Yuv420(Codes420::EightMean.into())),
+            (ColorDepth::Bpc8, Input::Yuv420(Codes420::Ten.into())),
+            (ColorDepth::Bpc16, Input::Yuv420(Codes420::Eight.into())),
+            (ColorDepth::Bpc32, Input::Yuv420(Codes420::Ten.into())),
+            (ColorDepth::Bpc32, Input::Main10 { share_with_gop: false }),
+            (ColorDepth::Bpc32, Input::Main10 { share_with_gop: true }),
+        ] {
+            let settings = RenderSettings { color_depth, ..Default::default() };
+            let job = job(&project, id, &settings, &output);
+            let cx = Cx::new(&job);
+            let comp = cx.comp().unwrap();
+            let size = (comp.width, comp.height);
+            let mode = Mode::new(cx.project.settings.bit_depth, input).unwrap();
+            let full = Grid { x: (0..=128).collect(), y: (0..=72).collect() };
+            let compare = |stack: &[Card], got: &Pixels| {
+                let img = full.image(stack, Pipe::of(&cx.project.settings));
+                let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
+                match (expected, got) {
+                    (Pixels::Yuv420(_, a), Pixels::Yuv420(_, b)) => assert_eq!(&a, b),
+                    (Pixels::Hevc10(a), Pixels::Hevc10(b)) => assert_eq!(&a, b),
+                    _ => panic!(),
+                }
+            };
+            let (a, b, c) = (pose(Some(111)), pose(Some(123)), pose(None));
+            let (initial, old, _) = Grid::convert(&cx, comp, size, None, &a, mode, input).unwrap();
+            let (moved, next, same) = Grid::convert(&cx, comp, size, Some((&a, Arc::clone(&old))), &b, mode, input).unwrap();
+            assert!(!same && moved < initial);
+            compare(&a, &old);
+            compare(&b, &next);
+            // A released tail can donate its planes on the return to bare paint.
+            let (erased, last, same) = Grid::convert(&cx, comp, size, Some((&b, next)), &c, mode, input).unwrap();
+            assert!(!same && erased < initial);
+            compare(&c, &last);
+        }
     }
 
     #[test]
