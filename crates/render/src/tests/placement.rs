@@ -380,6 +380,46 @@ fn a_panel_seam_controls_both_precomp_demand_and_the_entire_blur_halo() {
 }
 
 #[test]
+fn a_parent_opens_the_panel_seam_during_a_clipped_shutter() {
+    let (mut p, id, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut inner = comp.clone();
+    inner.layers.push(solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100));
+    let item = p.add_item("Red", Label::Red, None, ItemKind::Comp(inner.into()));
+    let back = build::layer(&mut p, &comp, "Backdrop", LayerSource::Comp { item }, (200, 100), None);
+    let mut left = solid(&mut p, &comp, [0.0; 3], 100, 100);
+    let mut right = solid(&mut p, &comp, [0.0; 3], 100, 100);
+    left.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
+    right.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 50.0, 0.0]);
+    // The parent is the identity at the frame tick. Neither panel has keys.
+    let mut parent = solid(&mut p, &comp, [0.0; 3], 200, 100);
+    parent.switches.video = false;
+    parent.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])), Keyframe::new(comp.frame_duration(), Value::Vec3([124.0, 50.0, 0.0]))];
+    let parent_id = parent.id;
+    let c = p.comp_mut(id).unwrap();
+    c.enable_motion_blur = true;
+    c.shutter_angle = 360.0;
+    c.shutter_phase = 0.0;
+    c.layers.extend([right, left, back, parent]);
+    let clip = crate::color::PxRect { x0: 97, y0: 47, x1: 106, y1: 54 };
+    for moving in [false, true] {
+        let panel = &mut p.comp_mut(id).unwrap().layers[0];
+        panel.parent = moving.then_some(parent_id);
+        panel.switches.motion_blur = moving;
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        r.job = Some(1);
+        r.clip = Some(clip);
+        let ctx = r.ctx(id, p.comp(id).unwrap(), Tick::ZERO);
+        assert_eq!(r.covered_below(&ctx, &r.visible_layers(&ctx), (200, 100)), usize::from(!moving));
+        let expected = every_layer_drawn(&p, id, Tick::ZERO).crop(97, 47, 9, 7);
+        let actual = r.comp_frame_cpu(id, Tick::ZERO);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.get(3, 3)[0] > actual.get(2, 3)[0], moving);
+    }
+}
+
+#[test]
 fn plain_shape_under_static_panels_reappears_through_a_single_column() {
     let (mut p, id, comp) = setup();
     p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
