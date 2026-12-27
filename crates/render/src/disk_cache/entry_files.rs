@@ -95,37 +95,36 @@ impl EntryFiles {
         self.settled_with(before, last_change)
     }
 
-    pub(super) fn settled_with(self, before: std::time::SystemTime, change: fn(&std::fs::Metadata) -> Option<NativeChange>) -> Option<EntryFiles> {
+    pub(super) fn settled_with(mut self, before: std::time::SystemTime, change: fn(&std::fs::Metadata) -> Option<NativeChange>) -> Option<EntryFiles> {
         let before = crate::reads::epoch_nanos(before);
+        // A late unprovable input (for example, a streamed movie on a
+        // filesystem without change times) rules out the entire packet.
+        // Avoid reading and hashing every earlier overlay in that case.
         let mut remaining = CONTENT_LIMIT;
-        let settle = |f: EntryFile| {
-            let EntryStamp::Native { len, modified } = f.stamp else { return Some(f) };
-            // No fresh path probe can restore evidence missing at read time.
-            let observed = f.observed?;
+        for f in &self.0 {
+            let EntryStamp::Native { len, .. } = f.stamp else { continue };
+            match f.observed? {
+                ReadIdentity::Content(_) => remaining = remaining.checked_sub(len)?,
+                ReadIdentity::Change(id) if id.changed > before => return None,
+                ReadIdentity::Change(_) => {}
+            }
+        }
+        for f in &mut self.0 {
+            let EntryStamp::Native { len, modified } = f.stamp else { continue };
             let md = std::fs::metadata(&*f.path).ok()?;
             if !md.is_file() || FileStamp::of_metadata(&md) != (FileStamp::Native { len, modified }) {
                 return None;
             }
-            let stamp = match change(&md) {
-                Some(identity) => {
-                    if identity.changed > before || observed != ReadIdentity::Change(identity) {
-                        return None;
-                    }
-                    let NativeChange { changed, device, number } = identity;
+            f.stamp = match (f.observed.take()?, change(&md)) {
+                (ReadIdentity::Change(observed), Some(current)) if observed == current => {
+                    let NativeChange { changed, device, number } = current;
                     EntryStamp::Settled { len, modified, changed, device, number }
                 }
-                None => {
-                    remaining = remaining.checked_sub(len)?;
-                    let digest = fingerprint(&f.path, &md)?;
-                    if observed != ReadIdentity::Content(digest) {
-                        return None;
-                    }
-                    EntryStamp::Content { len, modified, digest }
-                }
+                (ReadIdentity::Content(digest), None) if fingerprint(&f.path, &md)? == digest => EntryStamp::Content { len, modified, digest },
+                _ => return None,
             };
-            Some(EntryFile { path: f.path, stamp, observed: None })
-        };
-        self.0.into_iter().map(settle).collect::<Option<_>>().map(EntryFiles)
+        }
+        Some(self)
     }
 
     /// Every source has a file number and change time predating this job.
@@ -438,6 +437,29 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_unprovable_tail_refuses_settlement_before_probing_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = |name, len| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![7u8; len]).unwrap();
+            let path = path.to_str().unwrap();
+            let stamp = FileStamp::native(path).unwrap();
+            ReadFile { path: path.into(), stamp, identity: read_identity_with(path, stamp, |_| None) }
+        };
+        let overlay = input("a", CONTENT_LIMIT as usize);
+        let tail = input("b", 1);
+        let weak = ReadFile::from_cached_stamp(tail.path.clone(), tail.stamp);
+        let now = std::time::SystemTime::now();
+        let prefix = EntryFiles::of(&[overlay.clone()].into_iter().collect(), None).unwrap();
+        assert!(prefix.settled_with(now, |_| None).is_some());
+        for last in [weak, tail] {
+            let list = EntryFiles::of(&[overlay.clone(), last].into_iter().collect(), None).unwrap();
+            assert!(list.settled_with(now, |_| panic!("probed a doomed packet")).is_none());
+        }
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
