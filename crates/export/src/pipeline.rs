@@ -792,7 +792,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) rate_reuse: crate::kept::RateReuse,
     /// What earlier exports encoded, and this one ([`crate::kept`]).
     /// External requests leave this empty until an eligible open refusal.
-    pub(crate) kept: std::sync::OnceLock<crate::kept::Kept<'a>>,
+    pub(crate) kept: std::sync::OnceLock<Arc<crate::kept::Kept<'a>>>,
 }
 
 /// The stages of a job whose busy time is measured.
@@ -1055,7 +1055,7 @@ impl<'a> Cx<'a> {
             kept: if job.options.log == RenderLog::PlusPerFrameInfo || (job.options.hardware.is_some() && crate::hardware::takes(job.output.format)) {
                 Default::default()
             } else {
-                crate::kept::Kept::new(job).map_or_else(Default::default, std::sync::OnceLock::from)
+                crate::kept::Kept::new(job).map(Arc::new).map_or_else(Default::default, std::sync::OnceLock::from)
             },
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
@@ -1134,7 +1134,9 @@ impl<'a> Cx<'a> {
     }
 
     fn describe_reuse(&self, label: &mut String, frames: u64, reused_frames: u64) {
-        if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
+        if frames > 0 && reused_frames == frames && self.options.hardware.is_some_and(|h| h.prefer_stored_movie()) && self.hardware.get().is_none() {
+            label.push_str(", complete cached software video reused before hardware selection");
+        } else if reused_frames > 0 && matches!(self.hardware.get(), Some(Err(_))) && crate::hardware::takes(self.job.output.format) {
             if reused_frames == frames {
                 label.push_str(", complete cached software video reused");
             } else if reused_frames < frames {
@@ -1142,7 +1144,7 @@ impl<'a> Cx<'a> {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if frames > 0 && self.kept.get().is_some_and(crate::kept::Kept::streamed_history) {
+        if frames > 0 && self.kept.get().is_some_and(|kept| kept.streamed_history()) {
             label.push_str(", streamed complete video from disk");
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1211,7 +1213,7 @@ impl<'a> Cx<'a> {
                     label.push_str(", fragmented MP4");
                 }
                 self.describe_reuse(&mut label, frames, reused_frames);
-                if let Some(choice) = self.h264_auto.get() {
+                if let Some(choice) = self.h264_auto.get().filter(|_| !matches!(self.hardware.get(), Some(Ok(_)))) {
                     label.push_str(&choice.summary());
                 } else if self.output.format == OutputFormat::H264
                     && self.output.h264_preset == crate::render_queue::H264Preset::Auto

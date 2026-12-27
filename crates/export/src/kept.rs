@@ -30,6 +30,8 @@ use rayon::prelude::*;
 use crate::{Cx, Job, JobRenderer};
 
 pub(crate) mod anchors;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod automatic;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod inputs;
@@ -76,27 +78,46 @@ fn build() -> Option<u128> {
     })
 }
 
-/// Only an open refusal can arm built-in MP4 reuse. A strict file job
-/// can reuse its own closed groups without a persistent cache.
-pub(crate) fn enable_fallback_history(cx: &Cx<'_>) -> bool {
+fn eligible_history(cx: &Cx<'_>) -> bool {
     use effectcraft_project::render_queue::RenderLog;
 
-    if cfg!(target_arch = "wasm32")
-        || !crate::hardware::takes(cx.output.format)
-        || !cx.options.strict_footage
-        || cx.even_groups
-        || cx.sink.is_some()
-        || cx.options.staged_timeline
-        || cx.options.log == RenderLog::PlusPerFrameInfo
-        || effectcraft_render::passes::is_deferred(cx.job.accel)
+    !cfg!(target_arch = "wasm32")
+        && crate::hardware::takes(cx.output.format)
+        && cx.options.strict_footage
+        && !cx.even_groups
+        && cx.sink.is_none()
+        && !cx.options.staged_timeline
+        && cx.options.log != RenderLog::PlusPerFrameInfo
+        && !effectcraft_render::passes::is_deferred(cx.job.accel)
+}
+
+/// Keep the candidate private until the entire packet history is validated.
+/// A miss must leave the hardware attempt with no packet reader or writer.
+pub(crate) fn before_hardware<'a>(cx: &Cx<'a>, total: u64) -> Option<std::sync::Arc<Kept<'a>>> {
+    if !cx.options.hardware.is_some_and(|provider| provider.prefer_stored_movie())
+        || !eligible_history(cx)
+        || cx.rate_reuse == RateReuse::Groups
+        || cx.cut_groups.is_some()
+        || cx.source_link.is_some()
+        || !(1..=MAX_HISTORY_PACKETS).contains(&total)
+        || !(cx.output.format == OutputFormat::H264 || (cx.output.format == OutputFormat::Hevc && cx.output.codec.rate_control == RateControlMode::Bitrate))
+        || !cx.options.kept?.has_encoded()
     {
+        return None;
+    }
+    Kept::new(cx.job).map(std::sync::Arc::new)
+}
+
+/// Only a pre-input refusal can arm a writer or partial software replay.
+pub(crate) fn enable_fallback_history(cx: &Cx<'_>) -> bool {
+    if !eligible_history(cx) {
         return false;
     }
     // A configured store keeps its own admission and spill policy. If it
     // declines, don't use diskless replay to bypass that decision.
     if cx.options.kept.is_some() {
         let Some(kept) = Kept::new(cx.job) else { return false };
-        let _ = cx.kept.set(kept);
+        let _ = cx.kept.set(std::sync::Arc::new(kept));
     }
     true
 }
@@ -759,9 +780,15 @@ fn recurring_preflight_checks_every_distinct_file_and_declines_holes_or_stale_in
 impl<'c, 'a> Stream<'c, 'a> {
     /// Ask the encoder for its initial description only when the job can keep this stream.
     pub fn new(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, describe: impl FnOnce() -> String) -> Option<Self> {
+        Self::with_store(cx, comp, plan, cx.kept.get()?, describe)
+    }
+
+    pub fn with_store(cx: &'c Cx<'a>, comp: &'c Comp, plan: StreamPlan, kept: &'c Kept<'a>, describe: impl FnOnce() -> String) -> Option<Self> {
         let StreamPlan { grid, placed, per_frame, total, even } = plan;
         let whole = placed && cx.rate_reuse != RateReuse::Groups;
-        let kept = cx.kept.get().filter(|_| plan.reusable(whole))?;
+        if !plan.reusable(whole) {
+            return None;
+        }
         let about = describe();
         // Where it is written and the sound beside it change no picture.
         let module = OutputModule {
@@ -811,11 +838,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             && cx.frame_times.is_none()
             && crate::switch::Exact::SequenceRepeats.on();
         let sequence_generation = repeat.then(|| kept.cache.drop_generation());
-        let anchors = if matches!(grid, Grid::Every(1..)) && !placed && even.is_none() {
-            anchors::Anchors::new(cx.job, comp, total)
-        } else {
-            None
-        };
+        let anchors = if matches!(grid, Grid::Every(1..)) && !placed && even.is_none() { anchors::Anchors::new(cx.job, comp, total) } else { None };
         Some(Stream {
             cx,
             kept,
@@ -1642,6 +1665,12 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
             segment: None,
             making: false,
         }
+    }
+
+    /// Only history() can produce a kept piece in a whole-rate stream.
+    /// Its validated bytes or open file cursor are already held by this run.
+    pub fn complete_history(&self) -> bool {
+        self.stream.is_some_and(|s| s.whole && matches!(self.pieces.front(), Some(Piece::Kept { start: 0, end, .. }) if *end == s.total))
     }
 
     /// Take groups that show what an earlier one of this output does from the cache too, where that

@@ -433,6 +433,10 @@ impl HardwareVideo for VideoHelperEncoder {
         self.adapters.iter().any(VideoAdapter::accepts_odd_av1)
     }
 
+    fn prefer_stored_movie(&self) -> bool {
+        self.fallback_history && self.adapters.first().is_some_and(|a| a.calibration.is_some())
+    }
+
     fn fallback_history(&self) -> bool {
         self.fallback_history
     }

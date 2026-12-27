@@ -1736,6 +1736,7 @@ fn movie_stream<'c, 'a>(
     keyint: u32,
     even: bool,
     encoder: &dyn VideoEncoder,
+    candidate: Option<&'c crate::kept::Kept<'a>>,
 ) -> (StreamPlan, Option<Stream<'c, 'a>>) {
     let MovieTracks { brand, rate, total, .. } = *tracks;
     // What an earlier export encoded is taken from there. The rest is made in runs, each a stream
@@ -1751,7 +1752,11 @@ fn movie_stream<'c, 'a>(
     if job.cut_groups.is_some() {
         return (plan, None);
     }
-    let stream = Stream::new(job, comp, plan, || format!("{:?}", encoder.sample_entry()));
+    let describe = || format!("{:?}", encoder.sample_entry());
+    let stream = match candidate {
+        Some(store) => Stream::with_store(job, comp, plan, store, describe),
+        None => Stream::new(job, comp, plan, describe),
+    };
     (plan, stream)
 }
 
@@ -1982,6 +1987,19 @@ impl MovieEncoders {
 }
 
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
+    // A complete software history needs its original sample entry and
+    // reorder clock. Retain the verified reader through muxing on a hit.
+    // No provider, progress callback or file write precedes this decision.
+    if companions.is_none()
+        && let Some(store) = crate::kept::before_hardware(job, st.total)
+    {
+        check_movie_stop(job)?;
+        let setup = prepare_movie(job, comp, w, h, st.total, false)?;
+        if let Some(report) = write_movie_stream(job, comp, st, &mut companions, setup, Some(store)).await? {
+            return Ok(report);
+        }
+    }
+
     // A declined attempt has dropped the provider, grants, speculative frames
     // and GPU leases. Readmit from scratch for the built-in encoder's input.
     for try_external in [true, false] {
@@ -2065,7 +2083,7 @@ async fn movie_attempt<'a>(
     {
         return holds.write(job, comp, st, setup).await.map(Some);
     }
-    write_movie_stream(job, comp, st, companions, setup).await
+    write_movie_stream(job, comp, st, companions, setup, None).await
 }
 
 /// Finalize the primary output before recording reuse and finishing its
@@ -2093,6 +2111,7 @@ async fn write_movie_stream<'a>(
     st: &mut State<'_>,
     companions: &mut Option<&mut dyn Av1Muxes>,
     setup: MovieSetup<'a>,
+    candidate: Option<Arc<crate::kept::Kept<'a>>>,
 ) -> Result<Option<Report>> {
     check_movie_stop(job)?;
     let fmt = job.output.format;
@@ -2104,13 +2123,26 @@ async fn write_movie_stream<'a>(
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
-    let opening = encoders.start(job, comp, &tracks, workers, external)?;
-    let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref());
+    let opening = if candidate.is_some() {
+        // Do not enable a software render path (e.g. HEVC row packing)
+        // on a miss. Software setup failure cannot veto a valid provider.
+        let Ok(opening) = encoders.opening(job, 0..total, None) else { return Ok(None) };
+        opening
+    } else {
+        encoders.start(job, comp, &tracks, workers, external)?
+    };
+    let (plan, stream) = movie_stream(job, comp, &tracks, keyint, even, opening.first()?.as_ref(), candidate.as_deref());
     check_movie_stop(job)?;
     let initial = opening.first()?;
     let delay = initial.media_start().unwrap_or(0);
     let link = job.source_link.as_deref().filter(|link| link.compatible(&initial.sample_entry(), delay));
     let mut runs = Runs::movie(stream.as_ref(), total, plan.ahead(window.frames), rate.den, delay);
+    if let Some(store) = &candidate {
+        if !runs.complete_history() {
+            return Ok(None);
+        }
+        job.kept.set(Arc::clone(store)).map_err(|_| enc("duplicate movie history"))?;
+    }
     runs.repeat(opening.lanes());
     let runs_plan = movie_runs(job, comp, &tracks, keyint, initial.as_ref(), &mut runs)?;
     let MovieRuns { first_run, mut fresh_end, mut capture } = runs_plan.with_source(link);

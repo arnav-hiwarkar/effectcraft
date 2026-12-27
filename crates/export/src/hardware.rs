@@ -263,6 +263,12 @@ pub trait HardwareVideo: Send + Sync {
         false
     }
 
+    /// Automatic providers can defer to a fully validated built-in bitrate
+    /// history. An explicit provider must always receive the first attempt.
+    fn prefer_stored_movie(&self) -> bool {
+        false
+    }
+
     /// Permit strict file exports to reuse built-in video after open declines.
     /// Bitrate streams stay whole. Constant-quality HEVC and AV1 may reuse
     /// independent groups. An accepted session stays isolated.
