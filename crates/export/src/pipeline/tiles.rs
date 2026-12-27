@@ -11,6 +11,8 @@
 //! the old right edge differs by a code. Require fresh expansion in this
 //! case. Any plane difference from a full draw rejects the optimisation.
 
+mod patch;
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -190,11 +192,11 @@ impl Grid {
         cx: &Cx<'_>,
         comp: &Comp,
         size: (u32, u32),
-        previous: Option<(&[Card], &Arc<Pixels>)>,
+        previous: Option<(&[Card], Arc<Pixels>)>,
         now: &[Card],
         mode: Mode,
         input: Input,
-    ) -> Option<(usize, Arc<Pixels>)> {
+    ) -> Option<(usize, Arc<Pixels>, bool)> {
         let pipe = Pipe::of(&cx.project.settings);
         let bg = matches!(mode, Mode::Dithered(_)).then_some(comp.background);
         // The old edges and dither cuts are needed only for comparison.
@@ -216,7 +218,8 @@ impl Grid {
             return None;
         }
         let converted = (grid.x.len() - 1) * (grid.y.len() - 1);
-        Some((converted, grid.picture(small, prior)?))
+        let (picture, held) = grid.deliver(small, prior)?;
+        Some((converted, picture, held))
     }
 
     /// In both poses every cell of a tile has the same four phases. Check
@@ -382,9 +385,9 @@ impl Cx<'_> {
                 return None;
             }
             if old != Some(now.as_slice()) {
-                let (cells, next) = Grid::convert(self, comp, (w, h), old.zip(picture.as_ref()), now, mode, input)?;
+                let (cells, next, same) = Grid::convert(self, comp, (w, h), old.zip(picture.take()), now, mode, input)?;
                 converted += cells;
-                held += usize::from(picture.as_ref().is_some_and(|p| Arc::ptr_eq(p, &next)));
+                held += usize::from(same);
                 picture = Some(next);
             } else {
                 held += 1;
@@ -1044,7 +1047,8 @@ mod tests {
         for color_depth in [ColorDepth::Bpc16, ColorDepth::Bpc32] {
             let settings = RenderSettings { color_depth, ..Default::default() };
             let job = job(&project, id, &settings, &output);
-            let cx = Cx::new(&job);
+            let mut cx = Cx::new(&job);
+            cx.sparse_tiles = true;
             let comp = cx.comp().unwrap();
             let mut full = cx.renderer();
             full.cache = None;
@@ -1058,6 +1062,24 @@ mod tests {
                     let expected = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height);
                     let (Pixels::Yuv420(_, got), Pixels::Yuv420(_, want)) = (actual.as_ref(), expected) else { panic!() };
                     assert_eq!(*got, want, "depth {color_depth:?}, codes {codes:?}, frame {k}");
+                }
+
+                // Drop each batch before the next, so its tail can donate
+                // storage across the move and the cut to a clear canvas.
+                let held = Held::new();
+                let size = (Channels::Rgb, comp.width, comp.height);
+                let mut storage = None;
+                for k in 0..=2 {
+                    let frames = block_on(cx.movie_frames(comp, vec![k], &held, size, input));
+                    let Pixels::Yuv420(_, got) = frames[0].as_ref() else { panic!() };
+                    let ptr = match got {
+                        Frame420::Bits8(p) => p.y.as_ptr().cast::<()>(),
+                        Frame420::Bits10(p) => p.y.as_ptr().cast::<()>(),
+                    };
+                    assert_eq!(*storage.get_or_insert(ptr), ptr, "lost released plane storage on frame {k}");
+                    let img = full.comp_frame(id, rate.tick_of(k as i64));
+                    let Pixels::Yuv420(_, want) = input.pack(&cx, comp, &img, Channels::Rgb, comp.width, comp.height) else { panic!() };
+                    assert_eq!(*got, want, "released tail, depth {color_depth:?}, codes {codes:?}, frame {k}");
                 }
             }
         }
