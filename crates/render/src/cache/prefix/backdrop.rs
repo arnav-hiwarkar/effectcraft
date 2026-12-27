@@ -1,4 +1,4 @@
-//! A spatial adjustment consumes the entire composite below it. Its output can
+//! A static adjustment consumes the composite below it. Its output can
 //! survive a moving foreground even when no two complete frames match.
 
 use std::sync::{Arc, Weak};
@@ -15,12 +15,17 @@ use crate::{EvalCtx, Renderer};
 pub(super) struct Backdrop {
     artifact: Artifact,
     layers: Vec<(Weak<Layer>, Option<Solid>)>,
+    ends_in_grades: bool,
 }
 
-// An adjustment at the end must flush deferred warps and finish its own
-// quantisation. Never cut through a run of pointwise layers.
-fn spatial(layer: &Layer) -> Option<bool> {
-    let Some(fx) = layer.effects() else { return Some(false) };
+enum Adjustment {
+    Other,
+    Spatial,
+    Grades(usize),
+}
+
+fn adjustment(layer: &Layer) -> Option<Adjustment> {
+    let Some(fx) = layer.effects() else { return Some(Adjustment::Other) };
     if fx.children.len() > 16 || fx.props().next().is_some() {
         return None;
     }
@@ -34,11 +39,19 @@ fn spatial(layer: &Layer) -> Option<bool> {
             costly |= matches!(g.get(driver)?.value, Value::Scalar(v) if v.is_finite() && v >= 1.0);
         }
     }
-    Some(costly && layer.switches.adjustment && layer.switches.effects && !pointwise(layer))
+    Some(if !layer.switches.adjustment || !layer.switches.effects || fx.children.is_empty() {
+        Adjustment::Other
+    } else if pointwise(layer) {
+        Adjustment::Grades(fx.children.len())
+    } else if costly {
+        Adjustment::Spatial
+    } else {
+        Adjustment::Other
+    })
 }
 
 impl Renderer<'_> {
-    fn backdrop_layer(&self, ctx: &EvalCtx, layer: &Layer, room: usize) -> Option<bool> {
+    fn backdrop_layer(&self, ctx: &EvalCtx, layer: &Layer, room: usize) -> Option<Adjustment> {
         if !self.independent_2d(ctx, layer)
             || self.quality(layer) == Quality::Wireframe
             || layer.switches.motion_blur
@@ -62,7 +75,7 @@ impl Renderer<'_> {
             LayerSource::Text if !layer.switches.adjustment && crate::text::plain_bundled_text(ctx, layer) => {}
             _ => return None,
         }
-        spatial(layer)
+        adjustment(layer)
     }
 
     fn backdrop_context(&self) -> bool {
@@ -75,17 +88,37 @@ impl Renderer<'_> {
         }
         let mut end = None;
         let mut artwork = false;
+        let mut grades = 0;
+        let next_visible = self.visible_layers(next);
         // A completely held picture already has a cheaper path. Leave at least
         // one layer live, and require the same bottom stack on both demands.
-        for (i, (layer, other)) in visible.iter().zip(self.visible_layers(next)).take(16).enumerate() {
-            if i + 1 == visible.len() || !std::ptr::eq(*layer, other) {
+        for (i, (&layer, &other)) in visible.iter().zip(&next_visible).take(16).enumerate() {
+            if i + 1 == visible.len() || !std::ptr::eq(layer, other) {
                 break;
             }
-            let Some(spatial) = self.backdrop_layer(ctx, layer, room) else { break };
-            if spatial && artwork && ctx.opacity(layer) > 0.0 {
-                end = Some(i + 1);
+            let Some(kind) = self.backdrop_layer(ctx, layer, room) else { break };
+            let paints = ctx.opacity(layer) > 0.0;
+            match kind {
+                Adjustment::Grades(count) if artwork && paints => {
+                    // Pointwise passes flush pending warps and round each layer.
+                    // Require two stages as a cost heuristic, and a complete
+                    // run on both demands so layer fusion stays unchanged.
+                    grades += count;
+                    if grades >= 2
+                        && !visible[i + 1].switches.adjustment
+                        && next_visible.get(i + 1).is_some_and(|l| !l.switches.adjustment)
+                    {
+                        end = Some(i + 1);
+                    }
+                }
+                _ => {
+                    grades = 0;
+                    if matches!(kind, Adjustment::Spatial) && artwork && paints {
+                        end = Some(i + 1);
+                    }
+                }
             }
-            artwork |= !layer.switches.adjustment && ctx.opacity(layer) > 0.0;
+            artwork |= !layer.switches.adjustment && paints;
         }
         end
     }
@@ -114,7 +147,7 @@ impl Renderer<'_> {
             r.draw_visible(&r.with_reads(ctx), &mut canvas, visible, true, true);
             Some(Arc::new(Buf { img: canvas.finish(), offset: [0.0; 2], scale: r.opts.scale }))
         })?;
-        Some(Backdrop { artifact, layers })
+        Some(Backdrop { artifact, layers, ends_in_grades: pointwise(visible.last()?) })
     }
 
     /// Both samples must start from the same immutable artifact. Restrict
@@ -137,6 +170,11 @@ impl Renderer<'_> {
         // In/out points can introduce a different layer anywhere in the prefix
         // even when the composition allocation and every property are unchanged.
         let n = p.layers.len();
+        // A trim just above an otherwise identical prefix can extend the
+        // renderer's fused adjustment run. Rebuild that run together.
+        if p.ends_in_grades && visible.get(n).is_some_and(|l| l.switches.adjustment) {
+            return None;
+        }
         for (&layer, (owner, solid)) in visible.get(..n)?.iter().zip(&p.layers) {
             if !std::ptr::eq(owner.as_ptr(), layer) || !self.independent_2d(ctx, layer) {
                 return None;

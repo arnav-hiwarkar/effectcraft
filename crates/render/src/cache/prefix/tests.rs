@@ -547,6 +547,57 @@ fn a_moving_foreground_reuses_the_adjusted_canvas_in_blend_space() {
 }
 
 #[test]
+fn complete_grade_run_is_reused_until_an_adjacent_adjustment_enters() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+    use effectcraft_raster::Pack;
+
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let (mut p, id) = adjusted("ec.channel.invert");
+        p.settings.bit_depth = depth;
+        p.settings.blend_linear = depth != BitDepth::Bpc8;
+        let comp = p.comp(id).unwrap().clone();
+        let t = comp.frame_duration();
+        let solid = Solid { color: [1.0; 3], width: comp.width, height: comp.height, pixel_aspect: 1.0 };
+        let item = p.add_item("Coverage", Label::Red, None, ItemKind::Solid(solid));
+        p.comp_mut(id).unwrap().layers.remove(1);
+        for (name, start) in [("ec.color.tint", Tick::ZERO), ("ec.channel.invert", Tick::ZERO), ("ec.color.tint", t + t)] {
+            let mut grade = build::layer(&mut p, &comp, "Grade", LayerSource::Solid { item }, (comp.width, comp.height), None);
+            grade.switches.adjustment = true;
+            grade.in_point = start;
+            grade.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
+            let spec = effectcraft_effects::find(name).unwrap();
+            let effect = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [73.0, 49.0]);
+            grade.props.sub_mut("effects").unwrap().children.push(effect.into());
+            p.comp_mut(id).unwrap().layers.insert(1, grade);
+        }
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        ADJUSTMENT_PASSES.set(0);
+        r.prepare_effects(id, &[Tick::ZERO, t]);
+        let prepared = ADJUSTMENT_PASSES.get();
+        assert!(prepared > 0);
+        let a = r.comp_frame(id, Tick::ZERO);
+        let b = r.comp_frame_cpu_packed(id, t, Pack::Straight);
+        assert_eq!(ADJUSTMENT_PASSES.get(), prepared);
+        let late = r.eval_ctx(id, t + t).unwrap();
+        assert!(r.planned_backdrop(&late, &r.visible_layers(&late)).is_none());
+        let c = r.comp_frame(id, late.time);
+        assert!(ADJUSTMENT_PASSES.get() > prepared);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        assert_eq!(a, reference.comp_frame(id, Tick::ZERO));
+        assert_eq!(b, reference.comp_frame_cpu_packed(id, t, Pack::Straight));
+        assert_eq!(c, reference.comp_frame(id, late.time));
+
+        // If the run already differs on the second demand, don't draw it.
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        ADJUSTMENT_PASSES.set(0);
+        r.prepare_effects(id, &[t, t + t]);
+        assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+    }
+}
+
+#[test]
 fn an_in_point_below_the_adjustment_invalidates_the_visible_prefix() {
     use crate::pipeline::ADJUSTMENT_PASSES;
 
