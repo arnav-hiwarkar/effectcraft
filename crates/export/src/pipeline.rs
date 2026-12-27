@@ -624,6 +624,9 @@ impl PlaneSource {
     }
 
     fn accepts(self, frame: &Frame420) -> bool {
+        if let (Self::Surface(SurfaceFormat::Nv12 { .. }), Frame420::Bits8(p)) = (self, frame) {
+            return limited::planar8(&p.y, &p.u, &p.v);
+        }
         match (self.planar(), frame) {
             (Self::Main10, Frame420::Bits10(p)) => {
                 // Reject full-range or high-aligned samples before the encoder sees them.
@@ -5254,7 +5257,11 @@ mod tests {
                     if k == 4 {
                         return None;
                     }
-                    Some(Frame420::Bits8(effectcraft_raster::yuv::Planes { y: vec![k; 128], u: vec![0; 32], v: vec![0; 32] }))
+                    let mut v = vec![128; 32];
+                    if k == 15 {
+                        v[31] = 241;
+                    }
+                    Some(Frame420::Bits8(effectcraft_raster::yuv::Planes { y: vec![16 + k; 128], u: vec![128; 32], v }))
                 }))
             }
             fn comp_frame_surface(
@@ -5266,7 +5273,7 @@ mod tests {
                 format: SurfaceFormat,
             ) -> Option<Pending420<'_, effectcraft_render::SurfaceLease>> {
                 let k = FrameRate::FPS_25.frame_at(t) as u8;
-                if matches!(k, 7 | 10 | 13) {
+                if matches!(k, 7 | 10 | 13 | 15) {
                     return None;
                 }
                 // Keep frame markers inside video range except for the two
@@ -5383,7 +5390,7 @@ mod tests {
                 PlaneSource::Rgb8(Yuv420::default()),
                 |p| {
                     let Pixels::Yuv420(_, Frame420::Bits8(p)) = p else { panic!("wrong depth") };
-                    p.y[0]
+                    p.y[0] - 16
                 },
                 |k, _| {
                     assert_eq!(k, 4);
@@ -5408,7 +5415,7 @@ mod tests {
                     assert_eq!(maps.busy.load(Ordering::Relaxed) > 0, depth > 1);
                 }
                 let Pixels::Yuv420(_, Frame420::Bits8(p)) = &*px else { panic!("wrong depth") };
-                assert_eq!(u64::from(p.y[0]), k);
+                assert_eq!(u64::from(p.y[0] - 16), k);
                 sent.push(k);
                 true
             })
@@ -5421,7 +5428,7 @@ mod tests {
                 let value = match &*px {
                     Pixels::Mapped(surface) if k != 7 && k != 10 => surface.bytes()[0] - 16,
                     Pixels::Surface(SurfaceFormat::Nv12 { dither: false }, bytes) if k == 10 => bytes[0] - 16,
-                    Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0],
+                    Pixels::Yuv420(_, Frame420::Bits8(p)) if k == 7 => p.y[0] - 16,
                     _ => panic!("a single surface decline must retain planar acceleration"),
                 };
                 sent.push((k, u64::from(value)));
@@ -5430,19 +5437,19 @@ mod tests {
             .unwrap();
             assert_eq!(sent, [(6, 6), (7, 7), (8, 8), (9, 9), (10, 10), (11, 11)]);
             let mut retried = Vec::new();
-            cx.send_planes(comp, &[12, 13, 14], &Held::new(), (16, 8), input, |k, px| {
+            cx.send_planes(comp, &[12, 13, 14, 15, 16], &Held::new(), (16, 8), input, |k, px| {
                 match px.as_ref() {
-                    Pixels::Surface(format, bytes) if k < 14 => {
+                    Pixels::Surface(format, bytes) if matches!(k, 12 | 13 | 15) => {
                         assert!(valid_surface_bytes(bytes, *format, (16, 8)));
                         retried.push(k);
                     }
-                    Pixels::Mapped(surface) if k == 14 => assert_eq!(surface.bytes()[0], 30),
+                    Pixels::Mapped(surface) if k == 14 || k == 16 => assert_eq!(surface.bytes()[0], 16 + k as u8),
                     _ => panic!("incorrect GPU fallback at {k}"),
                 }
                 true
             })
             .unwrap();
-            assert_eq!(retried, [12, 13]);
+            assert_eq!(retried, [12, 13, 15]);
             maps.high.store(0, Ordering::Relaxed);
         }
 

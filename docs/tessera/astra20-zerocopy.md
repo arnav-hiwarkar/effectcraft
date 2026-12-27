@@ -125,6 +125,14 @@ read tracking and at most 2× reduction per axis. A failed or malformed map
 takes the original render and output filter for that picture. The ordinary
 unscaled kernel cannot substitute here.
 
+For an even output exactly half the source dimensions, a completed slot
+can keep its clean words across edits. The GPU projects source damage
+through the bilinear or bicubic footprint before rounding to 64×16
+output groups. A patch covering at least half the output uses a full pack.
+Staged transfers copy only affected row bands but still map the full frame.
+A planar fallback for NV12 must pass the same luma and chroma range checks
+as a leased or copied surface.
+
 The filter sees premultiplied pixels before background compositing.
 Keep destination-coordinate dither, repeated edges for mean chroma,
 byte-derived ten-bit codes for RGB8 and unquantized float input for
