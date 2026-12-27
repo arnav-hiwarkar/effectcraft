@@ -891,7 +891,7 @@ pub struct GpuContext {
     pool: Arc<Mutex<Pool>>,
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
-    /// Whether the planes last started are made ([`GpuContext::drain_ahead`]).
+    /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
     staging: Mutex<HashMap<u64, Vec<wgpu::Buffer>>>,
@@ -1341,7 +1341,7 @@ impl GpuContext {
     /// the failure path.
     fn poll_wait(&self, timeout: std::time::Duration) {
         if let Some(done) = self.work_done() {
-            self.poll_until(&done, timeout);
+            Self::poll_until(&done, timeout, None, || self.poll_readbacks(wgpu::PollType::Poll));
         }
     }
 
@@ -1354,16 +1354,23 @@ impl GpuContext {
         Some(done)
     }
 
-    /// [`Self::poll_wait`] for the work of a [`Self::work_done`] flag.
-    fn poll_until(&self, done: &std::sync::atomic::AtomicBool, timeout: std::time::Duration) {
+    /// Stop as soon as the requested map settles, even if the queue callback
+    /// covers other submissions. A memory-pressure wait has no map to race.
+    fn poll_until(
+        done: &std::sync::atomic::AtomicBool,
+        timeout: std::time::Duration,
+        map: Option<&crate::readback::Ticket>,
+        mut poll: impl FnMut() -> Result<wgpu::PollStatus, String>,
+    ) {
         let start = web_time::Instant::now();
-        while !done.load(std::sync::atomic::Ordering::Acquire) {
-            match self.poll_readbacks(wgpu::PollType::Poll) {
+        let settled = || done.load(std::sync::atomic::Ordering::Acquire) || map.is_some_and(|ticket| !ticket.active());
+        while !settled() {
+            match poll() {
                 Ok(wgpu::PollStatus::QueueEmpty) | Err(_) => return,
                 Ok(_) => {}
             }
             let waited = start.elapsed();
-            if waited >= timeout {
+            if waited >= timeout || settled() {
                 return;
             }
             Self::pause(waited);
@@ -1481,18 +1488,7 @@ impl GpuContext {
     /// A bounded native readback of a whole buffer ([`Self::read_mapped`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_buffer(&self, buffer: &wgpu::Buffer, row: usize, stride: usize, height: usize) -> Result<Vec<u8>, String> {
-        self.drain_ahead();
         self.read_mapped(buffer, |view| crate::readback::packed(view, row, stride, height))
-    }
-
-    /// Wait for the planes started before, if they are still being made ([`crate::yuv::start`]): a
-    /// readback in the middle of the next frame has the deadline to itself, not what the frame
-    /// before it leaves of it.
-    fn drain_ahead(&self) {
-        let ahead = self.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if let Some(done) = ahead {
-            self.poll_until(&done, crate::readback::TIMEOUT);
-        }
     }
 
     /// Map `buffer`, wait for the mapping (which needs only the work that wrote
@@ -1503,7 +1499,15 @@ impl GpuContext {
     /// (which runs during a device poll) would.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_mapped<R>(&self, buffer: &wgpu::Buffer, read: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
-        self.read_queued(self.queue_map(buffer, Arc::new(()))?, read)
+        let ahead = self.ahead.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let map = self.queue_map(buffer, Arc::new(()))?;
+        // Poll the copy and the previous movie frame together. Keep the
+        // latter's bounded allowance separate from this map's own deadline,
+        // which queued_view arms only if the ticket is still pending.
+        if let Some(done) = ahead {
+            Self::poll_until(&done, crate::readback::TIMEOUT, Some(&map.ticket), || self.poll_readbacks(wgpu::PollType::Poll));
+        }
+        self.read_queued(map, read)
     }
 
     /// Start mapping now. The independent queue callback pins the reservation even if
@@ -2742,7 +2746,6 @@ impl<'g> Enc<'g> {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.submit();
-        self.g.drain_ahead();
         let out = self.g.read_mapped(&buf, |view| read(view, row, padded as usize, h as usize)).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
         // Keep a few staging buffers per size (frames read back at the same size every time).
         // Layers whose bounds change every frame read back at a new size each time: drop the
@@ -2963,6 +2966,57 @@ fn float_storage_preserves_bits_and_only_pads_short_tables() {
             assert_eq!(bytes.as_ptr(), values.as_ptr().cast());
         }
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn map_settlement_ends_the_lookahead_wait_without_consuming_the_result() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for cancel in [false, true] {
+        let owner = crate::readback::Readbacks::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ticket = owner.queue(move |r| tx.send(r).unwrap()).unwrap();
+        let fence = AtomicBool::new(false);
+        GpuContext::poll_until(&fence, crate::readback::TIMEOUT, Some(&ticket), || {
+            assert!(ticket.active(), "polled unrelated work after the map settled");
+            if cancel {
+                owner.cancel_pending("readback mode changed".into());
+            } else {
+                ticket.clone().complete(Ok(vec![7]));
+            }
+            Ok(wgpu::PollStatus::Poll)
+        });
+        assert!(!fence.load(Ordering::Acquire));
+        let result = rx.try_recv().unwrap();
+        if cancel {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap(), [7]);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn completed_lookahead_leaves_the_pending_map_cancellable() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let owner = crate::readback::Readbacks::new().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ticket = owner.queue(move |r| tx.send(r).unwrap()).unwrap();
+    let fence = AtomicBool::new(false);
+    GpuContext::poll_until(&fence, crate::readback::TIMEOUT, Some(&ticket), || {
+        assert!(!fence.swap(true, Ordering::Release));
+        Ok(wgpu::PollStatus::Poll)
+    });
+    assert!(ticket.active());
+    ticket.begin_wait();
+    owner.retire("lost after the fence".into());
+    assert!(rx.try_recv().unwrap().is_err());
+    ticket.complete(Ok(vec![7]));
+    assert!(rx.try_recv().is_err());
 }
 
 #[cfg(test)]
