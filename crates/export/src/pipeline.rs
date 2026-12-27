@@ -3535,7 +3535,11 @@ impl<'a> Cx<'a> {
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
-        if packed && self.keyed_holds && size.0 == Channels::Rgb && matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. }) {
+        if packed
+            && self.keyed_holds
+            && channels == Channels::Rgb
+            && matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. })
+        {
             self.settle_constant_movie(comp, &ks, HOLD_PROBE_BUDGET);
         }
         // After a CPU win the following groups can use CPU-only holds and tiles.
