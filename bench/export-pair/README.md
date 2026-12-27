@@ -76,6 +76,57 @@ Both runners accept `--cpu` and report average cores as process CPU seconds divi
 
 ## Supplementary four-binary HEVC screen (unmeasured)
 
+For the release gate select the fork's **Export regression gate** on
+`10wh/all`, set `base_sha` to the pinned main / 0.27.1 commit
+`2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`, and enable only
+`compare_stack`. The `hevc-square` job consumes the same four builds
+as the mixed-codec gate. Other baselines and ordinary push runs do
+not produce this evidence. A missing job, failed build or incomplete
+report supplies no speed claim.
+
+Both patched builds apply the ordered digest-pinned stack in disposable
+archives. The builder hashes the staged video manifest and Rust sources,
+then references that digest with a compiler optimization barrier in
+the staged HEVC constructor. This adds a small, unmeasured operation at
+encoder creation. The gate requires the staged HEVC feature, the same
+source digest in both patched executables, its absence from both stock
+executables and four distinct CLI digests from the same run attempt.
+This identifies linked code. It cannot prove a particular hint fired.
+
+One CPU runner generates the 15 HEVC projects with the stock release
+before timing. For each scene the runner measures release stock, release
+patched, head stock and head patched, then reverses that order. Five
+blocks yield 40 fresh processes per scene and 600 timed exports in total.
+Every direct contrast projects to five ABBA blocks. Seconds and peak KiB
+are per-arm medians. Each wall and RSS ratio is the median of five
+left/right block-total ratios. Scene weights are equal. The stock,
+application and combined comparisons do not substitute for either
+same-revision encoder comparison.
+
+FFmpeg independently checks each distinct movie, including Main10 format,
+colour, frame count, timestamps, sync seek and audio. The first sweep
+establishes stable file hashes for each arm. Changed decodes trigger
+an untimed shared RGB8 PNG render from stock main, cropped at the right
+and bottom for odd dimensions and converted to limited BT.709 10-bit
+4:2:0. This proxy cannot certify deep-source precision, perceptual parity
+or BD-rate. Per-plane squared errors and reference hashes stay in the
+scene evidence. The screening budgets follow [HEVC parallel quality
+limits](../../docs/tessera/hevc-parallel.md#compare-size-and-independently-decoded-psnr)
+using video packet bytes for MP4.
+
+* **KILL** on either same-revision wall geomean below 1.5×, independent
+  decode or seek failure, changed PCM, video payload growth above 5%,
+  pooled loss above 0.10 dB in any plane, or a frame loss above 0.50 dB
+  in any plane. Losing an exact reconstruction also fails.
+* **HOLD** on a scene slowdown above 5%, the existing RSS regression
+  policy or a failed cross-revision quality comparison. Keep the
+  mixed-codec gate and hardware calibration requirements separate.
+* **INCOMPLETE** on missing inputs, identity drift, unverified executions
+  or partial results. Retain the `hevc-square-<attempt>` artifact with its
+  manifest, raw scene records, verdict, summary, CPU and decoder details.
+
+### Single-revision diagnostic
+
 The original matrix assigns HEVC only to the deep scene. Keep that mixed
 corpus intact. On the fork Actions measurement runner, after staging the
 same four executable artifacts and pinned generator/census used by
