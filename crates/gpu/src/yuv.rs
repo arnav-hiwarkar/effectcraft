@@ -491,6 +491,7 @@ fn parameters(layout: Layout, bg: [f32; 3], conversion: Conversion) -> [u8; 32] 
 
 struct Dispatch {
     extent: Layout,
+    slices: u32,
     readers: usize,
 }
 
@@ -525,7 +526,7 @@ fn record<'e>(
         } else {
             dispatch.extent.groups()
         };
-        pass.dispatch_workgroups(x, y, 1);
+        pass.dispatch_workgroups(x, y, dispatch.slices);
     }
     enc
 }
@@ -680,14 +681,14 @@ fn submit<'a, I: Into<MovieInput>>(
     let mut buffers = if let damage::Work::Hold = work {
         cached?
     } else {
-        let (extent, params) = match &work {
-            damage::Work::Patch(p) => (p.extent, p.params),
-            _ => (layout, params),
+        let (extent, params, slices) = match &work {
+            damage::Work::Patch(p) => (p.extent, p.params, 1 + u32::from(p.second_row.is_some())),
+            _ => (layout, params, 1),
         };
         let buffers =
             Buffers::prepare(&g.device, size, params, cached, target).map_err(|err| log::warn!(target: "effectcraft_gpu", "yuv420 buffers: {err}")).ok()?;
         let bands = work.bands(layout, target);
-        let dispatch = Dispatch { extent, readers: bands.as_ref().map_or(1, Vec::len) };
+        let dispatch = Dispatch { extent, slices, readers: bands.as_ref().map_or(1, Vec::len) };
         let encoder = record(e, yp, &img, dispatch, &buffers.output, pipe, extra);
         if let Some(staging) = &buffers.staging {
             let all = [(0, size)];

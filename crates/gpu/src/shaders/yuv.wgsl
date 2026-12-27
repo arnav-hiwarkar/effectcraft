@@ -7,7 +7,8 @@
 struct YP {
     // width, height, luma stride in samples (whole words), flags
     size: vec4<u32>,
-    bg: vec4<f32>,
+    bg: vec3<f32>,
+    second_origin: u32,
 }
 
 @group(0) @binding(0) var<uniform> Y: YP;
@@ -156,10 +157,12 @@ fn code(v: f32) -> u32 {
 }
 
 // The high 24 flag bits select the first 64×16 group of a native update.
+// A second disjoint window uses the former padding word after the RGB matte.
 // All movie kernels use absolute invocation IDs for reads, stores and dither.
 fn movie_invocation(id: vec3<u32>) -> vec3<u32> {
-    let offset = vec3<u32>((Y.size.w >> 8u) & 4095u, Y.size.w >> 20u, 0u);
-    return id + offset * 8u;
+    let origin = select(Y.size.w >> 8u, Y.second_origin, id.z != 0u);
+    let offset = vec2<u32>(origin & 4095u, origin >> 12u);
+    return vec3<u32>(id.xy + offset * 8u, 0u);
 }
 
 // One invocation: 4 chroma samples = 8 × 2 pixels. Samples past the frame's edge stay 0.

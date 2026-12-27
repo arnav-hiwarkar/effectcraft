@@ -26,7 +26,9 @@ pub(super) enum Work {
 
 pub(super) struct Patch {
     pub extent: Layout,
+    first_col: u32,
     first_row: u32,
+    pub second_row: Option<u32>,
     footprint: Footprint,
     pub params: [u8; 32],
     pub writes: u64,
@@ -91,18 +93,32 @@ impl Footprint {
 
 impl Work {
     /// A completed slot already contains identical clean rows in storage
-    /// and staging. Copy at most one aligned band per plane.
+    /// and staging. Copy the union of the touched rows once per plane.
     pub(super) fn bands(&self, full: Layout, target: Target) -> Option<Vec<(u64, u64)>> {
         let Self::Patch(p) = self else { return None };
         if !target.staged() || p.extent.h >= full.h {
             return None;
         }
+        let range = |y: u32| (y, (y + p.extent.h).min(full.h));
+        let mut rows = [range(p.first_row), (0, 0)];
+        if let Some(second) = p.second_row {
+            rows[1] = range(second);
+            rows.sort_unstable();
+            if rows[0].1 >= rows[1].0 {
+                rows[0].1 = rows[0].1.max(rows[1].1);
+                rows[1] = (0, 0);
+            }
+        }
         let mut base = 0;
         let mut bands = Vec::with_capacity(4);
         for (pitch, step) in p.footprint.planes(full) {
             if pitch != 0 {
-                let start = base + u64::from(p.first_row) / step * pitch;
-                bands.push((start, u64::from(p.extent.h).div_ceil(step) * pitch));
+                for (y, end) in rows {
+                    if y < end {
+                        let start = base + u64::from(y) / step * pitch;
+                        bands.push((start, u64::from(end - y).div_ceil(step) * pitch));
+                    }
+                }
                 base += u64::from(full.h).div_ceil(step) * pitch;
             }
         }
@@ -118,7 +134,13 @@ pub(super) fn plan(frame: Option<Arc<Frame>>, cached: Option<&Buffers>, kernel: 
     let prior = cached.and_then(|b| b.packed.as_ref()).filter(|p| p.pipeline == stamp.pipeline && p.params == stamp.params);
     let work = match prior.map(|p| frame.changed_since(&p.source)) {
         Some(Change::Same) => Work::Hold,
-        Some(Change::Bounds(rect)) => changed(kernel, rect),
+        Some(Change::Bounds(rect)) => match changed(kernel, rect) {
+            Work::Full => prior
+                .and_then(|p| frame.separate_landings(&p.source))
+                .and_then(|pair| split_patch(kernel, pair))
+                .map_or(Work::Full, Work::Patch),
+            work => work,
+        },
         Some(Change::Unknown) | None => Work::Full,
     };
     (Some(stamp), work)
@@ -147,6 +169,35 @@ fn changed(kernel: &MovieKernel, rect: [u32; 4]) -> Work {
     patch(kernel, local).map_or(Work::Full, Work::Patch)
 }
 
+// One dispatch, two Z slices of equal size. Expand each window in output
+// space after crop translation. Reject even a single shared workgroup:
+// racing stores to the same word are invalid even for identical values.
+fn split_patch(kernel: &MovieKernel, [old, new]: [[u32; 4]; 2]) -> Option<Patch> {
+    let (Work::Patch(a), Work::Patch(b)) = (changed(kernel, old), changed(kernel, new)) else { return None };
+    let (x, y) = kernel.layout.groups();
+    let w = a.extent.w.max(b.extent.w).next_multiple_of(64);
+    let h = a.extent.h.max(b.extent.h).next_multiple_of(16);
+    if 4 * u64::from(w / 64) * u64::from(h / 16) >= u64::from(x) * u64::from(y)
+        || (a.first_col.abs_diff(b.first_col) < w && a.first_row.abs_diff(b.first_row) < h)
+        || kernel.params[28..32] != 1.0f32.to_le_bytes()
+    {
+        return None;
+    }
+    // Account for clipped final groups separately, including row padding.
+    let expanded = |p: Patch| patch(kernel, [p.first_col, p.first_row, p.first_col + w, p.first_row + h]);
+    let mut first = expanded(a)?;
+    let second = expanded(b)?;
+    first.extent.w = w;
+    first.extent.h = h;
+    first.second_row = Some(second.first_row);
+    first.params[28..31].copy_from_slice(&second.params[13..16]);
+    first.params[31] = 0;
+    first.writes += second.writes;
+    first.active += second.active;
+    first.loads += second.loads;
+    Some(first)
+}
+
 fn patch(kernel: &MovieKernel, [left, top, right, bottom]: [u32; 4]) -> Option<Patch> {
     let footprint = kernel.patch?;
     let l = kernel.layout;
@@ -172,7 +223,7 @@ fn patch(kernel: &MovieKernel, [left, top, right, bottom]: [u32; 4]) -> Option<P
     let extent = Layout { w, h, ..l }.movie();
     let writes = footprint.bytes(extent);
     let (active, loads) = footprint.traffic(extent);
-    Some(Patch { extent, first_row: y * 16, footprint, params, writes, active, loads })
+    Some(Patch { extent, first_col: x * 64, first_row: y * 16, second_row: None, footprint, params, writes, active, loads })
 }
 
 #[cfg(test)]
@@ -359,6 +410,56 @@ mod tests {
         assert!(after.held_pixels > before.held_pixels);
         assert_eq!(after.submissions, before.submissions);
         assert_ne!(render([0.7, 0.5, 0.9]), first);
+    }
+
+    #[test]
+    fn distant_landings_repack_both_ends_without_writing_the_gap() {
+        let Some(g) = gpu() else { return };
+        let full = Gpu::from_context(g.ctx.without_kernel("warp_tiles"));
+        let mut s = Scene::new(BitDepth::Bpc16);
+        s.comp = effectcraft_project::Comp::new(513, 257, effectcraft_time::FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        *s.p.comp_mut(s.cid).unwrap() = s.comp.clone();
+        let base = s.solid([0.13, 0.72, 0.4], 513, 257);
+        s.push(base);
+        let mut card = s.solid([0.95, 0.21, 0.49], 5, 5);
+        let t = Tick::from_seconds_f64(0.5);
+        card.props.prop_mut("transform/position").unwrap().keys = vec![Keyframe::new(Tick::ZERO, v3(8.5, 8.5)), Keyframe::new(t, v3(512.5, 256.5))];
+        s.push(card);
+        let cache = LayerCache::new(8 << 20);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });
+        r.cache = Some(&cache);
+        r.gpu_export = true;
+        for codes in [Codes420::EightMean, Codes420::Ten] {
+            let mut ctx = g.ctx.without_kernel("pointwise");
+            ctx.damage = Some(Default::default());
+            ctx.damage_export_only = true;
+            let tiled = Gpu::from_context(ctx);
+            let to = Yuv420 { codes, dither: true };
+            let render = |gpu: &Gpu, time| gpu.comp_frame_yuv420(&r, s.cid, time, [0.1, 0.4, 0.6], to).unwrap().finish().unwrap();
+            let start = render(&full, Tick::ZERO);
+            let end = render(&full, t);
+            assert_ne!(start, end);
+            assert_eq!(render(&tiled, Tick::ZERO), start);
+            for (time, expected) in [(t, &end), (Tick::ZERO, &start)] {
+                // The return trip has the packed slot but no canvas ancestry.
+                if time == Tick::ZERO {
+                    *tiled.ctx.damage.as_ref().unwrap().lock().unwrap() = None;
+                }
+                let before = tiled.ctx.packed_movie_traffic();
+                assert_eq!(&render(&tiled, time), expected);
+                let after = tiled.ctx.packed_movie_traffic();
+                let writes = after.storage_writes - before.storage_writes;
+                let mapped = after.map_bytes - before.map_bytes;
+                let staged = after.staging_writes - before.staging_writes;
+                assert!(writes > 0 && writes < mapped / 4);
+                assert!(staged < mapped);
+                if !tiled.device().features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS) {
+                    assert!(staged >= writes);
+                }
+                assert_eq!(&render(&tiled, time), expected);
+                assert_eq!(tiled.ctx.packed_movie_traffic().submissions, after.submissions);
+            }
+        }
     }
 
     #[test]

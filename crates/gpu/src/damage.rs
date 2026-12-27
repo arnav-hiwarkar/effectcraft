@@ -107,6 +107,21 @@ impl Frame {
         }
     }
 
+    /// A single replaced draw can leave two distant islands. Compare with
+    /// the actual returned movie slot, even if other canvases intervened.
+    /// Everywhere outside both landings the ordered inputs are unchanged.
+    pub(crate) fn separate_landings(&self, prior: &Snapshot) -> Option<[[u32; 4]; 2]> {
+        if prior.size != (self.image.width, self.image.height) || prior.levels != self.image.levels || prior.stack.len() != self.stack.len() {
+            return None;
+        }
+        let mut changes = prior.stack.iter().zip(self.stack.iter()).filter(|(a, b)| !a.same(b));
+        let (old, new) = changes.next()?;
+        if changes.next().is_some() {
+            return None;
+        }
+        Some([old, new].map(|draw| draw.plan.params.f[4].map(|v| v as u32)))
+    }
+
     // Half-open pixel bounds. Only a sparse copy establishes ancestry.
     // A full redraw breaks the chain, even if some layers matched.
     fn changes_from(old: &Arc<Self>, ids: &[usize], cols: u32) -> Vec<(Weak<Self>, [u32; 4])> {
