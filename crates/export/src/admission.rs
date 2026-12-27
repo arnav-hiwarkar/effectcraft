@@ -107,6 +107,12 @@ fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64, movie
     }
 }
 
+fn reserve_remux(reserved: &Mutex<u128>, frame: u64, group: u64) -> Window<'_> {
+    let mut window = reserve(reserved, frame, frame, 1, true);
+    window.group = group;
+    window
+}
+
 // A movie must stop at every mux boundary. Use the smallest reservation
 // that still gets there in the same number of batches (e.g. 2+2, not 3+1).
 fn batch_size(requested: u64, frames: u64, movie: bool) -> u64 {
@@ -114,6 +120,7 @@ fn batch_size(requested: u64, frames: u64, movie: bool) -> u64 {
 }
 
 struct FrameCost<'a> {
+    remux: bool,
     decode: u64,
     composite: u64,
     rgba: u64,
@@ -124,6 +131,9 @@ impl FrameCost<'_> {
     // Conversion plus the previous batch and its pending packets for
     // movies that render ahead. Preserve the legacy saturating estimate.
     fn legacy(&self) -> u64 {
+        if self.remux {
+            return self.rgba.saturating_mul(2);
+        }
         self.decode.saturating_add(self.composite).saturating_add(self.rgba.saturating_mul(if self.output.format.is_movie() { 3 } else { 1 }))
     }
 
@@ -133,6 +143,12 @@ impl FrameCost<'_> {
         // Price a full-resolution four-channel fallback at the storage
         // precision. A packed or subsampled fast path may need less.
         let picture = self.rgba.checked_mul(u64::from(self.output.output_bits().div_ceil(8)))?;
+        if self.remux {
+            // Borrow one compressed sample at a time. Preserve a full
+            // picture of headroom for each output stage, even on fallback.
+            let one = bytes(1, picture)?;
+            return Some([(Stage::Decode, 0), (Stage::Composite, 0), (Stage::Convert, 0), (Stage::Encode, 0), (Stage::Mux, one), (Stage::Write, one)]);
+        }
         // The input being encoded overlaps conversion of the next batch.
         // Include a delayed input and its flush packet even at width one.
         // This is headroom, not a bound on codec or provider internals.
@@ -181,6 +197,7 @@ fn frame_cost<'a>(comp: &Comp, settings: &RenderSettings, output: &'a OutputModu
     };
     let surfaces = if settings.field_render == FieldRender::Off { surfaces } else { surfaces.max(source.saturating_mul(3)) };
     FrameCost {
+        remux: false,
         decode: source.saturating_mul(16),
         composite: surfaces.saturating_sub(source).saturating_mul(16),
         rgba: coded.max(resized).saturating_mul(4),
@@ -189,7 +206,15 @@ fn frame_cost<'a>(comp: &Comp, settings: &RenderSettings, output: &'a OutputModu
 }
 
 pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
-    let cost = frame_cost(comp, job.settings, job.output);
+    admit_cost(job, comp, total, false)
+}
+
+pub(crate) fn admit_remux(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
+    admit_cost(job, comp, total, true)
+}
+
+fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Window<'static> {
+    let cost = FrameCost { remux, ..frame_cost(comp, job.settings, job.output) };
     let frame = cost.legacy();
     let requested = rayon::current_num_threads().clamp(2, 16) as u64;
     let requested = requested.min(total).max(1);
@@ -202,14 +227,17 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
         requested
     };
     // A system query can start a subprocess. A single frame must run anyway.
-    let free = if requested > 1 { job.free_memory() } else { None };
+    let free = if requested > 1 && !cost.remux { job.free_memory() } else { None };
     // Free RAM already excludes resident caches. Leave half for their growth
     // and unmeasured allocations. Respect a smaller session budget too.
     let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
     let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
     #[cfg(target_os = "linux")]
     let limit = crate::peak::batch_budget(limit);
-    let window = reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie());
+    // A remux needs one packet slot, but the audio mix and progress clock
+    // must still use the original group even under memory pressure.
+    let window =
+        if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie()) };
     #[cfg(not(target_arch = "wasm32"))]
     let window = if credits::enabled() {
         let window = window.with_credits(&credits::SHARED, &cost, limit as usize);
@@ -220,7 +248,7 @@ pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'sta
     } else {
         window
     };
-    if window.limited() {
+    if !cost.remux && window.limited() {
         log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {limit} shared bytes)", job.options.label, window.frames);
     }
     window
@@ -233,6 +261,38 @@ mod tests {
 
     fn frame_bytes(comp: &Comp, settings: &RenderSettings, output: &OutputModule) -> u64 {
         frame_cost(comp, settings, output).legacy()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn remux_preserves_audio_boundaries_and_leaves_picture_stages_free() {
+        static POOL: Pool = Pool::new(usize::MAX);
+        let used = Mutex::new(0);
+        let comp = Comp::new(320, 180, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let output = OutputModule::for_format(OutputFormat::H264);
+        let cost = frame_cost(&comp, &RenderSettings::default(), &output);
+        let full = cost.legacy();
+        let cost = FrameCost { remux: true, ..cost };
+        let window = reserve_remux(&used, cost.legacy(), 5).with_credits(&POOL, &cost, usize::MAX);
+        assert!(window.bytes < u128::from(full));
+        assert_eq!(window.next_end(0, 8), Some(5));
+        assert_eq!(window.next_end(5, 8), Some(8));
+        let grant = window.permit.as_ref().unwrap();
+        for stage in [Stage::Decode, Stage::Composite, Stage::Convert, Stage::Encode] {
+            assert_eq!(grant.bytes(stage), 0);
+        }
+        assert!(grant.bytes(Stage::Mux) > 0 && grant.bytes(Stage::Write) > 0);
+        drop(window);
+
+        static FULL: Pool = Pool::new(0);
+        let declined = reserve_remux(&used, cost.legacy(), 5).with_credits(&FULL, &cost, usize::MAX);
+        assert!(declined.permit.is_none());
+        assert_eq!(declined.next_end(0, 8), Some(5));
+        assert_eq!(FULL.receipt().fallback_bytes, cost.legacy() as usize);
+        drop(declined);
+        assert_eq!(FULL.receipt().fallback_bytes, 0);
+        assert_eq!(used.into_inner().unwrap(), 0);
+        assert_eq!(POOL.receipt().live, 0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
