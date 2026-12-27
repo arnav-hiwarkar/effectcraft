@@ -151,6 +151,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [name, codec, width, height, count, path] = args.as_slice() else { return Err("scene codec width height frames path".into()) };
     let (mut project, comp) = scene(name, (width.parse()?, height.parse()?));
+    if codec == "reference16" {
+        project.settings.bit_depth = BitDepth::Bpc16;
+        return reference(&project, comp, count.parse()?, path);
+    }
     let format = match codec.as_str() {
         "raw" => OutputFormat::Uncompressed,
         "h264" => OutputFormat::H264,
@@ -197,5 +201,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let t = report.timing;
     println!("{} {} {} {} {:.9} {:.9} {:?}", report.width, report.height, report.frames, report.bytes, t.wall_seconds, t.render_seconds, t.encode_seconds);
+    Ok(())
+}
+
+// Independent of the export packer and encoders. Preserve the premultiplied
+// float samples and the legacy 8-bit dithered input as separate references.
+fn reference(project: &Project, id: ItemId, frames: i64, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use effectcraft_render::{RenderOpts, Renderer};
+    use std::io::{BufWriter, Write};
+
+    if !(1..=60).contains(&frames) {
+        return Err("expected 1 to 60 frames".into());
+    }
+    let c = project.comp(id).ok_or("missing comp")?;
+    let opts = RenderOpts { proxy: RenderSettings::default().proxy_use, ..Default::default() };
+    let renderer = Renderer::new(project, &Frames, opts);
+    let mut out = BufWriter::new(std::fs::File::create_new(path)?);
+    for channel in c.background {
+        out.write_all(&channel.to_le_bytes())?;
+    }
+    for frame in 12..12 + frames {
+        let image = renderer.comp_frame_cpu(id, c.frame_rate.tick_of(frame));
+        if (image.width, image.height) != (c.width, c.height) {
+            return Err("unexpected reference size".into());
+        }
+        for channel in image.data.iter().flatten() {
+            out.write_all(&channel.to_le_bytes())?;
+        }
+        out.write_all(&image.to_rgba8_over_dithered(c.background))?;
+    }
+    out.flush()?;
     Ok(())
 }

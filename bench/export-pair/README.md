@@ -32,3 +32,17 @@ python3 -B bench/export-pair/compare.py "$OUT/results.jsonl" base stock
 Use Python 3.11 or newer and FFmpeg with ffprobe. The default run alternates order across three repetitions, four Rayon threads, 21 cases. Add `--full` to both commands for 1920×1080 in the first twelve cases. Matte runs span 24 frames to include full coverage and then edge motion. The nine other scenes in this group run four frames by default and twelve with `--full`. Use `--codecs-only` on both for the compressed subset. Keep any patched codec binary separate and verify its actual craft-video compiler-artifact manifest path before including it. Keep the machine free of builds during timing.
 
 The comparison reports median paired job wall ratios and maximum RSS per side. It requires all repeats, stable binary identity, matching geometry and native pixel format, matching decoded hashes for every frame, and motion except in the covered control. Changed compressed outputs require separate quality analysis. The comparison withholds speedups for those cases. One repetition is a screening result only. File equality is stricter than decoded pixel equality. Neither establishes correct presentation timestamps or colour metadata.
+
+## Diagnosing a changed Main10 sample
+
+Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.
+
+```sh
+export RAYON_NUM_THREADS=4
+"$OUT/base" moving reference16 640 360 6 "$OUT/moving.f32"
+"$OUT/base" moving main10 640 360 6 "$OUT/base.mp4"
+"$OUT/stock" moving main10 640 360 6 "$OUT/stock.mp4"
+python3 -B bench/export-pair/main10.py "$OUT/moving.f32" "$OUT/base.mp4" "$OUT/stock.mp4"
+```
+
+The diagnostic requires NumPy. Check the per-frame SHA-256 list against the timed runs. The script validates the stream tags and decodes native 10-bit planes. It composites float pixels over the composition background, converts to limited-range BT.709 in double precision, averages each 2×2 chroma cell and rounds once. It reports full-scale PSNR (peak 1023) per plane against that reference and against the 8-bit intermediate. The aggregate uses pooled square error. This is a single operating point. A smaller error on this witness cannot establish rate-distortion performance over other material.
