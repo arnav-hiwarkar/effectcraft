@@ -888,6 +888,8 @@ struct MemoryFile {
 }
 
 struct Inner {
+    #[cfg(target_os = "linux")]
+    hw_jpeg: Option<crate::hw_jpeg::Session>,
     /// Opened movie/audio sources by path, at most [`MAX_OPEN_SOURCES`], and what work on them
     /// found.
     sources: Mutex<Sources>,
@@ -1081,6 +1083,8 @@ impl MediaPool {
     fn unregistered(bytes: usize) -> Self {
         Self {
             inner: Arc::new(Inner {
+                #[cfg(target_os = "linux")]
+                hw_jpeg: crate::hw_jpeg::Session::configured(),
                 sources: Mutex::default(),
                 files: Mutex::default(),
                 models: Mutex::default(),
@@ -2291,7 +2295,15 @@ impl Inner {
         }
         #[cfg(test)]
         crate::exr_channels::count_decode(false);
-        match crate::probe::load_oriented(&bytes, crate::still_format(path, &bytes)) {
+        let format = crate::still_format(path, &bytes);
+        #[cfg(target_os = "linux")]
+        if format == Some(image::ImageFormat::Jpeg)
+            && let Some(session) = &self.hw_jpeg
+            && let Some(image) = session.picture(&bytes, op)
+        {
+            return Ok(image);
+        }
+        match crate::probe::load_oriented(&bytes, format) {
             Ok(img) => Ok(dynamic_to_image(&img, op)),
             // Over the size limit: the layered fallback would allocate its planes anyway.
             Err(e @ image::ImageError::Limits(_)) => Err(MediaError::Decode(format!("{path}: {e}"))),

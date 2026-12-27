@@ -26,6 +26,8 @@ mod exr_index;
 mod exr_planes;
 mod exr_read;
 mod gif_anim;
+#[cfg(target_os = "linux")]
+mod hw_jpeg;
 mod layered;
 mod localize;
 mod pcraft;
