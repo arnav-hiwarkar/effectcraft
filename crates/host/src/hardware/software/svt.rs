@@ -1,6 +1,7 @@
 //! Linux SVT1 and FAV1 sidecars. Only command words and compressed packets cross the
 //! socket. File descriptor 0 gives the child a read-only view of the slots.
 
+mod fragment;
 mod hold;
 mod ring;
 
@@ -181,8 +182,8 @@ impl<'a> Peer<'a> {
         Ok(bytes)
     }
 
-    // Never initiate a socket read from take_packets. Leave an incomplete
-    // event intact for the next credit wait or finish, including its header.
+    // Whole events already in read-ahead need no change to the socket
+    // mode. A split SVT1 event is continued separately, without waiting.
     fn buffered_event(&self) -> bool {
         let Some((header, rest)) = self.wire.buffer().split_first_chunk::<8>() else { return false };
         if header[..4] != 1u32.to_le_bytes() {
@@ -279,7 +280,18 @@ pub(super) fn open<'a>(
             request.target_kbps,
         )
     };
-    let job = Job { peer, ring, ffmpeg, config, description, den: i64::from(request.fps_den), ready: Vec::new(), dispatched: false, ended: false };
+    let job = Job {
+        peer,
+        ring,
+        ffmpeg,
+        config,
+        description,
+        den: i64::from(request.fps_den),
+        ready: Vec::new(),
+        fragment: None,
+        dispatched: false,
+        ended: false,
+    };
     if let Some(plan) = hold {
         return Ok(Box::new(plan.start(job)));
     }
@@ -294,15 +306,22 @@ struct Job<'a> {
     description: String,
     den: i64,
     ready: Vec<HardwarePacket>,
+    fragment: Option<fragment::Fragment>,
     dispatched: bool,
     ended: bool,
 }
 
 impl Job<'_> {
     fn event(&mut self, draining: bool) -> io::Result<()> {
-        let by = Instant::now() + STALL;
-        let kind = self.peer.word(by)?;
-        let index = self.peer.word(by)?;
+        let mut split = self.fragment.take();
+        let (by, kind, index) = if let Some(reply) = &mut split {
+            reply.complete(&mut self.peer, &self.ring)?;
+            let (kind, index) = reply.header();
+            (reply.by, kind, index)
+        } else {
+            let by = Instant::now() + STALL;
+            (by, self.peer.word(by)?, self.peer.word(by)?)
+        };
         match kind {
             0 => self.ring.release(index)?,
             1 => {
@@ -310,7 +329,10 @@ impl Job<'_> {
                     return Err(bad("AV1 packets were not collected"));
                 }
                 self.ring.packet(index)?;
-                let data = self.peer.payload(MAX_PACKET, by)?;
+                let data = match split {
+                    Some(reply) => reply.payload(),
+                    None => self.peer.payload(MAX_PACKET, by)?,
+                };
                 let key = av1_sample_is_key(&data).map_err(io::Error::other)?;
                 let pts = i64::from(index) * self.den;
                 self.ready.push(HardwarePacket { data, pts, dts: pts, key });
@@ -322,6 +344,27 @@ impl Job<'_> {
             _ => return Err(bad("invalid AV1 message or premature end")),
         }
         Ok(())
+    }
+
+    fn collect_svt(&mut self) -> io::Result<()> {
+        let mut budget = fragment::POLL_BYTES;
+        let by = Instant::now() + STALL;
+        self.peer.check(by)?;
+        // Never start a fresh socket wait. Continue only a reply whose
+        // prefix has already arrived. Leave END, EOF and exit to finish.
+        while self.ready.len() < ring::WINDOW as usize {
+            if self.fragment.is_some() || !self.peer.buffered_event() {
+                if self.fragment.is_none() && (self.peer.wire.buffer().is_empty() || self.ring.awaiting_end()) {
+                    break;
+                }
+                let reply = self.fragment.get_or_insert_with(|| fragment::Fragment::new(&self.ring));
+                if !reply.poll(&mut self.peer, &self.ring, &mut budget)? {
+                    break;
+                }
+            }
+            self.event(false)?;
+        }
+        self.peer.check(by)
     }
 
     fn failure(&mut self, error: io::Error) -> ExportError {
@@ -345,7 +388,7 @@ impl Job<'_> {
         while self.ring.full() {
             self.event(false).map_err(|e| self.failure(e))?;
         }
-        let by = Instant::now() + STALL;
+        let by = self.fragment.as_ref().map_or_else(|| Instant::now() + STALL, |reply| reply.by);
         self.peer.check(by).map_err(|e| self.failure(e))?;
         let index = prepare(&mut self.ring).map_err(|e| self.failure(e))?;
         // SVT1 still receives exactly one ordinal. Only FAV1 gets the
@@ -397,8 +440,8 @@ impl HardwareJob for Job<'_> {
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.active()?;
-        while !self.ffmpeg && self.ready.len() < ring::WINDOW as usize && self.peer.buffered_event() {
-            self.event(false).map_err(|e| self.failure(e))?;
+        if !self.ffmpeg {
+            self.collect_svt().map_err(|e| self.failure(e))?;
         }
         Ok(std::mem::take(&mut self.ready))
     }
@@ -427,13 +470,28 @@ mod tests {
     // Simulate replies left in the socket by a helper that exited cleanly.
     // A successful process exit by itself must never publish a partial movie.
     pub(super) fn session(frames: u32) -> io::Result<(Job<'static>, UnixStream)> {
+        session_with_stop(frames, None)
+    }
+
+    pub(super) fn session_with_stop(frames: u32, stop: Option<&AtomicBool>) -> io::Result<(Job<'_>, UnixStream)> {
         let (wire, other) = UnixStream::pair()?;
         wire.set_read_timeout(Some(POLL))?;
         let child = Command::new("/bin/true").spawn()?;
-        let peer = Peer { child, wire: BufReader::with_capacity(SVT_READ_AHEAD, wire), stop: None };
+        let peer = Peer { child, wire: BufReader::with_capacity(SVT_READ_AHEAD, wire), stop };
         let ring = Ring::new(64, 64, frames)?;
         Ok((
-            Job { peer, ring, ffmpeg: false, config: Vec::new(), description: String::new(), den: 1001, ready: Vec::new(), dispatched: false, ended: false },
+            Job {
+                peer,
+                ring,
+                ffmpeg: false,
+                config: Vec::new(),
+                description: String::new(),
+                den: 1001,
+                ready: Vec::new(),
+                fragment: None,
+                dispatched: false,
+                ended: false,
+            },
             other,
         ))
     }
