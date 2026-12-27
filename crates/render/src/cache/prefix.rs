@@ -15,13 +15,14 @@ use crate::{Backend, EvalCtx, Renderer};
 
 mod backdrop;
 
-/// One attempt per job, including failed admission and eviction. Other batches never
-/// wait on a render that might itself need their worker threads.
+/// Each preparation slot is claimed once, including failed admission and eviction.
+/// Other batches never wait on a render that might itself need their worker threads.
 #[derive(Default)]
 pub struct EffectPlan {
     started: AtomicBool,
     visibility: OnceLock<Visibility>,
     backdrop: OnceLock<backdrop::Backdrop>,
+    additional: OnceLock<backdrop::Additional>,
     prepared: OnceLock<Vec<Prefix>>,
 }
 
@@ -315,12 +316,19 @@ impl Renderer<'_> {
             && self.cache_to_keep().is_some_and(|cache| !cache.gated())
     }
 
-    /// Plan from actual distinct demands after hold elimination. Only the first
-    /// multi-frame batch pays for preparation. A skipped job draws nothing here.
+    /// Plan from actual distinct demands after hold elimination. A later cut
+    /// can use one unused attempt from the first batch. Never plan skipped frames.
     pub fn prepare_effects(&self, comp: ItemId, times: &[Tick]) {
         let Some(plan) = self.effect_plan else { return };
         let [a, b, ..] = times else { return };
-        if a == b || plan.started.swap(true, Ordering::Relaxed) || !self.prefix_available() {
+        if a == b {
+            return;
+        }
+        if plan.started.swap(true, Ordering::Relaxed) {
+            self.prepare_additional(plan, comp, times);
+            return;
+        }
+        if !self.prefix_available() {
             return;
         }
         let started = web_time::Instant::now();
@@ -366,7 +374,7 @@ impl Renderer<'_> {
                 let _ = plan.backdrop.set(backdrop);
             }
         }
-        for layer in visible.into_iter().skip(hidden) {
+        for &layer in visible.iter().skip(hidden) {
             if attempts == MAX_ATTEMPTS || room < estimate || started.elapsed() >= PLAN_WINDOW {
                 break;
             }
@@ -393,6 +401,14 @@ impl Renderer<'_> {
             }
         }
         let _ = plan.prepared.set(prepared);
+        if attempts < MAX_ATTEMPTS
+            && room >= estimate
+            && let Some(primary) = plan.backdrop.get()
+            && let Some(window) = PLAN_WINDOW.checked_sub(started.elapsed())
+        {
+            let _ = plan.additional.set(primary.reserve(&visible, room, window, self.opts.guides));
+            self.prepare_additional(plan, comp, times);
+        }
     }
 
     fn prepare_prefix(&self, ctx: &EvalCtx, next: &EvalCtx, layer: &Layer, first: usize, snapshot: &Arc<Comp>, room: &mut usize) -> Option<Prefix> {
@@ -493,7 +509,7 @@ impl Renderer<'_> {
         })
     }
 
-    fn artifact(&self, ctx: &EvalCtx, p: &Artifact) -> Option<CachedPixels> {
+    fn artifact(&self, ctx: &EvalCtx, p: &Artifact, hit: bool) -> Option<CachedPixels> {
         if self.job != Some(p.job)
             || ctx.comp_id != p.comp
             || !std::ptr::eq(p.snapshot.as_ptr(), ctx.comp)
@@ -506,7 +522,7 @@ impl Renderer<'_> {
         {
             return None;
         }
-        let (pixels, _) = self.cache?.kept_pixels(p.key, true)?;
+        let (pixels, _) = self.cache?.kept_pixels(p.key, hit)?;
         let same = match (&p.pixels, &pixels) {
             (PlannedPixels::Float(old), CachedPixels::Layer(buf)) => std::ptr::eq(old.as_ptr(), Arc::as_ptr(buf)),
             (PlannedPixels::Packed(old), CachedPixels::Backdrop(px)) => std::ptr::eq(old.as_ptr(), Arc::as_ptr(px)),
@@ -533,7 +549,7 @@ impl Renderer<'_> {
         // Keep the clip on the caller that draws the finished layer.
         let clip = if p.trimmed && p.solid.is_some() { None } else { self.clip };
         let lookup = Renderer { clip, ..*self };
-        let CachedPixels::Layer(buf) = lookup.artifact(ctx, &p.artifact)? else { return None };
+        let CachedPixels::Layer(buf) = lookup.artifact(ctx, &p.artifact, true)? else { return None };
         Some((buf, p.first))
     }
 }

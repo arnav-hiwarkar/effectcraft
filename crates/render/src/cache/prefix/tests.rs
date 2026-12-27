@@ -620,6 +620,71 @@ fn an_in_point_below_the_adjustment_invalidates_the_visible_prefix() {
 }
 
 #[test]
+fn a_cut_between_equal_length_backgrounds_never_shares_damage_across_the_cut() {
+    use crate::pipeline::ADJUSTMENT_PASSES;
+
+    let (mut p, id) = adjusted("ec.channel.invert");
+    p.settings.bit_depth = BitDepth::Bpc8;
+    let comp = p.comp(id).unwrap().clone();
+    let t = comp.frame_duration();
+    let cut = t + t;
+    let solid = Solid { color: [0.9, 0.7, 0.2], width: 63, height: 41, pixel_aspect: 1.0 };
+    let item = p.add_item("Second card", Label::Red, None, ItemKind::Solid(solid));
+    let mut second = build::layer(&mut p, &comp, "Second card", LayerSource::Solid { item }, (63, 41), None);
+    second.in_point = cut;
+    let layers = &mut p.comp_mut(id).unwrap().layers;
+    layers[0].props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([12.5, 16.25, 0.0])), Keyframe::new(cut + cut, Value::Vec3([47.25, 20.5, 0.0]))];
+    layers[2].out_point = cut;
+    layers.push(second);
+
+    let times = [Tick::ZERO, t, cut, cut + t];
+    for separate_batches in [true, false] {
+        let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+        let r = renderer(&p, &cache, &plan);
+        if separate_batches {
+            r.prepare_effects(id, &times[..2]);
+            r.prepare_effects(id, &times[2..]);
+        } else {
+            r.prepare_effects(id, &times);
+        }
+        let shared = |a, b| {
+            let a = r.eval_ctx(id, a).unwrap();
+            let b = r.eval_ctx(id, b).unwrap();
+            r.shared_backdrop_end(&a, &b, &r.visible_layers(&a), &r.visible_layers(&b))
+        };
+        assert!(shared(Tick::ZERO, t).is_some());
+        assert!(shared(cut, cut + t).is_some());
+        assert!(shared(t, cut).is_none());
+        ADJUSTMENT_PASSES.set(0);
+        let frames = times.map(|at| r.comp_frame(id, at));
+        assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+        let reference = Renderer::new(&p, &NoFootage, r.opts);
+        for (at, frame) in times.into_iter().zip(frames) {
+            assert_eq!(frame, reference.comp_frame(id, at));
+        }
+        cache.clear();
+        ADJUSTMENT_PASSES.set(0);
+        r.prepare_effects(id, &times);
+        assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+        assert!(shared(cut, cut + t).is_none());
+        assert_eq!(r.comp_frame(id, cut), reference.comp_frame(id, cut));
+    }
+
+    // The first canvas remains resident, but a smaller budget no longer
+    // has room to start a second full-precision draw alongside it.
+    let (cache, plan) = (LayerCache::default(), EffectPlan::default());
+    let r = renderer(&p, &cache, &plan);
+    r.prepare_effects(id, &times[..2]);
+    cache.set_budget(4 * comp.width as usize * comp.height as usize * size_of::<effectcraft_raster::Px>());
+    ADJUSTMENT_PASSES.set(0);
+    r.prepare_effects(id, &times[2..]);
+    assert_eq!(ADJUSTMENT_PASSES.get(), 0);
+    let ctx = r.eval_ctx(id, cut).unwrap();
+    assert!(r.planned_backdrop(&ctx, &r.visible_layers(&ctx)).is_none());
+}
+
+#[test]
 fn late_motion_and_clock_effects_cannot_be_baked_into_a_background() {
     for tail in ["ec.channel.invert", "ec.noise.noise"] {
         let (mut p, id) = adjusted(tail);

@@ -1,21 +1,47 @@
 //! A static adjustment consumes the composite below it. Its output can
 //! survive a moving foreground even when no two complete frames match.
 
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use effectcraft_effects::Buf;
 use effectcraft_keyframe::Value;
-use effectcraft_project::{Comp, GroupKind, ItemKind, Layer, LayerSource, Quality, Solid};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, Layer, LayerSource, Quality, Solid};
+use effectcraft_time::Tick;
 
-use super::{Artifact, cost_driver, properties, time_dependent};
+use super::{Artifact, EffectPlan, Trim, cost_driver, properties, time_dependent};
 use crate::cache::{CachedPixels, KeyHasher, KeyState, hash_debug, pointwise};
 use crate::canvas::Canvas;
 use crate::{EvalCtx, Renderer};
 
 pub(super) struct Backdrop {
     artifact: Artifact,
+    bytes: usize,
     layers: Vec<(Weak<Layer>, Option<Solid>)>,
     ends_in_grades: bool,
+}
+
+/// At most one cut can spend the unused part of the first batch's budget.
+/// No per-frame entries and no waiting for another batch to finish.
+pub(super) struct Additional {
+    common: Trim,
+    room: usize,
+    window: Duration,
+    guides: bool,
+    started: AtomicBool,
+    backdrop: OnceLock<Backdrop>,
+}
+
+impl Backdrop {
+    pub(super) fn reserve(&self, visible: &[&Layer], room: usize, window: Duration, guides: bool) -> Additional {
+        let mut common = Tick(i64::MIN)..Tick(i64::MAX);
+        for layer in visible.iter().take(self.layers.len()) {
+            common.start = common.start.max(layer.in_point);
+            common.end = common.end.min(layer.out_point);
+        }
+        Additional { common, room, window, guides, started: AtomicBool::new(false), backdrop: OnceLock::new() }
+    }
 }
 
 enum Adjustment {
@@ -142,31 +168,70 @@ impl Renderer<'_> {
             layers.push((Arc::downgrade(owner), solid));
         }
         let (w, height) = crate::frame_size(snapshot.width, snapshot.height, self.opts.scale);
+        let before = *room;
         let artifact = self.make_artifact(ctx, snapshot, h.key(), room, true, |r| {
             let mut canvas = Canvas::new(w, height);
             r.draw_visible(&r.with_reads(ctx), &mut canvas, visible, true, true);
             Some(Arc::new(Buf { img: canvas.finish(), offset: [0.0; 2], scale: r.opts.scale }))
         })?;
-        Some(Backdrop { artifact, layers, ends_in_grades: pointwise(visible.last()?) })
+        Some(Backdrop { artifact, bytes: before - *room, layers, ends_in_grades: pointwise(visible.last()?) })
     }
 
-    /// Both samples must start from the same immutable artifact. Restrict
-    /// this probe to shared bytes so it never copies a float canvas.
-    pub(crate) fn shared_backdrop_end(&self, now: &EvalCtx, then: &EvalCtx, above: &[&Layer], below: &[&Layer]) -> Option<usize> {
-        let p = self.effect_plan?.backdrop.get()?;
-        if !matches!(&p.artifact.pixels, super::PlannedPixels::Packed(_)) {
-            return None;
+    pub(super) fn prepare_additional(&self, plan: &EffectPlan, comp: ItemId, times: &[Tick]) {
+        let Some(slot) = plan.additional.get() else { return };
+        if slot.started.load(Ordering::Relaxed) || slot.guides != self.opts.guides {
+            return;
         }
-        let (_, end) = self.planned_backdrop(now, above)?;
-        self.planned_backdrop(then, below)?;
-        Some(end)
+        // Only probe a bounded number of actual demands. The common span
+        // predicts demand only. Hits always revalidate the live bottom stack.
+        let Some(pair) = times.windows(2).take(32).find(|pair| {
+            pair[0] != pair[1] && !slot.common.contains(&pair[0]) && !slot.common.contains(&pair[1])
+        }) else { return };
+        let started = web_time::Instant::now();
+        let (Some(primary), Some(cache), Some(ctx)) = (plan.backdrop.get(), self.cache, self.eval_ctx(comp, pair[0])) else { return };
+        if !self.backdrop_context() || self.artifact(&ctx, &primary.artifact, false).is_none() || slot.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let Some(snapshot) = primary.artifact.snapshot.upgrade() else { return };
+        let budget = cache.budget();
+        let mut room = slot.room.min((budget / 4).saturating_sub(primary.bytes)).min(budget.saturating_sub(cache.stats().bytes));
+        let size = crate::frame_size(snapshot.width, snapshot.height, self.opts.scale);
+        let estimate = (size.0 as usize).saturating_mul(size.1 as usize).saturating_mul(size_of::<effectcraft_raster::Px>());
+        if room < estimate {
+            return;
+        }
+        let visible = self.visible_layers(&ctx);
+        let Some(end) = self.backdrop_end(&ctx, &ctx.at(pair[1]), &visible, room) else { return };
+        if end > self.covered_below(&ctx, &visible, size)
+            && started.elapsed() < slot.window
+            && self.prefix_available()
+            && let Some(background) = self.prepare_backdrop(&ctx, &snapshot, &visible[..end], &mut room)
+        {
+            let _ = slot.backdrop.set(background);
+        }
     }
 
-    pub(crate) fn planned_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(Canvas, usize)> {
-        let p = self.effect_plan?.backdrop.get()?;
+    /// Equal prefix lengths across a cut say nothing about the pictures.
+    /// Compare the selected slots without materializing either canvas.
+    pub(crate) fn shared_backdrop_end(&self, now: &EvalCtx, then: &EvalCtx, above: &[&Layer], below: &[&Layer]) -> Option<usize> {
+        let (a, CachedPixels::Backdrop(_)) = self.backdrop_pixels(now, above)? else { return None };
+        let (b, _) = self.backdrop_pixels(then, below)?;
+        std::ptr::eq(a, b).then_some(a.layers.len())
+    }
+
+    fn backdrop_pixels(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(&Backdrop, CachedPixels)> {
+        let plan = self.effect_plan?;
+        let primary = plan.backdrop.get()?;
         if !self.backdrop_context() {
             return None;
         }
+        self.match_backdrop(ctx, visible, primary).map(|px| (primary, px)).or_else(|| {
+            let other = plan.additional.get()?.backdrop.get()?;
+            self.match_backdrop(ctx, visible, other).map(|px| (other, px))
+        })
+    }
+
+    fn match_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer], p: &Backdrop) -> Option<CachedPixels> {
         // In/out points can introduce a different layer anywhere in the prefix
         // even when the composition allocation and every property are unchanged.
         let n = p.layers.len();
@@ -186,7 +251,12 @@ impl Renderer<'_> {
                 }
             }
         }
-        let canvas = match self.artifact(ctx, &p.artifact)? {
+        self.artifact(ctx, &p.artifact, true)
+    }
+
+    pub(crate) fn planned_backdrop(&self, ctx: &EvalCtx, visible: &[&Layer]) -> Option<(Canvas, usize)> {
+        let (p, pixels) = self.backdrop_pixels(ctx, visible)?;
+        let canvas = match pixels {
             CachedPixels::Glyph(_) => return None,
             CachedPixels::Layer(buf) => Canvas::of(Arc::unwrap_or_clone(buf).img),
             CachedPixels::Backdrop(px) => {
@@ -194,6 +264,6 @@ impl Renderer<'_> {
                 Canvas::shared(w, h, px)?
             }
         };
-        Some((canvas, n))
+        Some((canvas, p.layers.len()))
     }
 }
