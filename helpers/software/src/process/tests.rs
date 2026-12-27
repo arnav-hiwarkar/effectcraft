@@ -375,11 +375,18 @@ fn missing_or_wrong_ffmpeg_pin_refuses_before_input_or_output() -> io::Result<()
     assert_eq!(attempt(Provider::FfmpegX265Nv12).kind(), io::ErrorKind::NotFound);
     assert!(!hashed.get());
     // Original synthetic signature only. No executable code or installed codec.
-    File::options().create_new(true).write(true).mode(0o700).open(&executable)?.write_all(b"\x7fELF")?;
+    {
+        let mut file = File::options().create_new(true).write(true).mode(0o700).open(&executable)?;
+        file.write_all(b"\x7fELF")?;
+        // Finish deferred metadata updates before the loader checks for
+        // changes between stat and open. This case must reach the pin check.
+        file.sync_all()?;
+    }
     for provider in [Provider::FfmpegAomRealtime8, Provider::FfmpegX265Nv12, Provider::FfmpegX265P010] {
         hashed.set(false);
-        assert_eq!(attempt(provider).kind(), io::ErrorKind::InvalidInput);
-        assert!(hashed.get());
+        let error = attempt(provider);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(hashed.get(), "{provider:?} refused before hashing: {error}");
     }
     std::fs::remove_file(executable)?;
     std::fs::remove_dir(dir)

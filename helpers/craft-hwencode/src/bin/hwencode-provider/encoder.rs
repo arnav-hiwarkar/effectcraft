@@ -341,11 +341,7 @@ impl Install {
         } else if let Some(tail) = self.tail {
             // Clone on the CUDA side of upload. The first raw input is
             // black, the last is the actual final movie picture.
-            let filter = format!(
-                "hwupload_cuda=device=0,tpad=start={}:start_mode=clone:stop={}:stop_mode=clone",
-                self.probe_copies(p),
-                tail.held - 1
-            );
+            let filter = format!("hwupload_cuda=device=0,tpad=start={}:start_mode=clone:stop={}:stop_mode=clone", self.probe_copies(p), tail.held - 1);
             c.arg("-vf").arg(filter);
         } else if self.modes.clone_probe() || p.nvenc_cq.is_some() {
             let mut filter = format!("tpad=start={}:start_mode=clone:stop_mode=clone", self.probe_copies(p));
@@ -694,7 +690,7 @@ mod tests {
 
     #[test]
     fn malformed_packet_after_the_checked_prefix_beats_a_ready_write_without_consuming_the_tail() {
-        let header = b"#tb 0: 1/30\n#codec_id 0: h264\n#dimensions 0: 128x128\n0,0,0,1,3,0x000a0006\n1,1,1,1,3,0x000a0006\n";
+        let header = b"#tb 0: 1/30\n#codec_id 0: h264\n#dimensions 0: 128x128\n0,0,0,1,3,0x000a0006\n0,1,1,1,3,0x000a0006\n";
         let third = b"0,2,2,1,3,0x000a0006\n";
         let exercise = |suffix: &[u8], payload: &[u8], kind| {
             let meta = [header.as_slice(), suffix].concat();
@@ -724,6 +720,9 @@ mod tests {
             assert_eq!(output.try_recv().unwrap().unwrap().unwrap().pts, 1);
         };
         exercise(&[], &[], io::ErrorKind::UnexpectedEof);
+        // Keep the two valid packets on stream zero. A stream switch must
+        // fail at the third packet without consuming the queued second one.
+        exercise(b"1,2,2,1,3,0x000a0006\n", &[1, 2, 3], io::ErrorKind::InvalidData);
         for cut in 1..third.len() {
             exercise(&third[..cut], &[1, 2, 3], io::ErrorKind::InvalidData);
         }
