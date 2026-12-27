@@ -79,29 +79,27 @@ impl MemoryHolder for Reservation {
 /// seed changes N PNG compressions to one. All N files are still placed and written.
 /// Later holds need two matching keys before seeding to avoid retaining each moving
 /// picture. These are operation counts only. Disk bandwidth can still dominate.
-/// The extra reservation applies only to native disk PNGs outside persistent reuse.
+/// Both kinds of hold outlive the encoding batch. Charge the allocation
+/// until the file drops, even when its last run already spans several frames.
 pub(crate) struct HeldFile {
     key: u64,
     pub data: Vec<u8>,
-    single: Option<Arc<dyn MemoryHolder>>,
+    singleton: bool,
+    _reservation: Arc<dyn MemoryHolder>,
 }
 
 impl HeldFile {
     pub fn new(key: u64, data: Vec<u8>, singleton: bool, cx: &Cx) -> Option<Self> {
-        let single = if singleton {
-            let bytes = data.capacity();
-            if !cx.sound() || bytes > PAIR_BYTES || cx.free_memory().is_some_and(|free| bytes as u64 > free / 2) {
-                return None;
-            }
-            Some(Reservation::admit(bytes, cx.options.cache_budget)?)
-        } else {
-            None
-        };
-        Some(Self { key, data, single })
+        let bytes = data.capacity();
+        if singleton && (!cx.sound() || bytes > PAIR_BYTES || cx.free_memory().is_some_and(|free| bytes as u64 > free / 2)) {
+            return None;
+        }
+        let reservation = Reservation::admit(bytes, cx.options.cache_budget)?;
+        Some(Self { key, data, singleton, _reservation: reservation })
     }
 
     pub fn continues(&self, first: Option<u64>, singleton: Option<u64>) -> bool {
-        first == Some(self.key) && (self.single.is_none() || singleton == first)
+        first == Some(self.key) && (!self.singleton || singleton == first)
     }
 }
 
@@ -165,7 +163,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_single_png_only_continues_on_an_eligible_match_and_charges_capacity() {
+    fn held_pngs_charge_capacity_and_only_singletons_require_an_eligible_match() {
         use crate::{Job, JobOptions, OutputModule, Project, RenderSettings};
         let mut job = Job {
             project: &Project::default(),
@@ -178,11 +176,25 @@ mod tests {
             nested_switches: true,
             path: "test.png",
             sink: None,
-            options: JobOptions { strict_footage: true, cache_budget: Some(128), ..Default::default() },
+            options: JobOptions { strict_footage: true, ..Default::default() },
         };
-        let mut data = Vec::with_capacity(64);
-        data.push(1);
-        let file = HeldFile::new(5, data, true, &Cx::new(&job)).unwrap();
+        let payload = || {
+            let mut data = Vec::with_capacity(64);
+            data.push(1);
+            data
+        };
+        let data = payload();
+        job.options.cache_budget = Some(data.capacity() - 1);
+        assert!(HeldFile::new(5, data, false, &Cx::new(&job)).is_none());
+
+        let data = payload();
+        job.options.cache_budget = Some(data.capacity());
+        let run = HeldFile::new(5, data, false, &Cx::new(&job)).unwrap();
+        assert!(run.continues(Some(5), None));
+        assert!(!run.continues(Some(6), None));
+        drop(run);
+
+        let file = HeldFile::new(5, payload(), true, &Cx::new(&job)).unwrap();
         assert!(file.continues(Some(5), Some(5)));
         assert!(!file.continues(Some(6), Some(6)));
         assert!(!file.continues(None, None));
