@@ -15,7 +15,7 @@ fn solid(p: &mut Project, comp: &Comp, color: [f32; 3], w: u32, h: u32) -> Layer
     build::layer(p, comp, "Solid", LayerSource::Solid { item: sid }, (w, h), None)
 }
 
-fn add_mask(p: &mut Project, l: &mut Layer, rect: ShapePath, feather: [f64; 2], linear: bool) {
+pub(super) fn add_mask(p: &mut Project, l: &mut Layer, rect: ShapePath, feather: [f64; 2], linear: bool) {
     let mut next = p.next_id;
     let mut m = build::mask(&mut Ids(&mut next), "Mask 1", rect, MaskMode::Add, [255, 255, 0]);
     p.next_id = next;
