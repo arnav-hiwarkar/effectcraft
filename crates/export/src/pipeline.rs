@@ -48,6 +48,12 @@ const AHEAD_MAX_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
 /// at least 1.
 pub(crate) const GPU_INFLIGHT_ENV: &str = "EFFECTCRAFT_GPU_INFLIGHT";
 
+/// Native packing is automatic where a renderer and an encoder agree on
+/// the exact input. Explicit overrides other than 1 decline the route.
+pub(crate) fn gpu_packing_enabled(name: &str) -> bool {
+    !cfg!(target_arch = "wasm32") && std::env::var_os(name).is_none_or(|value| value == "1")
+}
+
 /// GPU frames in flight from the `EFFECTCRAFT_GPU_INFLIGHT` value: a positive whole number, or
 /// `None` (with a warning when a value was given) when it is unset, 0, negative, not a number
 /// or too large.
@@ -930,8 +936,8 @@ impl<'a> Cx<'a> {
             splice_replay: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_SPLICE_REPLAY").is_ok_and(|v| v == "1"),
             exact_holds: crate::switch::Exact::Holds.on(),
             keyed_holds: crate::switch::Exact::Holds.allowed(),
-            gpu_planar_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_PLANAR_RESIZE").is_ok_and(|v| v == "1"),
-            gpu_fused_resize: !cfg!(target_arch = "wasm32") && std::env::var("EFFECTCRAFT_GPU_FUSED_RESIZE").is_ok_and(|v| v == "1"),
+            gpu_planar_resize: gpu_packing_enabled("EFFECTCRAFT_GPU_PLANAR_RESIZE"),
+            gpu_fused_resize: gpu_packing_enabled("EFFECTCRAFT_GPU_FUSED_RESIZE"),
             cpu_sink: !cfg!(target_arch = "wasm32") && sink == Some(true),
             main10_geometry,
             main10_packs: Default::default(),

@@ -999,7 +999,7 @@ impl VideoEncoder for Hardware<'_> {
     }
     fn input(&self, depth: BitDepth) -> Input {
         if self.job.accepts_surface() {
-            let lease = self.job.uses_hardware_api() && std::env::var("EFFECTCRAFT_GPU_SURFACE_LEASE").is_ok_and(|value| value == "1");
+            let lease = self.job.uses_hardware_api() && crate::pipeline::gpu_packing_enabled("EFFECTCRAFT_GPU_SURFACE_LEASE");
             match (self.bit_depth, depth) {
                 (8, BitDepth::Bpc8) if !lease => return Input::ByteSurface(ByteSurface::Nv12),
                 (10, BitDepth::Bpc8) => return Input::ByteSurface(ByteSurface::P010Le),
