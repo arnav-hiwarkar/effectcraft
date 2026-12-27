@@ -691,6 +691,12 @@ impl Ladder<'_> {
                 }
             }
         }
+        // The last trailer can block on a seek, worker join or sync after
+        // the loop's last stop check. Only the leader has been published.
+        if stopped(job) {
+            ready.clear();
+            shared = 0;
+        }
         super::charge_trailers(report, start);
         (ready, shared)
     }
@@ -826,6 +832,28 @@ mod tests {
     fn final_progress_rejection_and_post_publication_stop_abandon_pending_trailers() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        #[derive(PartialEq, Eq)]
+        enum End {
+            RejectProgress,
+            StopBefore,
+            StopDuring,
+            RefuseLast,
+        }
+
+        // A deferred trailer holds a static sink. The rendezvous orders
+        // cancellation inside its final delivery without timing sleeps.
+        static IN_FINISH: AtomicBool = AtomicBool::new(false);
+        fn blocked(_: &str, _: Vec<u8>) {
+            let (release, gate) = mpsc::sync_channel(0);
+            std::thread::scope(move |scope| {
+                scope.spawn(move || {
+                    IN_FINISH.store(true, Ordering::Relaxed);
+                    release.send(()).unwrap();
+                });
+                gate.recv_timeout(Duration::from_secs(10)).expect("stop before trailer returns");
+            });
+        }
+
         let rate = FrameRate::FPS_30;
         let mut project = Project::default();
         let comp = Comp::new(32, 32, rate, rate.tick_of(1));
@@ -833,10 +861,12 @@ mod tests {
         let mut master = OutputModule { webm_codec: WebmVideoCodec::Av1, audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::WebM) };
         master.codec.rate_control = RateControlMode::Bitrate;
         master.bitrate_kbps = 500;
-        for accept in [false, true] {
+        for end in [End::RejectProgress, End::StopBefore, End::StopDuring, End::RefuseLast] {
+            let accept = end != End::RejectProgress;
             let dir = tempfile::tempdir().unwrap();
             let paths = ["master.webm", "first.webm", "second.webm"].map(|name| dir.path().join(name));
-            let stop = AtomicBool::new(false);
+            let local = AtomicBool::new(false);
+            let stop = if end == End::StopDuring { &IN_FINISH } else { &local };
             let job = Job {
                 project: &project,
                 comp: id,
@@ -848,7 +878,7 @@ mod tests {
                 accel: None,
                 sink: None,
                 nested_switches: true,
-                options: crate::JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
+                options: crate::JobOptions { strict_footage: true, stop: Some(stop), ..Default::default() },
             };
             let targets = vec![(&master, paths[1].to_str().unwrap()), (&master, paths[2].to_str().unwrap())];
             let mut ladder = Ladder::new(&job, project.comp(id).unwrap(), targets, None, false);
@@ -861,14 +891,39 @@ mod tests {
             if accept {
                 let mut report = result.unwrap();
                 assert!(paths[0].is_file());
-                stop.store(true, Ordering::Relaxed);
-                let (stages, _) = ladder.finish(&job, &mut report);
-                assert!(stages.is_empty());
+                let committed = fs::read(&paths[0]).unwrap();
+                // Keep the first real file. Replace only the last output
+                // device, retaining its private stage for cleanup.
+                let last = &mut ladder.trailers.last_mut().unwrap().0.file;
+                if end == End::StopDuring {
+                    *last = crate::out::create(&blocked, None, "gate");
+                } else if end == End::RefuseLast {
+                    *last = crate::out::Out::Mem {
+                        path: "refused".into(),
+                        cur: Default::default(),
+                        delivery: crate::out::Delivery::Refused("last trailer refused".into()),
+                        budget: None,
+                    };
+                } else {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                let (mut stages, shared) = ladder.finish(&job, &mut report);
+                if end == End::RefuseLast {
+                    assert_eq!(stages.len(), 1);
+                    assert_eq!(shared, 1);
+                    stages.pop().unwrap().publish(Some(stop)).unwrap();
+                    assert!(fs::read(&paths[1]).unwrap() == committed);
+                } else {
+                    assert!(stop.load(Ordering::Relaxed));
+                    assert!(stages.is_empty());
+                    assert_eq!(shared, 0);
+                }
+                assert!(fs::read(&paths[0]).unwrap() == committed);
             } else {
                 assert!(matches!(result, Err(ExportError::Cancelled)));
             }
             drop(ladder);
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), usize::from(accept));
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), usize::from(accept) + usize::from(end == End::RefuseLast));
         }
     }
 
