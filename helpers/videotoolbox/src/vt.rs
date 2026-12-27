@@ -434,13 +434,26 @@ unsafe extern "C-unwind" fn output_callback(
     shared.push(result.unwrap_or_else(|_| Err("panic while reading a compressed frame".into())));
 }
 
-/// Unlocks a pixel buffer's base address when dropped.
-struct Locked<'a>(&'a CVImageBuffer);
+/// A successful fill must hand an unlocked buffer to VT. On an early
+/// return, still unlock exactly once without losing the original error.
+struct Locked<F: FnOnce() -> i32>(Option<F>);
 
-impl Drop for Locked<'_> {
+impl<F: FnOnce() -> i32> Locked<F> {
+    fn finish(mut self) -> Result<(), String> {
+        let unlock = self.0.take().ok_or("missing input buffer unlock")?;
+        let status = unlock();
+        if status != 0 {
+            return Err(format!("cannot unlock the input buffer ({status})"));
+        }
+        Ok(())
+    }
+}
+
+impl<F: FnOnce() -> i32> Drop for Locked<F> {
     fn drop(&mut self) {
-        // SAFETY: `fill` locked the buffer with the same flags, and it is still alive (borrowed).
-        unsafe { CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags(0)) };
+        if let Some(unlock) = self.0.take() {
+            let _ = unlock();
+        }
     }
 }
 
@@ -459,7 +472,11 @@ fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> R
     if unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags(0)) } != 0 {
         return Err("cannot lock the input buffer".into());
     }
-    let lock = Locked(pb);
+    let lock = Locked(Some(|| {
+        // SAFETY: the matching lock succeeded with the same flags. The
+        // guard borrows pb and invokes this closure once, after plane use.
+        unsafe { CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags(0)) }
+    }));
     let mut copied = Import::default();
     for i in 0..2 {
         let base = CVPixelBufferGetBaseAddressOfPlane(pb, i) as *mut u8;
@@ -469,14 +486,14 @@ fn fill(pb: &CVImageBuffer, config: VtConfig, mut input: Option<Input<'_>>) -> R
         let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
         let len = picture.span(i, CVPixelBufferGetWidthOfPlane(pb, i), CVPixelBufferGetHeightOfPlane(pb, i), stride)?;
         if let Some(input) = input.as_mut() {
-            // SAFETY: the freshly allocated buffer is locked for writing. CoreVideo maps
-            // stride * height bytes, bounded by isize::MAX above. Only one plane is
+            // SAFETY: the fresh buffer is locked for writing. The checked span ends
+            // at the last active byte and fits in isize::MAX. Only one plane is
             // borrowed at a time and the slice dies before the lock is released.
             let data = unsafe { std::slice::from_raw_parts_mut(base, len) };
             copied.add(picture.fill_plane(i, stride, data, input)?);
         }
     }
-    drop(lock);
+    lock.finish()?;
     Ok(copied)
 }
 
@@ -1020,6 +1037,25 @@ impl VtEncoder {
 mod tests {
     use super::*;
     use crate::rate::Launch;
+
+    #[test]
+    fn failed_unlock_blocks_handoff_and_never_retries_on_drop() {
+        for (filled, status) in [(true, 0), (true, -1), (false, 0), (false, -1)] {
+            let mut calls = 0;
+            let result = {
+                let lock = Locked(Some(|| {
+                    calls += 1;
+                    status
+                }));
+                if filled { lock.finish() } else { Err("bad plane".to_string()) }
+            };
+            assert_eq!(calls, 1);
+            assert_eq!(result.is_ok(), filled && status == 0);
+            if !filled {
+                assert_eq!(result.unwrap_err(), "bad plane");
+            }
+        }
+    }
 
     #[test]
     fn callback_failure_disqualifies_the_whole_batch_and_survives_drain() {
