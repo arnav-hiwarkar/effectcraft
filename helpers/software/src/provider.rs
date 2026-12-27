@@ -7,6 +7,7 @@ use crate::{HevcParallelism, Install, Provider, Request, invalid};
 
 pub(super) fn pinned(provider: Provider, install: &Install<'_>, sha256: impl FnOnce(&mut File) -> io::Result<[u8; 32]>) -> io::Result<File> {
     let name = match provider {
+        Provider::FfmpegAomRealtime8 => "ffmpeg",
         Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => "SvtAv1EncApp",
         Provider::AomAv1Realtime8
         | Provider::AomAv1LumaGrain
@@ -66,6 +67,45 @@ impl Request {
             }
         };
         match provider {
+            Provider::FfmpegAomRealtime8 => {
+                // No filename, shell, probing of other streams or guessed timebase.
+                // Close stdin at the exact picture count. A frame cap could exit
+                // early and hide a broken producer or truncate the drain.
+                let rate = (target_kbps * 1000).to_string();
+                pairs(&[
+                    ("-v", "error"),
+                    ("-f", "rawvideo"),
+                    ("-pixel_format", "yuv420p"),
+                    ("-video_size", &format!("{width}x{height}")),
+                    ("-framerate", &fps),
+                    ("-threads", "1"),
+                    ("-i", "pipe:0"),
+                    ("-map", "0:v:0"),
+                    ("-fps_mode", "passthrough"),
+                    ("-c:v", "libaom-av1"),
+                    ("-usage", "realtime"),
+                    ("-cpu-used", "8"),
+                    ("-lag-in-frames", "0"),
+                    ("-row-mt", "1"),
+                    ("-tile-columns", &(u32::from(width >= 1280) + u32::from(width >= 2560)).to_string()),
+                    ("-threads", &threads.to_string()),
+                    ("-b:v", &rate),
+                    ("-minrate", &rate),
+                    ("-maxrate", &rate),
+                    ("-bufsize", &rate),
+                    ("-g", &keyint.to_string()),
+                    ("-color_primaries", "bt709"),
+                    ("-color_trc", "bt709"),
+                    ("-colorspace", "bt709"),
+                    ("-color_range", "tv"),
+                    // Some wrappers otherwise leave primaries and transfer unspecified.
+                    ("-aom-params", "color-primaries=bt709:transfer-characteristics=bt709:matrix-coefficients=bt709"),
+                    ("-flush_packets", "1"),
+                    ("-f", "ivf"),
+                ]);
+                args.insert(0, "-nostdin".into());
+                args.push("pipe:1".into());
+            }
             Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => pairs(&[
                 ("-i", "stdin"),
                 ("-b", "/dev/stdout"),

@@ -52,7 +52,7 @@ impl<'a> Run<'a> {
             [helper, head, manifest] if helper == "kvazaar-intra" => (Mode::Intra, "craft-hevc-intra", helper, head, manifest),
             [helper, head, manifest] => {
                 let baseline = match helper.as_str() {
-                    "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
+                    "ffmpeg-aom-rt8" | "aom-av1" | "aom-av1-rt10" | "aom-av1-rt10-loop" | "aom-av1-good6" => "craft-av1",
                     name if screen_control(name).is_some() => "craft-av1",
                     "kvazaar" | "kvazaar-screen" | "kvazaar-screen-loop" => "craft-hevc",
                     _ => return Err("expected a supported libaom or Kvazaar recipe"),

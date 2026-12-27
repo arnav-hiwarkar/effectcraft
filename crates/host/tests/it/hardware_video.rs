@@ -1554,7 +1554,21 @@ fn an_unusable_software_encoder_leaves_the_built_in_one_to_make_the_movie() {
     let unpinned = format!("svt-av1={}", program.display());
     let pinned = format!("svt-av1@sha256:{}={}", "00".repeat(32), program.display());
     let missing = format!("aom-av1={}", tools.path().join("aomenc").display());
-    for (specs, why) in [(vec![&unpinned], "its trial failed"), (vec![&pinned], "pin mismatch"), (vec![&missing, &unpinned], "libaom")] {
+    let ffmpeg = tools.path().join("ffmpeg");
+    std::fs::copy("/bin/true", &ffmpeg).expect("an executable without video output");
+    let bad_pin = format!("ffmpeg-aom-rt8@sha256:{}={}", "00".repeat(32), ffmpeg.display());
+    let empty_ivf = {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(std::fs::read(&ffmpeg).unwrap());
+        format!("ffmpeg-aom-rt8@sha256:{hash:x}={}", ffmpeg.display())
+    };
+    for (specs, why) in [
+        (vec![&unpinned], "its trial failed"),
+        (vec![&pinned], "pin mismatch"),
+        (vec![&missing, &unpinned], "libaom"),
+        (vec![&bad_pin], "pin mismatch"),
+        (vec![&empty_ivf], "its trial failed"),
+    ] {
         let (dir, path) = earlier();
         let want = software(&om, dir.path());
         let adapters = specs.iter().map(|s| s.parse::<VideoAdapter>().expect("an adapter")).collect();
