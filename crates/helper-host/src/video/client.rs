@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 mod fleet;
 pub use fleet::{CalibrationWorkload, InstalledCalibration, MIN_PAIR_SPEEDUP, pair_speedup};
+mod intel;
 mod isolation;
 mod patch;
 mod pressure;
@@ -254,6 +255,10 @@ pub struct BridgeReceipt {
     mf_compact: Option<probe::CompactProbe>,
     /// Optional operator-selected speed trial. Effective settings are unknown.
     pub requested_intel: Option<String>,
+    #[serde(default, rename = "applied_intel")]
+    _applied_intel: (),
+    #[serde(default, rename = "intel_readback")]
+    _intel_readback: (),
     requested_mode: Option<String>,
     #[serde(default)]
     surface_patch_v1: bool,
@@ -465,6 +470,7 @@ pub struct VideoHelper<'a> {
     nvenc_trial: Option<std::ffi::OsString>,
     bridge_rate: Option<std::ffi::OsString>,
     bridge_mode: Option<String>,
+    intel_tune: Option<String>,
     bridge_reorder: Option<u32>,
     vt_sparse_input: bool,
     nvenc_tail: Option<String>,
@@ -534,6 +540,7 @@ impl<'a> VideoHelper<'a> {
         let nvenc_trial = isolation::setting(&cmd, "EFFECTCRAFT_NVENC_TRIAL");
         let bridge_rate = isolation::setting(&cmd, "EFFECTCRAFT_HW_RATE");
         let bridge_mode = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--encode-mode=").map(str::to_owned));
+        let intel_tune = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--intel-tune=").map(str::to_owned));
         let bridge_reorder = isolation::bridge_reorder(&cmd);
         let vt_depth = vt_layout::Depth::from_command(&cmd);
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -563,6 +570,7 @@ impl<'a> VideoHelper<'a> {
             nvenc_trial,
             bridge_rate,
             bridge_mode,
+            intel_tune,
             bridge_reorder,
             vt_sparse_input,
             nvenc_tail,
@@ -817,6 +825,16 @@ impl<'a> VideoHelper<'a> {
             return Err(self.broke("the video helper sent a codec_config that is not base64".into()));
         };
         let opened = Opened { job, surface, codec_config, delay, reorder, hardware, vt_quality_permille, bridge: self.bridge.take() };
+        if !opened.matches_intel_trial(self.intel_tune.as_deref(), process_bridge, p, picture.bit_depth) {
+            if opened.reported_live_probe() {
+                return Err(self.broke("live probe contradicts the requested Intel trial".into()));
+            }
+            // Older helpers may not support the trial. Decline before input
+            // without treating missing evidence as a device crash.
+            self.check_stop()?;
+            self.stop(false);
+            return Err(VideoError::Job { code: ErrorCode::Unsupported, message: "missing or inconsistent Intel trial evidence".into() });
+        }
         let requested = if nvenc { self.nvenc_trial.as_deref() } else { None };
         let Some(launch) = opened.checked_launch(p, picture.bit_depth, requested, nvenc_cq, self.nvenc_tail.as_deref()) else {
             // A legacy bridge can ignore the setting or lack the new
