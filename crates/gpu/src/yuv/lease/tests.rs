@@ -287,6 +287,8 @@ fn device_surface_declines_invalid_consumers_before_recording() {
 fn compiled_surface_consumer_recycles_only_after_delivery() {
     use effectcraft_raster::yuv::surface::Format;
     let Some(g) = gpu() else { return };
+    let isolated = Gpu::from_context(g.ctx.without_kernel("pointwise"));
+    let g = &isolated;
     let shader = r#"
         @group(0) @binding(1) var<storage, read> src: array<u32>;
         @group(0) @binding(2) var<storage, read_write> edges: array<u32>;
@@ -372,7 +374,12 @@ fn sparse_device_surface_matches_a_fresh_pack_and_replays_the_consumer_on_hold()
         assert!(written > 0 && written < bytes);
         assert_eq!(second, render(moved));
         assert_eq!(after.submissions, tiled.ctx.packed_movie_traffic().submissions);
+        // Trimming also invalidates compiled consumers. Recompile the
+        // reference pass so no allocation or frame history can survive.
         tiled.ctx.clear_uploads();
-        assert_eq!(second, render(moved));
+        let fresh = tiled.surface_consumer((100, 62), format, DIAGNOSTIC, bytes).unwrap();
+        let mut ticket = tiled.submit_packed(&r, s.cid, moved, [0.1, 0.4, 0.6], &fresh, &cancel).unwrap();
+        let reference = finish(&tiled, &mut ticket);
+        assert_eq!(second, read_result(&tiled, &reference));
     }
 }
