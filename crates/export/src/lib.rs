@@ -85,7 +85,9 @@ mod webm_av1;
 #[cfg(not(target_arch = "wasm32"))]
 pub use webm::pcm::export_pcm_fanout;
 #[cfg(not(target_arch = "wasm32"))]
-pub use webm_av1::fanout::{StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder, export_av1_superres_ladder};
+pub use webm_av1::fanout::{
+    StagedFile, StagedMovie, StagedWebm, export_av1_copies, export_av1_fanout, export_av1_ladder, export_av1_superres_ladder, export_mp4_copies,
+};
 
 #[derive(Default)]
 struct Fanout<'a> {
@@ -107,7 +109,8 @@ pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
 pub use encode::fragment::{FragmentStream, FragmentedMp4, ResumingStream};
 pub use hardware::{
-    HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, ReorderedAv1, SharedI420, WeakI420, av1_sample_is_key,
+    HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, ReorderedAv1, SharedI420, WeakI420,
+    av1_sample_is_key,
 };
 pub use intermediate::ProResIntermediate;
 pub use intermediate::avc::AvcIntermediate;

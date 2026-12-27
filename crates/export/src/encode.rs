@@ -2041,9 +2041,9 @@ fn preferred_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64) ->
 
 pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, mut companions: Option<&mut dyn Av1Muxes>) -> Result<Report> {
     check_movie_stop(job)?;
-    if companions.is_none()
-        && let Some((setup, opening, ready)) = preferred_movie(job, comp, w, h, st.total)
-    {
+    // AVC and HEVC companions mirror the leader's MP4 writes, including
+    // on a whole-history replay. AV1 has its own packet fanout policy.
+    if let Some((setup, opening, ready)) = preferred_movie(job, comp, w, h, st.total) {
         // A damaged or cancelled replay is terminal. Never open hardware
         // after choosing even one stored packet.
         return write_movie_stream(job, comp, st, &mut companions, setup, Some((opening, ready)))

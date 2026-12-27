@@ -62,8 +62,24 @@ pub async fn export_av1_copies(
     followers: &[(&OutputModule, &str)],
     progress: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(Report, Vec<StagedMovie>)> {
+    if job.output.format != OutputFormat::Av1 {
+        return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
+    }
+    export_mp4_copies(job, followers, progress).await
+}
+
+/// Broadcast one complete AVC, HEVC or AV1 MP4, including AAC and final
+/// seek patches. Only the leader negotiates the encoder. No independent
+/// group or partial bitrate history participates in this export.
+pub async fn export_mp4_copies(
+    job: &Job<'_>,
+    followers: &[(&OutputModule, &str)],
+    progress: &mut dyn FnMut(&Progress) -> bool,
+) -> Result<(Report, Vec<StagedMovie>)> {
     let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
-    let targets = if job.output.format == OutputFormat::Av1
+    let vfr = job.output.format == OutputFormat::Hevc && std::env::var_os("EFFECTCRAFT_HEVC_VFR").is_some_and(|v| v == "1");
+    let targets = if matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1)
+        && !vfr
         && job.output.channels != Channels::Rgba
         && !job.output.include_project_link
         && !effectcraft_render::passes::is_deferred(job.accel)
@@ -73,11 +89,21 @@ pub async fn export_av1_copies(
     } else {
         Vec::new()
     };
-    if targets.is_empty() {
-        return crate::export_continuous_async(job, progress).await.map(|report| (report, vec![]));
-    }
+    let policy = if job.options.kept.is_some()
+        && job.options.strict_footage
+        && !job.options.staged_timeline
+        && job.sink.is_none()
+        && matches!(job.output.format, OutputFormat::H264 | OutputFormat::Hevc)
+        && std::env::var_os("EFFECTCRAFT_CONTINUOUS_SPILL").map_or(cfg!(unix), |v| v == "1")
+    {
+        crate::kept::RateReuse::Spill
+    } else {
+        crate::kept::RateReuse::Whole
+    };
+    let admitted = !targets.is_empty();
     let mut batch = Copies::new(targets);
-    let mut leader = crate::export_with_policy(job, progress, crate::kept::RateReuse::Whole, false, Some(&mut batch), |_| {}).await?;
+    let muxes = admitted.then_some(&mut batch as &mut dyn Av1Muxes);
+    let mut leader = crate::export_with_policy(job, progress, policy, false, muxes, |_| {}).await?;
     let stages = batch.completed(&leader);
     if !stages.is_empty() {
         leader.timing.encoder.push_str(&format!(", staged {} identical MP4 outputs", stages.len()));
@@ -102,7 +128,12 @@ impl<'a> Copies<'a> {
                 report.audio = leader.audio;
                 report.timing.frames = leader.frames;
                 report.timing.renderer.clone_from(&leader.timing.renderer);
-                report.timing.encoder = "shared AV1 MP4 stream".into();
+                report.timing.encoder = match stage.recipe.format {
+                    OutputFormat::H264 => "shared H.264 MP4 stream",
+                    OutputFormat::Hevc => "shared HEVC MP4 stream",
+                    _ => "shared AV1 MP4 stream",
+                }
+                .into();
             }
         }
         self.stages
