@@ -128,21 +128,41 @@ impl Order {
 }
 
 impl Stream<'_, '_> {
-    /// Continuous AVC may cut early, emit several samples together and
-    /// flush delayed pictures after the last input. A seal alone cannot
-    /// show that the samples cover the track exactly once in display order.
-    pub(super) fn preflight_movie(&self, clock: TrackClock, timings: impl ExactSizeIterator<Item = (bool, i32, u32)>) -> Option<()> {
-        if timings.len() as u64 != self.total || self.per_frame != 1 {
+    /// Validate the entire rate history before the first mux batch. A bad
+    /// tail must restart the encoder at zero, even if its first GOP is valid.
+    pub(super) fn preflight_movie(&self, clock: Option<TrackClock>, timings: impl ExactSizeIterator<Item = (bool, i32, u32)>) -> Option<()> {
+        let pictures = usize::try_from(self.total).ok()?;
+        if !self.whole || timings.len() != pictures.checked_mul(self.per_frame)? {
             return None;
         }
-        let avc = matches!(self.grid, super::Grid::Cuts(_));
-        let mut order = Order::new(avc.then_some(clock), timings.len())?;
+        if let super::Grid::Every(interval) = self.grid {
+            // Count inputs from the movie origin across every sync point.
+            // VP9 color and alpha must agree on the same picture and cut.
+            let mut order = Order::Coded;
+            for (i, (sync, offset, after)) in timings.enumerate() {
+                let picture = i / self.per_frame;
+                if sync != (picture as u64).is_multiple_of(interval) || !order.takes(picture, offset, after) {
+                    return None;
+                }
+            }
+            return Some(());
+        }
+        // Continuous AVC may cut early, emit several samples together and
+        // flush delayed pictures after the last input.
+        if !matches!(self.grid, super::Grid::Cuts(_)) || self.per_frame != 1 {
+            return None;
+        }
+        let clock = clock?;
+        let mut order = Order::new(Some(clock), pictures)?;
         let mut flushing = false;
         for (i, (sync, offset, after)) in timings.enumerate() {
-            if i == 0 && !sync {
+            // A complete permutation can still straddle a seek point.
+            // With at most one frame of delay, a sync occupying its own
+            // slot prevents every later picture from crossing that cut.
+            if (i == 0 && !sync) || (sync && i64::from(offset) != clock.delay) {
                 return None;
             }
-            let taken = if avc && after == u32::MAX {
+            let taken = if after == u32::MAX {
                 flushing = true;
                 u32::try_from(self.total).ok()?
             } else {
@@ -163,15 +183,14 @@ impl Stream<'_, '_> {
     pub(super) fn group_read(&self, piece: Piece) -> Option<Read> {
         let Piece::Kept { start, end, key } = piece else { return None };
         let frames = end.checked_sub(start)?;
-        if self.capture_frames(start)? != frames || !self.cx.sound() || !self.kept.replay_valid_revision() {
+        if !self.independent() || self.capture_frames(start)? != frames || !self.cx.sound() || !self.kept.replay_valid_revision() {
             return None;
         }
         let plan = self.keys.get()?;
         if self.cx.choice()?.renderer != plan.on {
             return None;
         }
-        let planned = plan.actions.as_ref().and_then(|memo| memo.address(&(start..end), self.kept.cache));
-        if planned.unwrap_or_else(|| self.piece_key(start..end, &plan.frames, plan.on))? != key {
+        if self.group_key(start..end, plan)? != key {
             return None;
         }
         let packets = usize::try_from(frames).ok()?.checked_mul(self.per_frame)?;
@@ -370,6 +389,56 @@ mod tests {
         }
         stream.finish();
         stream.kept.cache.flush();
+    }
+
+    #[test]
+    fn off_grid_repeats_keep_the_shot_boundary_even_when_the_original_is_lost() {
+        for known in [true, false] {
+            with_frames(13, |original, _| {
+                let cx = original.cx;
+                let mut stream = Stream::new(cx, cx.comp().unwrap(), StreamPlan::mp4(cx.output, 3, 13), || "test".into()).unwrap();
+                stream.anchors = Some(crate::kept::anchors::Anchors::for_test(vec![0, 2, 10, 13]));
+                let mut runs = Runs::new(Some(&stream), 13, 1);
+                // The short opening shot matches the tail at 8, never the
+                // three-picture groups at 2, 5 and 10.
+                runs.plan_repeats(1);
+                for (start, end) in [(0, 2), (2, 5)] {
+                    let part = runs.next(start);
+                    assert!(part.fresh);
+                    assert_eq!((part.start, part.end), (start, end));
+                    for k in start..end {
+                        if known || k != 3 {
+                            stream.kept.note(k, ReadFiles::default());
+                        }
+                        stream.add(&[k as u8 + 1], None, k == start, 0, k + 1);
+                    }
+                    assert!(runs.ended(end));
+                    stream.finish();
+                }
+                stream.kept.cache.flush();
+                if known {
+                    for (start, expected) in [(5, vec![3, 4, 5]), (8, vec![1, 2]), (10, vec![3, 4, 5])] {
+                        let mut bytes = Vec::new();
+                        let mut part = runs.next(start);
+                        assert_eq!((part.start, part.end), (start, start + expected.len() as u64));
+                        part.write_packets(|_, packet| {
+                            bytes.extend_from_slice(&packet.data);
+                            Ok(())
+                        })
+                        .unwrap();
+                        assert_eq!(bytes, expected);
+                    }
+                } else {
+                    let miss = runs.next(5);
+                    assert!(miss.fresh);
+                    assert_eq!((miss.start, miss.end), (5, 10));
+                    assert!(runs.ended(10));
+                    let last = runs.next(10);
+                    assert!(last.fresh);
+                    assert_eq!((last.start, last.end), (10, 13));
+                }
+            });
+        }
     }
 
     /// Groups of three frames that all show the same picture. Only the first is made, unless
@@ -886,6 +955,15 @@ mod tests {
                 part.replay()
             };
             assert!(replay(RateReuse::Whole) && replay(RateReuse::Spill));
+            // Preserve every timestamp but move the cut onto a reference
+            // displayed after two pictures that follow it in coded order.
+            let mut crossing = valid.clone();
+            crossing.packets[1].key = true;
+            crossing.packets[4].key = false;
+            assert!(cache.put_encoded(key, crossing, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+            cache.flush();
+            assert!(!replay(RateReuse::Whole));
+            assert!(!replay(RateReuse::Spill));
             for (i, offset, after) in [(2, 1, 4), (2, 0, 3), (3, 0, u32::MAX - 1), (4, 2, u32::MAX)] {
                 let mut unit = valid.clone();
                 unit.packets[i].offset = offset;
@@ -894,6 +972,60 @@ mod tests {
                 cache.flush();
                 assert!(!replay(RateReuse::Whole));
                 assert!(!replay(RateReuse::Spill));
+            }
+        });
+    }
+
+    #[test]
+    fn a_bad_second_vp9_group_restarts_the_entire_rated_movie() {
+        use effectcraft_project::render_queue::Channels;
+
+        with_stream(|original, _| {
+            let cache = original.kept.cache;
+            let cfg = craft_video::vp9::EncoderConfig { keyframe_interval: 3, target_kbps: Some(500), ..Default::default() };
+            let output = OutputModule {
+                channels: Channels::Rgba,
+                webm_bitrate: true,
+                keyframe_interval: cfg.keyframe_interval,
+                ..OutputModule::for_format(OutputFormat::WebM)
+            };
+            let job = Job {
+                path: "rated.webm",
+                output: &output,
+                options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() },
+                ..*original.cx.job
+            };
+            let cx = Cx::new(&job);
+            let plan = StreamPlan::vp9(&cfg, true, 5);
+            let stream = Stream::new(&cx, cx.comp().unwrap(), plan, || "vp9 pair".into()).unwrap();
+            stream.begin(0);
+            for i in 0..5 {
+                stream.kept.note(i, ReadFiles::default());
+                stream.add(&[1], Some(&[2]), i == 0 || i == 3, 0, 0);
+            }
+            stream.finish();
+            cache.flush();
+            let (Piece::Kept { key, .. }, _) = stream.history(None).unwrap() else { panic!() };
+            let valid = cache.get_encoded(key).unwrap();
+            let replay = || {
+                let mut runs = Runs::new(Some(&stream), 5, 1);
+                let first = runs.next(0);
+                assert_eq!((first.start, first.end), (0, 5));
+                first.replay()
+            };
+            assert!(replay());
+            // A missing cut in either track, or a late alpha count reset
+            // to group time, must invalidate even the intact first batch.
+            for index in [6, 7, 9] {
+                let mut unit = valid.clone();
+                if index == 9 {
+                    unit.packets[index].after = 2;
+                } else {
+                    unit.packets[index].key = false;
+                }
+                assert!(cache.put_encoded(key, unit, &ReadFiles::default(), cache.drop_generation(), std::time::SystemTime::now()));
+                cache.flush();
+                assert!(!replay());
             }
         });
     }
@@ -912,6 +1044,18 @@ mod tests {
             let read = stream.group_read(runs.pieces[0]).unwrap();
             assert!(stream.segment(read).is_none());
             assert!(matches!(stream.buffered_group(read, false), Err(GroupMissStage::PacketTiming)));
+            assert!(runs.next(0).fresh);
+            assert!(runs.ended(3));
+            assert!(runs.next(3).replay());
+
+            let job = Job {
+                options: JobOptions { strict_footage: true, kept: Some(cache), staged_timeline: true, ..Default::default() },
+                ..*stream.cx.job
+            };
+            let cx = Cx::new(&job);
+            let plan = StreamPlan::mp4(job.output, 3, 5);
+            let timeline = Stream::new(&cx, cx.comp().unwrap(), plan, || "test".into()).unwrap();
+            let mut runs = Runs::new(Some(&timeline), 5, 1);
             assert!(runs.next(0).fresh);
             assert!(runs.ended(3));
             assert!(runs.next(3).replay());

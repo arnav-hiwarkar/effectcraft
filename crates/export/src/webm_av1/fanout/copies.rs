@@ -12,17 +12,26 @@ pub(super) fn identical(leader: &OutputModule, other: &OutputModule) -> bool {
 }
 
 pub(super) struct Copies<'a> {
-    targets: Vec<(&'a OutputModule, &'a str)>,
+    targets: &'a [(&'a OutputModule, &'a str)],
     stages: Vec<StagedMovie>,
     closed: usize,
 }
 
-impl Av1Muxes for Copies<'_> {
-    fn start_copies(&mut self, job: &Cx) -> Vec<Out<'static>> {
+impl Copies<'_> {
+    // MP4 files must be ready for the initial mux header. Open intervening
+    // WebMs here too so a failed slot stops both kinds of speculative work.
+    pub(super) fn start_with(&mut self, job: &Cx, mut webm: impl FnMut(&OutputModule, &str) -> Result<()>) -> Vec<Out<'static>> {
         let mut files = Vec::new();
-        for &(output, path) in &self.targets {
+        for &(output, path) in self.targets {
             if job.options.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 break;
+            }
+            if output.format == OutputFormat::WebM {
+                if let Err(e) = webm(output, path) {
+                    log::info!("queue fanout declined WebM staging: {e}");
+                    break;
+                }
+                continue;
             }
             let report = Report { path: path.into(), ..Default::default() };
             match StagedMovie::open(job, report, output) {
@@ -38,6 +47,12 @@ impl Av1Muxes for Copies<'_> {
         }
         files
     }
+}
+
+impl Av1Muxes for Copies<'_> {
+    fn start(&mut self, job: &Cx, _: Option<&[u8]>) -> Vec<Out<'static>> {
+        self.start_with(job, |_, _| Err(crate::io("WebM requires an AV1 packet muxer")))
+    }
 
     fn finish_copies(&mut self, copies: Vec<Out<'static>>, bytes: u64) {
         for file in copies {
@@ -50,7 +65,6 @@ impl Av1Muxes for Copies<'_> {
         }
     }
 
-    fn open(&mut self, _: &Cx, _: &[u8]) {}
     fn sample(&mut self, _: &Cx, _: WriteSample<'_>, _: &Window<'_>) {}
 }
 
@@ -101,7 +115,7 @@ pub async fn export_mp4_copies(
         crate::kept::RateReuse::Whole
     };
     let admitted = !targets.is_empty();
-    let mut batch = Copies::new(targets);
+    let mut batch = Copies::new(&targets);
     let muxes = admitted.then_some(&mut batch as &mut dyn Av1Muxes);
     let mut leader = crate::export_with_policy(job, progress, policy, false, muxes, |_| {}).await?;
     let stages = batch.completed(&leader);
@@ -112,7 +126,7 @@ pub async fn export_mp4_copies(
 }
 
 impl<'a> Copies<'a> {
-    pub(super) fn new(targets: Vec<(&'a OutputModule, &'a str)>) -> Self {
+    pub(super) fn new(targets: &'a [(&'a OutputModule, &'a str)]) -> Self {
         Self { targets, stages: vec![], closed: 0 }
     }
 

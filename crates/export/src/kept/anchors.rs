@@ -48,6 +48,15 @@ impl Anchors {
         (edges.len() > 2).then_some(Self { edges })
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn for_test(edges: Vec<u64>) -> Self {
+        Self { edges }
+    }
+
+    pub(super) fn next_cut(&self, start: u64) -> Option<u64> {
+        self.edges.get(self.edges.partition_point(|&edge| edge <= start)).copied()
+    }
+
     /// Only the start of a complete group may name a capture.
     pub(crate) fn end(&self, start: u64, interval: u64) -> Option<u64> {
         let next = self.edges.partition_point(|&edge| edge <= start);

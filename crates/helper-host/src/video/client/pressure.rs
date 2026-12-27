@@ -2,6 +2,7 @@
 //! For AMF/QSV, count dependent submissions separately from fresh uploads.
 //! A packet may spill to a later exchange slot after its VT callback, so
 //! outstanding host packets bound (but need not equal) the VT backlog.
+use super::PictureLayout;
 use serde::Deserialize;
 
 pub(super) fn auto_depth(bytes: u64) -> u64 {
@@ -11,6 +12,8 @@ pub(super) fn auto_depth(bytes: u64) -> u64 {
 #[derive(Default)]
 pub(super) struct Observed {
     replies: u64,
+    fresh: u64,
+    planar: u64,
     amf_qsv_dependencies: Option<u64>,
     slot_waits: u64,
     slot_time: std::time::Duration,
@@ -22,6 +25,17 @@ pub(super) struct Observed {
 struct Flushed {
     vt_frames: Option<u64>,
     vt_queue_v1: Option<Queue>,
+    #[serde(default, deserialize_with = "super::probe::named_object")]
+    vt_import_v1: Option<Import>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Import {
+    slot_bytes: u64,
+    scratch_bytes: u64,
+    repacked_bytes: u64,
+    fill_ns: u64,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +80,13 @@ struct Overlap {
 impl Observed {
     pub(super) fn amf_qsv() -> Self {
         Self { amf_qsv_dependencies: Some(0), ..Self::default() }
+    }
+
+    // Count the dispatched operation after retained-picture proof.
+    // A sparse write still authorizes a full read of the exchange slot.
+    pub(super) fn fresh_input(&mut self, planar: bool) {
+        self.fresh += 1;
+        self.planar += u64::from(planar);
     }
 
     pub(super) fn dependent_input(&mut self) {
@@ -117,15 +138,39 @@ impl Observed {
         }
     }
 
-    pub(super) fn summary(&self, line: &str, delay: u64, bytes: u64) -> Result<Option<String>, &'static str> {
+    fn import(&self, report: Import, picture: PictureLayout) -> Result<String, &'static str> {
+        let slot = u128::from(self.fresh) * u128::from(picture.len);
+        let planar = u128::from(self.planar) * u128::from(picture.len);
+        let chroma = planar / 3;
+        // Planar Main10 also shifts every luma word in place. Surface
+        // validation reads padding bits but never rewrites the samples.
+        let repacked = if picture.bit_depth == 10 { planar } else { chroma };
+        if self.fresh > self.replies
+            || u128::from(report.slot_bytes) != slot
+            || u128::from(report.scratch_bytes) != chroma
+            || u128::from(report.repacked_bytes) != repacked
+            || (self.fresh == 0 && report.fill_ns != 0)
+        {
+            return Err("inconsistent VT import receipt");
+        }
+        Ok(format!(
+            "VT helper reported {} fresh inputs ({} planar), {} repeats, {slot} B read from slots, {chroma} B copied to scratch, {repacked} B repacked, fill {} ns",
+            self.fresh, self.planar, self.replies - self.fresh, report.fill_ns
+        ))
+    }
+
+    pub(super) fn summary(&self, line: &str, delay: u64, picture: PictureLayout) -> Result<Option<String>, &'static str> {
         if let Some(dependencies) = self.amf_qsv_dependencies {
             return self.overlap(line, dependencies);
         }
         let done: Flushed = serde_json::from_str(line).map_err(|_| "invalid VT queue receipt")?;
-        let Some(q) = done.vt_queue_v1 else { return Ok(None) };
+        if (done.vt_queue_v1.is_some() || done.vt_import_v1.is_some()) && done.vt_frames != Some(self.replies) {
+            return Err("inconsistent VT frame count");
+        }
+        let import = done.vt_import_v1.map(|report| self.import(report, picture)).transpose()?;
+        let Some(q) = done.vt_queue_v1 else { return Ok(import) };
         let live = self.replies.saturating_sub(1);
-        if done.vt_frames != Some(self.replies)
-            || q.cap != delay
+        if q.cap != delay
             || !(1..=8).contains(&q.cap)
             || !(1..=q.cap).contains(&q.target)
             || q.peak > self.peak
@@ -144,7 +189,7 @@ impl Observed {
             || (q.windows == 0 && (q.trial || q.sampled_mfps != 0 || q.baseline_mfps != 0))
             || (q.trial && q.target <= q.sampled_depth)
             || (!q.auto && (q.target != q.cap || q.windows != 0))
-            || (q.auto && auto_depth(bytes) != q.cap)
+            || (q.auto && auto_depth(picture.len) != q.cap)
         {
             return Err("inconsistent VT queue receipt");
         }
@@ -162,6 +207,10 @@ impl Observed {
             }
         }
         text.push_str(&format!(", host slot waits {} ({} ns)", self.slot_waits, self.slot_time.as_nanos()));
+        if let Some(import) = import {
+            text.push_str(", ");
+            text.push_str(&import);
+        }
         Ok(Some(text))
     }
 }
@@ -169,6 +218,7 @@ impl Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::wire::Codec;
     use serde_json::json;
 
     #[test]
@@ -181,7 +231,8 @@ mod tests {
         observed.dependent_input();
         observed.packets(None, 0, 1);
         let receipt = json!({"frames":4, "amf_qsv_overlap_v1":{"ready":1, "ahead":1, "dependent":1, "fallback":0, "wait_ns":99}});
-        let summary = |v: &serde_json::Value| observed.summary(&v.to_string(), 1, 4096);
+        let picture = PictureLayout::new(Codec::H264, "high", 128, 128).unwrap();
+        let summary = |v: &serde_json::Value| observed.summary(&v.to_string(), 1, picture);
         assert!(summary(&receipt).unwrap().is_some());
         assert!(summary(&json!({"frames":4})).unwrap().is_none());
         for (pointer, value) in [("/frames", 3), ("/amf_qsv_overlap_v1/ready", u64::MAX), ("/amf_qsv_overlap_v1/ahead", 0)] {
@@ -196,6 +247,36 @@ mod tests {
     }
 
     #[test]
+    fn import_distinguishes_main10_repacking_from_retained_surfaces_without_queue_timing() {
+        let picture = PictureLayout::new(Codec::Hevc, "main10", 3840, 2160).unwrap();
+        let mut observed = Observed::default();
+        observed.fresh_input(false);
+        observed.dependent_input();
+        observed.fresh_input(true);
+        for i in 0..3 {
+            observed.packets(Some(i), 0, 1);
+        }
+        let summary = |v: &serde_json::Value| observed.summary(&v.to_string(), 1, picture);
+        let len = picture.len;
+        let receipt = json!({"vt_frames":3, "vt_import_v1":{
+            "slot_bytes":2 * len, "scratch_bytes":len / 3, "repacked_bytes":len, "fill_ns":9
+        }});
+        assert!(summary(&receipt).unwrap().unwrap().contains("2 fresh inputs (1 planar)"));
+        assert!(summary(&json!({"vt_frames":3})).unwrap().is_none());
+        for (pointer, value) in [
+            ("/vt_frames", 2),
+            ("/vt_import_v1/slot_bytes", 3 * len),
+            ("/vt_import_v1/scratch_bytes", 0),
+            ("/vt_import_v1/repacked_bytes", len / 3),
+        ] {
+            let mut bad = receipt.clone();
+            *bad.pointer_mut(pointer).unwrap() = json!(value);
+            assert!(summary(&bad).is_err(), "{pointer}");
+        }
+        assert!(summary(&json!({"vt_frames":3, "vt_import_v1":null})).is_err());
+    }
+
+    #[test]
     fn spill_is_allowed_but_invented_depth_frames_and_waits_are_not() {
         let mut observed = Observed::default();
         for i in 0..50 {
@@ -207,7 +288,8 @@ mod tests {
             "forced":20, "forced_ns":4000, "submit_ns":300, "pool_prefix":0, "pool_full":0, "pool_ns":0,
             "tail":1, "drain_ns":100, "windows":1, "sampled_depth":1, "sampled_mfps":75000, "baseline_mfps":0
         }});
-        let summary = |v: &serde_json::Value| observed.summary(&v.to_string(), 4, 3840 * 2160 * 3);
+        let picture = PictureLayout::new(Codec::Hevc, "main10", 3840, 2160).unwrap();
+        let summary = |v: &serde_json::Value| observed.summary(&v.to_string(), 4, picture);
         assert!(summary(&receipt).unwrap().unwrap().contains("trial"));
         assert!(summary(&json!({"vt_frames":50})).unwrap().is_none());
         let mut wrong = receipt.clone();

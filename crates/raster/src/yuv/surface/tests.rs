@@ -136,6 +136,32 @@ fn pitched_p010_matches_individual_cells_across_native_blocks_and_tails() -> Res
 }
 
 #[test]
+fn p010_repeated_gradient_keeps_a_sub_byte_edit_on_the_second_row() -> Result<(), WriteError> {
+    const W: usize = 1025;
+    let mut image = Image::new(W as u32, 3);
+    for row in image.data.chunks_exact_mut(W) {
+        for (x, p) in row.iter_mut().enumerate() {
+            let v = x as f32 / (W - 1) as f32;
+            *p = [v, v, v, 1.0];
+        }
+        row[15] = [0.5, 0.5, 0.5, 1.0];
+    }
+    // Last lane of a complete block. Both values round to the same RGB8.
+    image.data[W + 15] = [0.501, 0.501, 0.501, 1.0];
+    let (y, uv) = padded(&image, [0.0; 3], Format::P010Le)?;
+    let y = unpack(&y);
+    let (first, rest) = y.split_at(W);
+    let (second, tail) = rest.split_at(W);
+    assert_eq!(first, tail);
+    assert!(second[15] > first[15]);
+    assert_eq!(&first[..15], &second[..15]);
+    assert_eq!(&first[16..], &second[16..]);
+    assert!(first[16..].windows(2).filter(|p| p[1] > p[0]).count() > 255);
+    assert!(unpack(&uv).iter().all(|&code| code == 512));
+    check_nv12(&image, [0.0; 3])
+}
+
+#[test]
 fn p010_matches_ten_bit_planes_on_the_byte_grid() -> Result<(), WriteError> {
     let mut img = Image::new(9, 3);
     let mut rgba = Vec::new();

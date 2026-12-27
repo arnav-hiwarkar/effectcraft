@@ -172,9 +172,10 @@ impl Layout {
         y + 2 * c
     }
 
-    /// Storage, staging and the per-slot conversion parameters must all fit.
-    pub(crate) fn slots(self, budget: u64) -> usize {
-        let bytes = self.size().saturating_mul(2).saturating_add(32);
+    /// Match start_for's compact rows and the reservation made by submit.
+    /// Separate chroma rows also cover a fallback from a tight native surface.
+    fn slots(self, target: Target, budget: u64) -> usize {
+        let Some(bytes) = target.charge(self.movie().size()) else { return 0 };
         (budget.min(POOL_BYTES) / bytes).min(SLOTS as u64) as usize
     }
 
@@ -199,7 +200,11 @@ impl Layout {
     }
 }
 
-// Cover Auto's three frames. Count both buffers, including padding, and the uniform.
+pub(crate) fn movie_slots(device: &wgpu::Device, w: u32, h: u32, to: Yuv420, budget: u64) -> usize {
+    Layout::new(w, h, to, &device.limits()).map_or(0, |layout| layout.slots(Target::movie(device), budget))
+}
+
+// Cover Auto's three frames. Count storage, optional staging, padding and the uniform.
 // One extra movie picture can use the same byte budget without being cached.
 // Blocking here could wait for a frame that only this producer can finish.
 const SLOTS: usize = 3;
@@ -1057,16 +1062,38 @@ pub(crate) mod tests {
 
     #[test]
     fn plane_slots_include_both_padded_buffers_and_shrink_at_8k() {
+        use super::Target::Staged;
         let ten = Yuv420::from(Codes420::Ten);
         let layout = |w, h| Layout::new(w, h, ten, &wgpu::Limits::default()).unwrap();
         let odd = layout(65, 33);
-        let pair = 2 * odd.size() + 32;
-        assert!(odd.slots(pair * 2 - 1) < odd.slots(pair * 2));
+        let pair = 2 * odd.movie().size() + 32;
+        assert!(odd.slots(Staged, pair * 2 - 1) < odd.slots(Staged, pair * 2));
         let uhd = layout(3840, 2160);
         let large = layout(7680, 4320);
-        assert!(uhd.slots(u64::MAX) > large.slots(u64::MAX));
-        assert!(large.slots(u64::MAX) > 0);
-        assert!(large.slots(u64::MAX) as u64 * 2 * large.size() <= super::POOL_BYTES);
+        assert!(uhd.slots(Staged, u64::MAX) > large.slots(Staged, u64::MAX));
+        assert!(large.slots(Staged, u64::MAX) > 0);
+        assert!(large.slots(Staged, u64::MAX) as u64 * (2 * large.size() + 32) <= super::POOL_BYTES);
+    }
+
+    #[test]
+    fn movie_window_matches_reserved_bytes_for_direct_and_staged_planes() {
+        use super::{Pool, Slot, Target};
+        for (w, h) in [(97, 61), (3840, 2160), (7680, 4320)] {
+            for to in ways() {
+                let layout = Layout::new(w, h, to, &wgpu::Limits::default()).unwrap();
+                for target in [Target::Direct, Target::Staged] {
+                    let pool = std::sync::Arc::new(std::sync::Mutex::new(Pool::default()));
+                    let mut live = Vec::new();
+                    while let Some((slot, _)) = Slot::reserve_for(&pool, layout.movie().size(), target, false) {
+                        live.push(slot);
+                        let used = pool.lock().unwrap().bytes();
+                        assert_eq!(layout.slots(target, used), live.len());
+                        assert!(layout.slots(target, used - 1) < live.len());
+                    }
+                    assert_eq!(layout.slots(target, u64::MAX), live.len());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1083,7 +1110,7 @@ pub(crate) mod tests {
                 (p, to.over(&img, bg))
             };
             let mut pending = std::collections::VecDeque::new();
-            for i in 0..layout.slots(u64::MAX) {
+            for i in 0..super::movie_slots(&g.ctx.device, 97, 61, to, u64::MAX) {
                 pending.push_back(submit(2 * i as u32 + 1));
             }
             assert!(super::Slot::reserve(&yp.pool, layout.size()).is_none(), "busy staging buffers cannot be overwritten");

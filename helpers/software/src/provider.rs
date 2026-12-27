@@ -58,6 +58,12 @@ pub(super) fn pinned_program(name: &str, install: &Install<'_>, sha256: impl FnO
     Ok(file)
 }
 
+// Both libaom front ends take log2(columns). Keep the width limits,
+// but don't split prediction across more columns than we have workers.
+fn aom_tile_columns_log2(width: u32, threads: u32) -> u32 {
+    u32::from(width >= 1280 && threads >= 2) + u32::from(width >= 2560 && threads >= 4)
+}
+
 impl Request {
     pub(super) fn argv(self) -> Vec<String> {
         let Self { provider, width, height, fps_num, fps_den, frames, target_kbps, keyint, threads } = self;
@@ -126,7 +132,7 @@ impl Request {
                         ("-cpu-used", "8"),
                         ("-lag-in-frames", "0"),
                         ("-row-mt", "1"),
-                        ("-tile-columns", &(u32::from(width >= 1280) + u32::from(width >= 2560)).to_string()),
+                        ("-tile-columns", &aom_tile_columns_log2(width, threads).to_string()),
                         ("-minrate", &rate),
                         ("-maxrate", &rate),
                         ("-bufsize", &rate),
@@ -240,8 +246,7 @@ impl Request {
                     "--kf-min-dist=0".into(),
                     format!("--kf-max-dist={keyint}"),
                     format!("--threads={threads}"),
-                    // log2. Row threads alone cannot fill many cores at low picture heights.
-                    format!("--tile-columns={}", u32::from(width >= 1280) + u32::from(width >= 2560)),
+                    format!("--tile-columns={}", aom_tile_columns_log2(width, threads)),
                     "-o".into(),
                     "-".into(),
                     "-".into(),
@@ -258,6 +263,8 @@ impl Request {
                 // Only independent pictures may overlap in this recipe. Keep
                 // the same window for the trial and the actual movie.
                 let overlap = provider == Provider::KvazaarHevcIntra && threads > 1 && frames > 1;
+                let layout = self.hevc_parallelism();
+                let workers = layout.map_or(threads, HevcParallelism::workers);
                 pairs(&[
                     ("--input", "-"),
                     ("--output", "-"),
@@ -265,6 +272,7 @@ impl Request {
                     ("--input-fps", &fps),
                     ("--input-bitdepth", "8"),
                     ("--preset", if intra { "ultrafast" } else { "fast" }),
+                    ("--threads", &workers.to_string()),
                     ("--gop", if provider == Provider::KvazaarHevcB8 { "8" } else { "0" }),
                     ("--owf", if overlap { "1" } else { "0" }),
                     ("--bitrate", &(target_kbps * 1000).to_string()),
@@ -276,22 +284,19 @@ impl Request {
                     ("--colormatrix", "bt709"),
                     ("--range", "tv"),
                 ]);
-                args.extend(["--no-open-gop", "--aud"].map(String::from));
+                // Measure quality from independent decodes. Omit encoder
+                // identification from both sides of payload comparisons.
+                args.extend(["--no-open-gop", "--aud", "--no-psnr", "--no-info"].map(String::from));
                 if provider == Provider::KvazaarHevcScreen {
                     // Override the preset last. Integer scrolling needs no
                     // fractional search. Offer transform skip for sharp edges.
-                    args.extend(["--transform-skip", "--subme", "0", "--ref", "1", "--no-info"].map(String::from));
-                }
-                if intra || provider == Provider::KvazaarHevcScreen {
-                    // The offline gate measures quality after independent decode.
-                    args.extend(["--threads".into(), threads.to_string(), "--no-psnr".into()]);
+                    args.extend(["--transform-skip", "--subme", "0", "--ref", "1"].map(String::from));
                 }
                 if let Some(qp) = provider.fixed_qp() {
                     // The preset must not apply a GOP-dependent offset to I pictures.
-                    args.extend(["--qp".into(), qp.to_string(), "--intra-qp-offset".into(), "0".into(), "--no-info".into()]);
+                    args.extend(["--qp".into(), qp.to_string(), "--intra-qp-offset".into(), "0".into()]);
                 }
-                if let Some(layout) = self.hevc_parallelism() {
-                    args.extend(["--threads".into(), layout.workers().to_string()]);
+                if let Some(layout) = layout {
                     match layout {
                         HevcParallelism::Wavefront { .. } => args.push("--wpp".into()),
                         HevcParallelism::Tiles { columns, rows } => {
@@ -325,6 +330,35 @@ mod tests {
 
     fn request(provider: Provider, width: u32, height: u32, threads: u32) -> Request {
         Request { provider, width, height, fps_num: 30000, fps_den: 1001, frames: 120, target_kbps: 4000, keyint: 60, threads }
+    }
+
+    #[test]
+    fn both_aom_front_ends_budget_columns_in_workers_not_log_units() {
+        for threads in [1, 2, 3, 4, 8] {
+            let movie = request(Provider::AomAv1Realtime8, 3840, 2160, threads);
+            let args = movie.argv();
+            let log = args.iter().find_map(|s| s.strip_prefix("--tile-columns=")).unwrap();
+            let columns = 1u32 << log.parse::<u32>().unwrap();
+            assert!(columns <= threads);
+            if threads > 1 {
+                assert!(columns > 1);
+            }
+            let wrapped = Request { provider: Provider::FfmpegAomRealtime8, ..movie }.argv();
+            assert!(wrapped.windows(2).any(|pair| pair[0] == "-tile-columns" && pair[1] == log));
+        }
+    }
+
+    #[test]
+    fn kvazaar_anchor_and_reordered_jobs_honour_the_same_worker_budget_as_screen() {
+        for provider in [Provider::KvazaarHevcFast, Provider::KvazaarHevcB8, Provider::KvazaarHevcScreen] {
+            for threads in [1, 3, 8] {
+                let movie = request(provider, 3840, 2160, threads);
+                let args = movie.argv();
+                let workers: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--threads").map(|pair| pair[1].parse::<u32>().unwrap()).collect();
+                assert_eq!(workers, [threads]);
+                assert!(args.windows(2).any(|pair| pair[0] == "--bitrate" && pair[1] == (movie.target_kbps * 1000).to_string()));
+            }
+        }
     }
 
     #[test]

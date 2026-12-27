@@ -51,6 +51,13 @@ pub struct ByteRows<'a> {
     to: Pack,
 }
 
+/// A cell-aligned pair of premultiplied byte spans at canvas column `x`.
+pub struct ByteRun<'a> {
+    pub x: usize,
+    pub top: &'a [[u8; 4]],
+    pub bottom: &'a [[u8; 4]],
+}
+
 impl<'a> ByteRows<'a> {
     /// Borrow a complete premultiplied viewer image for the existing row sinks.
     pub(crate) fn preview(size: (u32, u32), bytes: &'a [u8], to: Pack) -> Option<Self> {
@@ -69,9 +76,13 @@ impl<'a> ByteRows<'a> {
     /// Packed fill colour for omitted columns. A populated base uses
     /// its first pixel, verified against both rows before omitting pixels.
     pub fn background(&self) -> [u8; 4] {
-        let mut px = [self.base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()];
+        let mut px = [self.raw_background()];
         self.to.convert(&mut px);
         px[0]
+    }
+
+    fn raw_background(&self) -> [u8; 4] {
+        self.base.and_then(|pixels| pixels.first().copied()).unwrap_or_default()
     }
 
     /// Two tightly packed rows covering just the returned luma columns.
@@ -89,30 +100,69 @@ impl<'a> ByteRows<'a> {
     /// Two sorted, disjoint spans, each stored as two tightly packed rows.
     /// Empty spans take no storage. Fill all omitted cells with [`Self::background`].
     pub fn draw_pair_runs(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
+        let runs = self.raw_runs(pair, scratch);
+        self.to.convert(scratch);
+        runs
+    }
+
+    /// For a sink that can composite during conversion. Borrow an untouched
+    /// base directly, otherwise draw into scratch without packing it first.
+    /// Gaps (including empty runs) use the already packed `background()`.
+    pub fn over_pair_runs<'b>(&'b self, pair: usize, scratch: &'b mut Vec<[u8; 4]>) -> Option<([f32; 3], [ByteRun<'b>; 2])> {
+        let Pack::Over(bg) = self.to else { return None };
+        let (w, h) = self.size();
+        if w == 0 || !w.is_multiple_of(2) || pair >= h as usize / 2 {
+            return None;
+        }
+        if let Some(base) = self.base {
+            let width = w as usize;
+            let pixels = &base[2 * pair * width..2 * (pair + 1) * width];
+            if let Some(spans) = effectcraft_raster::warp::borrowed_byte_runs(self.waiting, 2 * pair, pixels, base[0]) {
+                let (a, b) = pixels.split_at(width);
+                return Some((bg, spans.map(|cols| ByteRun { x: cols.start, top: &a[cols.clone()], bottom: &b[cols] })));
+            }
+        }
+        let [a, b] = self.raw_runs(pair, scratch);
+        let (left, right) = scratch.split_at(2 * a.len());
+        // Drawing can leave wide transparent margins. Slice both rows in
+        // place, without compacting one across the other or the next run.
+        let fill = self.raw_background();
+        let runs = [(a, left), (b, right)].map(|(cols, pixels)| {
+            let (top, bottom) = pixels.split_at(cols.len());
+            let span = effectcraft_raster::warp::byte_pair_content(pixels, fill);
+            ByteRun { x: cols.start + span.start, top: &top[span.clone()], bottom: &bottom[span] }
+        });
+        Some((bg, runs))
+    }
+
+    fn raw_runs(&self, pair: usize, scratch: &mut Vec<[u8; 4]>) -> [std::ops::Range<usize>; 2] {
         let (w, h) = self.size();
         if w >= 256 && w.is_multiple_of(2) && pair < h as usize / 2 {
-            let spans = if let Some(base) = self.base {
+            if let Some(base) = self.base {
                 let stride = 2 * w as usize;
                 let pixels = &base[pair * stride..(pair + 1) * stride];
-                effectcraft_raster::warp::draw_byte_pair_runs_over(self.waiting, 2 * pair, pixels, base[0], scratch)
-            } else if self.waiting.len() >= 2 {
-                effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch)
-            } else {
-                return [self.draw_pair_compact(pair, scratch), 0..0];
-            };
-            self.to.convert(scratch);
-            return spans;
+                return effectcraft_raster::warp::draw_byte_pair_runs_over(self.waiting, 2 * pair, pixels, base[0], scratch);
+            }
+            if self.waiting.len() >= 2 {
+                return effectcraft_raster::warp::draw_byte_pair_runs(self.waiting, 2 * pair, w as usize, scratch);
+            }
         }
-        [self.draw_pair_compact(pair, scratch), 0..0]
+        [self.raw_pair(pair, scratch, true), 0..0]
     }
 
     fn pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>, compact: bool) -> std::ops::Range<usize> {
+        let cols = self.raw_pair(pair, scratch, compact);
+        self.to.convert(scratch);
+        cols
+    }
+
+    fn raw_pair(&self, pair: usize, scratch: &mut Vec<[u8; 4]>, compact: bool) -> std::ops::Range<usize> {
         let (w, h) = self.size();
         if w == 0 || pair >= h as usize / 2 || !w.is_multiple_of(2) {
             scratch.clear();
             return 0..0;
         }
-        let cols = if let Some(base) = self.base {
+        if let Some(base) = self.base {
             let stride = 2 * w as usize;
             let pixels = &base[pair * stride..(pair + 1) * stride];
             // Compare before packing. Deferred layers must blend with the
@@ -127,9 +177,7 @@ impl<'a> ByteRows<'a> {
             }
         } else {
             effectcraft_raster::warp::draw_byte_pair(self.waiting, 2 * pair, scratch)
-        };
-        self.to.convert(scratch);
-        cols
+        }
     }
 }
 
@@ -457,6 +505,22 @@ pub(crate) fn exact_bytes(img: &Image) -> Option<Vec<[u8; 4]>> {
 }
 
 #[test]
+fn surface_runs_borrow_separated_preview_pixels_without_flattening_or_copying() {
+    let width = 514;
+    let mut base = vec![[21, 17, 59, 101]; 2 * width];
+    base[7][0] += 1;
+    base[2 * width - 1][3] += 1;
+    let to = Pack::Over([0.2, 0.5, 0.7]);
+    let rows = ByteRows::preview((width as u32, 2), base.as_flattened(), to).unwrap();
+    let mut scratch = Vec::new();
+    let (_, [left, right]) = rows.over_pair_runs(0, &mut scratch).unwrap();
+    assert!(left.x + left.top.len() < right.x);
+    assert!(std::ptr::eq(&left.top[7 - left.x], &base[7]));
+    assert!(std::ptr::eq(right.bottom.last().unwrap(), &base[2 * width - 1]));
+    assert!(scratch.is_empty());
+}
+
+#[test]
 fn compact_rows_require_the_entire_raw_pair_to_match_the_background() {
     let width = 34;
     let fill = [37, 61, 80, 119];
@@ -591,6 +655,17 @@ fn backed_runs_keep_both_rows_and_a_single_deferred_layer_across_a_wide_gap() {
         let (mut full, mut scratch) = (Vec::new(), Vec::new());
         for pair in [2, 1, 0, 3, 2] {
             rows.draw_pair(pair, &mut full);
+            if let Some((bg, runs)) = rows.over_pair_runs(pair, &mut scratch) {
+                let mut restored = vec![rows.background(); 2 * width];
+                for run in runs {
+                    for (dst, src) in restored.chunks_exact_mut(width).zip([run.top, run.bottom]) {
+                        let active = &mut dst[run.x..run.x + src.len()];
+                        active.copy_from_slice(src);
+                        Pack::Over(bg).convert(active);
+                    }
+                }
+                assert_eq!(restored, full);
+            }
             let [a, b] = rows.draw_pair_runs(pair, &mut scratch);
             if pair == 0 || pair == 2 {
                 assert!(!a.is_empty() && !b.is_empty() && a.end < b.start);

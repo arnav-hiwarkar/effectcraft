@@ -180,6 +180,13 @@ impl Session {
         }
     }
 
+    /// The helper has all D later pictures needed for the oldest packet.
+    /// Only submitted pictures count here. Reservations are invisible to the helper.
+    pub fn packet_due(&self) -> bool {
+        let Phase::Streaming { receipt, flushing: false, .. } = &self.phase else { return false };
+        self.submitted - self.delivered > i64::from(receipt.delay)
+    }
+
     /// Retry the same timestamp after receiving a packet or a slot echo.
     pub fn acquire(&mut self, pts: i64) -> io::Result<Option<u8>> {
         let Phase::Streaming { ring, receipt, flushing: false } = &mut self.phase else { return Err(invalid("encoder is not accepting frames")) };

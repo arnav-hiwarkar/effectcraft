@@ -1266,7 +1266,14 @@ fn decode(path: &str, source: &ExrSource, flight: &Arc<Flight>, base: Option<Arc
     }
     let ids: Vec<usize> = new.iter().map(|(id, _)| *id).collect();
     aux.channels = new.into_iter().filter_map(|(id, p)| Some((index.channels.get(id)?.name.clone(), p))).collect();
-    let file = ReadFile::new(path, opened.stamp);
+    // A plane recovered from disk carries only the old weak stamp. Do
+    // not sign it or a mixed batch with the newly opened file's identity.
+    let file = opened.read_file(path);
+    let file = if to_read.len() != names.len() || base.as_ref().is_some_and(|b| b.file != file) {
+        ReadFile::from_cached_stamp(path, opened.stamp)
+    } else {
+        file
+    };
     let batch = Arc::new(Batch { index, ids, all, aux: Arc::new(aux), file });
     // Kept on disk for the next time, each channel read from the file in an entry of its own,
     // encoded on the disk cache's writer thread (a file from memory, which can't be checked
@@ -1598,7 +1605,7 @@ pub(crate) fn picture_rows(path: &str, source: &ExrSource, op: AlphaOp, rows: (i
     let (w, h) = index.size();
     let mut aux = AuxChannels::new(w as u32, h as u32, 1.0);
     aux.channels = names.into_iter().zip(planes).collect();
-    let file = ReadFile::new(path, opened.stamp);
+    let file = opened.read_file(path);
     crate::reads::note(file.clone());
     let batch = Batch { index: index.clone(), ids, all: false, aux: Arc::new(aux), file };
     match picture_of(&index, Some(&batch), op) {

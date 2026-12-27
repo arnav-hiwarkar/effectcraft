@@ -458,6 +458,64 @@ mod tests {
     }
 
     #[test]
+    fn native_long_scans_replay_less_preroll_only_after_consuming_the_window() {
+        let movie = generated_h264_movie(153, 152, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let tiny = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for ten in [false, true] {
+            let format = Format { width: 3840, height: 2160, codec: Codec::Hevc, ten };
+            let scan = |reverse: bool, room: usize| {
+                let mut route = Route::default();
+                if reverse {
+                    // Step back from the next IDR so the first miss ends at 151.
+                    let seed = route.demand(tiny, track, 152, room, 1, Transfer::Surface).unwrap();
+                    publish(&mut route, track, seed, 152);
+                }
+                let mut inputs = 0;
+                let mut outputs = 0;
+                for i in 0..32 {
+                    let target = if reverse { 151 - i } else { 120 + i };
+                    if let Some((hit, _)) = route.lookup(target, false) {
+                        check(track, target, &hit);
+                        continue;
+                    }
+                    let run = route.native_long_seek(format, track, target, room, 64).unwrap();
+                    assert_eq!(run.start, track.sync_sample_before(target));
+                    assert!(run.end <= 152 && run.downloads().len() <= 16);
+                    assert!(run.downloads().len() * format.bytes() <= room);
+                    if reverse {
+                        assert_eq!(run.end, target + 1);
+                    } else {
+                        assert_eq!(run.download, target);
+                    }
+                    inputs += run.end - run.start;
+                    outputs += run.downloads().len();
+                    // Preserve the UHD plan but label miniature planes by source ordinal.
+                    let frame = publish(&mut route, track, Batch { format: tiny, ..run }, target);
+                    check(track, target, &frame);
+                }
+                (inputs, outputs)
+            };
+            for reverse in [false, true] {
+                let (baseline, _) = scan(reverse, WINDOW_LIMIT);
+                let (inputs, outputs) = scan(reverse, 4 * WINDOW_LIMIT);
+                assert!(inputs < baseline);
+                if !reverse {
+                    assert_eq!(outputs, 32);
+                }
+            }
+
+            let mut route = Route::default();
+            let first = route.native_long_seek(format, track, 120, 4 * WINDOW_LIMIT, 64).unwrap();
+            publish(&mut route, track, Batch { format: tiny, ..first }, 120);
+            check(track, 120, &route.lookup(120, false).unwrap().0);
+            let skipped = route.native_long_seek(format, track, first.end, 4 * WINDOW_LIMIT, 64).unwrap();
+            assert!(skipped.downloads().len() * format.bytes() <= WINDOW_LIMIT);
+        }
+    }
+
+    #[test]
     fn sequential_windows_reduce_repeated_prefixes_without_crossing_idrs_or_changing_pts() {
         let movie = generated_h264_movie(64, 60, 0);
         let file = isobmff::open(movie.bytes.as_ref()).unwrap();

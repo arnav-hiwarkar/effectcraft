@@ -48,6 +48,12 @@ What differs from the ffmpeg route:
 
 It still costs a process start for every batch, a copy out of the pixel buffer, a pipe and the host's unpacking. It does not hand a surface to the GPU.
 
+**Long GOP scan hypothesis (unmeasured).** After every picture of a multi-picture window has been used in order, an adjacent request in the same direction can use the ordinary 256 MiB sequential allowance. Keep the helper's 16-picture limit for extended runs. First reads, turns, jumps and incomplete scans keep the 64 MiB allowance. A reverse run still ends at the request.
+
+For a cold 3840 × 2160 Main10 scan from picture 120 through 151 with IDRs at 0 and 152, assume enough cache and compressed input budget. The initial window fits two pictures and a sequential one fits ten. The old plan submits 122, 124, …, 152 pictures across 16 launches (2,192 inputs). The new plan submits 122, 132, 142 and 152 across four launches (548 inputs). Both download 32 pictures. These counts describe planned work. Elapsed time remains unmeasured.
+
+**Disproof.** Compare against #192 on long forward and reverse footage scans, including 4K NV12 and P010. Short GOPs and small pictures already fitting 16 outputs have little to gain. Stop or turn immediately after growth to expose wasted copies and peak memory. Include demo, title, cards, moving and heavy exports to count time outside decode, plus alpha and odd sizes to exercise software fallback. Reject below 1.10× whole-export speedup, if copies erase savings, or on any seek, colour, cancellation or budget regression.
+
 Kill it on any Y, U, V, time or order difference from software, a receipt without confirmed hardware, a surviving process, or less than 1.10× whole export against software on the corpus above. If ffmpeg is at least as fast, the only reason to keep it is the hardware confirmation.
 
 #### Builder prompt for what is left

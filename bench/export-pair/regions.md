@@ -114,7 +114,7 @@ panel scenes. The opaque panel leaves at output frame 3 in the reveal.
 
 ```sh
 export RAYON_NUM_THREADS=2
-for scene in pre-covered pre-translucent pre-reveal pre-blur pre-echo; do
+for scene in pre-covered pre-panels pre-seam pre-translucent pre-reveal pre-blur pre-echo; do
     python3 -B bench/export-pair/regions.py "$OUT/base" "$OUT/head" "$scene" 640 360 8 --work "$OUT" || exit 1
 done
 ```
@@ -127,3 +127,10 @@ can share one call. Neither counter measures saved renders. For blur and
 Echo, `nested_reductions` requires a smaller buffer after trimming.
 `nested_trim_pixels` sums removed pixels across calls, including historical
 Echo inputs. It does not include any saving before the trim itself.
+
+
+`pre-panels` splits the opaque cover into two abutting solids. The moving
+marker keeps the composition live. `pre-seam` shifts just the right panel
+one pixel outward, exposing a full-height column of the blurred precomp.
+Require zero warm calls with the closed seam and positive demand with
+the open seam, plus decoded parity against the same caller on both builds.

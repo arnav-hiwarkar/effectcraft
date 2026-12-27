@@ -53,6 +53,7 @@ mod encoded_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod encoded_writer;
 mod entry_files;
+pub(crate) use entry_files::{open_identity, read_identity};
 mod preview;
 pub use preview::{PreviewCache, PreviewFrame};
 #[cfg(not(target_arch = "wasm32"))]
@@ -181,8 +182,8 @@ const FORMAT_LAYER_FILES: u8 = 7;
 /// (5, several `f32` planes per entry, reads as a miss and is deleted.)
 const FORMAT_PLANES_FILES: u8 = 6;
 /// Encoded entries: source files, the lookup key and the piece ([`encode_unit`]).
-/// Format 8 did not bind the piece to its key.
-const FORMAT_ENCODED_FILES: u8 = 10;
+/// Format 10 could bind old packets to a replacement observed at settlement.
+const FORMAT_ENCODED_FILES: u8 = 11;
 
 /// The most plane bytes one queued write of decoded footage channels holds
 /// ([`DiskCache::put_planes`]).

@@ -5,6 +5,22 @@ exports a fixed QP might reduce rate-control work. A driver can accept a
 setting and silently ignore it. Keep only guarantees visible in the output.
 No speedup or quality parity has been demonstrated.
 
+## Live session matching experiment
+
+**Hypothesis.** The plain `-cqp` selectors can accept a matching QP echo
+and three valid samples from a probe with a different cadence or key
+interval. Those settings need not change the slice QP. Binding the packet
+count, delay and forced-IDR receipt to the named adapter's open should
+reduce false matches before movie input. A matching receipt still cannot
+prove where the samples came from or that a driver honored an ROI map.
+
+**Disproof.** Hold the QP, configuration and sample bytes constant.
+Remove the live receipt, change only the cadence, report fewer checked
+packets or make the preroll inconsistent with the delay. If any variant
+reaches sample verification, or the matching control fails to reach it,
+reject the change. A conflicting bitrate override or an unrequested
+preset must also fail. Keep the separate slice checks through drain.
+
 ## Opt-in scope
 
 Use the existing [process provider setup](../../helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md)
@@ -40,7 +56,14 @@ An explicit VBR or CBR override suppresses this capability.
 The optional v1 control `hevc_cqp` must appear on the matching capability.
 The host sends it in `encode.open` with zero bitrate and no VT point.
 The bridge returns the requested QP, mode, zero rate fields and
-`driver_readback: false`. The same live encoder supplies the first three
+`driver_readback: false`. Named adapters must report a live forced-IDR
+probe matching the device, codec, dimensions, rational cadence and key
+interval. Exactly three checked packets plus the declared delay must
+account for the preroll. Plain selectors reject unsolicited presets and
+reduced input counts. Tuned selectors retain their own input contracts.
+The low-level unnamed helper API retains its legacy sample checks.
+
+The same live encoder supplies the first three
 black preroll samples, each at most 192 KiB before base64. The host parses
 them as IDR, P, forced IDR using the session's hvcC. It checks the QP
 from PPS initial QP plus the slice delta. The same check covers every
@@ -90,12 +113,14 @@ from a command, capability string, frame size or helper echo.
 | Regime | Expected failure or opportunity, unmeasured |
 | --- | --- |
 | Demo and short clips | Startup and preroll can exceed saved work. |
-| Titles and cards | Cheap static predictions may fall below the size guard. |
+| Titles | Sharp glyph edges can lose detail even at a matching luma QP. |
+| Cards | Cheap static predictions may fall below the size guard. A repeated image cannot establish cadence. |
 | Moving graphics | Hard edges stress quality. No local QP benefit is assumed. |
 | Footage and grain | Variable complexity can overshoot the size guard. |
 | Heavy effects | Rendering limits the possible gain. |
 | Sustained 4K | Best encode-bound candidate. Upload, copies and IDR limits can dominate. |
-| Alpha and odd dimensions | Preserve the existing alpha error and odd-size refusal. |
+| Alpha | Preserve the existing alpha error. The probe cannot establish transparency. |
+| Odd dimensions | Preserve the 4:2:0 size refusal before encoding. |
 | Main10 | Require matching P010 or planar depth, inspect low-bit ramps and reject driver QP offsets. |
 
 Even eliminating all rate-control time would require it to consume at least

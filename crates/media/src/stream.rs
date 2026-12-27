@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use effectcraft_render::reads::FileStamp;
+use effectcraft_render::reads::ReadFile;
 use effectcraft_time::Tick;
 
 use crate::craft_source::MpegClock;
@@ -160,7 +160,7 @@ pub(crate) struct FileReader {
     file: std::fs::File,
     len: u64,
     /// The file's identity when it was opened.
-    stamp: FileStamp,
+    read: ReadFile,
 }
 
 #[cfg(any(unix, windows))]
@@ -177,7 +177,7 @@ impl FileReader {
         if !m.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a file", path.display())));
         }
-        Ok(Self { file, len: m.len(), stamp: FileStamp::of_metadata(&m) })
+        Ok(Self { file, len: m.len(), read: ReadFile::from_open_file(path.to_string_lossy().as_ref(), &m, None) })
     }
 }
 
@@ -259,34 +259,34 @@ fn checked_head(head: std::io::Result<Vec<u8>>, name: &str, timing: &MpegClock) 
 /// when the file can't be opened in place (the caller reads it whole, which reports the error).
 /// With the file's identity as opened.
 #[cfg(test)]
-pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, FileStamp)> {
+pub(crate) fn open_source(path: &Path) -> Option<(Result<MediaSource>, ReadFile)> {
     open_source_with_origin(path, &mut MpegClock::new(true))
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) fn open_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<(Result<MediaSource>, FileStamp)> {
+pub(crate) fn open_source_with_origin(path: &Path, timing: &mut MpegClock) -> Option<(Result<MediaSource>, ReadFile)> {
     let reader = Arc::new(FileReader::open(path).ok()?);
-    let stamp = reader.stamp;
+    let read = reader.read.clone();
     let name = name_of(path);
     let craft_reader: craft_media_source::SharedBytes = reader.clone();
     let fc_reader: filmcraft_media::SharedReader = reader;
     let mut note = None;
     let film = || filmcraft_media::reader::open_reader(&name, fc_reader.clone(), &filmcraft_codecs::reader_openers(), &filmcraft_codecs::openers());
     match checked_head(craft_media_source::read_range(&*craft_reader, 0, crate::craft_source::NATIVE_SNIFF_HEAD_LEN), &name, timing) {
-        Some(Err(e)) => return Some((Err(e), stamp)),
+        Some(Err(e)) => return Some((Err(e), read)),
         Some(Ok(head)) => {
             if let Some(res) = crate::craft_source::open_reader(&name, &head, &craft_reader, timing, &mut note) {
-                return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), stamp));
+                return Some((res.map(|craft| preferring_film_for_vorbis(craft, || film().ok())).map_err(MediaError::from), read));
             }
         }
         None => {}
     }
-    Some((film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), stamp))
+    Some((film().map_err(MediaError::from).and_then(|source| film_fallback(source, note)), read))
 }
 
 /// Without a native file system there is no in-place source: always `None`.
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn open_source_with_origin(_path: &Path, _timing: &mut MpegClock) -> Option<(Result<MediaSource>, FileStamp)> {
+pub(crate) fn open_source_with_origin(_path: &Path, _timing: &mut MpegClock) -> Option<(Result<MediaSource>, ReadFile)> {
     None
 }
 

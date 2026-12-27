@@ -1827,6 +1827,35 @@ fn mcp_opens_the_start_project_only_inside_its_roots() {
 }
 
 #[cfg(all(target_os = "linux", feature = "mimalloc-export"))]
+fn guarded_bin() -> Command {
+    let exe = std::env::var_os("NEXTEST_BIN_EXE_effectcraft_export_mi").unwrap_or_else(|| env!("CARGO_BIN_EXE_effectcraft-export-mi").into());
+    Command::new(exe)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn peak_measurements_refuse_proxies_and_missing_effects_before_opening_the_project() {
+    let dir = tmp("peak-admission");
+    std::fs::create_dir_all(&dir).unwrap();
+    let job = ["render", "--project", "absent.ecproj", "--out", "delivery.mov", "--json"];
+    let cases: &[&[&str]] = &[&["--deadline-ms", "600000", "--proxy-out", "proxy.mov"], &["--allow-missing-effects"]];
+    for &options in cases {
+        // An attempt to open the absent project would give a render error instead.
+        let refuse = |command: &mut Command| {
+            let output = command.current_dir(&dir).args(job).args(options).output().unwrap();
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{diagnostic}");
+            assert!(diagnostic.contains("peak RSS requires"), "{diagnostic}");
+            assert!(output.stdout.is_empty());
+        };
+        refuse(bin().arg("--peak-rss"));
+        #[cfg(feature = "mimalloc-export")]
+        refuse(guarded_bin().env("EFFECTCRAFT_SYSTEM_PEAK_KIB", "1073741824"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(all(target_os = "linux", feature = "mimalloc-export"))]
 #[test]
 fn guarded_export_requires_a_baseline_and_preserves_the_destination_on_refusal() {
     let dir = tmp("peak-guard");
@@ -1842,8 +1871,7 @@ fn guarded_export_requires_a_baseline_and_preserves_the_destination_on_refusal()
     let original = std::fs::read(&out).unwrap();
     std::fs::write(&out, b"previous delivery").unwrap();
     let guarded = || {
-        let exe = std::env::var_os("NEXTEST_BIN_EXE_effectcraft_export_mi").unwrap_or_else(|| env!("CARGO_BIN_EXE_effectcraft-export-mi").into());
-        let mut command = Command::new(exe);
+        let mut command = guarded_bin();
         command.args(args).arg("--json").env_remove("EFFECTCRAFT_SYSTEM_PEAK_KIB").env_remove("EFFECTCRAFT_STAGE_CREDITS");
         command
     };

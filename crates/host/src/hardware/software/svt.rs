@@ -5,7 +5,7 @@ mod hold;
 mod ring;
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
@@ -20,6 +20,7 @@ use ring::Ring;
 
 const STALL: Duration = Duration::from_secs(30);
 const MAX_PACKET: usize = 16 << 20;
+const SVT_READ_AHEAD: usize = 16 << 10;
 
 fn bad(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
@@ -86,7 +87,7 @@ fn write_message(
 
 struct Peer<'a> {
     child: Child,
-    wire: UnixStream,
+    wire: BufReader<UnixStream>,
     stop: Option<&'a AtomicBool>,
 }
 
@@ -100,7 +101,7 @@ impl Drop for Peer<'_> {
 }
 
 impl<'a> Peer<'a> {
-    fn start(binary: File, ring: &Ring, stop: Option<&'a AtomicBool>) -> io::Result<Self> {
+    fn start(binary: File, ring: &Ring, stop: Option<&'a AtomicBool>, ffmpeg: bool) -> io::Result<Self> {
         let slots = File::open(format!("/proc/self/fd/{}", ring.file.as_raw_fd()))?;
         let (wire, sidecar) = UnixStream::pair()?;
         wire.set_read_timeout(Some(POLL))?;
@@ -112,6 +113,9 @@ impl<'a> Peer<'a> {
             .stdout(Stdio::from(OwnedFd::from(sidecar)))
             .stderr(Stdio::null())
             .spawn()?;
+        // Capacity zero preserves direct FAV1 reads. All reads, including
+        // the EOF check after END, must use this same reader.
+        let wire = BufReader::with_capacity(if ffmpeg { 0 } else { SVT_READ_AHEAD }, wire);
         Ok(Self { child, wire, stop })
     }
 
@@ -138,7 +142,7 @@ impl<'a> Peer<'a> {
     }
 
     fn write(&self, bytes: &[u8], by: Instant, started: &mut bool) -> io::Result<()> {
-        write_message(bytes, || self.check(by), |part| (&self.wire).write(part), started)
+        write_message(bytes, || self.check(by), |part| self.wire.get_ref().write(part), started)
     }
 
     fn exact(&mut self, mut buf: &mut [u8], by: Instant) -> io::Result<()> {
@@ -163,9 +167,30 @@ impl<'a> Peer<'a> {
         if !(1..=max).contains(&len) {
             return Err(bad("invalid AV1 payload length"));
         }
-        let mut bytes = vec![0; len];
+        // Skip the delimiter before copying a large packet. A split prefix
+        // (or an unbuffered peer) still needs the ordinary post-read strip.
+        let stripped = len >= 2 && self.wire.buffer().starts_with(&[0x12, 0]);
+        if stripped {
+            self.wire.consume(2);
+        }
+        let mut bytes = vec![0; if stripped { len - 2 } else { len }];
         self.exact(&mut bytes, by)?;
+        if !stripped && bytes.starts_with(&[0x12, 0]) {
+            bytes.drain(..2);
+        }
         Ok(bytes)
+    }
+
+    // Never initiate a socket read from take_packets. Leave an incomplete
+    // event intact for the next credit wait or finish, including its header.
+    fn buffered_event(&self) -> bool {
+        let Some((header, rest)) = self.wire.buffer().split_first_chunk::<8>() else { return false };
+        if header[..4] != 1u32.to_le_bytes() {
+            return header[..4] != 2u32.to_le_bytes(); // END belongs to finish.
+        }
+        let Some((size, payload)) = rest.split_first_chunk::<4>() else { return false };
+        let len = u32::from_le_bytes(*size) as usize;
+        len > MAX_PACKET || payload.len() >= len
     }
 
     fn end(&mut self, by: Instant) -> io::Result<()> {
@@ -199,7 +224,7 @@ pub(super) fn open<'a>(
     let number = if ffmpeg || hold.is_some() { Preset::P8 as u32 } else { preset as u32 };
     let binary = if ffmpeg { pinned_ffmpeg_sidecar(&install, digest) } else { pinned_svt_sidecar(&install, digest) }.map_err(declined)?;
     let ring = Ring::new(request.width, request.height, frames).map_err(declined)?;
-    let mut peer = Peer::start(binary, &ring, stop).map_err(declined)?;
+    let mut peer = Peer::start(binary, &ring, stop, ffmpeg).map_err(declined)?;
     // SVT 4's level of parallelism is a level, not a thread count.
     let level = if ffmpeg {
         request.threads
@@ -231,7 +256,7 @@ pub(super) fn open<'a>(
     // Older sidecars returned the provisional sequence OBU alone. It can
     // differ from in-band headers. Decline before accepting real pictures.
     let probe = peer.payload(if ffmpeg { 65536 } else { 4096 }, by).map_err(declined)?;
-    let sample = probe.strip_prefix(&[0x12, 0]).unwrap_or(&probe);
+    let sample = probe.as_slice();
     if !av1_sample_is_key(sample).map_err(HardwareRefusal::Declined)? {
         return Err(declined(bad("expected an AV1 probe key frame")));
     }
@@ -285,10 +310,7 @@ impl Job<'_> {
                     return Err(bad("AV1 packets were not collected"));
                 }
                 self.ring.packet(index)?;
-                let mut data = self.peer.payload(MAX_PACKET, by)?;
-                if data.starts_with(&[0x12, 0]) {
-                    data.drain(..2);
-                }
+                let data = self.peer.payload(MAX_PACKET, by)?;
                 let key = av1_sample_is_key(&data).map_err(io::Error::other)?;
                 let pts = i64::from(index) * self.den;
                 self.ready.push(HardwarePacket { data, pts, dts: pts, key });
@@ -375,6 +397,9 @@ impl HardwareJob for Job<'_> {
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.active()?;
+        while !self.ffmpeg && self.ready.len() < ring::WINDOW as usize && self.peer.buffered_event() {
+            self.event(false).map_err(|e| self.failure(e))?;
+        }
         Ok(std::mem::take(&mut self.ready))
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
@@ -405,7 +430,7 @@ mod tests {
         let (wire, other) = UnixStream::pair()?;
         wire.set_read_timeout(Some(POLL))?;
         let child = Command::new("/bin/true").spawn()?;
-        let peer = Peer { child, wire, stop: None };
+        let peer = Peer { child, wire: BufReader::with_capacity(SVT_READ_AHEAD, wire), stop: None };
         let ring = Ring::new(64, 64, frames)?;
         Ok((
             Job { peer, ring, ffmpeg: false, config: Vec::new(), description: String::new(), den: 1001, ready: Vec::new(), dispatched: false, ended: false },
@@ -475,6 +500,63 @@ mod tests {
             assert!(job.no_input_dispatched());
             assert!(job.submit(&[90; 4096], &[120; 1024], &[145; 1024]).is_err());
             assert!(job.finish().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn svt_collects_a_buffered_packet_before_a_split_delimiter_and_checks_buffered_eof() -> io::Result<()> {
+        use craft_video::av1;
+        let mut encoder = av1::Encoder::new(av1::EncoderConfig::new(64, 64, 30, 1)).unwrap();
+        let picture = av1::Frame { y: &[90; 4096], u: &[120; 1024], v: &[145; 1024], y_stride: 64, uv_stride: 32 };
+        let samples = [(); 3].map(|_| encoder.encode(&picture).unwrap().data);
+        let mut replies = Vec::new();
+        let mut split = 0;
+        for (i, sample) in samples.iter().enumerate() {
+            let index = i as u32;
+            replies.extend([0, index, 1, index, sample.len() as u32 + 2].into_iter().flat_map(u32::to_le_bytes));
+            replies.push(0x12);
+            if i == 1 {
+                split = replies.len();
+            }
+            replies.push(0);
+            replies.extend_from_slice(sample);
+        }
+        replies.extend([2u32, 3].into_iter().flat_map(u32::to_le_bytes));
+        for trailing in [false, true] {
+            let (mut job, mut wire) = session(3)?;
+            wire.set_read_timeout(Some(STALL))?;
+            for _ in 0..2 {
+                job.submit(picture.y, picture.u, picture.v).unwrap();
+            }
+            wire.read_exact(&mut [0; 8])?;
+            // The first credit wait reads this burst. Collection must not
+            // wait for the tail, which the peer has not sent yet.
+            wire.write_all(&replies[..split])?;
+            assert!(job.repeat_planar(0).unwrap());
+            wire.read_exact(&mut [0; 4])?;
+            let early = job.take_packets().unwrap();
+            assert_eq!(early.len(), 1);
+            assert_eq!(early[0].data, samples[0]);
+            assert!(job.take_packets().unwrap().is_empty());
+            let mut tail = replies[split..].to_vec();
+            if trailing {
+                tail.push(0);
+            }
+            wire.write_all(&tail)?;
+            drop(wire);
+            if trailing {
+                assert!(job.finish().is_err());
+            } else {
+                let rest = job.finish().unwrap();
+                assert_eq!(rest.len(), 2);
+                for (i, packet) in rest.iter().enumerate() {
+                    assert_eq!(packet.data, samples[i + 1]);
+                    assert_eq!(packet.pts, (i as i64 + 1) * job.den);
+                }
+            }
+            assert!(!job.no_input_dispatched());
+            assert!(job.take_packets().is_err());
         }
         Ok(())
     }

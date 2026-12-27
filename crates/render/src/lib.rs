@@ -12,7 +12,7 @@ pub mod audio;
 pub mod auto;
 pub mod cache;
 mod canvas;
-pub use canvas::ByteRows;
+pub use canvas::{ByteRows, ByteRun};
 pub mod color;
 pub mod disk_cache;
 use color::Region;
@@ -53,8 +53,8 @@ mod pipeline;
 mod pointwise;
 
 pub use accel::{
-    Accelerator, Backend, Conversion420, FrameMemory, FxStep, FxTarget, MasterCrop, MasterFormat, MasterPlanes, MovieBytes, MoviePack, Pending420,
-    SurfaceLease, SurfaceResize,
+    Accelerator, Backend, Conversion420, FrameMemory, FxStep, FxTarget, MasterCrop, MasterFormat, MasterPlanes, MovieBytes, MoviePack, MovieTraffic,
+    Pending420, SurfaceLease, SurfaceResize,
 };
 pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, RenderRead, continuously_rasterised, is_vector_footage,

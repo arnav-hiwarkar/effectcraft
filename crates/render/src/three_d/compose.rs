@@ -60,7 +60,7 @@ pub(crate) struct Item<'a> {
     buf: Arc<Buf>,
     bicubic: bool,
     geos: Vec<Geo>,
-    repeat_texel: bool,
+    repeat: Repeat,
     /// Motion-blur sub-samples requested (≥ `geos.len()`): a sub-sample with no geometry (the
     /// plane off the frame, edge-on or behind the camera then) is dropped from `geos` but still
     /// counts, so the samples that remain keep their share instead of filling in for it.
@@ -162,16 +162,33 @@ fn buf_bounds(buf: &Buf) -> [f64; 4] {
     [-buf.offset[0] / s, -buf.offset[1] / s, (buf.img.width as f64 - buf.offset[0]) / s, (buf.img.height as f64 - buf.offset[1]) / s]
 }
 
-/// Compare exactly the inputs to unproject. Lit samples also depend on the world
-/// transform, normal and viewer, so only unlit fragments can reuse a texel.
-fn same_projection(geos: &[Geo]) -> bool {
-    let [first, rest @ ..] = geos else { return false };
-    !rest.is_empty()
-        && rest.iter().all(|g| {
-            g.cam.ortho == first.cam.ortho
-                && g.depth.map(f64::to_bits) == first.depth.map(f64::to_bits)
-                && g.hinv.0.map(|row| row.map(f64::to_bits)) == first.hinv.0.map(|row| row.map(f64::to_bits))
+/// Equal projections suffice for unlit samples. A camera moving with a plane
+/// can keep that projection fixed while the plane moves through a shadow.
+#[derive(Clone, Copy)]
+enum Repeat {
+    Never,
+    Unlit,
+    Shaded,
+}
+
+fn shutter_repeat(geos: &[Geo], accepts_lights: bool) -> Repeat {
+    let [first, rest @ ..] = geos else { return Repeat::Never };
+    if rest.is_empty()
+        || rest.iter().any(|g| {
+            g.cam.ortho != first.cam.ortho
+                || g.depth.map(f64::to_bits) != first.depth.map(f64::to_bits)
+                || g.hinv.0.map(|row| row.map(f64::to_bits)) != first.hinv.0.map(|row| row.map(f64::to_bits))
         })
+    {
+        return Repeat::Never;
+    }
+    // Lights, material and shadow casters are fixed for the run. The world
+    // matrix also determines the normal. Match CameraState::to_viewer.
+    let shading = |g: &Geo| {
+        let v = if g.cam.ortho { g.cam.forward() } else { g.cam.eye };
+        (g.world.0.map(|row| row.map(f64::to_bits)), [v.x, v.y, v.z].map(f64::to_bits))
+    };
+    if !accepts_lights || rest.iter().all(|g| shading(g) == shading(first)) { Repeat::Shaded } else { Repeat::Unlit }
 }
 
 /// Inverse-map an output pixel centre onto a plane: (u, v, camera depth).
@@ -350,7 +367,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         order,
         bicubic: matches!(r.sampling(layer), effectcraft_raster::Sampling::Bicubic),
         buf,
-        repeat_texel: !r.defer_dof && mat.accepts_shadows != 2 && same_projection(&geos),
+        repeat: if r.defer_dof { Repeat::Never } else { shutter_repeat(&geos, mat.accepts_lights) },
         geos,
         samples: n,
         opacity: ctx.opacity(layer) as f32 * r.opacity_mul(),
@@ -775,17 +792,24 @@ fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadow
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
     let mut depth = None;
-    if it.repeat_texel && lights.is_empty() {
-        let (u, v, z) = unproject(it.geos.first()?, sx, sy)?;
+    let repeat = match it.repeat {
+        Repeat::Never => false,
+        Repeat::Unlit => lights.is_empty(),
+        Repeat::Shaded => true,
+    };
+    if repeat {
+        let g = it.geos.first()?;
+        let (u, v, z) = unproject(g, sx, sy)?;
         let t = it.texel(u, v);
         if t[3] <= 1e-6 {
             return None;
         }
         depth = Some(z);
+        let px = shade_texel(it, g, u, v, t, lights, shadows);
         // Repeat additions for surviving geometries only. Multiplication rounds differently.
         for _ in 0..it.geos.len() {
             for c in 0..4 {
-                acc[c] += t[c];
+                acc[c] += px[c];
             }
         }
     } else {
@@ -1271,6 +1295,69 @@ pub(crate) fn draw_sky(r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut 
 #[cfg(test)]
 mod coverage_tests {
     use super::{FRAGMENT_SPAN, index_row};
+
+    #[test]
+    fn repeated_lit_shutter_matches_scalar_shading_through_a_tinted_shadow_and_matte() {
+        use super::{Image, Item, LightKind, Mat4, Renderer, Repeat, Tick, composite, gather, shutter_repeat, vec3};
+        use crate::three_d::tests::{light, set, setup_sized, solid3};
+        use crate::{NoFootage, RenderOpts};
+        use effectcraft_keyframe::{Keyframe, Value};
+        use effectcraft_project::{MatteKind, TrackMatte};
+
+        let out = (65, 33);
+        let (mut p, cid, comp) = setup_sized(out.0, out.1);
+        let mut key = light(&mut p, &comp, LightKind::Point, [32.0, 16.0, -80.0]);
+        set(&mut key, "lightOptions/castsShadows", Value::Bool(true));
+        set(&mut key, "lightOptions/shadowDiffusion", Value::Scalar(6.0));
+        let mut caster = solid3(&mut p, &comp, [0.9, 0.2, 0.1], 13, 11, [32.0, 16.0, 0.0]);
+        set(&mut caster, "materialOptions/castsShadows", Value::Enum(2));
+        set(&mut caster, "materialOptions/lightTransmission", Value::Scalar(65.0));
+        set(&mut caster, "transform/opacity", Value::Scalar(63.0));
+        let mut matte = solid3(&mut p, &comp, [1.0; 3], 31, 23, [32.0, 16.0, 0.0]);
+        matte.switches.video = false;
+        set(&mut matte, "transform/opacity", Value::Scalar(71.0));
+        let mut recv = solid3(&mut p, &comp, [1.0; 3], 64, 36, [32.0, 16.0, 40.0]);
+        recv.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
+        recv.switches.motion_blur = true;
+        recv.props.prop_mut("transform/position").unwrap().keys = vec![
+            Keyframe::new(Tick::ZERO, Value::Vec3([32.0, 16.0, 40.0])).hold(),
+            Keyframe::new(comp.frame_duration(), Value::Vec3([500.0, 16.0, 40.0])),
+        ];
+        let c = p.comp_mut(cid).unwrap();
+        c.enable_motion_blur = true;
+        c.shutter_angle = 360.0;
+        c.shutter_phase = 0.0;
+        c.motion_blur_samples = 8;
+        c.layers.extend([recv, caster, matte, key]);
+        let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let mut scene = gather(&r, &ctx, &[&ctx.comp.layers[0], &ctx.comp.layers[1]], out, true);
+        let draw = |items: &[Item]| {
+            let mut img = Image::new(out.0, out.1);
+            composite(&mut img, items, &scene.lights, &[&items[1]], 0);
+            img
+        };
+        let recv = &scene.items[0];
+        assert!(recv.geos.len() < recv.samples && matches!(recv.repeat, Repeat::Shaded));
+        let still = draw(&scene.items);
+        assert!(still.data.iter().any(|p| p[0] > p[2] && p[2] > 0.0 && p[3] < 1.0));
+        scene.items[0].repeat = Repeat::Never;
+        assert_eq!(still, draw(&scene.items));
+
+        // Translate camera and plane together for one sample. The projection
+        // stays identical but the receiver moves relative to the light.
+        let recv = &mut scene.items[0];
+        let delta = vec3(30.0, 0.0, 0.0);
+        let g = &mut recv.geos[1];
+        g.world = Mat4::translate(delta) * g.world;
+        g.cam.eye += delta;
+        g.cam.view = g.cam.view * Mat4::translate(-delta);
+        recv.repeat = shutter_repeat(&recv.geos, recv.mat.accepts_lights);
+        let moving = draw(&scene.items);
+        assert_ne!(still, moving);
+        scene.items[0].repeat = Repeat::Never;
+        assert_eq!(moving, draw(&scene.items));
+    }
 
     #[test]
     fn sparse_rows_only_visit_candidates_in_each_span() {

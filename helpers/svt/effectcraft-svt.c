@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #if SVT_AV1_VERSION_MAJOR != 4 || SVT_AV1_VERSION_MINOR != 0 || SVT_AV1_VERSION_PATCHLEVEL != 0
@@ -43,9 +44,35 @@ static void send_bytes(const uint8_t *p, size_t n) {
     }
 }
 
-static void send_word(uint32_t v) {
-    uint8_t bytes[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
-    send_bytes(bytes, sizeof bytes);
+// The caller owns the wire until the entire reply has been written. Keep
+// the SDK buffer borrowed through any short write, including a split word.
+static void reply(const uint32_t *words, size_t count, uint8_t *payload, size_t length) {
+    uint8_t header[4 * (WORDS + 1)];
+    require(count && count <= WORDS + 1);
+    for (size_t i = 0; i < count; ++i) {
+        for (unsigned j = 0; j < 4; ++j) header[4 * i + j] = (uint8_t)(words[i] >> (8 * j));
+    }
+    size_t bytes = count * 4;
+    struct iovec parts[] = { { header, bytes }, { payload, length } };
+#ifdef SVT_TEST_SPLIT_REPLY
+    // Live wire regression only. Offer a prefix to the kernel so the real
+    // suffix path must finish a split word or a partly sent SDK buffer.
+    if (count == 3 && (words[1] & 1)) {
+        parts[1].iov_len = 1;
+    } else {
+        parts[0].iov_len = 3;
+        parts[1].iov_len = 0;
+    }
+#endif
+    ssize_t n;
+    do {
+        n = writev(wire, parts, length ? 2 : 1);
+    } while (n < 0 && errno == EINTR);
+    require(n > 0);
+    size_t sent = (size_t)n;
+    if (sent < bytes) send_bytes(header + sent, bytes - sent);
+    size_t body = sent > bytes ? sent - bytes : 0;
+    if (body < length) send_bytes(payload + body, length - body);
 }
 
 static uint32_t receive_word(void) {
@@ -156,9 +183,10 @@ static void probe_and_open(uint8_t *slots) {
     require(length);
     close_stream();
     open_stream();
-    for (unsigned i = 0; i < WORDS; ++i) send_word(plan[i]);
-    send_word(length);
-    send_bytes(sample, length);
+    uint32_t receipt[WORDS + 1];
+    memcpy(receipt, plan, sizeof plan);
+    receipt[WORDS] = length;
+    reply(receipt, WORDS + 1, sample, length);
 }
 
 // The low-delay receive API may block. Keep input moving while it does.
@@ -179,10 +207,8 @@ static void *drain(void *unused) {
             require(out->n_filled_len <= (16u << 20));
             require(!pthread_mutex_lock(&lock));
             while (consumed <= count) require(!pthread_cond_wait(&released, &lock));
-            send_word(PACKET);
-            send_word(count++);
-            send_word(out->n_filled_len);
-            send_bytes(out->p_buffer, out->n_filled_len);
+            reply((uint32_t[]){ PACKET, count, out->n_filled_len }, 3, out->p_buffer, out->n_filled_len);
+            ++count;
             require(!pthread_mutex_unlock(&lock));
         }
         svt_av1_enc_release_out_buffer(&out);
@@ -241,8 +267,8 @@ int main(void) {
         uint8_t *base = slots + (i % slot_count) * stride;
         submit(base, i);
         require(!pthread_mutex_lock(&lock));
-        send_word(CONSUMED);
-        send_word(consumed++);
+        reply((uint32_t[]){ CONSUMED, consumed }, 2, NULL, 0);
+        ++consumed;
         require(!pthread_cond_signal(&released));
         require(!pthread_mutex_unlock(&lock));
     }
@@ -250,7 +276,6 @@ int main(void) {
     require(!pthread_join(reader, NULL));
     close_stream();
     require(!munmap(slots, slot_count * stride));
-    send_word(END);
-    send_word(consumed);
+    reply((uint32_t[]){ END, consumed }, 2, NULL, 0);
     return 0;
 }

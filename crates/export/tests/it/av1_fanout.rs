@@ -749,6 +749,54 @@ fn a_failed_middle_stage_discards_later_files_of_either_container() {
 }
 
 #[test]
+fn a_blocked_mp4_mirror_stops_later_webm_audio_before_the_first_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = dir.path().join("tone.wav");
+    write_tone(&tone, 1.2);
+    let (source, id) = project(Some(&tone));
+    let settings = RenderSettings::default();
+    let mp4 = OutputModule { audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::Av1) };
+    let silent = webm(&mp4);
+    let audible = OutputModule { audio: AudioOutput::On, ..silent.clone() };
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
+        let run = |outputs: &[&OutputModule], block_mirror: bool| {
+            let folder = tempfile::tempdir().unwrap();
+            let reads = Reads::default();
+            let master = folder.path().join("master.mp4");
+            let leader = job((&source, id), &reads, &settings, &mp4, &master);
+            let paths = ["silent.webm", "mirror.mp4", "audible.webm"].map(|name| folder.path().join(name));
+            let targets = outputs.iter().zip(&paths).map(|(&output, path)| (output, path.to_str().unwrap())).collect::<Vec<_>>();
+            let (_, stages) = block_on(export_av1_fanout(&leader, &targets, &mut |p| {
+                if block_mirror && p.done == 0 {
+                    // The mirror passed planning but cannot open its private file.
+                    fs::create_dir_all(&paths[1]).unwrap();
+                }
+                true
+            }))
+            .unwrap();
+            let expected = if block_mirror { 1 } else { outputs.len() };
+            assert_eq!(stages.len(), expected);
+            for (i, stage) in stages.into_iter().enumerate() {
+                stage.publish_for(&job((&source, id), &reads, &settings, outputs[i], &paths[i])).unwrap();
+            }
+            assert!(master.is_file());
+            if block_mirror {
+                assert!(paths[1].is_dir() && !paths[2].exists());
+            }
+            assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1 + expected + usize::from(block_mirror));
+            (reads.frames.load(Ordering::Relaxed), fs::read(&paths[0]).unwrap())
+        };
+        let all = [&silent, &mp4, &audible];
+        let (baseline, prefix) = run(&all[..1], false);
+        let (complete, _) = run(&all, false);
+        assert!(complete > baseline);
+        let (blocked, first) = run(&all, true);
+        assert_eq!(blocked, baseline);
+        assert!(first == prefix);
+    });
+}
+
+#[test]
 fn staged_queue_slot_rejects_independent_graph_clock_and_delivery_mutations() {
     let dir = tempfile::tempdir().unwrap();
     let (project, id) = project(None);

@@ -5,6 +5,7 @@
 mod aperture;
 mod cards;
 mod crop_window;
+mod held_interval;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod hevc_rows;
 mod limited;
@@ -106,6 +107,28 @@ pub(crate) fn resolve_gpu_frames(env: Option<&str>, pref: Option<usize>, measure
 /// `auto` (measure, the default).
 pub const RENDERER_ENV: &str = "EFFECTCRAFT_RQ_RENDERER";
 
+fn movie_transfers(start: effectcraft_render::MovieTraffic, end: effectcraft_render::MovieTraffic) -> Option<String> {
+    let t = end.since(start)?;
+    if t == effectcraft_render::MovieTraffic::default() {
+        return None;
+    }
+    Some(format!(
+        ", GPU context including trials and concurrent work, float downloads {} B, packed dispatches {}, held {} px, staged {} B, \
+         {} map requests spanning {} B, view waits {} ns, host copies {} B in {} ns, mapped leases {} B, same-device surfaces {}",
+        t.float_bytes,
+        t.packed_dispatches,
+        t.held_pixels,
+        t.staging_bytes,
+        t.map_requests,
+        t.map_bytes,
+        t.view_wait_ns,
+        t.host_copy_bytes,
+        t.host_copy_ns,
+        t.leased_bytes,
+        t.device_surfaces
+    ))
+}
+
 /// Frames the GPU renders, timed, when a job measures which compositor is faster (after one
 /// untimed warm-up frame each: layer cache misses, uploads, kernel builds).
 const PROBE_FRAMES: usize = 2;
@@ -115,6 +138,8 @@ const PROBE_CPU_FRAMES: usize = 8;
 /// Short jobs skip throughput timing. Packed movie paths can still compare
 /// their first picture when the batch has space for two outputs.
 const PROBE_MIN_JOB: u64 = 12;
+/// Limit the cost of proving a static movie before the first Auto batch.
+const HOLD_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// Only like-for-like encoder inputs can request a short-job comparison.
 type Agreement<'a, I> = Option<&'a dyn Fn(&I, &I) -> bool>;
@@ -733,6 +758,7 @@ pub(crate) struct Cx<'a> {
     gpu_frames: Mutex<Option<GpuLimit>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
+    movie_traffic_start: Option<effectcraft_render::MovieTraffic>,
     /// A slow pack or readback reduces lookahead until a single frame is fast again.
     slow_planes: std::sync::atomic::AtomicBool,
     /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
@@ -744,6 +770,7 @@ pub(crate) struct Cx<'a> {
     free: std::sync::OnceLock<Option<u64>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
+    gop_spans: std::sync::OnceLock<Option<crate::cert::still::StillSpans<'a>>>,
     retained_gop_picture: Mutex<Option<GopHold>>,
     card_movers: std::sync::OnceLock<Option<Vec<effectcraft_project::LayerId>>>,
     exact_holds: bool,
@@ -1011,11 +1038,13 @@ impl<'a> Cx<'a> {
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
+            movie_traffic_start: job.accel.and_then(|a| a.movie_traffic()),
             slow_planes: std::sync::atomic::AtomicBool::new(true),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_holds: Default::default(),
+            gop_spans: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
             split_damage: crate::switch::Exact::SplitDamage.on(),
             covered_holds: crate::switch::Exact::CoveredHolds.on(),
@@ -1198,7 +1227,20 @@ impl<'a> Cx<'a> {
             audio_seconds: self.phases.measured(Stage::Audio),
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
-            renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
+            renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(
+                || "none was needed".to_string(),
+                |c| {
+                    let mut label = self.describe(&c);
+                    if movie_replay
+                        && let Some(start) = self.movie_traffic_start
+                        && let Some(end) = self.job.accel.and_then(|a| a.movie_traffic())
+                        && let Some(detail) = movie_transfers(start, end)
+                    {
+                        label.push_str(&detail);
+                    }
+                    label
+                },
+            ),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
             group_repeats,
@@ -1654,6 +1696,30 @@ impl<'a> Cx<'a> {
         let Some(comp) = self.comp() else { return false };
         let Some(key) = self.held_key(comp, 0) else { return false };
         (1..frames).all(|i| ready() && self.held_key(comp, i) == Some(key)) && ready()
+    }
+
+    /// Until Auto chooses, held_key cannot group the first batch. A movie
+    /// with just one distinct demand has no steady-state throughput to time.
+    /// Use the CPU reference Auto would already draw and let the regular hold
+    /// path recheck each key and propagate read logs. Never reuse hint pixels.
+    fn settle_constant_movie(&self, comp: &Comp, ks: &[u64], budget: std::time::Duration) {
+        if ks.is_empty()
+            || self.choice().is_some()
+            || !self.job.options.strict_footage
+            || self.frame_times.is_some()
+            || self.comp().is_none_or(|c| !std::ptr::eq(comp, c))
+        {
+            return;
+        }
+        let total = self.job.settings.frame_count(comp);
+        // A short singleton normally draws no CPU reference. A long
+        // singleton otherwise times both renderers on discarded frames.
+        if (ks.len() == 1 && total < PROBE_MIN_JOB) || ks.iter().any(|&k| k >= total) {
+            return;
+        }
+        if self.timed(Stage::Render, || self.one_av1_picture(total, budget)) {
+            self.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: None, cpu_ms: None, why: "one picture throughout the movie" });
+        }
     }
 
     /// The AV1 helper opens before the first movie batch chooses a renderer.
@@ -3469,6 +3535,9 @@ impl<'a> Cx<'a> {
     /// GPU rounding may differ, so leave jobs configured to keep encoded pictures on their
     /// original path. The cache key does not distinguish the two conversions.
     pub(crate) async fn gop_frames(&self, comp: &Comp, ks: Vec<u64>, (channels, w, h): (Channels, u32, u32), input: Input, packed: bool) -> Vec<Pixels> {
+        if packed && self.keyed_holds && size.0 == Channels::Rgb && matches!(input, Input::Yuv420(Yuv420 { dither: false, .. }) | Input::Main10 { .. }) {
+            self.settle_constant_movie(comp, &ks, HOLD_PROBE_BUDGET);
+        }
         // After a CPU win the following groups can use CPU-only holds and tiles.
         let packed = packed && self.choice().is_none_or(|c| c.renderer == crate::JobRenderer::Gpu);
         if self.exact_holds
@@ -3506,11 +3575,13 @@ impl<'a> Cx<'a> {
 
     /// Frames of one pass that show one picture ([`Cx::held_key`], as [`Cx::shared`] goes by for
     /// consecutive frames) drawn once, on either compositor and whatever the comp is made of.
-    /// Nothing is carried to a later pass: a file may have changed by then.
+    /// Only a certified interval of generated artwork may cross a pass boundary.
     async fn keyed_gop(&self, comp: &Comp, ks: &[u64], size: (Channels, u32, u32), input: Input, packed: bool) -> Option<Vec<Pixels>> {
+        use held_interval::Key;
         use rayon::prelude::*;
+
         // (the encoders take these two as shared planes)
-        if ks.len() < 2
+        if ks.is_empty()
             || !self.job.options.strict_footage
             || self.frame_times.is_some()
             || size.0 != Channels::Rgb
@@ -3519,30 +3590,59 @@ impl<'a> Cx<'a> {
         {
             return None;
         }
-        let keys: Vec<Option<u64>> = self.timed(Stage::Render, || ks.par_iter().map(|k| self.held_key(comp, *k)).collect());
+        let interval = self.timed(Stage::Render, || self.gop_interval(comp, ks, size, input, packed));
+        if ks.len() < 2 && interval.is_none() {
+            return None;
+        }
+        let keys: Vec<_> = self.timed(Stage::Render, || {
+            ks.par_iter()
+                .map(|&k| {
+                    if interval.as_ref().is_some_and(|span| span.contains(self, comp, k)) {
+                        Some(Key::Interval)
+                    } else {
+                        self.held_key(comp, k).map(Key::Picture)
+                    }
+                })
+                .collect()
+        });
         let mut seen = std::collections::HashMap::new();
+        let carry = interval.as_ref().and_then(|span| span.reference(self, comp));
+        let base = usize::from(carry.is_some());
+        if carry.is_some() {
+            seen.insert(Key::Interval, 0);
+        }
         let mut firsts = Vec::with_capacity(ks.len());
         let mut slots = Vec::with_capacity(ks.len());
         for (&k, key) in ks.iter().zip(keys) {
+            let next = firsts.len() + base;
             let slot = match key {
-                Some(key) => *seen.entry(key).or_insert(firsts.len()),
-                None => firsts.len(),
+                Some(key) => *seen.entry(key).or_insert(next),
+                None => next,
             };
-            if slot == firsts.len() {
+            if slot == next {
                 firsts.push(k);
             }
             slots.push(slot);
         }
-        if firsts.len() == ks.len() {
+        if firsts.len() == ks.len() && interval.is_none() {
             return None;
         }
-        let drawn = self.draw_gop(comp, firsts.clone(), size, input, packed).await;
+        let drawn = if firsts.is_empty() { Vec::new() } else { self.draw_gop(comp, firsts.clone(), size, input, packed).await };
         // A fallback can invalidate the compositor key during the draw.
         if !self.can_hold() || drawn.len() != firsts.len() {
             return None;
         }
-        let mut pictures = Vec::with_capacity(drawn.len());
+        let mut pictures = Vec::with_capacity(drawn.len() + base);
+        let carried = carry.map(|(picture, files)| {
+            pictures.push(Pixels::Held420(picture));
+            files
+        });
         for picture in drawn {
+            if interval.is_some()
+                && !matches!(&picture, Pixels::Yuv420(mode, Frame420::Bits8(p)) if input == Input::Yuv420(*mode) && p.fits(size.1, size.2))
+            {
+                return None;
+            }
             pictures.push(match picture {
                 Pixels::Yuv420(_, planes) => Pixels::Held420(Arc::new(planes)),
                 shared @ (Pixels::Held420(_) | Pixels::Hevc10(_)) => shared,
@@ -3550,7 +3650,14 @@ impl<'a> Cx<'a> {
             });
         }
         let complete = slots.iter().map(|&slot| pictures.get(slot)?.share()).collect::<Option<Vec<_>>>()?;
-        self.note_slots(ks, &slots, &self.slot_files(None, &firsts));
+        let files = self.slot_files(carried, &firsts);
+        if base == 0
+            && let Some(span) = interval
+            && let Some(&slot) = seen.get(&Key::Interval)
+        {
+            span.retain(self, *firsts.get(slot)?, pictures.get(slot)?, files.get(slot)?.clone());
+        }
+        self.note_slots(ks, &slots, &files);
         log::debug!(target: "effectcraft_export", "GOP pass drew {} of {} pictures", firsts.len(), ks.len());
         Some(complete)
     }
@@ -3599,6 +3706,9 @@ impl<'a> Cx<'a> {
         (channels, w, h): (Channels, u32, u32),
         input: Input,
     ) -> Vec<Arc<Pixels>> {
+        if channels == Channels::Rgb && self.plane_source(input).is_some() {
+            self.settle_constant_movie(comp, &ks, HOLD_PROBE_BUDGET);
+        }
         if self.sparse_tiles {
             // Consume a tile reference even on refusal. Generic key-based
             // patching cannot verify the previous uniform-cell partition.
@@ -4892,6 +5002,18 @@ mod tests {
             assert!(observed.is_none());
             assert!(kept.self_contained(0));
         }
+    }
+
+    #[test]
+    fn movie_transfer_receipt_separates_mapped_leases_from_owned_copies_on_a_warm_device() {
+        use effectcraft_render::MovieTraffic;
+        let start = MovieTraffic { host_copy_bytes: 512, map_bytes: 512, map_requests: 1, ..Default::default() };
+        let end = MovieTraffic { map_requests: 2, map_bytes: 1536, leased_bytes: 1024, ..start };
+        let text = movie_transfers(start, end).unwrap();
+        assert!(text.contains("host copies 0 B") && text.contains("mapped leases 1024 B"));
+        assert!(text.contains("spanning 1024 B"));
+        assert!(movie_transfers(end, end).is_none());
+        assert!(movie_transfers(end, start).is_none());
     }
 
     /// A resumed sequence can start with one or two missing frames. Once emitted, their
@@ -7018,6 +7140,19 @@ mod tests {
             assert_eq!(*probe.0.lock().unwrap(), Some(strict_footage));
             assert!(cx.choice().is_none());
             assert!(cx.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+            cx.settle_constant_movie(cx.comp().unwrap(), &[0, 1], std::time::Duration::MAX);
+            assert!(cx.choice().is_none(), "per-frame logs need all the draws");
+            cx.frame_times = None;
+            let comp = cx.comp().unwrap();
+            cx.settle_constant_movie(comp, &[0, 1], std::time::Duration::ZERO);
+            assert!(cx.choice().is_none());
+            cx.settle_constant_movie(comp, &[0, 1], std::time::Duration::MAX);
+            if strict_footage {
+                assert_eq!(cx.choice().unwrap().renderer, crate::JobRenderer::Cpu);
+                assert_eq!(cx.runs(comp, &[0, 1, 2, 3]).len(), 1);
+            } else {
+                assert!(cx.choice().is_none());
+            }
         }
     }
 
@@ -7091,6 +7226,9 @@ mod tests {
         assert!(!auto.one_av1_picture(4, std::time::Duration::ZERO));
         assert!(auto.choice().is_none());
         assert!(auto.frame_times.as_ref().unwrap().lock().unwrap().is_empty());
+        auto.frame_times = None;
+        auto.settle_constant_movie(auto.comp().unwrap(), &[0, 1], std::time::Duration::MAX);
+        assert!(auto.choice().is_none(), "the pulse outside the first batch rules out a constant movie");
         let gpu = settled(crate::JobRenderer::Gpu);
         assert!(gpu.one_av1_picture(4, std::time::Duration::MAX));
         assert!(!gpu.one_av1_picture(7, std::time::Duration::MAX));

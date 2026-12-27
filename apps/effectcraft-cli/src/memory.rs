@@ -30,8 +30,13 @@ pub(super) fn validate(cmd: &str, args: &Args) -> Result<(), Failure> {
     if !guarded() && !args.flag("--peak-rss") {
         return Ok(());
     }
-    if !cfg!(target_os = "linux") || cmd != "render" || args.flag("--queue") || args.flag("--allow-missing") {
+    if !cfg!(target_os = "linux") || cmd != "render" || args.flag("--queue") || args.flag("--allow-missing") || args.flag("--allow-missing-effects") {
         return usage_err("peak RSS requires a strict one-shot Linux render with --out");
+    }
+    // One queue item can publish several proxies before the delivery. VmHWM
+    // cannot separate their peaks from that of the requested output.
+    if args.flag("--deadline-ms") || args.flag("--proxy-out") {
+        return usage_err("peak RSS requires a single output without deadline proxies");
     }
     #[cfg(target_os = "linux")]
     if !guarded() && peak::read_peak().is_none() {

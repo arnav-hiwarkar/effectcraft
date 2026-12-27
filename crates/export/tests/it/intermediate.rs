@@ -498,9 +498,18 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     let report = block_on(clip.export(&mixed, &mut |_| true)).unwrap();
     assert!(report.audio);
     assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    assert_eq!(report.timing.movie.as_ref().unwrap().choice, effectcraft_export::render_queue::EncoderChoice::IntermediateCopy);
     let mixed_bytes = std::fs::read(&dest).unwrap();
     let mixed_movie = open(mixed_bytes.as_slice()).unwrap();
     assert!(mixed_movie.tracks.iter().any(|track| track.kind == craft_media::isobmff::TrackKind::Audio));
+    let video = &mixed_movie.tracks[0];
+    assert_eq!(video.edit_offset, source.tracks[0].edit_offset);
+    assert_eq!(video.samples.len(), source.tracks[0].samples.len());
+    for (i, sample) in video.samples.iter().enumerate() {
+        let input = &source.tracks[0].samples[i];
+        assert_eq!((sample.dts, sample.pts, sample.duration), (input.dts, input.pts, input.duration));
+        assert_eq!(mixed_movie.read_sample(mixed_bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, i).unwrap());
+    }
 
     let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
     let edited = job(&p, id, &pool, &trim, &output, path);
@@ -528,6 +537,31 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
         assert!(decoder.take_error().is_none());
         assert!(displayed.iter().map(|p| p.pts).eq(range.map(|i| i as i64 * rate.den)));
     }
+
+    // Start one picture before an IDR. The first fragment cannot stand
+    // alone, so encode [2,7) and preserve the two later groups verbatim.
+    let edge = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(2), end: rate.tick_of(12) }, ..settings.clone() };
+    let edited = job(&p, id, &pool, &edge, &output, path);
+    let report = block_on(clip.export(&edited, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("5 samples copied, 5 re-encoded"));
+    let edge_bytes = std::fs::read(&dest).unwrap();
+    let edge_movie = open(edge_bytes.as_slice()).unwrap();
+    let track = &edge_movie.tracks[0];
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    let mut decoder = Decoder::with_threads(1);
+    decoder.configure_avcc(&config.to_bytes()).unwrap();
+    let mut displayed = Vec::new();
+    for (i, sample) in track.samples.iter().enumerate() {
+        assert_eq!(sample.is_sync, matches!(i, 0 | 5 | 7));
+        let packet = edge_movie.read_sample(edge_bytes.as_slice(), 0, i).unwrap();
+        if i >= 5 {
+            assert_eq!(packet, source.read_sample(original.as_ref(), 0, i + 2).unwrap());
+        }
+        displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+    }
+    displayed.extend(decoder.flush());
+    assert!(decoder.take_error().is_none());
+    assert!(displayed.iter().map(|p| p.pts).eq((0..10).map(|i| i * rate.den)));
 
     let other = OutputModule { h264_preset: H264Preset::Speed, ..output.clone() };
     let changed = job(&p, id, &pool, &trim, &other, path);
@@ -605,6 +639,43 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
             dst += 1;
         }
     }
+    // Either registration can stand alone. An unregistered shot remains
+    // ordinary footage even when it precedes the first registered layer.
+    for (item, receipt) in [(a, "9 samples copied, 6 re-encoded"), (b, "6 samples copied, 9 re-encoded")] {
+        let partial = BTreeMap::from([(item, sources[&item].clone())]);
+        let report = block_on(AvcIntermediate::export_assembly(&target, &partial, &mut |_| true)).unwrap();
+        assert!(report.timing.encoder.contains(receipt));
+        let partial_bytes = std::fs::read(&path).unwrap();
+        let result = open(partial_bytes.as_slice()).unwrap();
+        assert_eq!(result.tracks[0].samples.len(), dst);
+        for i in (0..dst).filter(|i| (3..9).contains(i) == (item == b)) {
+            assert_eq!(result.read_sample(partial_bytes.as_slice(), 0, i).unwrap(), output_movie.read_sample(bytes.as_slice(), 0, i).unwrap());
+        }
+    }
+    // The fresh insert is one picture longer than the key interval.
+    // Retain both complete flanks without forcing a one-picture interior GOP.
+    let mut insert = Comp::new(crate::support::W, crate::support::H, rate, rate.tick_of(21));
+    for (item, start, end) in [(b, 0, 6), (a, 6, 15), (b, 15, 21)] {
+        let mut layer = build::layer(&mut edit, &insert, "shot", LayerSource::Footage { item }, (insert.width, insert.height), None);
+        layer.start_time = rate.tick_of(start);
+        layer.in_point = rate.tick_of(start);
+        layer.out_point = rate.tick_of(end);
+        insert.layers.push(layer);
+    }
+    let insert_id = edit.add_item("Insert", Label::Sandstone, None, ItemKind::Comp(insert.into()));
+    let partial = BTreeMap::from([(b, sources[&b].clone())]);
+    let insert_job = job(&edit, insert_id, &pool, &settings, &output, path.to_str().unwrap());
+    let report = block_on(AvcIntermediate::export_assembly(&insert_job, &partial, &mut |_| true)).unwrap();
+    assert!(report.timing.encoder.contains("12 samples copied, 9 re-encoded"));
+    let assembled = std::fs::read(&path).unwrap();
+    let result = open(assembled.as_slice()).unwrap();
+    let input = sources[&b].bytes();
+    let original = open(input.as_ref()).unwrap();
+    assert_eq!(result.tracks[0].samples.len(), 21);
+    for (src, dst) in (0..6).chain(0..6).zip((0..6).chain(15..21)) {
+        assert_eq!(result.read_sample(assembled.as_slice(), 0, dst).unwrap(), original.read_sample(input.as_ref(), 0, src).unwrap());
+    }
+
     // Preserve both the duration and the number of complete groups while
     // swapping the two halves. Copying the original file would undo the edit.
     let original = sources[&a].bytes();
@@ -621,6 +692,7 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
     let swap = job(&edit, swapped_id, &pool, &settings, &output, path.to_str().unwrap());
     let report = block_on(sources[&a].export(&swap, &mut |_| true)).unwrap();
     assert!(report.timing.encoder.contains("12 samples copied, 0 re-encoded"));
+    assert_eq!(report.timing.movie.as_ref().unwrap().choice, effectcraft_export::render_queue::EncoderChoice::IntermediateCopy);
     let swapped_bytes = std::fs::read(&path).unwrap();
     let result = open(swapped_bytes.as_slice()).unwrap();
     for i in 0..12 {

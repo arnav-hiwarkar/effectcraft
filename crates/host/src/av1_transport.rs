@@ -101,7 +101,9 @@ fn next_event(events: &Receiver<Event>, abort: &AtomicBool) -> io::Result<Event>
 /// Start one explicitly requested SVT-AV1 or libaom stream. Supply owned 8-bit
 /// limited-range Y/U/V and PTS in the requested time base, starting at zero.
 /// The iterator is pulled only after the consumer accepts Opened. Subsequent
-/// callbacks own one Packet each. All output is provisional, even after Flush.
+/// callbacks own one Packet each. At the declared delay limit the consumer
+/// receives the oldest packet before the next pull, including the EOF probe.
+/// All output is provisional, even after Flush.
 ///
 /// Setting `abort` interrupts pipe and exit waits. The iterator and consumer run
 /// on this thread and must handle their own cancellation. Returning an error from
@@ -196,6 +198,13 @@ fn receive(input: &mut impl BufRead, session: &mut Session) -> io::Result<Messag
     Ok(message)
 }
 
+fn receive_progress(input: &mut impl BufRead, session: &mut Session, events: &SyncSender<Event>) -> io::Result<()> {
+    if let packet @ Message::Packet { .. } = receive(input, session)? {
+        deliver(events, packet)?;
+    }
+    Ok(())
+}
+
 fn transfer(
     request: Mp4Request,
     slots: u8,
@@ -213,6 +222,11 @@ fn transfer(
     deliver(events, opened)?;
 
     loop {
+        // The producer may need the packet callback to free capacity. A slot
+        // echo alone cannot restore picture credit. Short tails still need Flush.
+        while session.packet_due() {
+            receive_progress(&mut input, &mut session, events)?;
+        }
         let (tx, rx) = sync_channel(1);
         events.send(Event::Input(tx)).map_err(disconnected)?;
         let Some((pts, frame)) = rx.recv().map_err(disconnected)? else { break };
@@ -224,11 +238,8 @@ fn transfer(
             if let Some(slot) = session.acquire(pts)? {
                 break slot;
             }
-            // An echo alone need not restore picture credit. A packet alone need
-            // not return a slot. Retry the same owned picture after either.
-            if let packet @ Message::Packet { .. } = receive(&mut input, &mut session)? {
-                deliver(events, packet)?;
-            }
+            // Only wait for a free slot once we know there is another picture.
+            receive_progress(&mut input, &mut session, events)?;
         };
         let range = session.ring()?.writable_range(slot, pts)?;
         file.seek(SeekFrom::Start(range.start as u64))?;

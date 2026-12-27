@@ -15,6 +15,22 @@ control bytes belong to pictures replaced by B pictures, those pictures must
 save at least 10% even with no change in anchor cost. More frequent IDRs raise
 that hurdle. A 5% payload reduction alone cannot explain a 10× cold export.
 
+## Forced cuts in the one-B hardware trial
+
+The hypothesis for moving graphics and panning footage is at least 5% fewer
+video bytes at matched decoded quality against the same encoder with B
+pictures disabled. Reject a smaller saving or any sync or seek regression.
+Checking the cut schedule cannot itself save bytes. The comparison remains
+unmeasured across the regimes below.
+
+To disprove the host's timing guarantee, use a four-picture interval and
+insert an extra IDR at picture 2. Return pictures 0, 1, 2, 3, 4 in order
+with DTS starting at −1 and omit the IDR at 4. Every timestamp is present
+and the maximum gap still passes. The host must refuse this drain. Also
+try returning anchor 4 before picture 3 in a separate batch. Reject the
+anchor before it reaches the muxer. As a control, end on the scheduled
+IDR at 4 with a reordered pair wholly inside the previous group.
+
 ## Selection and timing
 
 * For the [process hardware helper](../../helpers/craft-hwencode/src/bin/hwencode-provider/proc-providers.md),

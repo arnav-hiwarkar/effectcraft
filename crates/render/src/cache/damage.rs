@@ -277,6 +277,32 @@ impl<'a> Renderer<'a> {
         view.clip_output(comp, full)
     }
 
+    /// An otherwise unbounded spatial adjustment cannot enlarge damage
+    /// above the same opaque cut in both pictures. Keep the cover itself
+    /// in the comparison, including every contributor to a panel union.
+    fn hidden_blur_end(&self, now: &EvalCtx, then: &EvalCtx, above: &[&Layer], below: &[&Layer], size: (u32, u32)) -> Option<usize> {
+        if self.job.is_none() || self.opts.backend != crate::Backend::Cpu || self.depth != 0 || self.pipe.levels.is_none() || self.active_accel().is_some() {
+            return None;
+        }
+        let cut = self.covered_below(now, above, size);
+        if cut == 0 || self.covered_below(then, below, size) != cut || !std::ptr::eq(*above.get(cut)?, *below.get(cut)?) {
+            return None;
+        }
+        if !above[..cut].iter().zip(&below[..cut]).all(|(&a, &b)| {
+            std::ptr::eq(a, b)
+                && matches!(a.source, LayerSource::Solid { item } if self.proxy_for(item).is_none())
+                && self.independent_2d(now, a)
+                && a.track_matte.is_none()
+                && !a.switches.collapse
+                && !a.props.any_animated()
+                && a.layer_styles().is_none()
+                && crate::pipeline::local_blur_stack(a)
+        }) {
+            return None;
+        }
+        above[cut..].iter().chain(&below[cut..]).all(|l| l.track_matte.is_none() && self.bounded(l)).then_some(cut)
+    }
+
     fn find_damage(&self, comp: effectcraft_project::ItemId, before: Tick, t: Tick, rects: &DrawnRects, mut bounds: Option<&mut Footprints>) -> Option<Damage> {
         // (the frame before may lack a picture that can be read by now)
         if self.partial.is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -288,12 +314,17 @@ impl<'a> Renderer<'a> {
         let blurred = self.opts.motion_blur && self.comp_motion_blur(&now);
         let (above, below) = (self.visible_layers(&now), self.visible_layers(&then));
         // Changes above a fixed backdrop cannot feed back through its blur.
-        // A miss at either time leaves the full stack subject to bounded().
-        let start = self.shared_backdrop_end(&now, &then, &above, &below).unwrap_or(0);
-        let (above, below) = (&above[start..], &below[start..]);
-        if self.opts.roi.is_some() || !above.iter().chain(below).all(|l| self.bounded(l)) {
+        if self.opts.roi.is_some() {
             return None;
         }
+        let mut start = self.shared_backdrop_end(&now, &then, &above, &below).unwrap_or(0);
+        if !above[start..].iter().chain(&below[start..]).all(|l| self.bounded(l)) {
+            if start != 0 {
+                return None;
+            }
+            start = self.hidden_blur_end(&now, &then, &above, &below, (w, h))?;
+        }
+        let (above, below) = (&above[start..], &below[start..]);
         // (a layer is found by its id)
         let mut ids = std::collections::HashSet::new();
         if !now.comp.layers.iter().all(|l| ids.insert(l.id)) {

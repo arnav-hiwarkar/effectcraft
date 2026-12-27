@@ -768,7 +768,6 @@ pub(crate) struct Hardware<'a> {
     entry: SampleEntry,
     headers: Headers,
     readback: Readback,
-    b1: Option<b1::Output>,
     cqp: Option<u8>,
     rate: [u32; 2],
     samples: Samples,
@@ -825,7 +824,8 @@ impl<'a> Hardware<'a> {
             return Err(why.into());
         }
         let reorder = job.reorder();
-        if job.b1_vbr() && (reorder != 1 || r.quality.is_some() || r.codec == HardwareCodec::Av1 || r.keyint < 3) {
+        let b1 = job.b1_vbr();
+        if b1 && (reorder != 1 || r.quality.is_some() || r.codec == HardwareCodec::Av1 || r.keyint < 3) {
             return Err("conflicting B1 VBR request".into());
         }
         let grain = job.av1_film_grain();
@@ -853,6 +853,7 @@ impl<'a> Hardware<'a> {
         tag_nclx_limited(&mut entry, codes);
         let mut samples = Samples::new(r, reorder);
         samples.offline = offline;
+        samples.b1 = b1.then(b1::Output::default);
         if let Some(period) = job.av1_card_period() {
             if r.codec != HardwareCodec::Av1
                 || r.bit_depth != 8
@@ -881,7 +882,6 @@ impl<'a> Hardware<'a> {
         };
         Ok(Hardware {
             lease_surface: false,
-            b1: job.b1_vbr().then(b1::Output::default),
             previous: (surfaces && (compare || enabled || job.replayed_surfaces().is_some())).then(Weak::new),
             compare: compare.then(PackedComparison::default),
             borrowed_patches: compare && !changes && job.prefers_borrowed_patches(),
@@ -967,7 +967,7 @@ impl Hardware<'_> {
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
                 let slice =
                     self.headers.parse(&packet.data, &mut self.readback, self.cqp, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
-                if let Some(b1) = &mut self.b1 {
+                if let Some(b1) = &mut self.samples.b1 {
                     b1.observe(packet, slice.as_ref(), self.rate)?;
                 } else if self.job.uses_hardware_api() {
                     self.readback.delivery(packet.data.len(), packet.cto, self.samples.reorder, self.rate);
@@ -982,7 +982,7 @@ impl Hardware<'_> {
                     let _ = self.traffic.backpressure.set(waits.to_owned());
                 }
                 if let Some(mut observed) = self.readback.summary(self.samples.submitted, self.rate) {
-                    if let Some(b1) = &self.b1 {
+                    if let Some(b1) = &self.samples.b1 {
                         b1.append(&mut observed);
                     }
                     if let Some(count) = self.job.replayed_surfaces() {
@@ -1383,6 +1383,7 @@ pub fn av1_sample_is_key(sample: &[u8]) -> std::result::Result<bool, String> {
 /// frame apart, and every submitted frame comes back exactly once.
 struct Samples {
     offline: Option<Box<ReorderedAv1>>,
+    b1: Option<b1::Output>,
     codec: HardwareCodec,
     den: i64,
     reorder: i64,
@@ -1402,6 +1403,7 @@ impl Samples {
         let (den, keyint) = (i64::from(r.rate[1]), i64::from(r.keyint));
         Samples {
             offline: None,
+            b1: None,
             codec: r.codec,
             den,
             reorder: i64::from(reorder),
@@ -1445,6 +1447,16 @@ impl Samples {
             return Err(wrong(format!("its decoding time is {}, not {} ({} frames early)", p.dts, dts.unwrap_or_default(), self.reorder)));
         }
         let frame = p.pts.div_euclid(self.den);
+        if self.b1.is_some() {
+            // An extra IDR may shorten a group, but cannot move the next forced cut.
+            if n % self.keyint == 0 && !key {
+                return Err(wrong("missing scheduled B1 IDR".into()));
+            }
+            // Reject the anchor now, even if the cut arrives only at drain.
+            if frame.div_euclid(self.keyint) != n / self.keyint {
+                return Err(wrong("B1 presentation order crosses a scheduled IDR".into()));
+            }
+        }
         let new = p.pts.rem_euclid(self.den) == 0 && frame >= self.whole_to && frame < self.submitted as i64 && self.ahead.insert(frame);
         if !new {
             return Err(wrong(format!("no frame is due at its time {}", p.pts)));
@@ -1866,7 +1878,7 @@ mod tests {
             qp_delta: Some(-1),
             confidence: Confidence::Analytic,
         };
-        let prior = |source, index| Priors { index, size, source: Some(source), repeated_rows: None, search: Vec::new() };
+        let prior = |source, index| Priors { index, size, source: Some(source), repeated_rows: None, still_input: false, search: Vec::new() };
         let hints = prior(solid, 8);
         assert_eq!(analytic_prior(&hints, 8, size).and_then(|s| s.transition), solid.transition);
         assert!(analytic_prior(&hints, 9, size).is_none());
@@ -1951,13 +1963,13 @@ mod tests {
         check_keys(reorder, submitted, times, &[0])
     }
 
-    fn check_keys(reorder: u32, submitted: u64, times: &[(i64, i64)], keys: &[usize]) -> std::result::Result<Vec<i32>, String> {
+    fn avc_samples(reorder: u32, submitted: u64) -> Samples {
         let codec = HardwareCodec::H264;
         let r = HardwareRequest {
             codec,
             bit_depth: 8,
             quality: None,
-            frames: 4,
+            frames: submitted,
             width: 64,
             height: 48,
             rate: [30_000, 1001],
@@ -1969,14 +1981,41 @@ mod tests {
         };
         let mut s = Samples::new(&r, reorder);
         s.submitted = submitted;
-        let packets = times.iter().enumerate().map(|(i, &(pts, dts))| {
-            let key = keys.contains(&i);
-            let nal = if key { 0x65 } else { 0x41 };
-            HardwarePacket { data: sample(&[&[nal, 0x80, 1]]), pts: pts * 1001, dts: dts * 1001, key }
-        });
+        s
+    }
+
+    fn avc_packet(pts: i64, dts: i64, key: bool) -> HardwarePacket {
+        let nal = if key { 0x65 } else { 0x41 };
+        HardwarePacket { data: sample(&[&[nal, 0x80, 1]]), pts: pts * 1001, dts: dts * 1001, key }
+    }
+
+    fn check_keys(reorder: u32, submitted: u64, times: &[(i64, i64)], keys: &[usize]) -> std::result::Result<Vec<i32>, String> {
+        let mut s = avc_samples(reorder, submitted);
+        let packets = times.iter().enumerate().map(|(i, &(pts, dts))| avc_packet(pts, dts, keys.contains(&i)));
         let out = s.check(packets.collect())?;
         s.complete()?;
         Ok(out.iter().map(|p| p.cto).collect())
+    }
+
+    #[test]
+    fn early_idr_cannot_move_a_b1_cut_or_lend_its_picture_to_the_previous_group() {
+        let early = || {
+            let mut s = avc_samples(1, 5);
+            s.b1 = Some(b1::Output::default());
+            s.check(vec![avc_packet(0, -1, true), avc_packet(1, 0, false), avc_packet(2, 1, true)]).unwrap();
+            s
+        };
+        assert!(early().one(avc_packet(4, 2, false)).is_err());
+        assert!(early().check(vec![avc_packet(3, 2, false), avc_packet(4, 3, false)]).is_err());
+        let mut closed = early();
+        closed.check(vec![avc_packet(3, 2, false), avc_packet(4, 3, true)]).unwrap();
+        closed.complete().unwrap();
+
+        let mut split = avc_samples(1, 5);
+        split.b1 = Some(b1::Output::default());
+        split.check(vec![avc_packet(0, -1, true), avc_packet(2, 0, false)]).unwrap();
+        split.check(vec![avc_packet(1, 1, false), avc_packet(3, 2, false), avc_packet(4, 3, true)]).unwrap();
+        split.complete().unwrap();
     }
 
     #[test]
