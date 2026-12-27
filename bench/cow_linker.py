@@ -73,9 +73,21 @@ def patch(snapshot, revision, output):
     return dict(size=size, dirty=dirty, reusable=size - dirty, runs=runs)
 
 
+def write_bytes():
+    """Linux task accounting, including allocation rounding, not device IO."""
+    try:
+        for line in Path("/proc/self/io").read_text().splitlines():
+            if line.startswith("write_bytes:"):
+                return int(line.split()[1])
+    except OSError:
+        pass
+    return None
+
+
 def probe(previous, revision, folder):
     with tempfile.TemporaryDirectory(dir=folder) as scratch:
         target = Path(scratch) / "delivery"
+        before = write_bytes()
         start = perf_counter_ns()
         try:
             method = clone(previous, target)
@@ -91,6 +103,8 @@ def probe(previous, revision, folder):
             with target.open("r+b") as out, revision.open("rb") as src:
                 stats = patch(out, src, out)
         elapsed = perf_counter_ns() - start
+        after = write_bytes()
+        stats_io = after - before if before is not None and after is not None else None
         if method == "copy":
             with previous.open("rb") as old, revision.open("rb") as src:
                 stats = patch(old, src, None)
@@ -102,7 +116,7 @@ def probe(previous, revision, folder):
                     raise ValueError("delivery differs from reference")
                 if not chunk:
                     break
-        return dict(stats, method=method, delivery_ns=elapsed,
+        return dict(stats, method=method, delivery_ns=elapsed, task_write_bytes=stats_io,
                     written=stats["size"] if method == "copy" else stats["dirty"])
 
 
