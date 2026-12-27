@@ -118,16 +118,16 @@ impl AvcIntermediate {
     /// fragments render anew. A failed identity proof uses ordinary Export.
     /// The current composition supplies one continuous audio mix.
     /// Requires strict footage, identical video settings and a single source.
-    /// An interior one-frame fragment declines reuse to avoid adjacent IDRs
-    /// from independent encoders with the same identifier.
+    /// An interior one-frame fragment renders with a neighbor when possible
+    /// to avoid adjacent IDRs from encoders with the same identifier.
     pub async fn export(&self, job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
         Self::deliver(job, Self::plan(job, |_| Some(self)), progress).await
     }
 
     /// Assemble straight cuts across multiple captures. Key the handles by
     /// project footage item, independent of layer order or source filename.
-    /// Every active item must match its own bytes, frame clock and recipe.
-    /// Missing or incompatible sources fall back to the normal export.
+    /// Unregistered shots render normally. A registered source whose
+    /// bytes, frame clock or recipe changed invalidates the whole plan.
     pub async fn export_assembly(job: &Job<'_>, sources: &BTreeMap<ItemId, Self>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
         Self::deliver(job, Self::plan(job, |item| sources.get(&item)), progress).await
     }
@@ -169,15 +169,19 @@ impl AvcIntermediate {
         let span = job.settings.span(comp);
         // Layer structure is checked even outside the span. A solo layer
         // there can still hide the visible layers inside the export.
-        let first = picture.layers.iter().find(|l| l.in_point < span.1 && l.out_point > span.0)?;
-        let LayerSource::Footage { item } = first.source else { return None };
-        let source = &resolve(item)?.source;
+        let source = picture.layers.iter().find_map(|layer| {
+            let LayerSource::Footage { item } = layer.source else { return None };
+            if layer.in_point >= span.1 || layer.out_point <= span.0 {
+                return None;
+            }
+            Some(&resolve(item)?.source)
+        })?;
         if !source.plain_footage(job, &picture) {
             return None;
         }
         let total = job.settings.frame_count(comp);
         let mut clips = BTreeMap::new();
-        let mut ranges: Vec<(ItemId, Range<usize>)> = Vec::new();
+        let mut ranges: Vec<(Option<ItemId>, Range<usize>)> = Vec::new();
         source.visit_cuts(&picture, span, total, |layer, start, stop| {
             let LayerSource::Footage { item } = layer.source else { return None };
             // A long edit can reference the same on-disk source thousands
@@ -185,7 +189,12 @@ impl AvcIntermediate {
             let clip = match clips.entry(item) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    let clip = resolve(item)?;
+                    let Some(clip) = resolve(item) else {
+                        // Use the output clock only. This item supplies no
+                        // packets and follows ordinary strict rendering.
+                        ranges.push((None, source.frame(start)?..source.frame(stop)?));
+                        return Some(());
+                    };
                     let movie = &clip.source;
                     let video = OutputModule {
                         audio: movie.output.audio,
@@ -201,45 +210,106 @@ impl AvcIntermediate {
                 }
             };
             let range = clip.source.source_range(layer, start, stop)?;
-            if let Some((previous, last)) = ranges.last_mut()
+            if let Some((Some(previous), last)) = ranges.last_mut()
                 && *previous == item
                 && last.end == range.start
             {
                 last.end = range.end;
             } else {
-                ranges.push((item, range));
+                ranges.push((Some(item), range));
             }
             Some(())
         })?;
-        let mut ends = Vec::new();
-        let mut copies = Vec::new();
+        let mut groups = Vec::new();
         let mut at = 0u64;
         for (item, range) in ranges {
+            if groups.len() >= 65_536 || range.is_empty() {
+                return None;
+            }
+            let Some(item) = item else {
+                at = at.checked_add(range.len() as u64)?;
+                groups.push(Group { end: at, copy: None });
+                continue;
+            };
             let index = &clips.get(&item)?.index;
             let mut pos = range.start;
             let mut group = index.ends.partition_point(|&end| end <= pos);
             while pos < range.end {
                 // A short source can be repeated across a very long timeline.
-                if ends.len() >= 65_536 {
+                if groups.len() >= 65_536 {
                     return None;
                 }
                 let end = *index.ends.get(group)?;
                 let stop = end.min(range.end);
-                if index.samples.get(pos)?.sync && stop == end {
-                    copies.push(CopyRun { at, item, source: pos..end });
-                }
+                let copy = (index.samples.get(pos)?.sync && stop == end).then_some(CopyRun { at, item, source: pos..end });
                 at = at.checked_add((stop - pos) as u64)?;
-                ends.push(at);
+                groups.push(Group { end: at, copy });
                 pos = stop;
                 group += 1;
             }
         }
-        if copies.is_empty() {
-            return None;
-        }
-        let cuts = Cuts::linked(ends, total, job.output.keyint(source.rate.as_f64()))?;
+        let (cuts, copies) = stitch(groups, total, job.output.keyint(source.rate.as_f64()))?;
         Some((cuts, Link { clips, copies }))
     }
+}
+
+struct Group {
+    end: u64,
+    copy: Option<CopyRun>,
+}
+
+// A nonfinal singleton would produce consecutive independent IDRs. Remove
+// only existing boundaries, maximizing copied pictures and then retained
+// cuts. No optimal join needs four pieces: split after two and both sides
+// already contain at least two pictures. Three pieces cover a singleton on each side of a shot.
+fn stitch(mut groups: Vec<Group>, total: u64, limit: u32) -> Option<(Cuts, Vec<CopyRun>)> {
+    // Most edits already have legal boundaries. Avoid the planning table
+    // and a reverse traversal when no interior singleton needs repair.
+    let mut previous = 0;
+    let repair = groups.iter().any(|group| {
+        let len = group.end.saturating_sub(previous);
+        previous = group.end;
+        len == 1 && group.end != total
+    });
+    if !repair {
+        let cuts = Cuts::linked(groups.iter().map(|group| group.end).collect(), total, limit)?;
+        let copies: Vec<_> = groups.into_iter().filter_map(|group| group.copy).collect();
+        return (!copies.is_empty()).then_some((cuts, copies));
+    }
+    // Best (copied pictures, cuts, previous prefix length) for each prefix.
+    let mut best = vec![None; groups.len() + 1];
+    best[0] = Some((0u64, 0usize, 0usize));
+    for n in 1..=groups.len() {
+        let end = groups[n - 1].end;
+        for start in n.saturating_sub(3)..n {
+            let Some((copied, cuts, _)) = best[start] else { continue };
+            let len = end.checked_sub(if start == 0 { 0 } else { groups[start - 1].end })?;
+            if len == 0 || len > u64::from(limit) || (len == 1 && end != total) {
+                continue;
+            }
+            let saved = if start + 1 == n && groups[start].copy.is_some() { len } else { 0 };
+            best[n] = best[n].max(Some((copied + saved, cuts + 1, start)));
+        }
+    }
+    let mut ends = Vec::new();
+    let mut copies = Vec::new();
+    let mut n = groups.len();
+    while n > 0 {
+        let (_, _, start) = best[n]?;
+        ends.push(groups[n - 1].end);
+        if start + 1 == n
+            && let Some(copy) = groups[start].copy.take()
+        {
+            copies.push(copy);
+        }
+        n = start;
+    }
+    if copies.is_empty() {
+        return None;
+    }
+    ends.reverse();
+    copies.reverse();
+    Some((Cuts::linked(ends, total, limit)?, copies))
 }
 
 struct CopyRun {
@@ -306,5 +376,35 @@ impl Link {
             }
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn groups(lengths: &[usize]) -> Vec<Group> {
+        let mut at = 0;
+        lengths
+            .iter()
+            .map(|&len| {
+                let copy = (len > 1).then_some(CopyRun { at, item: ItemId(1), source: 0..len });
+                at += len as u64;
+                Group { end: at, copy }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn joining_one_frame_keeps_the_most_complete_source_pictures() {
+        // A greedy forward join would discard the larger group.
+        let (_, copies) = stitch(groups(&[2, 1, 5]), 8, 6).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].at, 3);
+        // Joining the center to both singletons saves both outer groups.
+        let (_, copies) = stitch(groups(&[5, 1, 2, 1, 5]), 14, 5).unwrap();
+        assert!(copies.iter().map(|run| run.at).eq([0, 9]));
+        // Neither neighbor fits. Never introduce a new cut inside a GOP.
+        assert!(stitch(groups(&[5, 1, 5, 2]), 13, 5).is_none());
     }
 }
