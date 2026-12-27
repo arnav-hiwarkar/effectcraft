@@ -38,13 +38,25 @@ class Scenes(unittest.TestCase):
 
     def test_one_slow_target_or_tail_loss_vetoes_fast_mean(self):
         times = {100: (130, 100), 200: (250, 100)}
-        metrics = {"Y": {"bd_pct": -5}, "VMAF-worst-5pct": {"bd_pct": 0}}
+        metrics = {"Y": {"bd_pct": -5, "mean_speed": 2, "worst_speed": 1.5},
+                   "VMAF-worst-5pct": {"bd_pct": 0, "mean_speed": 2, "worst_speed": 1.5}}
         self.assertEqual(sse.verdict(times, metrics)["verdict"], "candidate")
         metrics["VMAF-worst-5pct"]["bd_pct"] = 0.01
         self.assertEqual(sse.verdict(times, metrics)["verdict"], "kill")
         metrics["VMAF-worst-5pct"]["bd_pct"] = 0
         times[100] = (129, 100)
         self.assertEqual(sse.verdict(times, metrics)["verdict"], "kill")
+
+    def test_matched_quality_dip_vetoes_fast_same_target_ladder(self):
+        times = {rate: (160, 100) for rate in (1000, 2000, 4000, 8000)}
+        metrics = sse.curves("\n".join(
+            f"{name} 30 40 -2 0 1.5 1.30"
+            for name in ("Y", "U", "V", "VMAF", "VMAF-worst-5pct")))["curves"]
+        self.assertEqual(sse.verdict(times, metrics)["verdict"], "candidate")
+        metrics["VMAF"]["worst_speed"] = 1.29
+        result = sse.verdict(times, metrics)
+        self.assertEqual(result["verdict"], "kill")
+        self.assertEqual(result["slow_at_quality"], ["VMAF"])
 
     def test_rejects_extra_sync_or_nondeterministic_repeat_before_scoring(self):
         with tempfile.TemporaryDirectory() as td:
