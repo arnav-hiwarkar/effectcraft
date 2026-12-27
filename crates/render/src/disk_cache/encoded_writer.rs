@@ -4,7 +4,9 @@
 use std::fs::File;
 use std::io::{self, Write};
 
-use super::{CHECKSUM_SEED, DiskCache, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, checksum_extend, history, zeroed};
+use xxhash_rust::xxh3::Xxh3;
+
+use super::{DiskCache, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, history, zeroed};
 
 const BUFFER: usize = 64 << 10;
 
@@ -27,7 +29,7 @@ pub(super) fn prepare_history<'a>(
     let buffer = buffer(size)?;
     let mut scratch = zeroed(size.min(BUFFER), 0u8)?;
     Some(move |file: &mut File| {
-        let mut stage = Stage { out: &mut *file, buffer, remaining: size, sum: CHECKSUM_SEED };
+        let mut stage = Stage { out: &mut *file, buffer, remaining: size, sum: Xxh3::new() };
         stage.prefix(key, FORMAT_ENCODED_FILES, &history.files, history.count())?;
         history.copy(&mut scratch, |part| stage.body(part))?;
         stage.finish()?;
@@ -41,7 +43,7 @@ pub(super) fn prepare_history<'a>(
 pub(super) fn prepare(size: usize, key: u128, format: u8, files: EntryFiles, unit: EncodedUnit) -> Option<impl FnOnce(&mut File) -> io::Result<()>> {
     let buffer = buffer(size)?;
     Some(move |file: &mut File| {
-        let stage = Stage { out: &mut *file, buffer, remaining: size, sum: CHECKSUM_SEED };
+        let stage = Stage { out: &mut *file, buffer, remaining: size, sum: Xxh3::new() };
         stage.seal(key, format, &files, unit)?;
         if file.metadata()?.len() != size as u64 {
             return Err(io::ErrorKind::InvalidData.into());
@@ -54,7 +56,7 @@ struct Stage<W> {
     out: W,
     buffer: Vec<u8>,
     remaining: usize,
-    sum: u64,
+    sum: Xxh3,
 }
 
 impl<W: Write> Stage<W> {
@@ -79,7 +81,7 @@ impl<W: Write> Stage<W> {
 
     fn body(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.append(bytes)?;
-        self.sum = checksum_extend(self.sum, bytes);
+        self.sum.update(bytes);
         Ok(())
     }
 
@@ -105,7 +107,7 @@ impl<W: Write> Stage<W> {
 
     fn finish(mut self) -> io::Result<()> {
         // The footer covers all preceding fields and never itself.
-        self.append(&self.sum.to_le_bytes())?;
+        self.append(&self.sum.digest().to_le_bytes())?;
         if self.remaining != 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -166,7 +168,7 @@ mod tests {
         let expected = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &payload);
         let mut bytes = Vec::new();
         let out = Faults { sink: &mut bytes, interrupt: true, remaining: usize::MAX, fail_flush: false };
-        let stage = Stage { out, buffer: Vec::with_capacity(BUFFER), remaining: expected.len(), sum: CHECKSUM_SEED };
+        let stage = Stage { out, buffer: Vec::with_capacity(BUFFER), remaining: expected.len(), sum: Xxh3::new() };
         stage.seal(key, FORMAT_ENCODED_FILES, &files, unit).unwrap();
         assert!(bytes == expected);
     }
@@ -211,7 +213,7 @@ mod tests {
                 let sources = &files;
                 Some(move |file: &mut File| {
                     let out = Faults { sink: file, interrupt: false, remaining, fail_flush };
-                    let stage = Stage { out, buffer: Vec::with_capacity(BUFFER), remaining: size, sum: CHECKSUM_SEED };
+                    let stage = Stage { out, buffer: Vec::with_capacity(BUFFER), remaining: size, sum: Xxh3::new() };
                     stage.seal(1, FORMAT_ENCODED_FILES, sources, piece(2))
                 })
             });

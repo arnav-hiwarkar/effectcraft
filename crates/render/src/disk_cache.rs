@@ -183,7 +183,9 @@ const FORMAT_LAYER_FILES: u8 = 7;
 const FORMAT_PLANES_FILES: u8 = 6;
 /// Encoded entries: source files, the lookup key and the piece ([`encode_unit`]).
 /// Format 10 could bind old packets to a replacement observed at settlement.
-const FORMAT_ENCODED_FILES: u8 = 11;
+/// Format 11 used FNV-1a. Format 12 uses XXH3-64 for local corruption
+/// detection only. Other cache kinds keep their existing checksums.
+const FORMAT_ENCODED_FILES: u8 = 12;
 
 /// The most plane bytes one queued write of decoded footage channels holds
 /// ([`DiskCache::put_planes`]).
@@ -1100,7 +1102,10 @@ impl Hash128 {
 
 const CHECKSUM_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-fn checksum(data: &[u8]) -> u64 {
+fn entry_checksum(kind: Kind, data: &[u8]) -> u64 {
+    if matches!(kind, Kind::Encoded) {
+        return xxhash_rust::xxh3::xxh3_64(data);
+    }
     checksum_extend(CHECKSUM_SEED, data)
 }
 
@@ -2621,7 +2626,7 @@ fn seal_into(data: &mut Vec<u8>, kind: Kind, format: u8, append: impl FnOnce(&mu
     data.push(kind.tag());
     data.extend_from_slice(&[format, 0, 0]);
     append(data);
-    let sum = checksum(data.as_slice());
+    let sum = entry_checksum(kind, data.as_slice());
     data.extend_from_slice(&sum.to_le_bytes());
 }
 
@@ -2817,7 +2822,7 @@ fn verify(d: &[u8], kind: Kind) -> Option<&[u8]> {
     let (body, sum) = d.split_at(d.len() - 8);
     let mut s = [0u8; 8];
     s.copy_from_slice(sum);
-    (checksum(body) == u64::from_le_bytes(s)).then_some(&body[8..])
+    (entry_checksum(kind, body) == u64::from_le_bytes(s)).then_some(&body[8..])
 }
 
 fn encode_frame(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {

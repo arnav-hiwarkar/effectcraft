@@ -8,13 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::history::{MAX_FILE, MAX_LIST, MAX_PACKET, MAX_PACKETS};
-use super::{CHECKSUM_SEED, DiskCache, EncodedPacket, EncodedUnit, EntryFiles, Kind, checksum, checksum_extend, encoded_read};
+use super::{DiskCache, EncodedPacket, EncodedUnit, EntryFiles, Kind, encoded_read};
 
 const RECORD: usize = 13;
 
 struct Record {
     header: [u8; RECORD],
-    sum: u64,
+    // Private to this replay. Keep the full identity across the two reads,
+    // independent of the on-disk envelope and its chunk boundaries.
+    identity: blake3::Hash,
 }
 
 // A purge can leave the open handle readable even after the entry is gone.
@@ -234,17 +236,17 @@ fn index(mut reader: impl Read, bytes: usize, count: usize, stop: Option<&Atomic
             return None;
         }
         payload = payload.checked_sub(left)?;
-        let mut sum = CHECKSUM_SEED;
+        let mut identity = blake3::Hasher::new();
         while left != 0 {
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 return None;
             }
             let n = left.min(chunk.len());
             reader.read_exact(&mut chunk[..n]).ok()?;
-            sum = checksum_extend(sum, &chunk[..n]);
+            identity.update(&chunk[..n]);
             left -= n;
         }
-        records.push(Record { header, sum });
+        records.push(Record { header, identity: identity.finalize() });
     }
     (payload == 0).then_some(records)
 }
@@ -370,7 +372,7 @@ impl HistoryReader {
         packet.data.try_reserve_exact(growth).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         packet.data.resize(len, 0);
         self.file.read_exact(&mut packet.data)?;
-        if checksum(&packet.data) != record.sum {
+        if blake3::hash(&packet.data) != record.identity {
             return Err(invalid());
         }
         (packet.key, packet.offset, packet.after) = record.timing();

@@ -3418,6 +3418,7 @@ dependencies = [
 name = "effectcraft-render"
 version = "0.27.1"
 dependencies = [
+ "blake3",
  "craft-texture",
  "craft-time",
  "effectcraft-color",
@@ -3438,6 +3439,7 @@ dependencies = [
  "serde",
  "tempfile",
  "web-time",
+ "xxhash-rust",
 ]
 
 [[package]]

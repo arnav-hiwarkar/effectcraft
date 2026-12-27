@@ -4,17 +4,19 @@
 use std::io::{BufReader, Read, Take};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{CHECKSUM_SEED, EncodedPacket, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, checksum_extend, entry_files};
+use xxhash_rust::xxh3::Xxh3;
+
+use super::{EncodedPacket, EncodedUnit, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAGIC, entry_files};
 
 struct Checked<R> {
     input: Take<R>,
-    sum: u64,
+    sum: Xxh3,
 }
 
 impl<R: Read> Read for Checked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.input.read(buf)?;
-        self.sum = checksum_extend(self.sum, &buf[..n]);
+        self.sum.update(&buf[..n]);
         Ok(n)
     }
 }
@@ -91,7 +93,7 @@ pub(super) fn read_entry<T>(
     list_limit: usize,
     decode: impl FnOnce(&mut dyn Read, usize) -> Option<T>,
 ) -> Option<(T, EntryFiles, u64)> {
-    let mut checked = Checked { input: (&mut file).take(len.checked_sub(8)? as u64), sum: CHECKSUM_SEED };
+    let mut checked = Checked { input: (&mut file).take(len.checked_sub(8)? as u64), sum: Xxh3::new() };
     let header = take::<8>(&mut checked)?;
     if header.get(..4)? != MAGIC || header[4] != Kind::Encoded.tag() || header[5] != FORMAT_ENCODED_FILES {
         return None;
@@ -126,7 +128,7 @@ pub(super) fn read_entry<T>(
     if body.read(&mut [0]).ok()? != 0 || checked.input.limit() != 0 {
         return None;
     }
-    let sum = checked.sum;
+    let sum = checked.sum.digest();
     if sum != u64::from_le_bytes(take(&mut file)?) || file.read(&mut [0]).ok()? != 0 {
         return None;
     }

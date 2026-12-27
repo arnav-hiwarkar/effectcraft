@@ -408,9 +408,24 @@ fn complete_history_validates_before_replay_and_rejects_a_late_packet_change() {
     }
     assert!(valid.finish(&dc).unwrap().unchanged(&dc));
 
+    // The preflight splits this packet at 64 KiB. A change in the next
+    // chunk must fail before delivery, even with a newly valid envelope.
+    let mut changed = open();
+    let path = dc.path(Kind::Encoded, 1);
+    let sealed = fs::read(&path).unwrap();
+    let mut replacement = sealed.clone();
+    let end = replacement.len() - 8;
+    let first = end - original.len() - 13;
+    replacement[first + (64 << 10)] ^= 1;
+    let sum = entry_checksum(Kind::Encoded, &replacement[..end]);
+    replacement[end..].copy_from_slice(&sum.to_le_bytes());
+    fs::write(&path, replacement).unwrap();
+    assert!(changed.packet().is_err());
+    drop(changed);
+    fs::write(&path, &sealed).unwrap();
+
     // Corrupt the last byte of the second payload after validating the first pass.
     let mut reader = open();
-    let path = dc.path(Kind::Encoded, 1);
     let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.seek(SeekFrom::End(-9)).unwrap();
     file.write_all(&[99]).unwrap();

@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use super::{CHECKSUM_SEED, DiskCache, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAX_ENTRY_BYTES, Payload, checksum_extend, encoded_writer, entry_files};
+use xxhash_rust::xxh3::Xxh3;
+
+use super::{DiskCache, EntryFiles, FORMAT_ENCODED_FILES, Kind, MAX_ENTRY_BYTES, Payload, encoded_writer, entry_files};
 use crate::reads::{FileStamp, ReadFiles};
 
 /// Capture and queue at most one private history per cache. The low bit is
@@ -54,7 +56,7 @@ pub struct Capture {
     expected: usize,
     count: usize,
     data: usize,
-    sum: u64,
+    sum: Xxh3,
     since: u64,
     space: fn(&Path) -> Option<u64>,
     granted: u64,
@@ -85,7 +87,7 @@ impl Capture {
         if !metadata.is_file() || metadata.len() != 0 {
             return None;
         }
-        Some(Self { file, expected, count: 0, data: 0, sum: CHECKSUM_SEED, since: epoch.since, space, granted: 0, owed, lease })
+        Some(Self { file, expected, count: 0, data: 0, sum: Xxh3::new(), since: epoch.since, space, granted: 0, owed, lease })
     }
 
     fn current(&self, cache: &DiskCache) -> bool {
@@ -139,7 +141,8 @@ impl Capture {
         header[9..].copy_from_slice(&after.to_le_bytes());
         self.file.write_all(&header).ok()?;
         self.file.write_all(data).ok()?;
-        self.sum = checksum_extend(checksum_extend(self.sum, &header), data);
+        self.sum.update(&header);
+        self.sum.update(data);
         self.count += 1;
         self.data = total;
         Some(self)
@@ -226,15 +229,15 @@ impl Complete {
         let mut remaining = self.capture.records() as usize;
         let file = &mut self.capture.file;
         file.rewind()?;
-        let mut sum = CHECKSUM_SEED;
+        let mut sum = Xxh3::new();
         while remaining > 0 {
             let n = remaining.min(scratch.len());
             file.read_exact(&mut scratch[..n])?;
-            sum = checksum_extend(sum, &scratch[..n]);
+            sum.update(&scratch[..n]);
             append(&scratch[..n])?;
             remaining -= n;
         }
-        if file.read(&mut [0])? != 0 || self.capture.sum != sum {
+        if file.read(&mut [0])? != 0 || self.capture.sum.digest() != sum.digest() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
