@@ -9,12 +9,12 @@ import subprocess
 import tempfile
 
 from hardware_corpus import scenes
-from hardware_rd import ORDER, paired_speed, read_capture
+from hardware_rd import ORDER, block_speedups, read_capture
 from hardware_table import pinned
 from run import digest
 
 
-def confirm(arm, row, expected, key, movie_hash):
+def confirm(arm, row, expected, key, movie_hash, api):
     if row["frames"] != expected["frames"] or row["renderer_identity"] != expected["renderer_identity"]:
         raise ValueError(f"{arm}: different frame count or renderer")
     if arm == "auto":
@@ -23,8 +23,13 @@ def confirm(arm, row, expected, key, movie_hash):
             raise ValueError("Auto did not open the calibrated device and settings")
     else:
         choices = {"BuiltInDefault"} if arm == "software" else {"OpenDeclined"}
-        if arm == "stale" and "no matching hardware quality calibration" not in row.get("encoder", ""):
-            raise ValueError("software fallback did not establish a calibration rejection")
+        if arm == "stale":
+            # The pinned candidate contains exactly one provider. Ignore trailing
+            # export counters, but never credit another adapter's refusal.
+            marker = ", built-in software encoder (hardware encoding was not used: "
+            reason, closed, _ = row.get("encoder", "").partition(marker)[2].partition(")")
+            if not closed or reason.casefold() != f"{api} no matching hardware quality calibration".casefold():
+                raise ValueError(f"software fallback did not establish a {api} calibration rejection")
         if row["choice"] not in choices or row["probe"] is not None or row["calibration_key"] is not None:
             raise ValueError(f"{arm}: expected a software result")
     if movie_hash != expected["movie_sha256"]:
@@ -36,9 +41,10 @@ def decision_table(capture, replay):
     # calls, never mix process wall with a clock excluding those audit reads.
     def compare(rows, control, trial):
         base, head = rows[control], rows[trial]
-        speed = paired_speed(base, head, "render_call_s")
+        blocks = block_speedups(base, head, "render_call_s")
         slower = sum(h["render_call_s"] > b["render_call_s"] for b, h in zip(base, head, strict=True))
-        return dict(paired_speed_vs_software=speed, slower_pairs=slower, pairs=len(base))
+        return dict(paired_speed_vs_software=median(blocks), block_speedups=blocks,
+                    slower_pairs=slower, pairs=len(base))
 
     def summarize(runs):
         times = [r.get("render_call_s") for r in runs]
@@ -118,7 +124,7 @@ def audit(args):
             if arm != "software" and (row.get("installed_helper_sha256") != identity["binaries"]["helper"]
                                       or row.get("installed_table_sha256") != candidate_hash):
                 raise ValueError("installed helper or calibration differs from the measured candidate")
-            confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual)
+            confirm(arm, row, controls["head" if arm == "auto" else "base"], key, actual, identity["api"])
             replay[arm].append(row)
         pinned(exe, job.sha256["hardware"])
         pinned(project, job.sha256["project"])
