@@ -67,6 +67,9 @@ impl Picture {
 
     pub fn input<'a>(self, request: &Value, offset: u64, file: &'a mut (impl Read + Seek), surface_offered: bool) -> Result<Input<'a>, String> {
         match request["op"].as_str() {
+            // VT never negotiates patches. A retained input can still be
+            // referenced by the encoder, even across a keyframe boundary.
+            Some("encode.surface_patch") => Err("VideoToolbox does not accept surface patches".into()),
             Some("encode.repeat_surface") => {
                 let frame = request["frame"].as_u64().ok_or("missing frame")?;
                 let previous = request["previous"].as_u64().ok_or("missing predecessor")?;
@@ -639,6 +642,18 @@ mod tests {
                 }
                 wire[at..at + 2].fill(0);
             }
+        }
+    }
+
+    #[test]
+    fn unnegotiated_patches_and_picture_controls_never_access_the_exchange_slot() {
+        let mut file = Cursor::new(vec![0; 128]);
+        let patch = json!({"op":"encode.surface_patch","job":1,"frame":2,"slot":0,"previous":1,"spans":[[0,4]]});
+        let repeat = json!({"op":"encode.repeat_surface","job":1,"frame":2,"slot":0,"previous":1,"force_idr":true});
+        let fresh = json!({"op":"encode.surface","job":1,"frame":2,"slot":0,"layout":"p010le","force_idr":true});
+        for request in [patch, repeat, fresh] {
+            assert!(TEN.input(&request, 64, &mut file, true).is_err());
+            assert_eq!(file.position(), 0);
         }
     }
 

@@ -18,7 +18,7 @@ use crate::settings::{OBSERVED, Settings, number};
 use std::ffi::{c_int, c_void};
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, Type as _};
@@ -190,24 +190,38 @@ pub struct ParamSets {
     pub hvcc: Option<Vec<u8>>,
 }
 
-/// One output-callback result.
-enum Output {
-    Packet(VtPacket),
-    Failed(String),
-}
-
 /// State shared with the output callback (its `outputCallbackRefCon`). Owned by the session and
 /// kept alive until the session is invalidated.
 struct Shared {
     codec: VtCodec,
     timescale: i64,
-    out: Mutex<Vec<Output>>,
+    out: Mutex<Vec<VtPacket>>,
+    failure: OnceLock<String>,
     params: Mutex<Option<ParamSets>>,
 }
 
 impl Shared {
-    fn push(&self, o: Output) {
-        self.out.lock().unwrap_or_else(PoisonError::into_inner).push(o);
+    fn new(codec: VtCodec, timescale: u32) -> Self {
+        Self { codec, timescale: i64::from(timescale), out: Mutex::default(), failure: OnceLock::new(), params: Mutex::default() }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.failure.get().map_or(Ok(()), |why| Err(why.clone()))
+    }
+
+    fn push(&self, output: Result<VtPacket, String>) {
+        match output {
+            Ok(packet) => self.out.lock().unwrap_or_else(PoisonError::into_inner).push(packet),
+            Err(why) => {
+                let _ = self.failure.set(why);
+            }
+        }
+    }
+
+    fn take(&self) -> Result<Vec<VtPacket>, String> {
+        let packets = std::mem::take(&mut *self.out.lock().unwrap_or_else(PoisonError::into_inner));
+        self.check()?;
+        Ok(packets)
     }
 }
 
@@ -397,25 +411,27 @@ unsafe extern "C-unwind" fn output_callback(
     // SAFETY: `refcon` is the `Shared` the session was created with; it lives in an `Arc` owned by
     // the `Session`, which invalidates the session (no more callbacks) before freeing it.
     let shared = unsafe { &*(refcon as *const Shared) };
+    // A failed job never publishes another packet. The session still
+    // completes and invalidates normally, including on cancellation.
+    if shared.failure.get().is_some() {
+        return;
+    }
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         if status != 0 {
-            return Output::Failed(format!("VideoToolbox encode error {status}"));
+            return Err(format!("VideoToolbox encode error {status}"));
         }
         if flags.contains(VTEncodeInfoFlags::FrameDropped) {
-            return Output::Failed("VideoToolbox dropped a frame".into());
+            return Err("VideoToolbox dropped a frame".into());
         }
         let Some(sample) = NonNull::new(sample) else {
-            return Output::Failed("VideoToolbox returned no data for a frame".into());
+            return Err("VideoToolbox returned no data for a frame".into());
         };
         // SAFETY: VideoToolbox passes a valid sample buffer that stays alive for the duration of
         // the callback; we only borrow it here.
         let sample = unsafe { sample.as_ref() };
-        match read_packet(sample, shared) {
-            Ok(p) => Output::Packet(p),
-            Err(e) => Output::Failed(e),
-        }
+        read_packet(sample, shared)
     }));
-    shared.push(result.unwrap_or_else(|_| Output::Failed("panic while reading a compressed frame".into())));
+    shared.push(result.unwrap_or_else(|_| Err("panic while reading a compressed frame".into())));
 }
 
 /// Unlocks a pixel buffer's base address when dropped.
@@ -567,7 +583,7 @@ impl VtEncoder {
             return Err("VT lookahead requires a fixed async depth at least as large as the requested window".into());
         }
         let codec = config.codec;
-        let shared = Arc::new(Shared { codec, timescale: i64::from(config.timescale), out: Mutex::new(Vec::new()), params: Mutex::new(None) });
+        let shared = Arc::new(Shared::new(codec, config.timescale));
 
         // SAFETY: reading immutable framework constants.
         let require_key: &CFString = unsafe { kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder };
@@ -846,6 +862,7 @@ impl VtEncoder {
                 || pooled_buffer(pool, self.limit.as_deref()),
                 || self.ready(),
                 |index| {
+                    self.session.shared.check()?;
                     let until = index.map(|i| self.timestamp(i)).transpose()?.unwrap_or_else(invalid_time);
                     let start = Instant::now();
                     // SAFETY: this is the live session. No callback lock or source reference is held.
@@ -884,12 +901,29 @@ impl VtEncoder {
 
     /// Submit picture number `index` and return the compressed frames that came out meanwhile.
     pub fn encode(&mut self, index: u64, input: Input<'_>) -> Result<Vec<VtPacket>, String> {
+        let result = self.submit(index, input);
+        if let Err(why) = &result {
+            self.abort(why);
+        }
+        result
+    }
+
+    /// The protocol only permits cancellation or close after a job error.
+    /// Drop our repeat reference, leaving any in-flight VT retains alone.
+    pub fn abort(&mut self, why: &str) {
+        self.previous = None;
+        self.session.shared.failure.get_or_init(|| why.to_owned());
+    }
+
+    fn submit(&mut self, index: u64, input: Input<'_>) -> Result<Vec<VtPacket>, String> {
         if self.session.drained {
             return Err("cannot submit after VideoToolbox drain".into());
         }
         if index != self.submitted {
             return Err(format!("expected input frame {}, got {index}", self.submitted));
         }
+        self.session.shared.check()?;
+        let pts = self.timestamp(index)?;
         let mut wait = Wait::default();
         let retain = matches!(input, Input::Surface(_) | Input::Repeat);
         let buffer = match input {
@@ -899,6 +933,8 @@ impl VtEncoder {
                 // a bounded pool even after completing every pending frame.
                 self.previous = None;
                 let buffer = self.new_buffer(&mut wait)?;
+                // Relieving pool pressure can itself have run callbacks.
+                self.session.shared.check()?;
                 // Include frame zero. Pool acquisition, retained repeats and
                 // encoder submission are outside the locked-buffer fill.
                 let start = Instant::now();
@@ -908,7 +944,7 @@ impl VtEncoder {
                 buffer
             }
         };
-        let pts = self.timestamp(index)?;
+        self.session.shared.check()?;
         let duration = cm_time(i64::from(self.config.frame_duration), self.config.timescale);
         let mut flags = VTEncodeInfoFlags(0);
         let start = self.last_reply.map(|_| Instant::now());
@@ -924,12 +960,12 @@ impl VtEncoder {
         if flags.contains(VTEncodeInfoFlags::FrameDropped) {
             return Err(format!("VideoToolbox dropped frame {index} at submission"));
         }
-        // VT retains the source for as long as it needs it. Never write it
-        // again unless CoreVideo hands it out on a fresh pool acquisition.
-        self.previous = retain.then_some(buffer);
+        // VT keeps its own reference as long as needed. Defer publishing
+        // the helper's immutable repeat source until this batch succeeds.
+        let previous = retain.then_some(buffer);
         self.submitted += 1;
-        // Count callbacks before deciding to block. A failure in the queue
-        // will be reported by drain. Never hold this mutex across a VT call.
+        self.session.shared.check()?;
+        // Count callbacks before deciding to block. Never hold this mutex across a VT call.
         let target = self.pressure.target();
         let ready = if self.limit.is_some() && target.required(self.submitted).is_some() { self.ready() } else { 0 };
         if let Some(i) = target.force_through(self.submitted, self.returned + ready) {
@@ -951,6 +987,7 @@ impl VtEncoder {
                 self.pressure.observe(now.saturating_duration_since(last), packets.len() as u64, pending, wait);
             }
         }
+        self.previous = previous;
         Ok(packets)
     }
 
@@ -967,14 +1004,7 @@ impl VtEncoder {
     }
 
     fn drain(&mut self) -> Result<Vec<VtPacket>, String> {
-        let outputs = std::mem::take(&mut *self.session.shared.out.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut packets = Vec::with_capacity(outputs.len());
-        for o in outputs {
-            match o {
-                Output::Packet(p) => packets.push(p),
-                Output::Failed(why) => return Err(why),
-            }
-        }
+        let packets = self.session.shared.take()?;
         self.returned =
             validate_batch(self.returned..self.submitted, self.config.frame_duration, packets.iter().map(|p| (p.pts, p.dts, p.key)), self.session.drained)?;
         Ok(packets)
@@ -990,6 +1020,68 @@ impl VtEncoder {
 mod tests {
     use super::*;
     use crate::rate::Launch;
+
+    #[test]
+    fn callback_failure_disqualifies_the_whole_batch_and_survives_drain() {
+        let shared = Shared::new(VtCodec::H264, 30);
+        let packet = || VtPacket { data: vec![1], key: true, pts: 0, dts: 0 };
+        shared.push(Ok(packet()));
+        shared.push(Err("first".into()));
+        shared.push(Err("later".into()));
+        assert_eq!(shared.check().unwrap_err(), "first");
+        assert_eq!(shared.take().unwrap_err(), "first");
+        // A callback already in progress when the error arrived can still finish.
+        shared.push(Ok(packet()));
+        assert_eq!(shared.take().unwrap_err(), "first");
+    }
+
+    #[test]
+    fn repeated_idrs_keep_one_surface_until_replacement_or_failure() -> Result<(), String> {
+        for codec in [VtCodec::H264, VtCodec::HevcMain10] {
+            let mut config = Launch::Legacy(None).probe(codec).unwrap();
+            config.keyframe_interval = 1;
+            let mut encoder = match VtEncoder::new(config, Queue::Fixed(1)) {
+                Ok(encoder) => encoder,
+                Err(reason) => {
+                    eprintln!("{codec:?} all-IDR hardware session unavailable: {reason}");
+                    continue;
+                }
+            };
+            let picture = Picture::from(config);
+            let row = config.width as usize * if codec.depth() == 10 { 2 } else { 1 };
+            let planar = picture.grey();
+            let mut wire = vec![0; planar.len()];
+            let (y, uv) = wire.split_at_mut(row * config.height as usize);
+            picture.pack(0, row, y, &planar)?;
+            picture.pack(1, row, uv, &planar)?;
+            let mut packets = encoder.encode(0, Input::Surface(&mut wire.as_slice()))?;
+            let held = encoder.previous.clone().unwrap();
+            let imported = encoder.import_receipt();
+            wire[1] ^= 0x40;
+            packets.extend(encoder.encode(1, Input::Repeat)?);
+            assert!(std::ptr::eq(&*held, encoder.previous.as_deref().unwrap()));
+            assert_eq!(encoder.import_receipt(), imported);
+            packets.extend(encoder.encode(2, Input::Surface(&mut wire.as_slice()))?);
+            assert!(!std::ptr::eq(&*held, encoder.previous.as_deref().unwrap()));
+            drop(held);
+            assert!(packets.len() >= 2 && packets.iter().all(|packet| packet.key));
+            encoder.session.shared.push(Err("delayed failure".into()));
+            let mut untouched = wire.as_slice();
+            assert_eq!(encoder.encode(3, Input::Surface(&mut untouched)).unwrap_err(), "delayed failure");
+            assert_eq!(untouched.len(), wire.len());
+            assert!(encoder.previous.is_none());
+            assert!(encoder.encode(3, Input::Repeat).is_err());
+            assert_eq!(encoder.submitted, 3);
+            drop(encoder);
+
+            let mut next = VtEncoder::new(config, Queue::Fixed(1))?;
+            next.encode(0, Input::Surface(&mut wire.as_slice()))?;
+            next.encode(1, Input::Planar(&mut planar.as_slice()))?;
+            assert!(next.previous.is_none());
+            assert!(next.encode(2, Input::Repeat).is_err());
+        }
+        Ok(())
+    }
 
     // Exercise a real CoreVideo pool even on runners without a hardware codec.
     #[test]

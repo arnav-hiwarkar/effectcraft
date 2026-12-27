@@ -199,7 +199,7 @@ mod helper {
                         Err((code, message)) => say(&json!({"op": "error", "job": id, "code": code, "message": message}))?,
                     }
                 }
-                "encode.frame" | "encode.surface" | "encode.repeat_surface" | "encode.flush" => {
+                "encode.frame" | "encode.surface" | "encode.repeat_surface" | "encode.surface_patch" | "encode.flush" => {
                     let file = file.as_mut().ok_or("no exchange file")?;
                     let id = number(&request, "job")?;
                     let job = job.as_mut().filter(|j| j.id == id).ok_or("no such job")?;
@@ -220,6 +220,9 @@ mod helper {
                         }
                         Err((code, message)) => {
                             job.failed = true;
+                            // This also covers a rejected request or packet
+                            // write after the encoder accepted a surface.
+                            job.encoder.abort(&message);
                             let mut reply = json!({"op": "error", "job": id, "code": code, "message": message});
                             if let Some(frame) = frame {
                                 reply["frame"] = json!(frame);
