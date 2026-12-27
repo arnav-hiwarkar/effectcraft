@@ -456,7 +456,7 @@ impl Hevc<'_> {
         if adjacent
             && self.gop.is_none()
             && let Some(still) = &mut self.still
-            && let Some(packet) = still.replay(source.as_ref(), self.enc.config().keyint)?
+            && let Some(packet) = still.replay(source.as_ref(), index, self.enc.config().keyint)?
         {
             self.previous = Some(index);
             return Ok(vec![packet]);

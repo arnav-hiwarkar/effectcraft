@@ -64,7 +64,7 @@ pub(super) struct Still {
     // Whether every word of the previous input equalled the filtered
     // reference that is still live. A stable lossy P need not satisfy this.
     input_is_reference: bool,
-    // Only a fresh uncached Main submission binds the widening buffer.
+    // Only a fresh uncached Main submission can establish this binding.
     widened: Option<u64>,
     stable: Option<Stable>,
     budget: Option<usize>,
@@ -111,7 +111,7 @@ impl Still {
 
     /// Called immediately before preparing this Main input. Either every
     /// sample matches or prepare replaces the scratch with the new picture.
-    /// A lane gap, cached group or early identity replay breaks the chain.
+    /// A lane gap or cached group breaks the chain.
     pub(super) fn repacked(&mut self, frame: &Frame420, words: &Planes<u16>, source: Option<&Source>, index: u64, keyint: u32) -> bool {
         let last = self.widened.replace(index);
         self.shown != 0
@@ -122,11 +122,17 @@ impl Still {
 
     /// With no group cache to populate we can return before widening. Only
     /// the same allocation as the already validated and encoded source fits.
-    pub(super) fn replay(&mut self, source: Option<&Source>, keyint: u32) -> Result<Option<Packet>> {
+    pub(super) fn replay(&mut self, source: Option<&Source>, index: u64, keyint: u32) -> Result<Option<Packet>> {
         if !self.repeated(source) {
             return Ok(None);
         }
-        self.replay_equal(keyint)
+        let packet = self.replay_equal(keyint)?;
+        if packet.is_some() {
+            // This exact owner still describes the same samples. Preserve
+            // an adjacent binding, never create one from a GOP cache hit.
+            self.widened = self.widened.and_then(|i| i.checked_add(1)).filter(|&next| next == index);
+        }
+        Ok(packet)
     }
 
     fn replay_equal(&mut self, keyint: u32) -> Result<Option<Packet>> {
@@ -628,6 +634,30 @@ mod tests {
             assert!(snapshot(&trial.enc, &different, budget).is_none());
             let saved = snapshot(&trial.enc, &different, None).unwrap();
             assert!(saved.matches(trial.enc.last_reconstruction().unwrap()));
+        }
+    }
+
+    #[test]
+    fn fresh_main_after_owner_replay_still_checks_every_sample_and_the_lane_clock() {
+        let profile = CodecProfile::Main;
+        let mut trial = movie(profile, 12, 15);
+        let mut plain = movie(profile, 12, 15);
+        trial.still = Some(Still::new(&trial.enc, None).unwrap());
+        let mut owner = input(profile, 0);
+        for i in 0..15 {
+            if matches!(i, 3 | 6 | 7 | 10) {
+                owner = input(profile, u16::from(i >= 7));
+            }
+            let index = if i < 10 { i } else { i + 12 };
+            let before = trial.still.as_ref().unwrap().coded;
+            compare(&mut trial, &mut plain, &owner, index);
+            let state = trial.still.as_ref().unwrap();
+            match i {
+                3 | 6 => assert_eq!(state.coded, before, "lost the widened input after an identity replay"),
+                7 | 10 => assert!(state.coded > before, "replayed across a chroma edit or gap"),
+                12 => assert!(state.coded < before, "failed to return to the original IDR cadence"),
+                _ => {}
+            }
         }
     }
 
