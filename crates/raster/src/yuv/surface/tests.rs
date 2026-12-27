@@ -94,6 +94,60 @@ fn repeated_pairs_keep_row_order_late_alpha_edits_and_single_row_chroma() -> Res
     Ok(())
 }
 
+#[test]
+fn repeated_pairs_leave_distinct_padding_and_keep_absolute_dither_on_misses() -> Result<(), WriteError> {
+    // Odd pitches in samples, no padding after the final visible byte.
+    // Give each row its own guard so copying a seed's padding is observable.
+    fn pitched(active: &[u8], width: usize, stride: usize) -> (Vec<u8>, Vec<u8>) {
+        let len = (active.len() / width - 1) * stride + width;
+        let storage: Vec<_> = (0..len).map(|i| POISON ^ (i / stride) as u8).collect();
+        let mut expected = storage.clone();
+        for (dst, src) in expected.chunks_mut(stride).zip(active.chunks_exact(width)) {
+            dst[..width].copy_from_slice(src);
+        }
+        (storage, expected)
+    }
+
+    let bg = [1.0, 0.5, 0.0];
+    for w in [1usize, 7, 15, 17, 33, 65] {
+        let mut img = Image::new(w as u32, 8);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            *p = if i / w % 2 == 0 { [UNIT8[i % w], 1.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 1.0] };
+        }
+        // A stable seed, a fractional interruption, then a final hit.
+        img.data[4 * w..6 * w].fill([0.0, 0.0, 0.0, 0.5]);
+        check_nv12(&img, bg)?;
+        for format in [Format::Nv12 { dither: true }, Format::P010Le] {
+            let n = if format == Format::P010Le { 2 } else { 1 };
+            let cw = 2 * w.div_ceil(2);
+            let (ys, uvs) = ((w + 2) * n, (cw + 3) * n);
+            let (luma, chroma) = padded_over(&img, bg, format, true)?;
+            let (mut y, expected_y) = pitched(&luma, w * n, ys);
+            let (mut uv, expected_uv) = pitched(&chroma, cw * n, uvs);
+            let mut dst = Surface {
+                format,
+                colour: Colour::BT709_LIMITED,
+                width: img.width,
+                height: img.height,
+                y: Plane { bytes: &mut y, stride: ys },
+                uv: Plane { bytes: &mut uv, stride: uvs },
+            };
+            dst.write_over_rgb8(&img, bg)?;
+            assert_eq!(y, expected_y);
+            assert_eq!(uv, expected_uv);
+        }
+        // Only the background contribution at one bottom-row pixel makes
+        // these otherwise identical pairs depend on their absolute y.
+        for pair in img.data.chunks_exact_mut(2 * w) {
+            pair[..w].fill([1.0, 0.0, 0.0, 1.0]);
+            pair[w..].fill([0.0, 0.0, 1.0, 1.0]);
+            pair[w + w / 2] = [0.0, 0.0, 0.0, 0.5];
+        }
+        check_nv12(&img, bg)?;
+    }
+    Ok(())
+}
+
 fn check_nv12(img: &Image, bg: [f32; 3]) -> Result<(), WriteError> {
     for dither in [false, true] {
         let (y, uv) = padded(img, bg, Format::Nv12 { dither })?;

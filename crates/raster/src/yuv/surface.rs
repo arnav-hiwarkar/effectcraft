@@ -94,7 +94,7 @@ impl Surface<'_> {
             Format::Nv12 { .. } => self.write_over_rgb8(img, bg),
             Format::P010Le => self.write(
                 img,
-                false,
+                None,
                 |p, _, _| {
                     // Deep RGB treats NaN alpha as transparent and NaN colour as black.
                     let unit = |v: f32| if v > 0.0 { v.min(1.0) } else { 0.0 };
@@ -121,15 +121,15 @@ impl Surface<'_> {
             })
         };
         match self.format {
-            Format::Nv12 { .. } => self.write(img, !dither, rgb, |v| [crate::whole(v + 0.5) as u8]),
-            Format::P010Le => self.write(img, true, rgb, p010),
+            Format::Nv12 { .. } => self.write(img, Some(bg), rgb, |v| [crate::whole(v + 0.5) as u8]),
+            Format::P010Le => self.write(img, Some(bg), rgb, p010),
         }
     }
 
     fn write<const N: usize>(
         &mut self,
         img: &Image,
-        reuse_pairs: bool,
+        rgb8_bg: Option<[f32; 3]>,
         rgb: impl Fn(Px, u32, u32) -> [f32; 3] + Sync,
         code: impl Fn(f32) -> [u8; N] + Sync,
     ) -> Result<(), WriteError> {
@@ -144,7 +144,6 @@ impl Surface<'_> {
         }
 
         let (w, h) = (self.width as usize, self.height as usize);
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let dither = matches!(self.format, Format::Nv12 { dither: true });
         let (ys, uvs) = (self.y.stride, self.uv.stride);
         let uv_samples = w.div_ceil(2) * 2;
@@ -193,7 +192,14 @@ impl Surface<'_> {
         // A repeated first pair can serve every worker, even across an
         // intervening title. Only serialize its conversion on a proven hit.
         let pixels = img.data.as_slice();
-        let (pixels, y, uv, seed) = if reuse_pairs && h >= 4 && super::same_float_pair(&pixels[..2 * w], &pixels[2 * w..4 * w]) {
+        let repeat = rgb8_bg.is_some_and(|bg| {
+            h >= 4
+                && super::same_float_pair(&pixels[..2 * w], &pixels[2 * w..4 * w])
+                // Equal input alone cannot move dithered codes to another y.
+                // Prove position independence once, after compositing.
+                && (!dither || pixels[..2 * w].iter().all(|&p| crate::uniform_dither_over(p, bg)))
+        });
+        let (pixels, y, uv, seed) = if repeat {
             let (first, rest) = pixels.split_at(2 * w);
             let (luma, y) = y.split_at_mut(2 * ys);
             let (chroma, uv) = uv.split_at_mut(uvs);
@@ -204,15 +210,15 @@ impl Surface<'_> {
         };
         let pairs = pixels.par_chunks(2 * w).zip(y.par_chunks_mut(2 * ys)).zip(uv.par_chunks_mut(uvs));
         pairs.enumerate().for_each(|(i, ((src, luma), chroma))| {
-            if let Some((first, a, b)) = seed
+            if let Some((first, seed_y, seed_uv)) = seed
                 // The first remaining pair was proved above. A final single
                 // row cannot match a full pair, even if its top is identical.
                 && (i == 0 || super::same_float_pair(first, src))
             {
-                for (dst, row) in luma.chunks_mut(ys).zip(a.chunks(ys)) {
+                for (dst, row) in luma.chunks_mut(ys).zip(seed_y.chunks(ys)) {
                     dst[..w * N].copy_from_slice(&row[..w * N]);
                 }
-                chroma[..uv_samples * N].copy_from_slice(&b[..uv_samples * N]);
+                chroma[..uv_samples * N].copy_from_slice(&seed_uv[..uv_samples * N]);
             } else {
                 convert(i + usize::from(seed.is_some()), src, luma, chroma);
             }
