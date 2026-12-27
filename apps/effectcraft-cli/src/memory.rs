@@ -292,7 +292,20 @@ fn sample_report(memory: &mut Value, at: Checkpoint) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn finalize(response: &mut Value, args: &Args, at: Checkpoint, observe: impl FnOnce(&mut Value, Checkpoint) -> Result<(), String>) -> Result<(), String> {
+fn write_receipt(memory: &Value) -> std::io::Result<()> {
+    let mut out = std::io::stderr().lock();
+    writeln!(out, "memory: {memory}")?;
+    out.flush()
+}
+
+#[cfg(target_os = "linux")]
+fn finalize(
+    response: &mut Value,
+    args: &Args,
+    at: Checkpoint,
+    observe: impl FnOnce(&mut Value, Checkpoint) -> Result<(), String>,
+    write: impl FnOnce(&Value) -> std::io::Result<()>,
+) -> Result<(), String> {
     let guard = guarded();
     if !guard && !args.flag("--peak-rss") {
         return Ok(());
@@ -305,8 +318,10 @@ fn finalize(response: &mut Value, args: &Args, at: Checkpoint, observe: impl FnO
     if result.is_ok() || at == Checkpoint::ErrorReport {
         if let Some(slot) = destination {
             *slot = memory;
-        } else {
-            let _ = writeln!(std::io::stderr(), "memory: {memory}");
+        } else if let Err(error) = write(&memory) {
+            // Keep an existing guard refusal as the cause on the error path.
+            result?;
+            return Err(format!("cannot write peak RSS receipt: {error}"));
         }
     }
     result
@@ -314,7 +329,7 @@ fn finalize(response: &mut Value, args: &Args, at: Checkpoint, observe: impl FnO
 
 pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
     #[cfg(target_os = "linux")]
-    finalize(response, args, Checkpoint::Drain, sample_report)
+    finalize(response, args, Checkpoint::Drain, sample_report, write_receipt)
         .map_err(|e| Failure::Error(format!("{e} at queue drain. Output may already be published")))?;
     #[cfg(not(target_os = "linux"))]
     let _ = (response, args);
@@ -324,7 +339,7 @@ pub(super) fn finish(response: &mut Value, args: &Args) -> Result<(), Failure> {
 pub(super) fn on_error(response: &mut Value, args: &Args, message: &mut String) {
     // Preserve the worker failure and cleanup details alongside the cause.
     #[cfg(target_os = "linux")]
-    if let Err(reason) = finalize(response, args, Checkpoint::ErrorReport, sample_report)
+    if let Err(reason) = finalize(response, args, Checkpoint::ErrorReport, sample_report, write_receipt)
         && !message.contains(&reason)
     {
         message.push_str(". ");
@@ -364,10 +379,25 @@ mod tests {
             memory["status"] = serde_json::json!("unavailable");
             Err(String::from("lost at drain"))
         };
-        assert!(finalize(&mut response, &args, Checkpoint::Drain, refuse).is_err());
+        let no_stderr = |_: &serde_json::Value| -> std::io::Result<()> { panic!("JSON receipt went to stderr") };
+        assert!(finalize(&mut response, &args, Checkpoint::Drain, refuse, no_stderr).is_err());
         assert!(response["memory"].is_null());
-        assert!(finalize(&mut response, &args, Checkpoint::ErrorReport, refuse).is_err());
+        assert!(finalize(&mut response, &args, Checkpoint::ErrorReport, refuse, no_stderr).is_err());
         assert_eq!(response["memory"]["status"], "unavailable");
+    }
+
+    #[test]
+    fn a_lost_text_receipt_fails_delivery_without_masking_a_refusal() {
+        use super::{Checkpoint, finalize};
+
+        let args = super::Args::parse(vec!["--peak-rss".into()]).unwrap();
+        let mut response = serde_json::json!({});
+        let broken = |_: &serde_json::Value| Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        let delivered = finalize(&mut response, &args, Checkpoint::Drain, |_, _| Ok(()), broken);
+        assert!(delivered.unwrap_err().contains("cannot write peak RSS receipt"));
+        let refused = finalize(&mut response, &args, Checkpoint::ErrorReport, |_, _| Err("over limit".into()), broken);
+        assert_eq!(refused.unwrap_err(), "over limit");
+        assert!(response.get("memory").is_none());
     }
 
     #[test]
