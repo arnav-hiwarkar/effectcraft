@@ -240,9 +240,7 @@ impl GopCache {
         let tight = full > budget / self.interval as usize;
         let bound = source.as_ref().and_then(|owner| self.bound_frame(owner));
         let probe = bound.map_or_else(|| recurrent::Probe::read(p), |f| f.probe);
-        let held = bound
-            .or_else(|| last.filter(|f| f.probe == probe && f.matches(p)))
-            .or_else(|| if tight { self.recurrent(p, probe) } else { None });
+        let held = bound.or_else(|| last.filter(|f| f.probe == probe && f.matches(p))).or_else(|| if tight { self.recurrent(p, probe) } else { None });
         let (input, changes) = if let Some(held) = held {
             (Arc::clone(&held.input), held.changes.clone())
         } else if let Some(first) = self.frames.first()

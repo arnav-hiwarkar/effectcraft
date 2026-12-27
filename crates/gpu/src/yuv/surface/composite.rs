@@ -12,8 +12,8 @@ use effectcraft_render::{EvalCtx, MoviePack, Placement, Renderer, styles};
 use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage, init_resource};
-use crate::yuv::{Composite, Conversion, MovieInput, YuvPipe};
 use crate::walk::Prepared;
+use crate::yuv::{Composite, Conversion, MovieInput, YuvPipe};
 use crate::{ops, walk};
 
 #[derive(Clone, Copy)]
@@ -622,18 +622,14 @@ mod tests {
             top.preserve_transparency = preserve;
             top.switches.motion_blur = samples > 1;
             set(&mut top, "transform/opacity", Value::Scalar(61.0));
-            top.props.prop_mut("transform/position").unwrap().keys = vec![
-                Keyframe::new(Tick::ZERO, v3(-6.0, 12.0)),
-                Keyframe::new(Tick::from_seconds_f64(0.5), v3(56.0, 23.25)),
-            ];
+            top.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(-6.0, 12.0)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(56.0, 23.25))];
             match motion {
                 Pan => {}
                 Tilt => set(&mut top, "transform/rotation", Value::Scalar(7.0)),
                 Spin => {
-                    top.props.prop_mut("transform/rotation").unwrap().keys = vec![
-                        Keyframe::new(Tick::ZERO, Value::Scalar(-35.0)),
-                        Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(90.0)),
-                    ];
+                    top.props.prop_mut("transform/rotation").unwrap().keys =
+                        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-35.0)), Keyframe::new(Tick::from_seconds_f64(0.5), Value::Scalar(90.0))];
                     set(&mut top, "transform/scale", v3(135.0, 80.0));
                 }
                 Mirror => set(&mut top, "transform/scale", v3(-120.0, 85.0)),
@@ -705,10 +701,8 @@ mod tests {
             mask.switches.motion_blur = true;
             set(&mut mask, "transform/rotation", Value::Scalar(23.0));
             set(&mut mask, "transform/opacity", Value::Scalar(67.0));
-            mask.props.prop_mut("transform/position").unwrap().keys = vec![
-                Keyframe::new(Tick::ZERO, v3(185.5, 92.25)),
-                Keyframe::new(Tick::from_seconds_f64(0.5), v3(300.0, 152.0)),
-            ];
+            mask.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(185.5, 92.25)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(300.0, 152.0))];
             let mut top = s.solid([0.87, 0.22, 0.47], size.0, size.1);
             top.switches.sampling = effectcraft_project::Sampling::Bilinear;
             top.track_matte = Some(TrackMatte { layer: s.push(mask), kind });
@@ -752,11 +746,9 @@ mod tests {
         let g = gpu.context();
         let pipe = g.yuv_pipe().unwrap();
         let t = Tick::from_seconds_f64(0.25);
-        for (id, parameter, scale, matte) in [
-            ("ec.blur.gaussian", "blurriness", 130.0, false),
-            ("ec.blur.fastbox", "radius", -105.0, true),
-            ("ec.blur.gaussian", "blurriness", 25.0, true),
-        ] {
+        for (id, parameter, scale, matte) in
+            [("ec.blur.gaussian", "blurriness", 130.0, false), ("ec.blur.fastbox", "radius", -105.0, true), ("ec.blur.gaussian", "blurriness", 25.0, true)]
+        {
             let mut s = Scene::new(BitDepth::Bpc32);
             s.comp.enable_motion_blur = true;
             s.comp.motion_blur_samples = 8;
@@ -771,10 +763,8 @@ mod tests {
             }
             s.effect(&mut top, id, &[(parameter, Value::Scalar(4.75)), ("repeatEdge", Value::Bool(false))]);
             top.switches.motion_blur = true;
-            top.props.prop_mut("transform/position").unwrap().keys = vec![
-                Keyframe::new(Tick::ZERO, v3(17.25, 12.75)),
-                Keyframe::new(Tick::from_seconds_f64(0.5), v3(78.0, 51.0)),
-            ];
+            top.props.prop_mut("transform/position").unwrap().keys =
+                vec![Keyframe::new(Tick::ZERO, v3(17.25, 12.75)), Keyframe::new(Tick::from_seconds_f64(0.5), v3(78.0, 51.0))];
             set(&mut top, "transform/rotation", Value::Scalar(31.0));
             set(&mut top, "transform/scale", v3(scale, scale.abs()));
             s.push(top);
@@ -1281,7 +1271,13 @@ mod tests {
                 assert_eq!(pack(true), expected, "offset {dx}, opacity {opacity}, angle {angle}");
                 assert_eq!(source.1.load(Ordering::Relaxed) - reads, 1);
                 if bytes == Some(4) {
-                    let taps = if angle != 0.0 { 4 } else if dx.fract() != 0.0 { 2 } else { 1 };
+                    let taps = if angle != 0.0 {
+                        4
+                    } else if dx.fract() != 0.0 {
+                        2
+                    } else {
+                        1
+                    };
                     let repeat = mode.output().codes == Codes420::EightMean;
                     let cols = width - dx.abs() as u32 + u32::from(repeat && dx >= 0.0 && !width.is_multiple_of(2));
                     let rows = height + u32::from(repeat && !height.is_multiple_of(2));

@@ -19,11 +19,7 @@ impl Budget {
         // A process grant already includes a stage credit when both
         // budgets are active. Do not charge the same allocation twice.
         #[cfg(not(target_arch = "wasm32"))]
-        let credit = if grant.is_none() && crate::credits::enabled() {
-            Some(crate::credits::try_acquire(crate::credits::Stage::Retain, bytes)?)
-        } else {
-            None
-        };
+        let credit = if grant.is_none() && crate::credits::enabled() { Some(crate::credits::try_acquire(crate::credits::Stage::Retain, bytes)?) } else { None };
         Some(Self {
             #[cfg(not(target_arch = "wasm32"))]
             _grant: grant,

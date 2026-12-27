@@ -70,11 +70,7 @@ impl<'a> HevcGuard<'a> {
         self.caps[self.shot] = scene.uniform_cap(picture, self.caps[self.shot], transitions).map_err(GuardError::Evidence)?;
         // Only motion credit can change within the run. It cannot decrease
         // after the first sample, so the first cap bounds the entire run.
-        self.transitions = if scene.boundary == Boundary::Continuous {
-            transitions.saturating_add(u8::try_from(frames - 1).unwrap_or(u8::MAX))
-        } else {
-            0
-        };
+        self.transitions = if scene.boundary == Boundary::Continuous { transitions.saturating_add(u8::try_from(frames - 1).unwrap_or(u8::MAX)) } else { 0 };
         self.next.index += frames;
         if self.next.index == span.frames.end {
             self.shot += 1;

@@ -153,11 +153,7 @@ impl Matte for Matte3d {
 
 /// One-based mask indices (zero means no matte) and the distinct arrays in
 /// binding order. Validate every view, even when it reuses an allocation.
-fn matte_layout<'a, M: Matte + 'a>(
-    planes: impl Iterator<Item = Option<&'a M>>,
-    out: (u32, u32),
-    limit: u64,
-) -> Option<(Vec<u32>, Vec<&'a [f32]>)> {
+fn matte_layout<'a, M: Matte + 'a>(planes: impl Iterator<Item = Option<&'a M>>, out: (u32, u32), limit: u64) -> Option<(Vec<u32>, Vec<&'a [f32]>)> {
     let mut indices = Vec::with_capacity(planes.size_hint().0);
     let mut masks = Vec::new();
     let mut seen = HashMap::new();

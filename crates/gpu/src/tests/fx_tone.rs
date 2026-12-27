@@ -427,14 +427,7 @@ fn automatic_grades_measure_the_upload_only_before_the_first_edit() {
     let params = ids.map(|id| super::particles::params(id, &[]));
     let chain = [0, 1].map(|i| FxStep {
         spec: effectcraft_effects::find(ids[i]).unwrap(),
-        ctx: effectcraft_effects::EffectCtx {
-            params: &params[i],
-            time: 0.0,
-            layer_size: [71.0, 45.0],
-            seed: 0,
-            adjustment: false,
-            env: Default::default(),
-        },
+        ctx: effectcraft_effects::EffectCtx { params: &params[i], time: 0.0, layer_size: [71.0, 45.0], seed: 0, adjustment: false, env: Default::default() },
     });
     let before = g.ctx.transfer_stats();
     let first = g.effects(&chain[..1], &input, None).unwrap();

@@ -510,11 +510,7 @@ mod tests {
         with_frames(25, |original, _| {
             let cache = original.kept.cache;
             let output = OutputModule::for_format(OutputFormat::PngSequence);
-            let job = Job {
-                output: &output,
-                options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() },
-                ..*original.cx.job
-            };
+            let job = Job { output: &output, options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() }, ..*original.cx.job };
             let cx = Cx::new(&job);
             let mut stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::independent(25), || "test".into()).unwrap();
             stream.sequence_generation = Some(cache.drop_generation());
@@ -547,11 +543,7 @@ mod tests {
         with_stream(|original, source| {
             let cache = original.kept.cache;
             let output = OutputModule::for_format(OutputFormat::PngSequence);
-            let job = Job {
-                output: &output,
-                options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() },
-                ..*original.cx.job
-            };
+            let job = Job { output: &output, options: JobOptions { strict_footage: true, kept: Some(cache), ..Default::default() }, ..*original.cx.job };
             let cx = Cx::new(&job);
             let mut stream = Stream::new(&cx, cx.comp().unwrap(), StreamPlan::independent(5), || "test".into()).unwrap();
             stream.sequence_generation = Some(cache.drop_generation());

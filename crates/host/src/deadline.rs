@@ -85,7 +85,9 @@ impl DeadlineExporter {
         match result.status {
             Status::Delivered => result.published.pop().map(|p| export_result(p.report)).ok_or_else(|| "missing delivery receipt".into()),
             Status::Invalid { index, error } => Err(format!("invalid movie at level {index}: {error}")),
-            Status::NotAdmitted { estimate, remaining } => Err(format!("delivery incomplete, next movie needs an estimated {estimate:?} with {remaining:?} left")),
+            Status::NotAdmitted { estimate, remaining } => {
+                Err(format!("delivery incomplete, next movie needs an estimated {estimate:?} with {remaining:?} left"))
+            }
             Status::Deadline => Err("deadline reached without an on-time delivery".into()),
             Status::Failed(error) => Err(error.to_string()),
             Status::Cancelled => Err(effectcraft_engine::render_queue::CANCELLED.into()),

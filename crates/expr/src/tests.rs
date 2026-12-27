@@ -1318,8 +1318,7 @@ fn predicted_properties_use_current_key_histories_and_reversed_times() {
 #[test]
 fn nested_expressions_keep_their_own_history_across_retries() {
     let mut f = fx();
-    f.layer_mut(f.b).props.prop_mut(OPA).unwrap().keys =
-        vec![Keyframe::new(secs(0.0), Value::Scalar(13.0)), Keyframe::new(secs(2.0), Value::Scalar(31.0))];
+    f.layer_mut(f.b).props.prop_mut(OPA).unwrap().keys = vec![Keyframe::new(secs(0.0), Value::Scalar(13.0)), Keyframe::new(secs(2.0), Value::Scalar(31.0))];
     f.set_expr(f.b, OPA, "key(1).value + key(numKeys).value");
     let text = "key(2).value + thisComp.layer('B').opacity.value + key(1).value";
     assert_close!(f.num(text, 0.25), 134.0);
@@ -1990,12 +1989,7 @@ fn collapsed_titles_keep_distinct_selector_histories_at_the_same_current_value()
     a.switches.video = false;
     let prop = a.props.prop(OPA).unwrap().uid;
     inner.essential = Some(EssentialGraphics {
-        controls: vec![EgControl {
-            id: 1,
-            name: "Opacity".into(),
-            kind: EgKind::Property { layer: f.a, prop, links: vec![] },
-            as_type: None,
-        }],
+        controls: vec![EgControl { id: 1, name: "Opacity".into(), kind: EgKind::Property { layer: f.a, prop, links: vec![] }, as_type: None }],
         ..Default::default()
     });
 

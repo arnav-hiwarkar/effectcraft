@@ -73,10 +73,11 @@ fn hold_edges(layer: &effectcraft_project::Layer, edges: &mut Vec<effectcraft_ti
     use effectcraft_time::Tick;
 
     let transform = layer.transform()?;
-    if layer.stretch != 100.0 || layer.props.any_prop(&mut |p| {
-        p.expr.is_some()
-            || (p.is_animated() && !["position", "opacity"].iter().any(|id| transform.get(id).is_some_and(|v| std::ptr::eq(v, p))))
-    }) {
+    if layer.stretch != 100.0
+        || layer.props.any_prop(&mut |p| {
+            p.expr.is_some() || (p.is_animated() && !["position", "opacity"].iter().any(|id| transform.get(id).is_some_and(|v| std::ptr::eq(v, p))))
+        })
+    {
         return None;
     }
     for name in ["position", "opacity"] {

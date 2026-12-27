@@ -719,10 +719,8 @@ fn a_moving_shape_keeps_the_covered_ramp_scatter_in_a_small_cached_buffer() {
         comp.enable_motion_blur = true;
         let layer = &mut comp.layers[0];
         layer.switches.motion_blur = true;
-        layer.props.prop_mut("transform/position").unwrap().keys = vec![
-            Keyframe::new(Tick::ZERO, Value::Vec3([333.25, 176.5, 0.0])),
-            Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Vec3([357.75, 181.25, 0.0])),
-        ];
+        layer.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([333.25, 176.5, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Vec3([357.75, 181.25, 0.0]))];
         let fx = layer.props.sub_mut("effects").unwrap();
         let ramp = fx.children[0].as_group_mut().unwrap();
         ramp.prop_mut("start").unwrap().value = Value::Vec2([310.625, 150.125]);

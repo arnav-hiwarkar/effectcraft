@@ -40,12 +40,8 @@ fn with_centers(centers: &[u8], run: impl FnOnce(Job<'_>)) {
     let id = project.add_item("Loop", Default::default(), None, ItemKind::Comp(comp.into()));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("loop.mp4");
-    let output = OutputModule {
-        h264_preset: H264Preset::Auto,
-        keyframe_interval: GROUP,
-        audio: AudioOutput::Off,
-        ..OutputModule::for_format(OutputFormat::H264)
-    };
+    let output =
+        OutputModule { h264_preset: H264Preset::Auto, keyframe_interval: GROUP, audio: AudioOutput::Off, ..OutputModule::for_format(OutputFormat::H264) };
     run(Job {
         project: &project,
         footage: &NoFootage,

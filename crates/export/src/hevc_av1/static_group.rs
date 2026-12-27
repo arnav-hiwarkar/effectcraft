@@ -48,24 +48,11 @@ pub(super) struct Replay<'a> {
 impl<'a> Replay<'a> {
     pub(super) fn new(enc: &Encoder, total: u64, budget: Option<usize>, stop: Option<&'a AtomicBool>) -> Option<Self> {
         let cfg = enc.config();
-        if cfg!(target_arch = "wasm32")
-            || !matches!(cfg.rate, RateControl::ConstantQ(_))
-            || !(1..=120).contains(&cfg.keyint)
-            || total <= u64::from(cfg.keyint)
+        if cfg!(target_arch = "wasm32") || !matches!(cfg.rate, RateControl::ConstantQ(_)) || !(1..=120).contains(&cfg.keyint) || total <= u64::from(cfg.keyint)
         {
             return None;
         }
-        Some(Self {
-            interval: cfg.keyint as usize,
-            next: 0,
-            budget,
-            stop,
-            seed: None,
-            previous: None,
-            hits: 0,
-            rebuilt: 0,
-            moving_hits: 0,
-        })
+        Some(Self { interval: cfg.keyint as usize, next: 0, budget, stop, seed: None, previous: None, hits: 0, rebuilt: 0, moving_hits: 0 })
     }
 
     // Count only submissions to this encoder. Other workers can own

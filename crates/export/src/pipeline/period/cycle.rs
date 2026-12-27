@@ -19,9 +19,10 @@ impl<T: Copy + PartialEq> History<T> {
         // Two entire cycles must fit outside the window. Center samples
         // alone are never evidence for a moving shutter or a matte.
         if groups / 2 <= slots
-            || comp.layers.iter().any(|layer| {
-                layer.switches.motion_blur || layer.track_matte.is_some() || layer.preserve_transparency || layer.blend_mode != Default::default()
-            })
+            || comp
+                .layers
+                .iter()
+                .any(|layer| layer.switches.motion_blur || layer.track_matte.is_some() || layer.preserve_transparency || layer.blend_mode != Default::default())
         {
             return None;
         }

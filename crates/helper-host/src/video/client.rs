@@ -16,8 +16,8 @@ mod patch;
 mod pressure;
 mod probe;
 mod reservation;
-mod vt_layout;
 mod sparse;
+mod vt_layout;
 
 use super::check_hello;
 use super::jobs::{Jobs, MAX_BYTES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT, SendError, Verdict};
@@ -678,9 +678,8 @@ impl<'a> VideoHelper<'a> {
         };
         // A request that can't be written is found before the job, the ids and the regions exist.
         request_line(&VideoRequest::EncodeOpen(build(self.jobs.next_id()))).map_err(VideoError::Request)?;
-        let process_bridge = self.adapter.is_some()
-            && device.api.eq_ignore_ascii_case(&p.device)
-            && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
+        let process_bridge =
+            self.adapter.is_some() && device.api.eq_ignore_ascii_case(&p.device) && matches!(p.device.as_str(), "nvenc" | "qsv" | "vaapi" | "amf" | "mf");
         let patch_api = device.api.eq_ignore_ascii_case("amf") || device.api.eq_ignore_ascii_case("qsv");
         let probe = self.adapter.as_ref().map(|a| a.check(&self.version, device, &build(0), self.start_wait())).transpose()?;
         let over_budget =

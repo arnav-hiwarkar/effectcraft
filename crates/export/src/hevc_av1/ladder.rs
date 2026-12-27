@@ -13,11 +13,7 @@ impl Av1<'_> {
     /// Called immediately after this tick's leader submission. A skipped
     /// display, a failed encode or another index cannot lend stale scratch.
     pub(crate) fn ladder_input<'a>(&'a self, pixels: &'a Pixels, index: u64) -> Input<'a> {
-        if self.widened_at == Some(index) {
-            Input::Widened(&self.planes.buf, (self.w, self.h))
-        } else {
-            Input::Original(pixels)
-        }
+        if self.widened_at == Some(index) { Input::Widened(&self.planes.buf, (self.w, self.h)) } else { Input::Original(pixels) }
     }
 
     pub(crate) fn encode_rendition(&mut self, input: Input<'_>, index: u64) -> Option<Packet> {

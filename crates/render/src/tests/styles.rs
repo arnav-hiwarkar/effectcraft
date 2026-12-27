@@ -933,10 +933,8 @@ fn cropped_style_stacks_match_full_backdrops_and_isolation_bitwise() {
     matte.switches.video = false;
     let mut title = solid(&mut p, &comp, [0.7, 0.25, 0.4], 27, 13);
     title.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(12.75);
-    title.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([147.5, 94.25, 0.0])),
-        Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([171.125, 87.5, 0.0])),
-    ];
+    title.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([147.5, 94.25, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(1), Value::Vec3([171.125, 87.5, 0.0]))];
     for style in ["gradientOverlay", "outerGlow", "dropShadow", "stroke"] {
         add(&mut p, &comp, &mut title, style);
     }

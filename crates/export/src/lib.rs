@@ -103,7 +103,9 @@ use effectcraft_render::{ExprHost, FootageSource};
 pub use effectcraft_project::render_queue;
 pub use effectcraft_project::render_queue::StorageQuota;
 pub use encode::fragment::{FragmentStream, FragmentedMp4, ResumingStream};
-pub use hardware::{HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key};
+pub use hardware::{
+    HardwareCodec, HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, HevcOrder, SharedI420, WeakI420, av1_sample_is_key,
+};
 pub use intermediate::ProResIntermediate;
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
@@ -426,11 +428,8 @@ async fn export_with_setup(
     // A configured provider may decline later, creating Kept during
     // movie admission. Preserve explicit spill permission across that
     // boundary, but never splice bitrate histories on fallback.
-    cx.rate_reuse = if policy == kept::RateReuse::Groups && job.options.hardware.is_some() && hardware::takes(job.output.format) {
-        kept::RateReuse::Whole
-    } else {
-        policy
-    };
+    cx.rate_reuse =
+        if policy == kept::RateReuse::Groups && job.options.hardware.is_some() && hardware::takes(job.output.format) { kept::RateReuse::Whole } else { policy };
     // A job of a Render Queue run leaves the pooled working textures warm for the next one.
     let render = RenderEnd(job.accel.filter(|_| job.options.caches.is_none()));
     if let Some(a) = job.accel {

@@ -324,7 +324,10 @@ impl Renderer<'_> {
         }
         // Only a completed canvas can use bytes. Intermediate effect inputs
         // have offsets and may be read at full precision by a later effect.
-        let (storage, pixels, bytes) = if compact && self.pipe.levels == Some(255.0) && let Some(px) = crate::canvas::exact_bytes(&buf.img) {
+        let (storage, pixels, bytes) = if compact
+            && self.pipe.levels == Some(255.0)
+            && let Some(px) = crate::canvas::exact_bytes(&buf.img)
+        {
             let bytes = px.capacity().checked_mul(size_of::<[u8; 4]>())?;
             let px = Arc::new(px);
             let weak = PlannedPixels::Packed(Arc::downgrade(&px));

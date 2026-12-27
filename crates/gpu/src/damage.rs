@@ -76,12 +76,7 @@ fn endpoints(old: &[Draw], now: &[Draw]) -> Change {
 
 impl Frame {
     pub(crate) fn snapshot(self: &Arc<Self>) -> Snapshot {
-        Snapshot {
-            frame: Arc::downgrade(self),
-            stack: self.stack.clone(),
-            size: (self.image.width, self.image.height),
-            levels: self.image.levels,
-        }
+        Snapshot { frame: Arc::downgrade(self), stack: self.stack.clone(), size: (self.image.width, self.image.height), levels: self.image.levels }
     }
 
     pub(crate) fn changed_since(&self, prior: &Snapshot) -> Change {

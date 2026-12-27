@@ -96,13 +96,7 @@ fn assert_fitted(img: &crate::Image, bg: [f32; 3], w: u32, h: u32) {
 fn constant_runs_preserve_both_rows_interior_alpha_edits_and_fractional_dither() {
     let mut img = crate::Image::new(320, 5);
     let bg = [1.0, 0.0, 0.0];
-    let colours = [
-        [166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0],
-        [0.0, 0.0, 1.0, 1.0],
-        [0.0; 4],
-        [0.5, 0.5, 0.5, 1.0],
-        [0.0, 1.0, 0.0, 1.0],
-    ];
+    let colours = [[166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4], [0.5, 0.5, 0.5, 1.0], [0.0, 1.0, 0.0, 1.0]];
     for (row, colour) in img.data.chunks_exact_mut(320).zip(colours) {
         row.fill(colour);
     }

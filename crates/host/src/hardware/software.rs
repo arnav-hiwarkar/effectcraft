@@ -335,9 +335,9 @@ impl Software {
             };
             format!(", trial signalled {mode}, {} workers requested, output bytes may change", layout.workers())
         });
-        let scale = self.fixed_denom().map_or_else(String::new, |d| {
-            format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height)
-        });
+        let scale = self
+            .fixed_denom()
+            .map_or_else(String::new, |d| format!(", trial signalled 8/{d}, coded {coded_width}×{}, output {}×{}", r.height, r.width, r.height));
         let rate = match request.provider.fixed_qp() {
             Some(qp) => format!("fixed luma QP {qp}, up to two exact picture states eligible"),
             None => format!("{} kbps requested", request.target_kbps),
@@ -882,10 +882,7 @@ impl HardwareJob for Job<'_> {
     fn accepts_shared_i420(&self) -> bool {
         // Held HEVC compares the immutable input itself. AV1 lending
         // requires the ordinary pipe, outside loop and SVT transports.
-        let svt = matches!(
-            self.samples.provider,
-            Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_)
-        );
+        let svt = matches!(self.samples.provider, Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_));
         matches!(self.stream, Session::Running(_))
             && (self.samples.provider.is_hevc() || (!svt && matches!(self.stream, Session::Running(holds::Session::Pipe { .. }))))
     }

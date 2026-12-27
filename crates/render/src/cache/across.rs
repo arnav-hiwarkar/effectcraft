@@ -119,10 +119,7 @@ impl Renderer<'_> {
         }
         let mut cuts = Vec::with_capacity(2 * comp.layers.len());
         for layer in &comp.layers {
-            if !super::held::fixed_source(layer, false)
-                || looks_elsewhere(layer)
-                || layer.props.any_prop(&mut |p| !p.keys.is_empty() || p.has_expression())
-            {
+            if !super::held::fixed_source(layer, false) || looks_elsewhere(layer) || layer.props.any_prop(&mut |p| !p.keys.is_empty() || p.has_expression()) {
                 return None;
             }
             cuts.extend([layer.in_point, layer.out_point]);

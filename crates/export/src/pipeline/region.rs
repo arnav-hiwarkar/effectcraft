@@ -444,10 +444,7 @@ fn a_spatial_step_between_grades_never_reads_a_clipped_backdrop() {
     let settings = RenderSettings::default();
     let crop = Crop { enabled: true, top: 13, left: 17, right: 47, bottom: 39, ..Default::default() };
     let output = OutputModule { crop, ..OutputModule::for_format(OutputFormat::Hevc) };
-    let spatial = effectcraft_effects::registry()
-        .iter()
-        .map(|s| s.id)
-        .filter(|id| id.starts_with("ec.blur.") || id.contains("glow") || id.contains("displac"));
+    let spatial = effectcraft_effects::registry().iter().map(|s| s.id).filter(|id| id.starts_with("ec.blur.") || id.contains("glow") || id.contains("displac"));
     for effect in spatial.chain(["ec.time.echo", "unknown.effect"]) {
         let (project, id) = graded_artwork(effect, true);
         let job = job(&project, id, &settings, &output);

@@ -164,12 +164,7 @@ pub(super) fn open<'a>(
     let hold = preset.static_delivery().then(|| hold::Plan::reserve(request)).transpose()?;
     let frames = if hold.is_some() { request.keyint } else { request.frames };
     let number = if ffmpeg || hold.is_some() { Preset::P8 as u32 } else { preset as u32 };
-    let binary = if ffmpeg {
-        pinned_ffmpeg_sidecar(&install, digest)
-    } else {
-        pinned_svt_sidecar(&install, digest)
-    }
-    .map_err(declined)?;
+    let binary = if ffmpeg { pinned_ffmpeg_sidecar(&install, digest) } else { pinned_svt_sidecar(&install, digest) }.map_err(declined)?;
     let ring = Ring::new(request.width, request.height, frames).map_err(declined)?;
     let mut peer = Peer::start(binary, &ring, stop).map_err(declined)?;
     // SVT 4's level of parallelism is a level, not a thread count.

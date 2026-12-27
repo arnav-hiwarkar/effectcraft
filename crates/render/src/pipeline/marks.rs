@@ -40,10 +40,7 @@ impl Renderer<'_> {
                 return None;
             }
             let params = self.effect_params(ctx, layer, tail);
-            if !(0.0..=20.0).contains(&params.f("radius"))
-                || !(0.0..=255.0).contains(&params.f("intensity"))
-                || params.e("glowOperation") != 1
-            {
+            if !(0.0..=20.0).contains(&params.f("radius")) || !(0.0..=255.0).contains(&params.f("intensity")) || params.e("glowOperation") != 1 {
                 return None;
             }
             true

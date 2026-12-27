@@ -155,8 +155,11 @@ impl Clip {
         let file = mkv::open(src)?;
         let [track] = file.tracks.as_slice() else { return Err("expected one Matroska track".into()) };
         let params = track.codec_params();
-        if track.kind != mkv::TrackKind::Video || params.codec != CodecId::Ffv1 || (params.width, params.height) != (Some(self.width), Some(self.height))
-            || track.samples.len() != count || file.duration_ns() != Some(count as u64 * FRAME_NS)
+        if track.kind != mkv::TrackKind::Video
+            || params.codec != CodecId::Ffv1
+            || (params.width, params.height) != (Some(self.width), Some(self.height))
+            || track.samples.len() != count
+            || file.duration_ns() != Some(count as u64 * FRAME_NS)
         {
             return Err("wrong FFV1 track or frame count".into());
         }
@@ -168,7 +171,8 @@ impl Clip {
         let decoder = ffv1::Decoder::new(&params.extradata, self.width, self.height)?;
         for (i, sample) in track.samples.iter().enumerate() {
             let scale = i128::from(file.info.timestamp_scale);
-            if !sample.keyframe || i128::from(sample.pts) * scale != i as i128 * i128::from(FRAME_NS)
+            if !sample.keyframe
+                || i128::from(sample.pts) * scale != i as i128 * i128::from(FRAME_NS)
                 || u128::from(sample.duration) * u128::from(file.info.timestamp_scale) != u128::from(FRAME_NS)
             {
                 return Err("FFV1 keyframe or timing mismatch".into());
@@ -185,27 +189,40 @@ impl Clip {
         let file = mov::open(src)?;
         let [track] = file.tracks.as_slice() else { return Err("expected one MOV track".into()) };
         let [entry] = track.entries.as_slice() else { return Err("unexpected sample description count".into()) };
-        if !file.is_quicktime || track.kind != mov::TrackKind::Video || entry.format.0 != *b"apcn" || track.samples.len() != count
-            || !track.edits.is_empty() || track.timescale == 0 || file.timescale == 0 || file.duration.checked_mul(25) != Some(count as u64 * u64::from(file.timescale))
+        if !file.is_quicktime
+            || track.kind != mov::TrackKind::Video
+            || entry.format.0 != *b"apcn"
+            || track.samples.len() != count
+            || !track.edits.is_empty()
+            || track.timescale == 0
+            || file.timescale == 0
+            || file.duration.checked_mul(25) != Some(count as u64 * u64::from(file.timescale))
         {
             return Err("wrong ProRes profile, frame count or clock".into());
         }
         let video = entry.video.as_ref().ok_or("missing ProRes video entry")?;
-        if (track.width, track.height) != (self.width, self.height) || (u32::from(video.width), u32::from(video.height)) != (self.width, self.height)
+        if (track.width, track.height) != (self.width, self.height)
+            || (u32::from(video.width), u32::from(video.height)) != (self.width, self.height)
             || video.color != Some(mov::ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 })
         {
             return Err("wrong ProRes presentation size or colour".into());
         }
         let mut worst = 0.0_f64;
         for (i, sample) in track.samples.iter().enumerate() {
-            if !sample.is_sync || sample.pts != sample.dts || sample.pts != i as i64 * i64::from(sample.duration)
+            if !sample.is_sync
+                || sample.pts != sample.dts
+                || sample.pts != i as i64 * i64::from(sample.duration)
                 || u64::from(sample.duration) * 25 != u64::from(track.timescale)
             {
                 return Err("ProRes keyframe or timing mismatch".into());
             }
             let f = prores::decode_frame(&file.read_sample(src, 0, i)?)?;
-            if (f.width, f.height) != (self.width, self.height) || f.bit_depth != 10 || f.chroma != prores::ChromaFormat::Yuv422
-                || f.alpha.is_some() || f.interlace != prores::Interlace::Progressive || f.color != prores::ColorInfo::default()
+            if (f.width, f.height) != (self.width, self.height)
+                || f.bit_depth != 10
+                || f.chroma != prores::ChromaFormat::Yuv422
+                || f.alpha.is_some()
+                || f.interlace != prores::Interlace::Progressive
+                || f.color != prores::ColorInfo::default()
             {
                 return Err("wrong ProRes picture layout or colour".into());
             }

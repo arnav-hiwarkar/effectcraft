@@ -1027,7 +1027,8 @@ impl<'a> Cx<'a> {
             loaded_frames: self.repeat_loaded.load(std::sync::atomic::Ordering::Relaxed),
             first_miss: self.repeat_miss.get().copied(),
         });
-        let movie_replay = matches!(self.job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::WebM);
+        let movie_replay =
+            matches!(self.job.output.format, OutputFormat::H264 | OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::ProRes | OutputFormat::WebM);
         let packet_replay = self.replay_plan.get().filter(|_| movie_replay).map(|&planned_frames| PacketReplay {
             planned_frames,
             muxed_frames: self.replay_written.load(std::sync::atomic::Ordering::Relaxed),
@@ -1125,7 +1126,9 @@ impl<'a> Cx<'a> {
                 if repeats > 0 {
                     label.push_str(&format!(", {repeats} files reused within this sequence"));
                 }
-                if self.job.output.format == OutputFormat::PngSequence && let Some(planned) = self.replay_plan.get() {
+                if self.job.output.format == OutputFormat::PngSequence
+                    && let Some(planned) = self.replay_plan.get()
+                {
                     let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
                     label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
                 }
@@ -2174,11 +2177,7 @@ impl<'a> Cx<'a> {
     /// Keep field weaving and dependency accounting common to both output paths.
     async fn render_sample(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Sample {
         let (img, clipped) = self.render_region(comp, i, on).await;
-        if clipped {
-            Sample::Cropped { img, visible: self.visible_size(comp) }
-        } else {
-            Sample::Full(img)
-        }
+        if clipped { Sample::Cropped { img, visible: self.visible_size(comp) } } else { Sample::Full(img) }
     }
 
     /// Return the woven source and whether the crop is already applied.
@@ -2728,9 +2727,7 @@ impl<'a> Cx<'a> {
     /// The mux may have consumed the original log. Require the saved copy
     /// to show the resized reference has no external or untracked inputs.
     fn exact_reads(&self, files: Option<&ReadFiles>) -> bool {
-        !self.output.resize.enabled
-            || self.kept.get().is_none()
-            || files.is_some_and(|f| f.is_complete() && f.is_empty() && !f.is_partial() && !f.is_unkeyed())
+        !self.output.resize.enabled || self.kept.get().is_none() || files.is_some_and(|f| f.is_complete() && f.is_empty() && !f.is_partial() && !f.is_unkeyed())
     }
 
     /// `draw` with the CPU `renderer`, noting what frame `k` was drawn from in a job that keeps
@@ -2905,11 +2902,7 @@ impl<'a> Cx<'a> {
             return None;
         }
         let drawn = batch.draw.clone();
-        let pictures = if batch.draw.is_empty() {
-            Vec::new()
-        } else {
-            self.draw_gop(comp, batch.draw, (Channels::Rgb, w, h), Input::Yuv420(to), false).await
-        };
+        let pictures = if batch.draw.is_empty() { Vec::new() } else { self.draw_gop(comp, batch.draw, (Channels::Rgb, w, h), Input::Yuv420(to), false).await };
         if !self.can_hold() {
             return None;
         }
@@ -3019,13 +3012,15 @@ impl<'a> Cx<'a> {
             && let Some((renderer, None)) = self.byte_renderer(comp, w, h, false)
         {
             let _end = self.job.accel.map(effectcraft_render::passes::CpuFrameEnd);
-            return self.drawn_noting(k, &renderer, |r| {
-                if let Some(hit) = self.preview(r, t) {
-                    let pixels = hit.packed_with(Pack::Over(comp.background), |rows| self.pack_rows::<Pixels>(input, rows, size));
-                    return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
-                }
-                r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| self.pack_rows::<Pixels>(input, rows, size))
-            }).map_err(Sample::Full);
+            return self
+                .drawn_noting(k, &renderer, |r| {
+                    if let Some(hit) = self.preview(r, t) {
+                        let pixels = hit.packed_with(Pack::Over(comp.background), |rows| self.pack_rows::<Pixels>(input, rows, size));
+                        return Ok(pixels.unwrap_or_else(|rgba| Pixels::from_bytes(input, rgba, size)));
+                    }
+                    r.comp_frame_cpu_over_with(self.job.comp, t, comp.background, |rows| self.pack_rows::<Pixels>(input, rows, size))
+                })
+                .map_err(Sample::Full);
         }
         Err(effectcraft_render::passes::block_on(self.render_sample(comp, k, on)))
     }
@@ -4601,9 +4596,8 @@ mod tests {
         let rate = FrameRate::FPS_25;
         let mut comp = Comp::new(16, 8, rate, Tick::from_seconds_f64(1.0));
         let mut card = build::layer(&mut project, &comp, "Indexed", LayerSource::Shape, (16, 8), None);
-        card.props.prop_mut("transform/opacity").unwrap().keys = [0, 4, 8, 12]
-            .map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0 - k as f64)))
-            .to_vec();
+        card.props.prop_mut("transform/opacity").unwrap().keys =
+            [0, 4, 8, 12].map(|k| Keyframe::new(rate.tick_of(k), Value::Scalar(100.0 - k as f64))).to_vec();
         comp.layers.push(card);
         let id = project.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
         let dir = tempfile::tempdir().unwrap();
@@ -5767,10 +5761,8 @@ mod tests {
             layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(71.0);
             comp.layers.push(layer);
         }
-        comp.layers[0].props.prop_mut("transform/position").unwrap().keys = vec![
-            Keyframe::new(Tick::ZERO, Value::Vec3([5.5, 8.5, 0.0])),
-            Keyframe::new(rate.tick_of(6), Value::Vec3([77.25, 34.0, 0.0])),
-        ];
+        comp.layers[0].props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3([5.5, 8.5, 0.0])), Keyframe::new(rate.tick_of(6), Value::Vec3([77.25, 34.0, 0.0]))];
         let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
             project.settings.bit_depth = depth;
@@ -6875,11 +6867,11 @@ mod tests {
             *p = [i as f32 - 90.5, -0.0, f32::from_bits(0x7fc0_0000 + i as u32), (i % 5) as f32 / 4.0];
         }
         for (top, left, bottom, right, reuse) in [
-            (0, 0, 1, 0, true),   // truncate only
-            (1, 0, 1, 0, true),   // overlapping contiguous rows
-            (0, 1, 0, 1, true),   // overlap within a row
-            (1, 0, 0, 1, true),   // different strides
-            (3, 4, 4, 2, false),  // retaining the source would waste space
+            (0, 0, 1, 0, true),  // truncate only
+            (1, 0, 1, 0, true),  // overlapping contiguous rows
+            (0, 1, 0, 1, true),  // overlap within a row
+            (1, 0, 0, 1, true),  // different strides
+            (3, 4, 4, 2, false), // retaining the source would waste space
             (-1, 2, 3, -2, false),
             (1, -2, -1, 2, false),
             (0, 17, 0, 0, false),

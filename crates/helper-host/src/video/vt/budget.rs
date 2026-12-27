@@ -222,10 +222,7 @@ mod tests {
         let run = |key, tail| {
             let mut trial = Trial::new(&scalar([3, 1], 2, 1000));
             trial.observe(&Verdict::Packets { job: 1, frame: Some(0), slot: Some(0), packets: vec![] }, "")?;
-            let packets = vec![
-                Packet { offset: 0, len: 900, pts: 0, dts: 0, key },
-                Packet { offset: 900, len: tail, pts: 1, dts: 1, key: false },
-            ];
+            let packets = vec![Packet { offset: 0, len: 900, pts: 0, dts: 0, key }, Packet { offset: 900, len: tail, pts: 1, dts: 1, key: false }];
             trial.observe(&Verdict::Packets { job: 1, frame: None, slot: None, packets }, "")
         };
         assert!(run(true, 100).is_ok());

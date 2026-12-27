@@ -630,14 +630,7 @@ mod tests {
 
     #[test]
     fn touching_fades_keep_distinct_coverage_groups_in_each_tile() {
-        let look = effectcraft_effects::TextLook {
-            display: 2,
-            fill: [1.0; 4],
-            stroke: [0.5; 4],
-            stroke_w: 2.0,
-            on_original: false,
-            opacity: 0.25,
-        };
+        let look = effectcraft_effects::TextLook { display: 2, fill: [1.0; 4], stroke: [0.5; 4], stroke_w: 2.0, on_original: false, opacity: 0.25 };
         let pass = |x, opacity| TextPass {
             polys: vec![vec![[x, 7.0], [x + 3.0, 7.0], [x, 10.0]]],
             r: 0.875,

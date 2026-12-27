@@ -101,9 +101,7 @@ impl StandIn {
             VideoRequest::Hello { frames, .. } => self.hello(&frames),
             VideoRequest::EncodeOpen(open) => self.open(open),
             VideoRequest::EncodeFrame { job, frame, slot, planes } => self.frame(job, frame, slot, &planes),
-            VideoRequest::EncodeSurface { job, frame, .. }
-            | VideoRequest::SurfacePatch { job, frame, .. }
-            | VideoRequest::RepeatSurface { job, frame, .. } => {
+            VideoRequest::EncodeSurface { job, frame, .. } | VideoRequest::SurfacePatch { job, frame, .. } | VideoRequest::RepeatSurface { job, frame, .. } => {
                 say(&VideoReply::Error { job, frame: Some(frame), code: ErrorCode::Unsupported, message: "only planar input was advertised".into() });
             }
             VideoRequest::EncodeFlush { job, out } => self.flush(job, out),
@@ -883,11 +881,7 @@ fn strict_diskless_refusal_replays_only_closed_quality_groups_by_default() {
 #[test]
 fn declined_hevc_can_replay_a_cold_hold_then_use_disk_history() {
     let name = "declined_hevc_can_replay_a_cold_hold_then_use_disk_history";
-    let env = [
-        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
-        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
-        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
-    ];
+    let env = [("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"), ("EFFECTCRAFT_TESSERA_REPEATS", "0"), ("EFFECTCRAFT_SPLICE_REPLAY", "1")];
     isolated(name, None, &env, || {
         let (dir, path) = earlier();
         let cache = DiskCache::open(dir.path().join("cache"), 1 << 26).unwrap();
@@ -988,11 +982,7 @@ fn a_hidden_alpha_matte_pulse_interrupts_fallback_replay() {
     use effectcraft_project::{MatteKind, TrackMatte};
 
     let name = "a_hidden_alpha_matte_pulse_interrupts_fallback_replay";
-    let env = [
-        ("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"),
-        ("EFFECTCRAFT_TESSERA_REPEATS", "0"),
-        ("EFFECTCRAFT_SPLICE_REPLAY", "1"),
-    ];
+    let env = [("EFFECTCRAFT_TESSERA_EVEN_GROUPS", "0"), ("EFFECTCRAFT_TESSERA_REPEATS", "0"), ("EFFECTCRAFT_SPLICE_REPLAY", "1")];
     isolated(name, None, &env, || {
         let (dir, path) = earlier();
         let (mut project, comp) = project();

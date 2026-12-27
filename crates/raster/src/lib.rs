@@ -755,15 +755,7 @@ mod tests {
         for (i, pixel) in img.data.iter_mut().enumerate() {
             *pixel = [i as f32 - 1.0, -0.0, f32::from_bits(0x7fc00003), (i % 3) as f32 * 0.5];
         }
-        for (x, y, w, h) in [
-            (0, 1, 7, 3),
-            (3, 1, 3, 4),
-            (-2, 3, 11, 3),
-            (5, -1, 4, 8),
-            (i64::MAX, i64::MIN, 3, 2),
-            (1, 1, 0, 3),
-            (0, 0, 5, 0),
-        ] {
+        for (x, y, w, h) in [(0, 1, 7, 3), (3, 1, 3, 4), (-2, 3, 11, 3), (5, -1, 4, 8), (i64::MAX, i64::MIN, 3, 2), (1, 1, 0, 3), (0, 0, 5, 0)] {
             let result = img.crop(x, y, w, h);
             assert_eq!((result.width, result.height), (w, h));
             for j in 0..h {
@@ -781,16 +773,7 @@ mod tests {
         for (i, px) in source.data.iter_mut().enumerate() {
             *px = [i as f32, -1.0, 2.0, 0.5];
         }
-        for (x, y, w, h) in [
-            (i64::MIN, 1, 5, 2),
-            (1, i64::MAX, 2, 5),
-            (-3, 2, 15, 7),
-            (1, -3, 4, 4),
-            (3, 0, 0, 4),
-            (0, 7, 9, 0),
-            (0, 1, 9, 6),
-            (1, 0, 8, 7),
-        ] {
+        for (x, y, w, h) in [(i64::MIN, 1, 5, 2), (1, i64::MAX, 2, 5), (-3, 2, 15, 7), (1, -3, 4, 4), (3, 0, 0, 4), (0, 7, 9, 0), (0, 1, 9, 6), (1, 0, 8, 7)] {
             let borrowed = source.crop(x, y, w, h);
             let owned = source.clone().into_crop(x, y, w, h);
             assert_eq!(owned, borrowed);

@@ -10,20 +10,8 @@ use effectcraft_effects::Buf;
 use effectcraft_raster::{AuxChannels, Image};
 
 /// Compute entry points in `kernels.wgsl` (one pipeline each).
-const ENTRIES: &[&str] = &[
-    "warp_blend",
-    "blend_full",
-    "matte",
-    "preserve",
-    "knockout",
-    "blend_beside",
-    "channel_mix",
-    "quantize",
-    "convert",
-    "half",
-    "adjust_mix",
-    "fill",
-];
+const ENTRIES: &[&str] =
+    &["warp_blend", "blend_full", "matte", "preserve", "knockout", "blend_beside", "channel_mix", "quantize", "convert", "half", "adjust_mix", "fill"];
 
 /// Depth of field shares the base module but only Classic 3D runs use these pipelines.
 const BOKEH_ENTRIES: &[&str] = &["bokeh_boost", "bokeh_prefix", "bokeh_gather"];
@@ -2364,9 +2352,11 @@ impl<'g> Enc<'g> {
     /// images another encoder could still be reading.
     pub(crate) fn private_canvas(&self, img: &mut GpuImage) -> bool {
         self.owner != UPLOAD_OWNER
-            && img._lease.as_mut().and_then(Arc::get_mut).is_some_and(|lease| {
-                lease.owner == self.owner && !*lease.escaped.get_mut() && std::ptr::eq(lease.pool.as_ptr(), Arc::as_ptr(&self.g.pool))
-            })
+            && img
+                ._lease
+                .as_mut()
+                .and_then(Arc::get_mut)
+                .is_some_and(|lease| lease.owner == self.owner && !*lease.escaped.get_mut() && std::ptr::eq(lease.pool.as_ptr(), Arc::as_ptr(&self.g.pool)))
     }
 
     /// Steps (dispatches, copies, mip passes) recorded since the last submit.

@@ -207,17 +207,7 @@ impl Video {
             scales.push(Scale { size: (w, h), quality, pixels: Arc::default() });
             Some(slot)
         };
-        Ok(Self {
-            first,
-            track: video,
-            encoder,
-            scale,
-            packet_room: (4 * padded) as usize,
-            pending: None,
-            group: vec![],
-            mux: vec![],
-            _working_set: permit,
-        })
+        Ok(Self { first, track: video, encoder, scale, packet_room: (4 * padded) as usize, pending: None, group: vec![], mux: vec![], _working_set: permit })
     }
 
     fn encode(&mut self, scales: &[Scale], pixels: LadderInput<'_>, index: u64, key: bool, limit: usize) -> Option<Packet> {
@@ -264,11 +254,8 @@ impl EncodedAudio {
         let mix = &*mix;
         // Keep one result slot per audio run, including the leader's
         // soundtrack and silent runs, so drain can use the same indices.
-        let tracks: Vec<_> = rungs
-            .chunk_by_mut(Rung::same_sound)
-            .filter_map(|run| run.first_mut())
-            .map(|r| independent(r).then_some(&mut r.writer.audio))
-            .collect();
+        let tracks: Vec<_> =
+            rungs.chunk_by_mut(Rung::same_sound).filter_map(|run| run.first_mut()).map(|r| independent(r).then_some(&mut r.writer.audio)).collect();
         let packets = job.timed(Phase::Audio, || {
             tracks
                 .into_par_iter()

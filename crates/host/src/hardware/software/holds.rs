@@ -43,11 +43,7 @@ impl Alternate {
         if bytes > limit {
             return None;
         }
-        let grant = if accounted {
-            Some(resources::try_acquire(0, bytes, 0)?)
-        } else {
-            None
-        };
+        let grant = if accounted { Some(resources::try_acquire(0, bytes, 0)?) } else { None };
         Some(Self { entry, _grant: grant })
     }
 }
@@ -237,9 +233,7 @@ impl Holds {
 
     /// False leaves this picture unconsumed for the continuous encoder.
     fn submit(&mut self, input: Input<'_>, encode: impl FnOnce(&Self) -> Result<Vec<u8>, Failure>) -> Result<bool, Failure> {
-        self.submit_with(input, encode, |entry| {
-            Alternate::retain(entry, EXTRA_BYTES, resources::enabled() || effectcraft_export::credits::enabled())
-        })
+        self.submit_with(input, encode, |entry| Alternate::retain(entry, EXTRA_BYTES, resources::enabled() || effectcraft_export::credits::enabled()))
     }
 
     fn submit_with(
@@ -320,10 +314,7 @@ mod tests {
     fn cached_mp4_sample_requires_an_idr_and_the_trial_parameter_sets() {
         // Synthetic NAL headers for the host conversion boundary.
         let unit = |pps: u8, kind: u8| {
-            [(35, 1), (32, 2), (33, 3), (34, pps), (kind, 0x80)]
-                .into_iter()
-                .flat_map(|(ty, payload)| [0, 0, 1, ty << 1, 1, payload])
-                .collect::<Vec<u8>>()
+            [(35, 1), (32, 2), (33, 3), (34, pps), (kind, 0x80)].into_iter().flat_map(|(ty, payload)| [0, 0, 1, ty << 1, 1, payload]).collect::<Vec<u8>>()
         };
         let mut trial = Samples::new(Provider::KvazaarHevcFixed(20));
         let (expected, _) = trial.convert_hevc(&unit(4, 19)).unwrap();

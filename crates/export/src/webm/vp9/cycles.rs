@@ -218,15 +218,7 @@ mod tests {
         // final B must still use timeline group 2, never group 1.
         let hits = [Hit { at: 3, source: 0, captured: 3 }, Hit { at: 9, source: 0, captured: 6 }, Hit { at: 12, source: 3, captured: 6 }];
         let (mut groups, _) = schedule(&hits, 3, 5, 1 << 16).unwrap();
-        let mut key = Frame {
-            ms: 0,
-            track: 1,
-            key: true,
-            prev_ms: None,
-            data: vec![0x82, 0x49, 0x83, 0x42, 1],
-            alpha: None,
-            discard_ns: 0,
-        };
+        let mut key = Frame { ms: 0, track: 1, key: true, prev_ms: None, data: vec![0x82, 0x49, 0x83, 0x42, 1], alpha: None, discard_ns: 0 };
         let mut room = key.data.len() - 1;
         assert_eq!(groups[0].append(0, false, &key, &mut room), Err(ReplayMiss::Storage));
         assert!(groups[0].packets.is_empty());

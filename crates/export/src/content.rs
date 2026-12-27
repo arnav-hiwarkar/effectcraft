@@ -233,9 +233,8 @@ impl Walk<'_, '_> {
             self.nodes = self.nodes.checked_sub(layer.props.children.len())?;
             let mut classes = Classes::default();
             let item = layer.source.item().and_then(|id| job.project.item(id));
-            let proxy = item.and_then(|it| {
-                it.proxy.as_ref().filter(|p| settings.proxy_use.uses(matches!(it.kind, ItemKind::Comp(_)), p.enabled) && p.footage.has_video)
-            });
+            let proxy = item
+                .and_then(|it| it.proxy.as_ref().filter(|p| settings.proxy_use.uses(matches!(it.kind, ItemKind::Comp(_)), p.enabled) && p.footage.has_video));
             if let Some(proxy) = proxy {
                 classes.insert(Class::Footage);
                 if proxy.footage.missing {
@@ -324,8 +323,16 @@ impl Walk<'_, '_> {
                 };
                 classes.insert(match effect.as_str() {
                     "ec.generate.gradientramp" | "ec.generate.fourcolor" | "ec.vr.colorgradients" => Class::Gradient,
-                    "ec.noise.noise" | "ec.noise.noisealpha" | "ec.noise.noisehls" | "ec.noise.noisehlsauto" | "ec.noise.fractal"
-                    | "ec.noise.turbulent" | "ec.noise.curlnoise" | "ec.noise.addgrain" | "ec.noise.matchgrain" | "ec.generate.fractal"
+                    "ec.noise.noise"
+                    | "ec.noise.noisealpha"
+                    | "ec.noise.noisehls"
+                    | "ec.noise.noisehlsauto"
+                    | "ec.noise.fractal"
+                    | "ec.noise.turbulent"
+                    | "ec.noise.curlnoise"
+                    | "ec.noise.addgrain"
+                    | "ec.noise.matchgrain"
+                    | "ec.generate.fractal"
                     | "ec.vr.fractalnoise" => Class::Noise,
                     _ => Class::Unknown,
                 });

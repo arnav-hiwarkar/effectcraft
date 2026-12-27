@@ -28,7 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = ItemId(id.parse()?);
     let comp = session.project.comp(id).ok_or("unknown composition ID")?;
     let settings = &session.project.settings;
-    if settings.bit_depth != BitDepth::Bpc8 || !matches!(settings.working_space.and(settings.output_space), None | Some(ColorSpace::Rec709 | ColorSpace::Srgb)) {
+    if settings.bit_depth != BitDepth::Bpc8 || !matches!(settings.working_space.and(settings.output_space), None | Some(ColorSpace::Rec709 | ColorSpace::Srgb))
+    {
         return Err("requires an 8-bit composition with Rec.709-compatible output".into());
     }
     soft::admit(&session.project, comp)?;
@@ -63,11 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if image.data.iter().any(|px| px[3] != 1.0 || px.iter().any(|c| !c.is_finite())) {
             return Err(format!("transparency or invalid pixel at frame {i}").into());
         }
-        let planes = if (rw, rh) == (w, h) {
-            Yuv420::default().over_pairs(&image, comp.background)
-        } else {
-            restore::i420(&image, w, h).map(Frame420::Bits8)
-        };
+        let planes = if (rw, rh) == (w, h) { Yuv420::default().over_pairs(&image, comp.background) } else { restore::i420(&image, w, h).map(Frame420::Bits8) };
         let Some(Frame420::Bits8(p)) = planes else {
             return Err("unable to produce limited-range I420".into());
         };

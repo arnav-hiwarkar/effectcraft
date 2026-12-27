@@ -114,7 +114,11 @@ impl Point {
         match (self.bitrate_kbps, self.vt_quality_permille) {
             (0, Some(1..=1000)) => budget::Budget::new(self).validate(),
             (n, None) if n == self.fallback_kbps && n <= i32::MAX as u32 / 1000 => {
-                if self.frames.is_some() { budget::Budget::new(self).validate() } else { Ok(()) }
+                if self.frames.is_some() {
+                    budget::Budget::new(self).validate()
+                } else {
+                    Ok(())
+                }
             }
             _ => Err("request the original average or VT quality 1..1000 with zero bitrate"),
         }

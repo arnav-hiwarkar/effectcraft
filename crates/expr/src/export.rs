@@ -167,7 +167,9 @@ impl Graph {
             Req::Xform { .. } if graph.direct_transform[i] => Some(transform(ctx.layer_matrices(layer))),
             // Use the renderer's exact stretch, protected-region and key
             // mapping. A scripted remap must still run outside this VM.
-            Req::SourceTime { .. } if layer.props.get("timeRemap").is_none_or(|p| foresee::plain(layer, p)) => Some(Resp::Num(ctx.source_time(layer).seconds())),
+            Req::SourceTime { .. } if layer.props.get("timeRemap").is_none_or(|p| foresee::plain(layer, p)) => {
+                Some(Resp::Num(ctx.source_time(layer).seconds()))
+            }
             Req::SourceRect { .. } => match layer.source {
                 LayerSource::Solid { .. } | LayerSource::Footage { .. } | LayerSource::Comp { .. } | LayerSource::Null => {
                     Some(Resp::nums(source_dimensions(&ctx, layer)))

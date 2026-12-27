@@ -6653,11 +6653,7 @@ mod tests {
         let bytes = generated_two_frame_ts();
         let parsed = mpegts::open(bytes.as_slice()).unwrap();
         let unit = parsed.streams[0].units[0];
-        for stamps in [
-            [Some(-2), Some(0), Some(0), Some(4), Some(8)],
-            [None, Some(4), Some(0), Some(4), Some(-2)],
-            [None, None, None, None, None],
-        ] {
+        for stamps in [[Some(-2), Some(0), Some(0), Some(4), Some(8)], [None, Some(4), Some(0), Some(4), Some(-2)], [None, None, None, None, None]] {
             let mut units = [unit; 5];
             for (u, pts) in units.iter_mut().zip(stamps) {
                 u.pts = pts;

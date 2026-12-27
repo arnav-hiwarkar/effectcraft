@@ -120,10 +120,8 @@ fn foreground_equality_cannot_hide_a_rotating_matte_or_a_moving_backdrop() {
         let comp = project.comp_mut(id).unwrap();
         comp.layers[0].props.prop_mut("transform/opacity").unwrap().keys.clear();
         if backdrop {
-            comp.layers[2].props.prop_mut("transform/position").unwrap().keys = [(9, 32.0), (10, 96.0), (11, 32.0)]
-                .into_iter()
-                .map(|(k, x)| Keyframe::new(RATE.tick_of(k), Value::Vec3([x, 24.0, 0.0])))
-                .collect();
+            comp.layers[2].props.prop_mut("transform/position").unwrap().keys =
+                [(9, 32.0), (10, 96.0), (11, 32.0)].into_iter().map(|(k, x)| Keyframe::new(RATE.tick_of(k), Value::Vec3([x, 24.0, 0.0]))).collect();
         } else {
             comp.layers[0].props.prop_mut("transform/rotation").unwrap().keys =
                 [(9, 0.0), (10, 90.0), (11, 0.0)].into_iter().map(|(k, r)| Keyframe::new(RATE.tick_of(k), Value::Scalar(r))).collect();

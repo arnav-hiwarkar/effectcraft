@@ -21,12 +21,7 @@ impl Image {
     /// belong to the cropped image. A tap must lie inside both the crop and
     /// the original image to contribute, including when the crop adds padding.
     /// The caller handles large reductions requiring a prefilter.
-    pub fn bicubic_crop_sampler(
-        &self,
-        (left, top): (i32, i32),
-        (cw, ch): (u32, u32),
-        (w, h): (u32, u32),
-    ) -> Option<BicubicCrop<'_>> {
+    pub fn bicubic_crop_sampler(&self, (left, top): (i32, i32), (cw, ch): (u32, u32), (w, h): (u32, u32)) -> Option<BicubicCrop<'_>> {
         if [cw, ch, w, h].contains(&0) || self.data.len() != (self.width as usize).checked_mul(self.height as usize)? {
             return None;
         }
@@ -180,12 +175,9 @@ mod tests {
         ] {
             src.set(x, y, p);
         }
-        for ((left, top), (cw, ch), (w, h)) in [
-            ((2, 3), (191, 101), (151, 81)),
-            ((-7, -3), (214, 113), (321, 207)),
-            ((300, -1), (99, 95), (97, 93)),
-            ((0, 0), (195, 107), (203, 163)),
-        ] {
+        for ((left, top), (cw, ch), (w, h)) in
+            [((2, 3), (191, 101), (151, 81)), ((-7, -3), (214, 113), (321, 207)), ((300, -1), (99, 95), (97, 93)), ((0, 0), (195, 107), (203, 163))]
+        {
             let plan = src.bicubic_crop_sampler((left, top), (cw, ch), (w, h)).ok_or("missing plan")?;
             let active: usize = (0..h as usize).map(|y| plan.active_columns(y).len()).sum();
             assert!(active * 10 < w as usize * h as usize);

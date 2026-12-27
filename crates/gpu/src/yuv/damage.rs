@@ -370,11 +370,8 @@ mod tests {
         s.push(base);
         let mut card = s.solid([0.95, 0.21, 0.49], 5, 5);
         let times = [0.0, 0.25, 0.5].map(Tick::from_seconds_f64);
-        card.props.prop_mut("transform/position").unwrap().keys = vec![
-            Keyframe::new(times[0], v3(10.5, 55.5)),
-            Keyframe::new(times[1], v3(72.5, 55.5)),
-            Keyframe::new(times[2], v3(96.5, 60.5)),
-        ];
+        card.props.prop_mut("transform/position").unwrap().keys =
+            vec![Keyframe::new(times[0], v3(10.5, 55.5)), Keyframe::new(times[1], v3(72.5, 55.5)), Keyframe::new(times[2], v3(96.5, 60.5))];
         s.push(card);
         let cache = LayerCache::new(8 << 20);
         let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, motion_blur: false, ..Default::default() });

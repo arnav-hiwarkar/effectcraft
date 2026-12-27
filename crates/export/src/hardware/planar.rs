@@ -51,8 +51,7 @@ impl SharedI420 {
     /// A positive result proves identical immutable Y, U and V storage.
     /// Different owners can still have equal samples.
     pub fn same_storage(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || matches!((&*self.0, &*other.0), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b))
+        Arc::ptr_eq(&self.0, &other.0) || matches!((&*self.0, &*other.0), (Pixels::Held420(a), Pixels::Held420(b)) if Arc::ptr_eq(a, b))
     }
 
     /// Y, U and V in display row order, with no row padding.

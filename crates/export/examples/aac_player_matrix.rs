@@ -60,12 +60,8 @@ impl Case {
         let comp = project.add_item("Timing", Label::Red, None, ItemKind::Comp(comp.into()));
         let time_span = TimeSpan::Custom { start: self.rate.tick_of(1), end: self.rate.tick_of(self.frames + 1) };
         let settings = RenderSettings { time_span, frame_rate: Some(self.rate), ..Default::default() };
-        let output = OutputModule {
-            audio: AudioOutput::On,
-            audio_channels: self.channels,
-            audio_sample_rate: self.hz,
-            ..OutputModule::for_format(self.format)
-        };
+        let output =
+            OutputModule { audio: AudioOutput::On, audio_channels: self.channels, audio_sample_rate: self.hz, ..OutputModule::for_format(self.format) };
         fs::create_dir(dir)?;
         let path = dir.join("markers.mp4");
         let job = Job {

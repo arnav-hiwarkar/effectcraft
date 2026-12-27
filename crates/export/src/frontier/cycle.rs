@@ -87,11 +87,7 @@ impl Cycle {
         // The even-padded RGB row takes at most the RGBA input stride.
         // Keep picture reuse available when both allocations won't fit.
         let packets = payload.checked_add(size_of::<Packet>() + size_of::<OnceLock<Arc<Packet>>>() + 128)?.checked_mul(unique)?;
-        let (charge, packet_count) = if raw && let Some(charge) = bytes.checked_add(packets).and_then(admit) {
-            (charge, unique)
-        } else {
-            (admit(bytes)?, 0)
-        };
+        let (charge, packet_count) = if raw && let Some(charge) = bytes.checked_add(packets).and_then(admit) { (charge, unique) } else { (admit(bytes)?, 0) };
         let pictures = (0..unique).map(|_| OnceLock::new()).collect();
         let raw = (0..packet_count).map(|_| OnceLock::new()).collect();
         Some(Self { slots, pictures, raw, size: (w, h), hits: AtomicU64::new(0), _charge: charge })

@@ -594,15 +594,10 @@ impl InputTraffic {
         let offered = if self.direct { "planar or semiplanar" } else { "planar" };
         let source = if self.depth == 10 && self.render == BitDepth::Bpc8 { "8 bpc render, byte-derived 10-bit codes" } else { self.render.label() };
         let transferred = (accepted * bytes).saturating_sub(u128::from(saved));
-        let density = if saved == 0 {
-            density
-        } else {
-            format!("{:.3} B/px", transferred as f64 / (accepted * u128::from(self.pixels)) as f64)
-        };
+        let density = if saved == 0 { density } else { format!("{:.3} B/px", transferred as f64 / (accepted * u128::from(self.pixels)) as f64) };
         let mut summary = format!(
             "planned {} frames at {} bits ({offered}, source {source}), submitted {planar} planar and {surface} {layout}, {transferred} input bytes ({density})",
-            self.expected,
-            self.depth
+            self.expected, self.depth
         );
         if planar_saved != 0 {
             summary.push_str(&format!(", {planar_saved} input bytes avoided by planar patches"));
@@ -903,10 +898,8 @@ impl Hardware<'_> {
         let checked = self.samples.check(packets).and_then(|packets| {
             for (i, packet) in packets.iter().enumerate() {
                 let keep_prior = self.samples.reorder > 0 && (!first || i != 0);
-                let slice = self
-                    .headers
-                    .parse(&packet.data, &mut self.readback, self.cqp, keep_prior)
-                    .map_err(|why| format!("invalid video slice header: {why}"))?;
+                let slice =
+                    self.headers.parse(&packet.data, &mut self.readback, self.cqp, keep_prior).map_err(|why| format!("invalid video slice header: {why}"))?;
                 if let Some(b1) = &mut self.b1 {
                     b1.observe(packet, slice.as_ref(), self.rate)?;
                 } else if self.job.uses_hardware_api() {
@@ -1042,7 +1035,9 @@ impl VideoEncoder for Hardware<'_> {
             let packets = self.job.take_packets()?;
             return self.checked(packets, false);
         }
-        if let Some(baseline) = &self.baseline && index == self.samples.submitted {
+        if let Some(baseline) = &self.baseline
+            && index == self.samples.submitted
+        {
             let Some(current) = baseline.prepare(pixels, self.bit_depth, self.traffic.render) else {
                 self.traffic.patch_declined.fetch_add(1, Ordering::Relaxed);
                 return self.encode_with_priors(pixels, index, hints);
@@ -1118,7 +1113,10 @@ impl VideoEncoder for Hardware<'_> {
             if index == self.samples.submitted {
                 let same = previous.ptr_eq(&current);
                 let mut equal = false;
-                if !same && let Some(compare) = &mut self.compare && let Some(old) = previous.upgrade() {
+                if !same
+                    && let Some(compare) = &mut self.compare
+                    && let Some(old) = previous.upgrade()
+                {
                     if self.borrowed_patches {
                         if let Some(source) = index.checked_sub(1)
                             && let Some((prior, bytes)) = compare.surface_candidate(&old, pixels)

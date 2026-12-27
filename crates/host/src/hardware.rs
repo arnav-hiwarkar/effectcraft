@@ -58,11 +58,7 @@ impl VideoProvider {
     fn tuning_parts(self, mode: &str) -> Option<(&str, &str)> {
         let point = match self {
             Self::Vaapi if cfg!(target_os = "linux") => mode.strip_prefix("surface-")?,
-            Self::Amf | Self::Qsv => mode
-                .strip_prefix("hold-")
-                .or_else(|| mode.strip_prefix("clone-"))
-                .or_else(|| mode.strip_prefix("b1-"))
-                .unwrap_or(mode),
+            Self::Amf | Self::Qsv => mode.strip_prefix("hold-").or_else(|| mode.strip_prefix("clone-")).or_else(|| mode.strip_prefix("b1-")).unwrap_or(mode),
             _ => return None,
         };
         point.split_once('-')
@@ -252,7 +248,8 @@ impl std::str::FromStr for VideoAdapter {
             } else if name.eq_ignore_ascii_case("vt") {
                 VideoProvider::VideoToolbox
             } else {
-                VideoProvider::advertised(name).ok_or("expected vt, nvenc, amf, qsv, vaapi, vaapi-hold, mf, mf-b1, mf-compact or mf-hold for a live video probe")?
+                VideoProvider::advertised(name)
+                    .ok_or("expected vt, nvenc, amf, qsv, vaapi, vaapi-hold, mf, mf-b1, mf-compact or mf-hold for a live video probe")?
             };
             if provider == VideoProvider::MediaFoundation && !cfg!(windows) {
                 return Err("MF probes require Windows".into());
@@ -467,7 +464,12 @@ impl<'a> SceneHints<'a> {
 }
 
 impl VideoHelperEncoder {
-    fn open_scene<'a>(&'a self, r: &HardwareRequest, stop: Option<&'a AtomicBool>, hints: SceneHints<'_>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+    fn open_scene<'a>(
+        &'a self,
+        r: &HardwareRequest,
+        stop: Option<&'a AtomicBool>,
+        hints: SceneHints<'_>,
+    ) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
         running(stop)?;
         if self.vt_quality_permille.is_some_and(|q| !(1..=1000).contains(&q)) {
             return Err(HardwareRefusal::Declined("VT quality must be from 1 to 1000".into()));
@@ -485,11 +487,8 @@ impl VideoHelperEncoder {
         });
         let mut left = eligible.clone().count() as u32;
         if left == 0 {
-            let why = if self.vt_quality_permille.is_some() {
-                "VT quality requires a VideoToolbox helper"
-            } else {
-                "no video helper accepts this picture geometry"
-            };
+            let why =
+                if self.vt_quality_permille.is_some() { "VT quality requires a VideoToolbox helper" } else { "no video helper accepts this picture geometry" };
             return Err(HardwareRefusal::Declined(why.into()));
         }
         for adapter in eligible {
@@ -714,9 +713,8 @@ impl VideoHelperEncoder {
         {
             command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
         }
-        let mut video = (adapter.provider == Some(VideoProvider::VideoToolbox) || self.vt_quality_permille.is_some())
-            .then(vt::VideoPermit::acquire)
-            .transpose()?;
+        let mut video =
+            (adapter.provider == Some(VideoProvider::VideoToolbox) || self.vt_quality_permille.is_some()).then(vt::VideoPermit::acquire).transpose()?;
         let mut helper = if adapter.provider.is_some() {
             VideoHelper::start_adapter(command, self.options, by, stop)
         } else {
@@ -839,9 +837,8 @@ impl VideoHelperEncoder {
                     let evidence = if adapter.nvenc_tail {
                         opened.confirmed_nvenc_tail(&params, r.bit_depth)
                     } else if adapter.mf_b1 {
-                        let samples = opened
-                            .take_mf_b1_probe(&params)
-                            .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent MF B probe samples".into()))?;
+                        let samples =
+                            opened.take_mf_b1_probe(&params).ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent MF B probe samples".into()))?;
                         r.validate_b1_probe(&opened.codec_config, &samples).map_err(HardwareRefusal::Declined)?;
                         Some(("VBR", 4))
                     } else if adapter.movie_hold && provider == VideoProvider::Vaapi {
@@ -1089,11 +1086,7 @@ impl HardwareJob for Job<'_> {
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         let batch = if let Some(hold) = &mut self.hold {
-            if let Some(packet) = hold.take_ready() {
-                vec![packet]
-            } else {
-                hold.receive(self.helper.take_packets(self.opened.job).map_err(failure)?, false)?
-            }
+            if let Some(packet) = hold.take_ready() { vec![packet] } else { hold.receive(self.helper.take_packets(self.opened.job).map_err(failure)?, false)? }
         } else {
             self.helper.take_packets(self.opened.job).map_err(failure)?
         };
@@ -1273,11 +1266,9 @@ fn tuned_sessions_decline_incompatible_rate_or_format_before_launch() {
         let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();
         assert!(matches!(encoder.open(&request, None), Err(HardwareRefusal::Declined(_))));
     }
-    for request in [
-        HardwareRequest { quality: None, ..base },
-        HardwareRequest { keyint: 1, ..base },
-        HardwareRequest { codec: HardwareCodec::H264, bit_depth: 8, ..base },
-    ] {
+    for request in
+        [HardwareRequest { quality: None, ..base }, HardwareRequest { keyint: 1, ..base }, HardwareRequest { codec: HardwareCodec::H264, bit_depth: 8, ..base }]
+    {
         let mut trial = adapter("nvenc-cq").unwrap();
         trial.command = Box::new(|| panic!("ineligible target quality started a helper"));
         let encoder = VideoHelperEncoder::from_adapters(vec![trial]).unwrap();

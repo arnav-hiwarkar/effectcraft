@@ -201,7 +201,9 @@ enum Target {
     StagedSurface,
     // Tight semiplanar storage that releases its map before delivery.
     #[cfg(not(target_arch = "wasm32"))]
-    TemporarySurface { staged: bool },
+    TemporarySurface {
+        staged: bool,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Compute(u64),
 }
@@ -592,10 +594,7 @@ fn start_for<'a, I: Into<MovieInput>>(
     let kernel = MovieKernel {
         path,
         pipe: pipeline,
-        patch: resize.is_none().then_some(damage::Footprint::Yuv420 {
-            codes: conversion.output().codes,
-            interleaved: !matches!(path, Path::Planar),
-        }),
+        patch: resize.is_none().then_some(damage::Footprint::Yuv420 { codes: conversion.output().codes, interleaved: !matches!(path, Path::Planar) }),
         input_size: (w, h),
         layout,
         params: parameters(layout, bg, conversion),

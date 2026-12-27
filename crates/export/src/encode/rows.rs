@@ -81,10 +81,7 @@ fn planar<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, code: impl Fn(f3
     write_planes(rows, |pixels, _, stride, [y, u, v]| yuv420_row_pair_strided(pixels.as_flattened(), y, stride, u, v, &code))
 }
 
-fn write_planes<T: Default + Copy + Send + Sync>(
-    rows: &ByteRows<'_>,
-    write: impl Fn(&[[u8; 4]], usize, usize, [&mut [T]; 3]) + Sync,
-) -> Option<Planes<T>> {
+fn write_planes<T: Default + Copy + Send + Sync>(rows: &ByteRows<'_>, write: impl Fn(&[[u8; 4]], usize, usize, [&mut [T]; 3]) + Sync) -> Option<Planes<T>> {
     let (w, h) = rows.size();
     let w = w as usize;
     let n = w.checked_mul(h as usize)?;

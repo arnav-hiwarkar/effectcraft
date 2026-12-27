@@ -9,10 +9,8 @@ fn solid_geometry_tracks_the_drawn_adaptive_shutter_at_each_scale() {
     comp.motion_blur_adaptive_limit = 64;
     let mut layer = solid(&mut project, &comp, [1.0; 3], 55, 33);
     layer.switches.motion_blur = true;
-    layer.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])),
-        Keyframe::new(comp.frame_rate.tick_of(2), Value::Vec3([128.0, 0.0, 0.0])),
-    ];
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(comp.frame_rate.tick_of(2), Value::Vec3([128.0, 0.0, 0.0]))];
     let ctx = EvalCtx::new(&project, id, &comp, comp.frame_rate.tick_of(1));
     let samples = |scale| {
         let r = Renderer::new(&project, &NoFootage, RenderOpts { scale, motion_blur: true, ..Default::default() });
@@ -163,11 +161,7 @@ fn fixed_local_blurs_skip_shutter_keys_but_returning_radii_and_turns_do_not() {
 
     let quarter = Tick::from_seconds_f64(comp.frame_duration().seconds() / 4.0);
     let pulse = |rest, peak| {
-        vec![
-            Keyframe::new(Tick::ZERO, Value::Scalar(rest)),
-            Keyframe::new(quarter, Value::Scalar(peak)),
-            Keyframe::new(quarter + quarter, Value::Scalar(rest)),
-        ]
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(rest)), Keyframe::new(quarter, Value::Scalar(peak)), Keyframe::new(quarter + quarter, Value::Scalar(rest))]
     };
     let mut turn = shape.clone();
     turn.props.prop_mut("transform/rotation").unwrap().keys = pulse(0.0, 65.0);
@@ -461,11 +455,7 @@ fn a_small_rotating_shutter_keeps_the_byte_backdrop_until_movie_packing() {
                 if immediate {
                     r.profile = Some(&profile);
                 }
-                let mut canvas = if shared {
-                    Canvas::shared(comp.width, comp.height, base.clone()).unwrap()
-                } else {
-                    Canvas::new(comp.width, comp.height)
-                };
+                let mut canvas = if shared { Canvas::shared(comp.width, comp.height, base.clone()).unwrap() } else { Canvas::new(comp.width, comp.height) };
                 let left = r.draw_layer_reusing(&ctx, &layer, &mut canvas, !shared, &mut None);
                 assert_eq!(left, crate::color::Region::Empty);
                 assert_eq!(canvas.byte_rows(Pack::Straight).is_some(), !immediate);
@@ -491,8 +481,7 @@ fn a_blurred_layer_leaves_only_where_it_lands_to_requantise() {
     let end = Tick::from_seconds_f64(1.0);
     parent.props.prop_mut("transform/position").unwrap().keys =
         vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(end, Value::Vec3([180.0, 40.0, 0.0]))];
-    layer.props.prop_mut("transform/rotation").unwrap().keys =
-        vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(300.0))];
+    layer.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(0.0)), Keyframe::new(end, Value::Scalar(300.0))];
     let parent_id = parent.id;
     comp.layers.push(parent);
     let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
@@ -737,8 +726,7 @@ fn clipped_fill_and_matte_shutters_keep_separate_origins_and_blurred_edges() {
     matte.switches.video = false;
     matte.switches.motion_blur = true;
     matte.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([150.0, 82.0, 100.0]);
-    matte.props.prop_mut("transform/rotation").unwrap().keys =
-        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-90.0)), Keyframe::new(end, Value::Scalar(175.0))];
+    matte.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(-90.0)), Keyframe::new(end, Value::Scalar(175.0))];
     add_effect_200(&mut p, &mut matte, "ec.blur.gaussian", &[("blurriness", Value::Scalar(5.0)), ("repeatEdge", Value::Bool(false))]);
     let t = Tick::from_seconds_f64(0.5);
     let rect = PxRect { x0: 93, y0: 37, x1: 128, y1: 74 };
@@ -770,10 +758,8 @@ fn a_large_fill_and_small_moving_matte_match_independent_full_placements() {
     matte.switches.motion_blur = true;
     matte.in_point = Tick::from_seconds_f64(0.1);
     matte.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(67.0);
-    matte.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([-60.5, 48.25, 0.0])),
-        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([189.5, 48.25, 0.0])),
-    ];
+    matte.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([-60.5, 48.25, 0.0])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([189.5, 48.25, 0.0]))];
     let mut fill = solid(&mut p, &comp, [0.7, 0.21, 0.58], 201, 101);
     fill.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.5, 50.5, 0.0]);
     fill.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(83.0);
@@ -803,10 +789,7 @@ fn a_large_fill_and_small_moving_matte_match_independent_full_placements() {
                 let (mut full, mut actual) = (backdrop.clone(), backdrop.clone());
                 r.composite_iso_with(&ctx, &layer, body.clone(), &mut full, ctx.opacity(&layer) as f32, Some(mask.clone()));
                 r.draw_layer(&ctx, &layer, &mut actual, false);
-                assert!(
-                    actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
-                    "{kind:?} {mode:?} at {time}"
-                );
+                assert!(actual.data.iter().zip(&full.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} {mode:?} at {time}");
             }
         }
     }
@@ -958,7 +941,8 @@ fn a_small_adjustment_layer_matches_adjusting_the_whole_canvas() {
     ];
     let mut layers = Vec::new();
     let mut spinning = small.clone();
-    spinning.props.prop_mut("transform/rotation").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(-240.0)), Keyframe::new(end, Value::Scalar(310.0))];
+    spinning.props.prop_mut("transform/rotation").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(-240.0)), Keyframe::new(end, Value::Scalar(310.0))];
     spinning.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([160.0, 65.0, 100.0]);
     for (stack, tolerance) in &stacks {
         for base in [&small, &masked, &spinning] {
@@ -1028,10 +1012,8 @@ fn a_moving_layer_keeps_the_backdrop_in_its_export_window() {
     comp.enable_motion_blur = true;
     let mut layer = solid(&mut p, &comp, [0.7, 0.1, 0.4], 43, 27);
     layer.switches.motion_blur = true;
-    layer.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([27.5, 21.5, 0.0])),
-        Keyframe::new(comp.frame_rate.tick_of(2), Value::Vec3([87.5, 31.5, 0.0])),
-    ];
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([27.5, 21.5, 0.0])), Keyframe::new(comp.frame_rate.tick_of(2), Value::Vec3([87.5, 31.5, 0.0]))];
     let rect = PxRect { x0: 41, y0: 23, x1: 74, y1: 40 };
     let ctx = EvalCtx::new(&p, id, &comp, comp.frame_rate.tick_of(1));
     let mut renderer = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
@@ -1407,10 +1389,8 @@ fn an_isolatable_shutter_uses_the_smaller_positive_matte() {
     let mut card = solid(&mut p, &comp, [0.36, 0.25, 0.78], 131, 69);
     card.switches.motion_blur = true;
     card.blend_mode = BlendMode::Screen;
-    card.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([25.5, 45.25, 0.0])),
-        Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([174.5, 55.25, 0.0])),
-    ];
+    card.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([25.5, 45.25, 0.0])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([174.5, 55.25, 0.0]))];
     let c = p.comp_mut(cid).unwrap();
     c.enable_motion_blur = true;
     c.layers.extend([matte, card]);
@@ -1517,10 +1497,7 @@ fn white_adjustment_coverage_matches_full_placement_on_both_sides_of_an_integer_
             r.draw_layer(&ctx, &layer, &mut actual, false);
             assert_eq!(crate::layers::WINDOW_MATRICES.get(), 2, "one placement each even after declining a translated solid");
             assert_ne!(expected, backdrop);
-            assert!(
-                actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
-                "{kind:?} at {x}"
-            );
+            assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} at {x}");
         }
     }
 }
@@ -1641,10 +1618,8 @@ fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame
         let pos = l.props.prop_mut("transform/position").unwrap();
         pos.value = Value::Vec3([x, 50.0, 0.0]);
         if by != 0.0 {
-            pos.keys = vec![
-                Keyframe::new(Tick::ZERO, Value::Vec3([x - by, 50.0, 0.0])),
-                Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([x + by, 50.0, 0.0])),
-            ];
+            pos.keys =
+                vec![Keyframe::new(Tick::ZERO, Value::Vec3([x - by, 50.0, 0.0])), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([x + by, 50.0, 0.0]))];
         }
         let c = p.comp_mut(cid).unwrap();
         c.enable_motion_blur = true;
@@ -1763,10 +1738,8 @@ fn a_still_grade_joins_the_run_but_a_shutter_crossing_the_same_pose_needs_covera
     grade.switches.motion_blur = true;
     add_effect_200(&mut p, &mut grade, "ec.channel.invert", &[]);
     let mut moving = grade.clone();
-    moving.props.prop_mut("transform/position").unwrap().keys = vec![
-        Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])),
-        Keyframe::new(comp.frame_duration(), Value::Vec3([124.0, 50.0, 0.0])),
-    ];
+    moving.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([100.0, 50.0, 0.0])), Keyframe::new(comp.frame_duration(), Value::Vec3([124.0, 50.0, 0.0]))];
     comp.layers.push(grade.clone());
     *p.comp_mut(cid).unwrap() = comp;
     let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
@@ -1874,10 +1847,7 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
                     reference.blend_mode = mode;
                     full.draw_layer(&ctx, &reference, &mut expected, false);
                     assert_ne!(expected, backdrop);
-                    assert!(
-                        actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)),
-                        "{kind:?} {mode:?} at {time:?}"
-                    );
+                    assert!(actual.data.iter().zip(&expected.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{kind:?} {mode:?} at {time:?}");
                 }
             }
         }

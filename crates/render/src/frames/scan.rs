@@ -44,9 +44,7 @@ impl Scan {
         if n < CODES * 4 || img.data.iter().step_by(n / 32).take(32).filter(|&&p| Self::codes(p).is_some()).count() < 24 {
             return None;
         }
-        Some(self.table.get_or_init(|| {
-            (0..CODES).into_par_iter().with_min_len(2048).map(|i| self.settings.convert(i as f32 * STEP)).collect()
-        }))
+        Some(self.table.get_or_init(|| (0..CODES).into_par_iter().with_min_len(2048).map(|i| self.settings.convert(i as f32 * STEP)).collect()))
     }
 
     fn pixel(&self, p: Px, table: Option<&[f32]>) -> Px {
@@ -102,13 +100,7 @@ mod tests {
         }
         let near = (31750.0 * STEP).next_up();
         assert!(Scan::code(near).is_none());
-        let tail = [
-            [near, -0.0, 1.5, 1.0],
-            [0.2, 0.3, 0.1, 0.5],
-            [1.0, 0.7, 0.3, 1e-7],
-            [f32::NAN, f32::INFINITY, -0.4, 1.0],
-            [0.5, 0.5, 0.5, 0.0],
-        ];
+        let tail = [[near, -0.0, 1.5, 1.0], [0.2, 0.3, 0.1, 0.5], [1.0, 0.7, 0.3, 1e-7], [f32::NAN, f32::INFINITY, -0.4, 1.0], [0.5, 0.5, 0.5, 0.0]];
         let start = input.data.len() - tail.len();
         input.data[start..].copy_from_slice(&tail);
         let shared = Arc::new(input);

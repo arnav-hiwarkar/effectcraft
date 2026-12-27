@@ -307,9 +307,8 @@ fn evaluate_out(
             }
             Run::Pending => {
                 missed = true;
-                let (misses, saved) = FRAMES.with(|f| {
-                    f.borrow_mut().get_mut(depth).map(|fr| (std::mem::take(&mut fr.misses), fr.foreseen)).unwrap_or_default()
-                });
+                let (misses, saved) =
+                    FRAMES.with(|f| f.borrow_mut().get_mut(depth).map(|fr| (std::mem::take(&mut fr.misses), fr.foreseen)).unwrap_or_default());
                 for m in misses {
                     // May evaluate other expressions (nested frames above ours).
                     let (resp, keys) = resolver.for_frame_with_samples(&m, &mut samples);

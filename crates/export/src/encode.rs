@@ -1118,8 +1118,7 @@ impl PackedComparison {
 /// Cheap rejection only. Matching probes never authorize packet reuse.
 fn probes_match<T: PartialEq>(a: &[T], b: &[T], block: usize) -> bool {
     let n = a.len();
-    n == b.len()
-        && (n < 8 * block || [0, n / 4, n / 2, n - n / 4, n - block].into_iter().all(|i| a[i..i + block] == b[i..i + block]))
+    n == b.len() && (n < 8 * block || [0, n / 4, n / 2, n - n / 4, n - block].into_iter().all(|i| a[i..i + block] == b[i..i + block]))
 }
 
 /// Distinct output ticks can produce the same final codec input, even when
@@ -1141,7 +1140,9 @@ impl ProResComparison {
             (true, Pixels::ProRes(Ok(a)), Pixels::ProRes(Ok(b))) => {
                 // Probe *all* planes before scanning any complete plane. A
                 // moving matte can change alpha alone over static colour.
-                if !probes_match(&a.y, &b.y, 32) || !probes_match(&a.cb, &b.cb, 32) || !probes_match(&a.cr, &b.cr, 32)
+                if !probes_match(&a.y, &b.y, 32)
+                    || !probes_match(&a.cb, &b.cb, 32)
+                    || !probes_match(&a.cr, &b.cr, 32)
                     || !probes_match(a.alpha.as_deref().unwrap_or_default(), b.alpha.as_deref().unwrap_or_default(), 32)
                 {
                     return false;
@@ -1270,9 +1271,14 @@ impl Repeats<'_> {
     ) -> Result<()> {
         let producer = self.producer;
         if !self.independent {
-            return encode_batch(encoders, frames, |v, px, k| priors::submit_shared(producer, v, px, start + k as u64), cap, encoded, |_, ps| {
-                emit(PacketRun::Once(ps))
-            });
+            return encode_batch(
+                encoders,
+                frames,
+                |v, px, k| priors::submit_shared(producer, v, px, start + k as u64),
+                cap,
+                encoded,
+                |_, ps| emit(PacketRun::Once(ps)),
+            );
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(slots) = self.raw_cycle.and_then(|cycle| cycle.raw_slots(start, frames)) {
@@ -2767,10 +2773,7 @@ mod tests {
             }
         }
 
-        for (profile, depth, threads) in [
-            (ProResProfile::Standard, BitDepth::Bpc16, 1),
-            (ProResProfile::P4444Xq, BitDepth::Bpc32, 3),
-        ] {
+        for (profile, depth, threads) in [(ProResProfile::Standard, BitDepth::Bpc16, 1), (ProResProfile::P4444Xq, BitDepth::Bpc32, 3)] {
             let full = profile.is_4444();
             let channels = if full { Channels::Rgba } else { Channels::Rgb };
             let make = || ProRes::new(64, 32, profile, channels, ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
@@ -3031,12 +3034,9 @@ mod tests {
         }
         let project = Project::default();
         let output = OutputModule::for_format(OutputFormat::Hevc);
-        for (color_depth, codes) in [
-            (ColorDepth::Bpc8, Codes420::Eight),
-            (ColorDepth::Bpc8, Codes420::Ten),
-            (ColorDepth::Bpc16, Codes420::Eight),
-            (ColorDepth::Bpc32, Codes420::Eight),
-        ] {
+        for (color_depth, codes) in
+            [(ColorDepth::Bpc8, Codes420::Eight), (ColorDepth::Bpc8, Codes420::Ten), (ColorDepth::Bpc16, Codes420::Eight), (ColorDepth::Bpc32, Codes420::Eight)]
+        {
             let settings = RenderSettings { color_depth, ..Default::default() };
             let job = crate::Job {
                 project: &project,

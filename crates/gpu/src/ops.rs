@@ -183,7 +183,15 @@ fn can_patch(e: &Enc, dst: &mut GpuImage, [x, y]: [u32; 2], (w, h): (u32, u32), 
 /// When the backdrop is private and its exterior already has the
 /// requested precision, only the cropped result needs a new texture.
 /// Finish the compute pass before copying it back into the backdrop.
-fn blend_local(e: &mut Enc, dst: &mut GpuImage, (src, origin): (&GpuImage, [u32; 2]), mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+fn blend_local(
+    e: &mut Enc,
+    dst: &mut GpuImage,
+    (src, origin): (&GpuImage, [u32; 2]),
+    mode: BlendMode,
+    opacity: f32,
+    seed: u32,
+    levels: Option<f32>,
+) -> GpuImage {
     if can_patch(e, dst, origin, (src.width, src.height), mode, levels) {
         let patch = blend_region(e, dst, (src, origin), mode, opacity, seed, (levels, true));
         e.copy_into(&patch, dst, origin[0], origin[1]);

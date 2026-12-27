@@ -59,8 +59,7 @@ pub(super) struct CqEvidence {
 
 impl CqEvidence {
     fn responds_to(&self, target: u8) -> bool {
-        if self.comparison_quality != (if target < 26 { 49 } else { 4 })
-            || !self.requested.iter().chain(&self.comparison).all(|n| (3..=4_194_304).contains(n))
+        if self.comparison_quality != (if target < 26 { 49 } else { 4 }) || !self.requested.iter().chain(&self.comparison).all(|n| (3..=4_194_304).contains(n))
         {
             return false;
         }
@@ -333,9 +332,10 @@ impl Opened {
     /// repeats also need their own negotiated capability on the live job.
     pub fn held_mf_surface(&self) -> bool {
         self.surface
-            && self.bridge.as_ref().is_some_and(|bridge| {
-                bridge.provider.eq_ignore_ascii_case("mf") && bridge.mf_compact.as_ref().is_some_and(|probe| probe.hold_frames.is_some())
-            })
+            && self
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.provider.eq_ignore_ascii_case("mf") && bridge.mf_compact.as_ref().is_some_and(|probe| probe.hold_frames.is_some()))
     }
 
     /// A finite movie hold requires an exact count and explicit selection.
@@ -616,23 +616,15 @@ mod tests {
         });
         let accepts = |r| {
             let Ok(bridge) = serde_json::from_value(r) else { return false };
-            let opened = Opened {
-                bridge: Some(bridge),
-                job: 1,
-                surface: true,
-                codec_config: vec![],
-                delay: 8,
-                reorder: 0,
-                hardware: true,
-                vt_quality_permille: None,
-            };
+            let opened =
+                Opened { bridge: Some(bridge), job: 1, surface: true, codec_config: vec![], delay: 8, reorder: 0, hardware: true, vt_quality_permille: None };
             opened.confirmed_mode("VAAPI", &p, 10, mode, Some(22))
         };
         assert!(accepts(receipt.clone()));
         for (key, value) in [
             ("probe_inputs", json!(11)),
             ("requested_mode", json!("surface-std4-cqp")),
-            ("requested_vaapi", json!([2, 4, 4*bytes, "p010le", false])),
+            ("requested_vaapi", json!([2, 4, 4 * bytes, "p010le", false])),
             ("profile", json!("main")),
             ("bit_depth", json!(8)),
         ] {
@@ -684,10 +676,7 @@ mod tests {
             hardware: true,
             vt_quality_permille: None,
         };
-        for (path, array) in [
-            ("/requested_rate/nvenc_cq", json!([18,30000])),
-            ("/nvenc_cq_probe", json!([49,[101,15,100],[450,21,443]])),
-        ] {
+        for (path, array) in [("/requested_rate/nvenc_cq", json!([18, 30000])), ("/nvenc_cq_probe", json!([49, [101, 15, 100], [450, 21, 443]]))] {
             let mut changed = receipt.clone();
             *changed.pointer_mut(path).unwrap() = array;
             assert!(serde_json::from_value::<super::super::BridgeReceipt>(changed).is_err());
@@ -707,9 +696,9 @@ mod tests {
             ("/probe_inputs", json!(null)),
             ("/nvenc_cq_probe", json!(null)),
             ("/nvenc_cq_probe/comparison_quality", json!(4)),
-            ("/nvenc_cq_probe/requested", json!([101,15,100])),
-            ("/nvenc_cq_probe/requested", json!([60,10,50])),
-            ("/nvenc_cq_probe/requested", json!([500,0,500])),
+            ("/nvenc_cq_probe/requested", json!([101, 15, 100])),
+            ("/nvenc_cq_probe/requested", json!([60, 10, 50])),
+            ("/nvenc_cq_probe/requested", json!([500, 0, 500])),
         ] {
             let mut changed = receipt.clone();
             *changed.pointer_mut(path).unwrap() = value;
@@ -874,7 +863,7 @@ mod tests {
         paired["d3d11va_verified_frames"] = json!(4);
         let reordered = |value: &serde_json::Value| Opened { reorder: 1, ..session(value) };
         assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
-        paired["b1_probe"] = json!([[0,-1,"AQ=="],[2,0,"Ag=="],[1,1,"Aw=="],[3,2,"BA=="]]);
+        paired["b1_probe"] = json!([[0, -1, "AQ=="], [2, 0, "Ag=="], [1, 1, "Aw=="], [3, 2, "BA=="]]);
         let mut opened = reordered(&paired);
         assert!(opened.take_mf_b1_probe(&params).is_some());
         assert!(opened.b1_requested());
@@ -966,10 +955,9 @@ mod tests {
         assert!(opened.matches_nvenc_trial(Some("lookahead".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(Some("temporal".as_ref()), &params, 10));
         assert!(!opened.matches_nvenc_trial(None, &params, 10));
-        for (name, depth, count, evidence) in [
-            ("lookahead3", 3, 8, "repeatable_slice_length_change"),
-            ("temporal-lookahead", 2, 10, "independent_aq_and_future_slice_changes"),
-        ] {
+        for (name, depth, count, evidence) in
+            [("lookahead3", 3, 8, "repeatable_slice_length_change"), ("temporal-lookahead", 2, 10, "independent_aq_and_future_slice_changes")]
+        {
             let mut value = receipt.clone();
             value["nvenc_trial"]["requested"] = json!(name);
             assert!(!session(value.clone(), 0).matches_nvenc_trial(Some(name.as_ref()), &params, 10));

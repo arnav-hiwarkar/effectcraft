@@ -417,10 +417,7 @@ fn short_nested_av1_queue_keeps_the_chosen_renderer_and_direct_gpu_conversion() 
         ..OutputModule::for_format(OutputFormat::WebM)
     };
     let rate = OutputModule { bitrate_kbps: 110, ..master.clone() };
-    let scaled = OutputModule {
-        resize: Resize { enabled: true, width: 33, height: 25, lock_aspect: false, quality: ResizeQuality::High },
-        ..rate.clone()
-    };
+    let scaled = OutputModule { resize: Resize { enabled: true, width: 33, height: 25, lock_aspect: false, quality: ResizeQuality::High }, ..rate.clone() };
     let cases = [(Backend::Cpu, false, true), (Backend::Cpu, false, false), (Backend::Gpu, false, true), (Backend::Gpu, true, true)];
     for (backend, logged_deep, strict) in cases {
         let profile = if logged_deep { CodecProfile::Main10 } else { CodecProfile::Main };
@@ -489,12 +486,7 @@ fn allowing_missing_inputs_does_not_share_an_unread_nested_file() {
     let nested = build::layer(&mut project, &outer, "Nested", LayerSource::Comp { item: inner }, (64, 48), None);
     outer.layers.push(nested);
     let comp = project.add_item("Outer", Label::Sandstone, None, ItemKind::Comp(outer.into()));
-    let master = OutputModule {
-        audio: AudioOutput::Off,
-        webm_codec: WebmVideoCodec::Av1,
-        bitrate_kbps: 800,
-        ..OutputModule::for_format(OutputFormat::WebM)
-    };
+    let master = OutputModule { audio: AudioOutput::Off, webm_codec: WebmVideoCodec::Av1, bitrate_kbps: 800, ..OutputModule::for_format(OutputFormat::WebM) };
     let rate = OutputModule { bitrate_kbps: 110, ..master.clone() };
     let stage_count = |project: &Project, label| {
         let path = dir.path().join(format!("{label}.webm"));

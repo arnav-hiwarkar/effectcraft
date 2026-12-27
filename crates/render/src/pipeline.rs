@@ -8,14 +8,15 @@ use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::canvas::Canvas;
 use super::disk_cache::Frame8;
 use super::footage::{FootageSource, RenderRead, continuously_rasterised};
-use super::frames::{blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside};
+use super::frames::{
+    blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside,
+};
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
     Arc, AutoKey, AutoPick, AutoTicket, BlendMode, Buf, Comp, EffectCtx, EffectEnv, EvalCtx, Footage, FootageKind, FrameBlend, FrameRate, GroupKind, Image,
-    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, styles, text, three_d,
-    vec2,
+    ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, styles, text, three_d, vec2,
 };
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::LayerId;
@@ -161,9 +162,7 @@ pub(super) fn local_blur_stack(layer: &Layer) -> bool {
     effects.children.iter().all(|node| {
         let Node::Group(group) = node else { return false };
         let GroupKind::Effect { effect } = &group.kind else { return false };
-        let number = |name, lo, hi| {
-            group.get(name).is_some_and(|p| matches!(p.value, Value::Scalar(n) if (lo..=hi).contains(&n)))
-        };
+        let number = |name, lo, hi| group.get(name).is_some_and(|p| matches!(p.value, Value::Scalar(n) if (lo..=hi).contains(&n)));
         let known = match effect.as_str() {
             "ec.blur.gaussian" => group.children.len() == 3 && number("blurriness", 0.0, 30000.0),
             "ec.blur.fastbox" => group.children.len() == 4 && number("radius", 0.0, 3000.0) && number("iterations", 1.0, 50.0),

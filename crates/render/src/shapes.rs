@@ -774,13 +774,7 @@ pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, cli
 
 pub(crate) struct Resolved(Vec<(Draw, Vec<BezPath>, kurbo::Rect)>);
 
-pub(crate) fn prepare_in(
-    ctx: &EvalCtx,
-    layer: &Layer,
-    contents: &PropGroup,
-    s: f64,
-    clip: Option<kurbo::Rect>,
-) -> crate::layers::content::Plan<Resolved> {
+pub(crate) fn prepare_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, clip: Option<kurbo::Rect>) -> crate::layers::content::Plan<Resolved> {
     use crate::layers::content::Plan;
 
     let mut arena = Vec::new();
@@ -818,9 +812,7 @@ impl crate::layers::content::Artwork for Resolved {
             bytes = bytes.saturating_add(match &draw.paint {
                 Paint::Fill { .. } => 0,
                 Paint::Stroke { style, .. } => dash(style),
-                Paint::Gradient { g, stroke, .. } => {
-                    size_of_val(g.colors.as_slice()) + size_of_val(g.opacities.as_slice()) + stroke.as_ref().map_or(0, dash)
-                }
+                Paint::Gradient { g, stroke, .. } => size_of_val(g.colors.as_slice()) + size_of_val(g.opacities.as_slice()) + stroke.as_ref().map_or(0, dash),
             });
         }
         bytes

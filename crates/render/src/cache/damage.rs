@@ -271,9 +271,7 @@ impl<'a> Renderer<'a> {
         if let (Some((oa, pa)), Some((ob, pb))) = (&a, &b)
             && oa.to_bits() == ob.to_bits()
             && pa.matrices.len() == pb.matrices.len()
-            && pa.matrices.iter().zip(&pb.matrices).all(|(x, y)| {
-                x.0.iter().flatten().zip(y.0.iter().flatten()).all(|(u, v)| u.to_bits() == v.to_bits())
-            })
+            && pa.matrices.iter().zip(&pb.matrices).all(|(x, y)| x.0.iter().flatten().zip(y.0.iter().flatten()).all(|(u, v)| u.to_bits() == v.to_bits()))
         {
             return Some(empty);
         }
@@ -382,8 +380,7 @@ impl<'a> Renderer<'a> {
             || layer.layer_styles().is_some()
             || cache::has_expression(&layer.props)
             || nested.layers.iter().any(|l| {
-                !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
-                    || cache::has_expression(&l.props)
+                !matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null) || cache::has_expression(&l.props)
             })
         {
             return None;
@@ -473,11 +470,7 @@ impl<'a> Renderer<'a> {
             // Only the adjustment band path consumes a clipped backdrop. It has
             // no halo, even for a finite kernel. Require an unconditional proof
             // across both fields, never a radius sampled at the first time.
-            let effects_ok = if l.switches.adjustment {
-                active && matches!(l.source, LayerSource::Solid { .. }) && pointwise(l)
-            } else {
-                !active
-            };
+            let effects_ok = if l.switches.adjustment { active && matches!(l.source, LayerSource::Solid { .. }) && pointwise(l) } else { !active };
             matches!(l.source, LayerSource::Solid { .. } | LayerSource::Shape | LayerSource::Text | LayerSource::Null)
                 && effects_ok
                 && l.track_matte.is_none()

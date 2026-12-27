@@ -997,10 +997,7 @@ impl<'c, 'a> Stream<'c, 'a> {
                 None => self.cut(&frames, &have),
             };
             let holds = |key| cache.holds_encoded(key);
-            let recurring_files = self.sequence_generation.is_some()
-                && on == JobRenderer::Cpu
-                && keys.stable_inputs()
-                && recurring_files(&candidates, holds);
+            let recurring_files = self.sequence_generation.is_some() && on == JobRenderer::Cpu && keys.stable_inputs() && recurring_files(&candidates, holds);
             let pieces = if recurring_files { candidates } else { Self::checked(candidates, holds) };
             let kept: u64 = pieces.iter().filter(|p| matches!(p, Piece::Kept { .. })).map(|p| p.range().end - p.range().start).sum();
             (kept, StreamKeys { on, frames: keys, actions, recurring_files }, pieces)
@@ -1403,12 +1400,7 @@ impl<'c, 'a> Stream<'c, 'a> {
             return;
         }
         let Some(on) = self.cx.choice().map(|c| c.renderer) else { return };
-        let keys = self.keys.get_or_init(|| StreamKeys {
-            on,
-            frames: self.frame_keys(on),
-            actions: None,
-            recurring_files: false,
-        });
+        let keys = self.keys.get_or_init(|| StreamKeys { on, frames: self.frame_keys(on), actions: None, recurring_files: false });
         if keys.on != on {
             return;
         }

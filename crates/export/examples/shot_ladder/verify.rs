@@ -223,9 +223,7 @@ pub(super) fn join(dir: &Path, fmt: &Format, segments: &[Segment], owners: &[usi
     presentation(joined, fmt, segments, frames)?;
     let decoded = dir.join("joined.yuv");
     fmt.decode(joined, &decoded, frames)?;
-    compare(&decoded, fmt.frame_bytes(), selected, |owner, slot, count, output| {
-        fmt.decode(&candidate(dir, owner, slot), output, count)
-    })
+    compare(&decoded, fmt.frame_bytes(), selected, |owner, slot, count, output| fmt.decode(&candidate(dir, owner, slot), output, count))
 }
 
 // The first occurrence of each selected IVF must match a standalone decode.

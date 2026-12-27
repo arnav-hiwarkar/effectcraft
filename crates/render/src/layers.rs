@@ -726,9 +726,7 @@ impl<'a> Renderer<'a> {
         }
         let first = self.placement_matrices(ctx, layer, window, samples);
         let second = self.placement_matrices(&other, layer, window, samples);
-        first.zip(second).all(|(a, b)| {
-            a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
-        })
+        first.zip(second).all(|(a, b)| a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()))
     }
 
     /// Draw a processed layer into `target` (transform, motion blur) with `mode`/`opacity`.
@@ -1183,22 +1181,13 @@ impl<'a> Renderer<'a> {
     }
 
     /// What [`Self::place_changed`] draws on transparent black in Normal mode, and its origin.
-    fn isolated_crop(
-        &self,
-        size: (u32, u32),
-        pl: &Placement,
-        buf: &Buf,
-        opacity: f32,
-        window: Option<color::PxRect>,
-    ) -> Option<(Image, u32, u32)> {
+    fn isolated_crop(&self, size: (u32, u32), pl: &Placement, buf: &Buf, opacity: f32, window: Option<color::PxRect>) -> Option<(Image, u32, u32)> {
         let clip = match (window, self.clip) {
             (Some(a), Some(b)) => Some(a.intersect(b)),
             (a, b) => a.or(b),
         };
         if pl.matrices.len() != 1 {
-            return WarpSource::new(&buf.img).isolated_shutter_window(
-                size, &pl.matrices, pl.sampling, opacity, clip.map(|r| r.to_rect()),
-            );
+            return WarpSource::new(&buf.img).isolated_shutter_window(size, &pl.matrices, pl.sampling, opacity, clip.map(|r| r.to_rect()));
         }
         // A single warp returns before sampling at zero opacity. Shutters
         // scale the completed sum, which may contain nonfinite values.
@@ -1281,8 +1270,12 @@ impl<'a> Renderer<'a> {
         // Only the actual provider can limit the warp. For a medium body
         // avoid scanning source alpha unless the saving is substantial.
         let small = body.is_none_or(|area| area > frame - frame / 4 || matte.data.len() as u64 <= area / 4);
-        let limit = (!inverted && small && (matte.width, matte.height) != size && finite_warp_alpha(pl, &buf.img))
-            .then_some(color::PxRect { x0: mx, y0: my, x1: mx + matte.width, y1: my + matte.height });
+        let limit = (!inverted && small && (matte.width, matte.height) != size && finite_warp_alpha(pl, &buf.img)).then_some(color::PxRect {
+            x0: mx,
+            y0: my,
+            x1: mx + matte.width,
+            y1: my + matte.height,
+        });
         let crop = if provider_first || limit.is_some() { self.isolated_crop(size, pl, buf, 1.0, limit) } else { None };
         let crop = crop.unwrap_or_else(|| self.tracked_landing(size, pl, buf, 1.0));
         Self::combine_matte(crop, (matte, mx, my), None, kind, size)
@@ -1698,9 +1691,7 @@ impl<'a> Renderer<'a> {
             return Some((adjusted.img, covered));
         }
         // An effect that changed the frame (Motion Tile's Output size): back onto the canvas.
-        if let Some((dx, dy)) =
-            effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height))
-        {
+        if let Some((dx, dy)) = effectcraft_effects::adjustment_crop(adjusted.offset, o, (adjusted.img.width, adjusted.img.height), (width, height)) {
             adjusted.img = adjusted.img.into_crop(dx, dy, width, height);
         }
         if adjusted.img.width != width || adjusted.img.height != height {
@@ -1882,13 +1873,7 @@ impl<'a> Renderer<'a> {
 
 /// Mix the full covered row, including both opaque margins of an inverted
 /// patch. A dense matte always spans the requested interval.
-fn mix_covered_row(
-    dst: &mut [[f32; 4]],
-    adjusted: &[[f32; 4]],
-    mask: Option<(&Coverage, usize)>,
-    x: usize,
-    mix: impl Fn(&mut [f32; 4], &[f32; 4], f32),
-) {
+fn mix_covered_row(dst: &mut [[f32; 4]], adjusted: &[[f32; 4]], mask: Option<(&Coverage, usize)>, x: usize, mix: impl Fn(&mut [f32; 4], &[f32; 4], f32)) {
     let (left, alpha) = mask.map_or((0, &[][..]), |(m, y)| m.row(y, x, dst.len()));
     let mut pairs = dst.iter_mut().zip(adjusted);
     for (p, a) in pairs.by_ref().take(left) {
@@ -2264,11 +2249,7 @@ fn matte_bounds_safe(matte: &Image, [l, t, r, b]: [u32; 4], [x0, y0, x1, y1]: [u
     (t..b).into_par_iter().all(|y| {
         let i = y as usize * matte.width as usize;
         let safe = |a: u32, b: u32| matte.data[i + a as usize..i + b as usize].iter().all(|&p| !matte_factor(p, kind).is_nan());
-        if (y0..y1).contains(&y) {
-            safe(l, x0.clamp(l, r)) && safe(x1.clamp(l, r), r)
-        } else {
-            safe(l, r)
-        }
+        if (y0..y1).contains(&y) { safe(l, x0.clamp(l, r)) && safe(x1.clamp(l, r), r) } else { safe(l, r) }
     })
 }
 
@@ -2277,8 +2258,7 @@ fn matte_bounds_safe(matte: &Image, [l, t, r, b]: [u32; 4], [x0, y0, x1, y1]: [u
 /// Keep coordinate arithmetic finite even at the largest u32 canvas size.
 fn finite_warp_alpha(pl: &Placement, img: &Image) -> bool {
     let bounded = |m: &Mat3| m.is_affine() && m.0.iter().flatten().all(|v| v.abs() <= f64::MAX / (8.0 * f64::from(u32::MAX)));
-    pl.matrices.iter().all(|m| bounded(m) && m.inverse().as_ref().is_some_and(bounded))
-        && img.data.par_iter().all(|p| (0.0..=1.0).contains(&p[3]))
+    pl.matrices.iter().all(|m| bounded(m) && m.inverse().as_ref().is_some_and(bounded)) && img.data.par_iter().all(|p| (0.0..=1.0).contains(&p[3]))
 }
 
 /// Zero `rect` of `img` (scratch that is only drawn inside `rect`).
@@ -2467,14 +2447,7 @@ fn offset_matte_spans_match_transparent_exterior_sampling() {
     let mut source = Image::filled(9, 7, [-0.5, -0.0, 0.2, 0.7]);
     source.set(0, 0, [f32::INFINITY, -0.25, 0.0, f32::NAN]);
     for kind in [MatteKind::Alpha, MatteKind::Luma, MatteKind::AlphaInverted, MatteKind::LumaInverted] {
-        for (mx, my, matte) in [
-            (0, 0, &provider),
-            (3, 4, &provider),
-            (6, 5, &provider),
-            (11, 0, &provider),
-            (0, 10, &provider),
-            (4, 4, &empty),
-        ] {
+        for (mx, my, matte) in [(0, 0, &provider), (3, 4, &provider), (6, 5, &provider), (11, 0, &provider), (0, 10, &provider), (4, 4, &empty)] {
             let mut actual = source.clone();
             Renderer::apply_landed_matte(&mut actual, (2, 3), (matte.clone(), mx, my), kind);
             for (i, (&p, &got)) in source.data.iter().zip(&actual.data).enumerate() {

@@ -62,10 +62,8 @@ fn export_keys_cannot_fold_animated_properties_or_a_reachable_shutter() {
     let (mut p, _, id) = nested();
     let layer = &mut p.comp_mut(id).unwrap().layers[0];
     let rate = FrameRate::FPS_30;
-    layer.props.prop_mut("transform/opacity").unwrap().keys = vec![
-        effectcraft_project::Keyframe::new(Tick::ZERO, Value::Scalar(20.0)),
-        effectcraft_project::Keyframe::new(rate.tick_of(9), Value::Scalar(90.0)),
-    ];
+    layer.props.prop_mut("transform/opacity").unwrap().keys =
+        vec![effectcraft_project::Keyframe::new(Tick::ZERO, Value::Scalar(20.0)), effectcraft_project::Keyframe::new(rate.tick_of(9), Value::Scalar(90.0))];
     let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
     let keys = FrameKeys::for_export(&r, id, 30);
     assert_ne!(r.frame_key(id, Tick::ZERO, &keys), r.frame_key(id, rate.tick_of(6), &keys));

@@ -161,11 +161,7 @@ pub(crate) enum Picture {
 
 impl Picture {
     pub(crate) fn read(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<Self> {
-        if let Some((frame, scale)) = movie_levels(r, ctx, layer) {
-            Some(Self::Levels(frame, scale))
-        } else {
-            picture(r, ctx, layer).map(Self::Float)
-        }
+        if let Some((frame, scale)) = movie_levels(r, ctx, layer) { Some(Self::Levels(frame, scale)) } else { picture(r, ctx, layer).map(Self::Float) }
     }
 
     pub(crate) fn upload(&self, e: &mut Enc, direct: bool) -> Option<(GpuImage, f64)> {
@@ -195,7 +191,9 @@ fn first_seen(r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], size: (u32, u32))
     let above = &visible[solid..];
     // With linear blending the layer is drawn from another picture.
     let footage = if r.pipe().to_blend().is_some() { 0 } else { r.covered_by_footage(ctx, above, size, true) };
-    let cover = if footage > 0 && let Some(layer) = above.get(footage) {
+    let cover = if footage > 0
+        && let Some(layer) = above.get(footage)
+    {
         Picture::read(r, ctx, layer).filter(|p| match p {
             Picture::Levels(frame, _) => frame.width > 0 && frame.height > 0,
             Picture::Float(frame) => !frame.img.is_empty(),
@@ -235,9 +233,7 @@ fn draw_layers<'a>(
             // An effect list with only disabled groups still follows the
             // effect walk. Only replace the ordinary plain picture read.
             let retained = cover.take().filter(|_| {
-                i == first
-                    && !(layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty()))
-                    && !r.paired_effect_motion(ctx, layer)
+                i == first && !(layer.switches.effects && layer.effects().is_some_and(|fx| !fx.children.is_empty())) && !r.paired_effect_motion(ctx, layer)
             });
             let start = DrawStart { first: i == first, cover: retained.as_ref() };
             match r.collapsed(ctx, layer) {
@@ -610,7 +606,15 @@ fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
     Some(composite_picture(e, r, ctx, layer, canvas, opacity, (src, scale)))
 }
 
-fn composite_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32, (src, scale): (GpuImage, f64)) -> Option<()> {
+fn composite_picture(
+    e: &mut Enc,
+    r: &Renderer,
+    ctx: &EvalCtx,
+    layer: &Layer,
+    canvas: &mut GpuImage,
+    opacity: f32,
+    (src, scale): (GpuImage, f64),
+) -> Option<()> {
     // The placement only reads the buffer's size, offset and scale.
     let shape = Buf { img: Image { width: src.width, height: src.height, data: Vec::new() }, offset: [0.0; 2], scale };
     composite_src(e, r, ctx, layer, &shape, src, canvas, opacity)
@@ -806,14 +810,7 @@ fn track_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, img: Gpu
 
 /// Only the movie packer accepts an offset matte. Decide after reading
 /// the buffer once so dense and unsupported placements share the upload.
-pub(crate) fn placed_matte(
-    e: &mut Enc,
-    r: &Renderer,
-    ctx: &EvalCtx,
-    m: &Layer,
-    (w, h): (u32, u32),
-    crop: bool,
-) -> Option<(GpuImage, [u32; 2])> {
+pub(crate) fn placed_matte(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, m: &Layer, (w, h): (u32, u32), crop: bool) -> Option<(GpuImage, [u32; 2])> {
     if m.is_active_at(ctx.time)
         && let Some(mb) = r.layer_buf(ctx, m)
         && !mb.img.is_empty()

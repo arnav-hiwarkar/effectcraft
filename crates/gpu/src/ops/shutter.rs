@@ -267,11 +267,7 @@ mod tests {
     #[test]
     fn adaptive_shutter_preserves_the_duration_of_clipped_samples() {
         let count = effectcraft_render::adaptive_samples(1000.0, 16, u32::MAX);
-        let mut pl = Placement {
-            matrices: (0..count).map(|i| Mat3::translate(vec2(i as f64 - 80.25, 50.5))).collect(),
-            sampling: Sampling::Bilinear,
-            seed: 1,
-        };
+        let mut pl = Placement { matrices: (0..count).map(|i| Mat3::translate(vec2(i as f64 - 80.25, 50.5))).collect(), sampling: Sampling::Bilinear, seed: 1 };
         let crop = plan((513, 259), (19, 13), &pl, 1.0).unwrap();
         assert!(crop.plans.len() > 64 && crop.plans.len() < count);
         assert!(crop.plans.iter().all(|p| p.params.f[3][1] == 1.0 / count as f32));
@@ -400,11 +396,8 @@ mod tests {
         let size = (259, 133);
         let backdrop = g.upload_image(&crate::tests::pattern(7, size.0, size.1)).unwrap();
         let src = g.upload_image(&crate::tests::pattern(3, 23, 19)).unwrap();
-        let mut motion = Placement {
-            matrices: vec![Mat3::translate(vec2(234.25, 116.5)), Mat3::translate(vec2(239.75, 109.375))],
-            sampling: Sampling::Bilinear,
-            seed: 17,
-        };
+        let mut motion =
+            Placement { matrices: vec![Mat3::translate(vec2(234.25, 116.5)), Mat3::translate(vec2(239.75, 109.375))], sampling: Sampling::Bilinear, seed: 17 };
         let mask = Placement { matrices: vec![Mat3::translate(vec2(232.25, 112.0))], ..motion };
         for levels in [None, Some(255.0), Some(32768.0)] {
             let mut canvas = e.crop(&backdrop, 0, 0, size.0, size.1);
@@ -480,12 +473,9 @@ mod tests {
             let pl = path(sampling);
             let clear = e.zeros(dst.width, dst.height);
             let dense = ops::accumulate_warps(&mut e, clear.clone(), &src, &pl.matrices, sampling);
-            for (mode, levels) in [
-                (BlendMode::Normal, None),
-                (BlendMode::StencilAlpha, Some(255.0)),
-                (BlendMode::Dissolve, Some(32768.0)),
-                (BlendMode::Screen, None),
-            ] {
+            for (mode, levels) in
+                [(BlendMode::Normal, None), (BlendMode::StencilAlpha, Some(255.0)), (BlendMode::Dissolve, Some(32768.0)), (BlendMode::Screen, None)]
+            {
                 let target = if mode == BlendMode::Normal { &clear } else { &dst };
                 let want = ops::blend_full(&mut e, target, &dense, mode, 0.83, pl.seed, levels);
                 let got = walk::place_uploaded(&mut e, target, &src, &pl, mode, 0.83, levels);

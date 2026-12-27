@@ -705,20 +705,7 @@ impl LayerCache {
                 g.evict(victim);
             }
         }
-        g.put(
-            key,
-            Entry {
-                pixels,
-                files: files.clone(),
-                bytes,
-                last_use: now,
-                used: crate::memory::tick(),
-                cost_us,
-                reused: false,
-                whole: None,
-                clear: None,
-            },
-        );
+        g.put(key, Entry { pixels, files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false, whole: None, clear: None });
         g.evict_unused();
         if g.bytes > g.budget {
             // Evict least-recently used entries down to 3/4 of the budget.

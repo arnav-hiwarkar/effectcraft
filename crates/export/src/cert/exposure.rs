@@ -39,10 +39,7 @@ impl ExactBatch {
         }
         // Bound speculative transform evaluation and leave large jobs on
         // the ordinary path. The renderer itself bounds samples per shutter.
-        if count > 2
-            || job.settings.frame_count(comp) > 256
-            || !(0.0..=720.0).contains(&comp.shutter_angle)
-            || !(-360.0..=360.0).contains(&comp.shutter_phase)
+        if count > 2 || job.settings.frame_count(comp) > 256 || !(0.0..=720.0).contains(&comp.shutter_angle) || !(-360.0..=360.0).contains(&comp.shutter_phase)
         {
             return None;
         }

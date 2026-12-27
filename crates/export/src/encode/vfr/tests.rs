@@ -267,16 +267,9 @@ fn fragment_checkpoints_count_samples_and_keep_the_single_frame_pulse() {
         sink: None,
         options: JobOptions { strict_footage: true, fragmented_mp4: Some(mode), ..Default::default() },
     };
-    let report = block_on(export_with_setup(
-        &job,
-        &mut |_| true,
-        RateReuse::Whole,
-        false,
-        Fanout::default(),
-        |cx| cx.hevc_vfr = Some(Default::default()),
-        |_| {},
-    ))
-    .unwrap();
+    let report =
+        block_on(export_with_setup(&job, &mut |_| true, RateReuse::Whole, false, Fanout::default(), |cx| cx.hevc_vfr = Some(Default::default()), |_| {}))
+            .unwrap();
     let file = File::open(&path).unwrap();
     let movie = open(&file).unwrap();
     let video = &movie.tracks[0];
@@ -310,7 +303,13 @@ fn irregular_returns_keep_every_transition_and_match_a_refused_packet_budget() {
     let mut keys = Vec::new();
     let mut frames = 0;
     for run in 0..64 {
-        let opacity = if run == 56 { 50.0 } else if run % 2 == 0 { 0.0 } else { 100.0 };
+        let opacity = if run == 56 {
+            50.0
+        } else if run % 2 == 0 {
+            0.0
+        } else {
+            100.0
+        };
         keys.push(Keyframe::new(RATE.tick_of(frames), Value::Scalar(opacity)).hold());
         frames += if run == 56 { 1 } else { 9 + run % 5 };
     }
@@ -332,7 +331,13 @@ fn an_unrelated_intro_does_not_disable_later_pose_reuse() {
     // Nine unique intro poses evict every initial candidate. The later
     // alternation reuses the vacated slots across two batch boundaries.
     for run in 0..120 {
-        let opacity = if run < 9 { 5.0 + 10.0 * f64::from(run) } else if run % 2 == 0 { 0.0 } else { 100.0 };
+        let opacity = if run < 9 {
+            5.0 + 10.0 * f64::from(run)
+        } else if run % 2 == 0 {
+            0.0
+        } else {
+            100.0
+        };
         keys.push(Keyframe::new(RATE.tick_of(frames), Value::Scalar(opacity)).hold());
         frames += 8 + i64::from(run % 3);
     }
@@ -431,9 +436,8 @@ fn event_proof_keeps_a_one_frame_insert_and_declines_keyed_interior_motion() {
 
     let layer = &mut project.comp_mut(comp).unwrap().layers[0];
     (layer.in_point, layer.out_point) = (RATE.tick_of(0), RATE.tick_of(FRAMES));
-    layer.props.prop_mut("transform/opacity").unwrap().keys = [(0, 100.0), (RED - 1, 100.0), (RED, 0.0), (RED + 1, 100.0)]
-        .map(|(i, opacity)| Keyframe::new(RATE.tick_of(i), Value::Scalar(opacity)))
-        .to_vec();
+    layer.props.prop_mut("transform/opacity").unwrap().keys =
+        [(0, 100.0), (RED - 1, 100.0), (RED, 0.0), (RED + 1, 100.0)].map(|(i, opacity)| Keyframe::new(RATE.tick_of(i), Value::Scalar(opacity))).to_vec();
     let (events, sampled) = classify(&project);
     assert!(events.is_none());
     assert_eq!(sampled.unwrap(), [RED as u32, 1, (FRAMES - RED - 1) as u32]);
@@ -455,9 +459,8 @@ fn event_proof_keeps_a_one_frame_insert_and_declines_keyed_interior_motion() {
     // Do not truncate an overfull proof. Classify the whole track in
     // sampled batches, including the boundary immediately after slot 63.
     let layer = &mut project.comp_mut(comp).unwrap().layers[0];
-    layer.props.prop_mut("transform/opacity").unwrap().keys = (0..FRAMES)
-        .map(|i| Keyframe::new(RATE.tick_of(i) - offset, Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 })).hold())
-        .collect();
+    layer.props.prop_mut("transform/opacity").unwrap().keys =
+        (0..FRAMES).map(|i| Keyframe::new(RATE.tick_of(i) - offset, Value::Scalar(if i % 2 == 0 { 100.0 } else { 0.0 })).hold()).collect();
     assert!(classify(&project).0.is_none());
 }
 

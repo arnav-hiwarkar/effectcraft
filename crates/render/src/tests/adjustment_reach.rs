@@ -12,8 +12,7 @@ fn local_edge_filters_match_uncropped_input_across_scale_and_animation() {
         vec![Keyframe::new(Tick::ZERO, Value::Vec3([2.5, 4.0, 0.0])), Keyframe::new(end, Value::Vec3([53.0, 31.5, 0.0]))];
     layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(73.0);
     add_effect_200(&mut p, &mut layer, "ec.blur.bilateral", &[("threshold", Value::Scalar(80.0))]);
-    layer.props.prop_mut("effects/#1/radius").unwrap().keys =
-        vec![Keyframe::new(Tick::ZERO, Value::Scalar(1.25)), Keyframe::new(end, Value::Scalar(7.25))];
+    layer.props.prop_mut("effects/#1/radius").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(1.25)), Keyframe::new(end, Value::Scalar(7.25))];
     add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
     add_effect_200(&mut p, &mut layer, "ec.blur.smart", &[("radius", Value::Scalar(2.5)), ("mode", Value::Enum(2))]);
     // Amount zero clones the image. This unsupported spatial step forces

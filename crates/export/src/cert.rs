@@ -431,9 +431,9 @@ fn ramp_stack(layer: &Layer) -> bool {
         && matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.generate.gradientramp")
         && g.children.len() == 7
         && ["start", "end"].iter().all(|id| g.get(id).is_some_and(|p| keys(p, |v| matches!(v, Value::Vec2(c) if c.iter().all(|x| x.is_finite())))))
-        && ["startColor", "endColor"].iter().all(|id| {
-            g.get(id).is_some_and(|p| keys(p, |v| matches!(v, Value::Color(c) if c.iter().all(|x| (0.0..=1.0).contains(x)))))
-        })
+        && ["startColor", "endColor"]
+            .iter()
+            .all(|id| g.get(id).is_some_and(|p| keys(p, |v| matches!(v, Value::Color(c) if c.iter().all(|x| (0.0..=1.0).contains(x))))))
         && g.get("shape").is_some_and(|p| keys(p, |v| matches!(v, Value::Enum(0))))
         && g.get("scatter").is_some_and(|p| keys(p, |v| matches!(v, Value::Scalar(x) if *x == 0.0)))
         && g.get("blend").is_some_and(|p| keys(p, |v| matches!(v, Value::Scalar(x) if (0.0..=100.0).contains(x))))
@@ -665,7 +665,8 @@ impl ExactBatch {
             return None;
         }
         // A matte needs the complete stack, including a hidden provider.
-        let linked = matches!(kind, MovieProof::Splice | MovieProof::Durations) && comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
+        let linked =
+            matches!(kind, MovieProof::Splice | MovieProof::Durations) && comp.layers.iter().any(|l| l.track_matte.is_some() || l.preserve_transparency);
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(comp.layers.len()).ok()?;
         for (i, layer) in comp.layers.iter().enumerate() {
@@ -675,7 +676,13 @@ impl ExactBatch {
             if matches!(kind, MovieProof::Splice | MovieProof::PrivateTrack | MovieProof::Durations) && soundtrack(job, layer) {
                 continue;
             }
-            let supported = if kind == MovieProof::CycleCenters { cycle_layer(comp, layer) } else if linked { linked_layer(comp, layer) } else { independent(layer) };
+            let supported = if kind == MovieProof::CycleCenters {
+                cycle_layer(comp, layer)
+            } else if linked {
+                linked_layer(comp, layer)
+            } else {
+                independent(layer)
+            };
             if !supported || !transform_properties(layer, true, linked) {
                 return None;
             }
@@ -957,9 +964,9 @@ fn linked_layer(comp: &Comp, layer: &Layer) -> bool {
         && (layer.has_video() || comp.layers.iter().any(|l| l.track_matte.is_some_and(|m| m.layer == layer.id)))
         && layer.track_matte.is_none_or(|m| {
             m.layer != layer.id
-                && comp.layer(m.layer).is_some_and(|source| {
-                    source.track_matte.is_none() && matches!(source.source, LayerSource::Solid { .. } | LayerSource::Shape)
-                })
+                && comp
+                    .layer(m.layer)
+                    .is_some_and(|source| source.track_matte.is_none() && matches!(source.source, LayerSource::Solid { .. } | LayerSource::Shape))
         })
 }
 

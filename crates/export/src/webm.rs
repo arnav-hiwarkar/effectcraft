@@ -862,11 +862,7 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State, mut 
             }
             Ok(PcmBlock::read(job, sample, k as usize, sr, input))
         })?;
-        let pcm = if let Some(outputs) = &mut batch {
-            outputs.encode(job, &block)?
-        } else {
-            job.timed(Stage::Audio, || block.pack(channels as u8, fmt, aiff))
-        };
+        let pcm = if let Some(outputs) = &mut batch { outputs.encode(job, &block)? } else { job.timed(Stage::Audio, || block.pack(channels as u8, fmt, aiff)) };
         write(&pcm)?;
         done += k;
         let now = (u128::from(done) * u128::from(st.total) / u128::from(frames)) as u64;

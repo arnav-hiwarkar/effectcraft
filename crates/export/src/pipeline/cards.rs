@@ -55,8 +55,7 @@ impl Cx<'_> {
                 log::debug!(target: "effectcraft_export", "Card frame {k} redrew {drawn} of {} pixels", u64::from(w) * u64::from(h));
                 Frame420::Bits8(patched)
             } else {
-                self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to))
-                    .unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize))
+                self.drawn_noting(k, &renderer, |r| self.reference_420(r, comp, t, to)).unwrap_or_else(|rgba| to.convert(&rgba, w as usize, h as usize))
             };
             picture.fits(w, h).then(|| Pixels::Held420(Arc::new(picture)))
         };

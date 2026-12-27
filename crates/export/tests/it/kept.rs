@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use effectcraft_color::Label;
-use effectcraft_export::render_queue::{AudioOutput, Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path};
+use effectcraft_export::render_queue::{
+    AudioOutput, Channels, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec, sequence_path,
+};
 use effectcraft_export::{ExportError, Job, JobOptions, export, export_spliced};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_media::MediaPool;
@@ -783,13 +785,7 @@ fn av1_fanout_interleaves_cached_and_fresh_groups_with_live_opus() {
         mp4.keyframe_interval = KEYINT;
         mp4.codec.rate_control = mode;
         mp4.audio = AudioOutput::Off;
-        let webm = OutputModule {
-            format: OutputFormat::WebM,
-            webm_codec: WebmVideoCodec::Av1,
-            audio: AudioOutput::On,
-            audio_channels: 1,
-            ..mp4.clone()
-        };
+        let webm = OutputModule { format: OutputFormat::WebM, webm_codec: WebmVideoCodec::Av1, audio: AudioOutput::On, audio_channels: 1, ..mp4.clone() };
         // A warm rate-controlled stream is indivisible. On an edit only
         // the quality path can mix hits and a newly encoded middle GOP.
         let hits = if rated(&mp4) { 0 } else { FRAMES - u64::from(KEYINT) };
@@ -913,9 +909,8 @@ fn same_job_sequence_replay_preserves_irregular_poses_and_a_single_frame_edit() 
 fn alternating_files_after_reopen(dir: &Path, project: &mut Project, comp: ItemId) {
     let layers = &mut project.comp_mut(comp).unwrap().layers;
     layers.remove(0);
-    layers[0].props.prop_mut("transform/position").unwrap().keys = (0..FRAMES)
-        .map(|k| Keyframe::new(at(k as i64), Value::Vec3([if k % 2 == 0 { 6.0 } else { 53.0 }, 24.0, 0.0])))
-        .collect();
+    layers[0].props.prop_mut("transform/position").unwrap().keys =
+        (0..FRAMES).map(|k| Keyframe::new(at(k as i64), Value::Vec3([if k % 2 == 0 { 6.0 } else { 53.0 }, 24.0, 0.0]))).collect();
     let output = OutputModule::for_format(OutputFormat::PngSequence);
     let cold = run(dir, (project, comp), &output, None).0;
     assert_ne!(cold[0], cold[1]);

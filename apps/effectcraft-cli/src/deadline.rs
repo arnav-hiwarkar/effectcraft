@@ -69,7 +69,8 @@ pub(super) fn install(args: &Args, session: &mut Session) -> Result<Option<Arc<D
         paths.push(from_cwd(path)?);
     }
     let announce = |item: &Value| note!("published {item}");
-    let exporter = Arc::new(DeadlineExporter::new(paths, duration(args, BUDGET)?, duration(args, FIRST)?, duration(args, DELIVERY)?, args.flag(HALF), announce));
+    let exporter =
+        Arc::new(DeadlineExporter::new(paths, duration(args, BUDGET)?, duration(args, FIRST)?, duration(args, DELIVERY)?, args.flag(HALF), announce));
     session.exporter = Some(exporter.clone());
     Ok(Some(exporter))
 }

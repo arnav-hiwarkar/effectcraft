@@ -98,9 +98,7 @@ impl Cx<'_> {
         // incomplete colour planes before any encoder sees this picture.
         // Use a reduction inside each block so a valid UHD frame does not
         // need an early-exit branch for each of its 33 million samples.
-        let valid = |plane: &[u16], low: u16, high: u16| {
-            plane.chunks(4096).all(|words| words.iter().fold(true, |ok, &v| ok & (low..=high).contains(&v)))
-        };
+        let valid = |plane: &[u16], low: u16, high: u16| plane.chunks(4096).all(|words| words.iter().fold(true, |ok, &v| ok & (low..=high).contains(&v)));
         if !valid(&frame.y, 64 * scale, 940 * scale)
             || !valid(&frame.cb, 64 * scale, 960 * scale)
             || !valid(&frame.cr, 64 * scale, 960 * scale)

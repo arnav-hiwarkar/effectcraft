@@ -99,10 +99,8 @@ fn fractional_or_translucent_panels_do_not_hide_positions() {
 #[test]
 fn zero_opacity_hides_motion_only_until_the_layer_returns() {
     let (mut project, id) = panels(177.0, false);
-    project.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/opacity").unwrap().keys = [(0, 0.0), (32, 100.0), (63, 0.0)]
-        .into_iter()
-        .map(|(k, alpha)| Keyframe::new(FrameRate::FPS_25.tick_of(k), Value::Scalar(alpha)))
-        .collect();
+    project.comp_mut(id).unwrap().layers[2].props.prop_mut("transform/opacity").unwrap().keys =
+        [(0, 0.0), (32, 100.0), (63, 0.0)].into_iter().map(|(k, alpha)| Keyframe::new(FrameRate::FPS_25.tick_of(k), Value::Scalar(alpha))).collect();
     with_job(&(project, id), |job| {
         let batch = ExactBatch::new(job, None, &[0, 32, 63]).unwrap();
         assert_eq!(batch.slots[0], batch.slots[2]);

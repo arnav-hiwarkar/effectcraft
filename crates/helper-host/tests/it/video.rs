@@ -14,7 +14,8 @@ use effectcraft_helper_host::blocklist;
 use effectcraft_helper_host::protocol::HELPER_ARG;
 use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Options, Picture, VideoError, VideoHelper};
 use effectcraft_helper_host::video::wire::{
-    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, MAX_LINE, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply, VideoRequest,
+    Codec, Colour, ColourRange, Device, EncodeCaps, ErrorCode, MAGIC, MAX_LINE, PacketRef, Plane, Region, Slot, SurfaceLayout, VideoHello, VideoReply,
+    VideoRequest,
 };
 
 use super::check;
@@ -110,12 +111,7 @@ impl Fake {
         };
         let nv12 = EncodeCaps { surface_formats: vec!["nv12".into()], ..caps.clone() };
         let encode = match self.scenario.as_str() {
-            "vt_capped" => vec![EncodeCaps {
-                min_size: [WIDTH, HEIGHT],
-                max_size: [WIDTH, HEIGHT],
-                rate_control: vec!["vt_quality_permille".into()],
-                ..caps
-            }],
+            "vt_capped" => vec![EncodeCaps { min_size: [WIDTH, HEIGHT], max_size: [WIDTH, HEIGHT], rate_control: vec!["vt_quality_permille".into()], ..caps }],
             "nv12" | "vt_sparse" | "patch" | "planar_repeat" => vec![caps, EncodeCaps { repeat_surface: true, ..nv12 }],
             "surface_refused" => vec![nv12],
             "p010le" => {
@@ -611,8 +607,7 @@ fn vt_delayed_packets(h: &mut VideoHelper, job: u64) -> Result<bool, VideoError>
         h.submit(job, &Picture { y: &y, u: &u, v: &v })?;
     }
     let packets = h.finish(job)?;
-    Ok(packets.len() == 6
-        && packets.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.dts == p.pts && p.key == (i == 0) && p.data == expected(i as u8)))
+    Ok(packets.len() == 6 && packets.iter().enumerate().all(|(i, p)| p.pts == i as i64 && p.dts == p.pts && p.key == (i == 0) && p.data == expected(i as u8)))
 }
 
 fn bounded_jobs(h: &mut VideoHelper) -> Result<bool, VideoError> {
