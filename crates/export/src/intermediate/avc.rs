@@ -22,6 +22,20 @@ pub struct AvcIntermediate {
     index: Arc<Index>,
 }
 
+/// Preflight only. Delivery rechecks the source and live encoder header.
+/// Counts are in output pictures, so use the output rate to weight duration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvcEligibility {
+    /// Missing registration or failed source, timeline or recipe proof.
+    Unverified,
+    /// Verified timeline with no complete untouched source group.
+    NoWholeGroup,
+    /// Preserving a group would require an illegal independent boundary.
+    NoLegalJoin,
+    /// Potential savings before the final sample-entry and delay checks.
+    Eligible { copied: u64, rendered: u64 },
+}
+
 struct Sample {
     bytes: Range<usize>,
     offset: i32,
@@ -133,6 +147,18 @@ impl AvcIntermediate {
         Self::deliver(job, Self::plan(job, |item| sources.get(&item)), progress).await
     }
 
+    /// Inspect the same strict assembly plan without rendering or opening a sink.
+    pub fn census(job: &Job<'_>, sources: &BTreeMap<ItemId, Self>) -> AvcEligibility {
+        let Some(candidate) = Self::prepare(job, |item| sources.get(&item)) else { return AvcEligibility::Unverified };
+        if candidate.groups.iter().all(|g| g.copy.is_none()) {
+            return AvcEligibility::NoWholeGroup;
+        }
+        let total = candidate.total;
+        let Some((_, link)) = candidate.finish() else { return AvcEligibility::NoLegalJoin };
+        let copied = link.copies.iter().map(|run| run.source.len() as u64).sum();
+        AvcEligibility::Eligible { copied, rendered: total - copied }
+    }
+
     async fn deliver(job: &Job<'_>, plan: Option<(Cuts, Link)>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
         let Some((cuts, link)) = plan else { return crate::export_async(job, progress).await };
         crate::export_with_setup(
@@ -151,6 +177,10 @@ impl AvcIntermediate {
     }
 
     fn plan<'a>(job: &Job<'_>, resolve: impl Fn(ItemId) -> Option<&'a Self>) -> Option<(Cuts, Link)> {
+        Self::prepare(job, resolve)?.finish()
+    }
+
+    fn prepare<'a>(job: &Job<'_>, resolve: impl Fn(ItemId) -> Option<&'a Self>) -> Option<Candidate> {
         if job.options.fragmented_mp4.is_some() || !job.options.strict_footage || job.output.format != OutputFormat::H264 {
             return None;
         }
@@ -282,6 +312,20 @@ impl AvcIntermediate {
             }
             mark_overlays(&mut groups, overlays, total, |i| job.settings.frame_time(comp, i));
         }
+        Some(Candidate { groups, total, limit, clips })
+    }
+}
+
+struct Candidate {
+    groups: Vec<Group>,
+    total: u64,
+    limit: u32,
+    clips: BTreeMap<ItemId, AvcIntermediate>,
+}
+
+impl Candidate {
+    fn finish(self) -> Option<(Cuts, Link)> {
+        let Self { groups, total, limit, clips } = self;
         let (cuts, copies) = stitch(groups, total, limit)?;
         Some((cuts, Link { clips, copies }))
     }

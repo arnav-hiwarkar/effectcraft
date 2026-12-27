@@ -613,6 +613,11 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
 
     let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
     let edited = job(&p, id, &pool, &trim, &output, path);
+    use effectcraft_export::AvcEligibility;
+    let LayerSource::Footage { item } = p.comp(id).unwrap().layers[0].source else { panic!("expected footage") };
+    let sources = std::collections::BTreeMap::from([(item, clip.clone())]);
+    assert_eq!(AvcIntermediate::census(&edited, &sources), AvcEligibility::Eligible { copied: 6, rendered: 4 });
+    assert_eq!(AvcIntermediate::census(&edited, &Default::default()), AvcEligibility::Unverified);
     let report = block_on(clip.export(&edited, &mut |_| true)).unwrap();
     assert!(report.timing.encoder.contains("6 samples copied, 4 re-encoded"));
     let bytes = std::fs::read(&dest).unwrap();
