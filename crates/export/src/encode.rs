@@ -1530,6 +1530,7 @@ impl MovieAudio {
     fn drain(&mut self, _job: &Cx, _mux: &mut Writer) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((audio @ Audio::Pending, track)) = self.track.as_mut() {
+            check_movie_stop(_job)?;
             let worker = self.worker.as_ref().ok_or_else(|| enc("Missing pending AAC worker"))?;
             let aac_worker::Done { encoder, packets, elapsed } = worker.receive()?;
             _job.audio_work(elapsed);
@@ -1539,8 +1540,10 @@ impl MovieAudio {
         Ok(())
     }
 
-    fn finish(&mut self, job: &Cx, mux: &mut Writer, samples: u64) -> Result<()> {
+    // Return the worker grant before mux backpatches and caller-owned sink callbacks.
+    fn finish(mut self, job: &Cx, mux: &mut Writer, samples: u64) -> Result<()> {
         self.drain(job, mux)?;
+        check_movie_stop(job)?;
         // Each write is timed before its error is passed on: a failed export's line keeps the time.
         if let Some((Audio::Aac(e), at)) = self.track.as_mut() {
             audio_step(job, mux.audio()?, *at, || {
@@ -2172,6 +2175,7 @@ fn write_ready_avc<'p>(
     check_movie_stop(job)?;
     audio.finish(job, &mut mux, samples)?;
     job.timed(Stage::Write, || mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err)))?;
+    check_movie_stop(job)?;
     let bytes = job.timed(Stage::Write, || file.first.finish())?;
     Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
 }
@@ -2204,6 +2208,7 @@ async fn movie_attempt<'a>(
 /// Finalize the primary output before recording reuse and finishing its
 /// copies. A failed primary must never produce a successful copy receipt.
 fn finish_movie_files(job: &Cx, file: Broadcast<Out<'_>, Out<'static>>, companions: &mut Option<&mut dyn Av1Muxes>, linked: u64, saved: u64) -> Result<u64> {
+    check_movie_stop(job)?;
     let bytes = job.timed(Stage::Write, || file.first.finish())?;
     if linked > 0 {
         let _ = job.linked_samples.set(linked);

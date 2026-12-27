@@ -703,6 +703,51 @@ fn gif_rgba_keeps_background_disposal_and_non_looping() {
 }
 
 #[test]
+fn stop_at_final_progress_prevents_immediate_movie_delivery() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (p, cid) = project(None);
+    let stop = AtomicBool::new(false);
+    let delivered = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&delivered);
+    let sink = move |path: &str, _: Vec<u8>| {
+        if path == "stop.mp4" {
+            seen.store(true, Ordering::Relaxed);
+        }
+    };
+    let om = OutputModule { audio: AudioOutput::On, ..OutputModule::for_format(OutputFormat::H264) };
+    let time_span = TimeSpan::Custom { start: Tick::ZERO, end: Tick::from_seconds_f64(0.1) };
+    let settings = RenderSettings { time_span, ..settings() };
+    let job = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &om,
+        path: "stop.mp4",
+        sink: Some(&sink),
+        options: effectcraft_export::JobOptions { stop: Some(&stop), ..Default::default() },
+        nested_switches: true,
+    };
+    let result = export(&job, &mut |progress| {
+        if progress.done == progress.total {
+            stop.store(true, Ordering::Relaxed);
+        }
+        true
+    });
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+    assert!(!delivered.load(Ordering::Relaxed));
+
+    stop.store(false, Ordering::Relaxed);
+    assert!(export(&job, &mut |_| true).expect("unstopped movie").audio);
+    assert!(delivered.load(Ordering::Relaxed));
+}
+
+#[test]
 fn cancel_stops_early() {
     let (p, cid) = project(None);
     let d = out_dir("cancel");
