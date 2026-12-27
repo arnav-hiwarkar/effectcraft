@@ -415,7 +415,7 @@ struct JobState {
     /// Slot proving the contents of the VT session's retained picture.
     /// The helper owns that picture independently of the exchange slot.
     retained_slot: Option<usize>,
-    pipe_surface: Option<retained::Surface>,
+    owner: retained::Owner,
     proven_repeats: u64,
     elided_bytes: u128,
     pressure: Option<pressure::Observed>,
@@ -890,7 +890,7 @@ impl<'a> VideoHelper<'a> {
             JobState {
                 sparse,
                 retained_slot: None,
-                pipe_surface: pipe_repeat.then(retained::Surface::default),
+                owner: retained::Owner::new(pipe_repeat),
                 proven_repeats: 0,
                 elided_bytes: 0,
                 pressure: if amf_qsv.is_some_and(|b| b.requested_mode.is_some()) {
@@ -977,7 +977,8 @@ impl<'a> VideoHelper<'a> {
 
     /// The caller retains the exact immutable input submitted at `previous`.
     /// Some returns actual slot bytes written, including zero for a repeat.
-    /// None consumes nothing. A write or dispatch error is terminal.
+    /// None consumes nothing. A local write failure leaves the old generation
+    /// live. A failed pipe dispatch stops the helper and cannot be retried.
     pub fn submit_surface_changes(&mut self, job: u64, previous: u64, prior: &[u8], bytes: &[u8]) -> Result<Option<u64>, VideoError> {
         // submit_input drains replies and rechecks the same generation.
         self.alive()?;
@@ -985,7 +986,7 @@ impl<'a> VideoHelper<'a> {
         if !state.surface_patch || state.previous_surface != Some(previous) || bytes.len() as u64 != state.picture.len {
             return Ok(None);
         }
-        let Some(changes) = patch::compare(prior, bytes) else { return Ok(None) };
+        let Some(changes) = state.owner.changes(prior, bytes) else { return Ok(None) };
         let written = changes.bytes;
         if changes.spans.is_empty() {
             self.submit_input(job, Input::Repeat(previous))?;
@@ -1033,7 +1034,7 @@ impl<'a> VideoHelper<'a> {
                 if let Some(st) = self.state.get(&job)
                     && let Some(previous) = st.previous_surface
                     && previous.checked_add(1) == Some(frame)
-                    && (st.pipe_surface.as_ref().is_some_and(|cache| cache.proves(bytes))
+                    && (st.owner.surface.as_ref().is_some_and(|cache| cache.proves(bytes))
                         || (st.sent.is_empty() && st.retained_slot.and_then(|i| st.sparse.get(i)).is_some_and(|cache| cache.proves(bytes))))
                 {
                     proven = true;
@@ -1044,9 +1045,10 @@ impl<'a> VideoHelper<'a> {
             }
             other => other,
         };
-        let surface = match &input {
-            Input::Surface(bytes) => Some(*bytes),
-            _ => None,
+        let (surface, patch) = match &input {
+            Input::Surface(bytes) => (Some(*bytes), None),
+            Input::Patch { bytes, .. } => (None, Some(*bytes)),
+            _ => (None, None),
         };
         let planar = matches!(input, Input::Eight(_) | Input::Ten(_));
         let upload = !matches!(input, Input::Repeat(_));
@@ -1059,13 +1061,18 @@ impl<'a> VideoHelper<'a> {
         if matches!(sent, Err(VideoError::Request(_))) {
             // A local failure precedes dispatch. A pipe failure stops the helper instead.
             self.jobs.abandon_frame(job);
+            if let Some(st) = self.state.get_mut(&job) {
+                st.owner.failed_write();
+            }
         }
         let (written, mut elapsed) = sent?;
         if let Some(st) = self.state.get_mut(&job) {
             let dispatched = Instant::now();
-            if upload && let Some(cache) = &mut st.pipe_surface {
-                cache.replace(surface);
-                elapsed = elapsed.saturating_add(dispatched.elapsed());
+            if upload {
+                st.owner.uploaded(surface, patch);
+                if st.owner.surface.is_some() {
+                    elapsed = elapsed.saturating_add(dispatched.elapsed());
+                }
             }
             if upload || proven {
                 st.input_write_time = st.input_write_time.saturating_add(elapsed);
@@ -1443,7 +1450,7 @@ impl<'a> VideoHelper<'a> {
                             }
                         }
                         if let Some(text) = &mut summary
-                            && st.pipe_surface.is_some()
+                            && st.owner.surface.is_some()
                         {
                             text.push_str(&format!(", {} proven pipe repeats", st.proven_repeats));
                         }
@@ -1632,10 +1639,8 @@ impl<'a> VideoHelper<'a> {
         match input {
             Input::Repeat(previous) => return Ok((VideoRequest::RepeatSurface { job, frame, slot, previous }, 0)),
             Input::Patch { previous, bytes, changes } => {
-                for &[lo, hi] in &changes.spans {
-                    let part = bytes.get(lo as usize..hi as usize).ok_or_else(|| VideoError::Request("surface patch out of range".into()))?;
-                    write_at(self.exchange_file()?, planes[0].offset + u64::from(lo), part)?;
-                }
+                let file = self.exchange_file()?;
+                changes.write(bytes, |offset, part| write_at(file, planes[0].offset + offset, part))?;
                 return Ok((VideoRequest::SurfacePatch { job, frame, slot, previous, spans: changes.spans }, changes.bytes));
             }
             Input::Surface(bytes) => {

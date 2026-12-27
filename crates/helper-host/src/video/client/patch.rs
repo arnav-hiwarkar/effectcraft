@@ -1,6 +1,8 @@
 //! Exact differences in the final tight NV12 or P010 byte stream. Each
 //! coalesced run costs a seek on both sides of the exchange. Fall back to
 //! the original upload for scattered or dense changes.
+use super::VideoError;
+
 const BLOCK: usize = 4096;
 
 pub(super) struct Changes {
@@ -12,19 +14,23 @@ pub(super) fn compare(prior: &[u8], next: &[u8]) -> Option<Changes> {
     if prior.len() != next.len() || next.is_empty() || !next.len().is_multiple_of(2) || next.len() > u32::MAX as usize {
         return None;
     }
-    let mut changes = Changes { spans: Vec::new(), bytes: 0 };
     if prior.as_ptr() == next.as_ptr() {
-        return Some(changes);
+        return Some(Changes { spans: Vec::new(), bytes: 0 });
     }
-    for (i, (a, b)) in prior.chunks(BLOCK).zip(next.chunks(BLOCK)).enumerate() {
-        if a == b {
+    changed_blocks(next, BLOCK, prior.chunks(BLOCK).zip(next.chunks(BLOCK)).map(|(a, b)| a == b))
+}
+
+pub(super) fn changed_blocks(next: &[u8], block: usize, mut same: impl Iterator<Item = bool>) -> Option<Changes> {
+    let mut changes = Changes { spans: Vec::new(), bytes: 0 };
+    for (i, b) in next.chunks(block).enumerate() {
+        if same.next()? {
             continue;
         }
         changes.bytes += b.len() as u64;
         if changes.bytes > next.len() as u64 / 4 {
             return None;
         }
-        let lo = (i * BLOCK) as u32;
+        let lo = (i * block) as u32;
         let hi = lo + b.len() as u32;
         if let Some([_, end]) = changes.spans.last_mut()
             && *end == lo
@@ -37,6 +43,16 @@ pub(super) fn compare(prior: &[u8], next: &[u8]) -> Option<Changes> {
         }
     }
     Some(changes)
+}
+
+impl Changes {
+    pub(super) fn write(&self, bytes: &[u8], mut send: impl FnMut(u64, &[u8]) -> Result<(), VideoError>) -> Result<(), VideoError> {
+        for &[lo, hi] in &self.spans {
+            let part = bytes.get(lo as usize..hi as usize).ok_or_else(|| VideoError::Request("surface patch out of range".into()))?;
+            send(u64::from(lo), part)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

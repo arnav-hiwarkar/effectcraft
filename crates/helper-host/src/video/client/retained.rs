@@ -1,5 +1,6 @@
 //! A compact, exact copy of one pipe-ready surface. This lives outside the
 //! exchange, so a slot can be recycled while the writer owns the predecessor.
+use super::patch;
 use super::sparse::pattern;
 use serde::Deserialize;
 
@@ -49,9 +50,9 @@ pub(super) struct Surface {
 }
 
 impl Surface {
-    // Commit only after a successful full submission. A planar or patch
-    // operation replaces the source without giving us a full validated copy.
-    pub(super) fn replace(&mut self, bytes: Option<&[u8]>) {
+    // Commit after dispatch only. A verified patch also supplies a full
+    // picture because every omitted byte matched our previously saved copy.
+    fn replace(&mut self, bytes: Option<&[u8]>) {
         self.len = 0;
         self.blocks.clear();
         self.literals.clear();
@@ -79,22 +80,65 @@ impl Surface {
         self.len = bytes.len();
     }
 
+    fn complete(&self) -> bool {
+        self.len != 0
+    }
+
+    fn matching_blocks<'a>(&'a self, bytes: &'a [u8]) -> impl Iterator<Item = bool> + 'a {
+        // Only the very last block may be short. Consume each literal even
+        // on mismatch so later patch offsets still compare the right bytes.
+        let mut literals = self.literals.chunks(BLOCK);
+        self.blocks.iter().zip(bytes.chunks(BLOCK)).map(move |(saved, part)| match saved {
+            Some(word) => pattern(part) == Some(*word),
+            None => literals.next() == Some(part),
+        })
+    }
+
     pub(super) fn proves(&self, bytes: &[u8]) -> bool {
-        if self.len == 0 || self.len != bytes.len() {
-            return false;
+        self.complete() && self.len == bytes.len() && self.matching_blocks(bytes).all(|same| same)
+    }
+}
+
+/// A local write can dirty any part of a slot without changing the helper's
+/// predecessor. Never use that slot or the attempted owner for a retry.
+#[derive(Default)]
+pub(super) struct Owner {
+    pub(super) surface: Option<Surface>,
+    require_upload: bool,
+}
+
+impl Owner {
+    pub(super) fn new(pipe_repeat: bool) -> Self {
+        Self { surface: pipe_repeat.then(Surface::default), require_upload: false }
+    }
+
+    pub(super) fn failed_write(&mut self) {
+        self.require_upload = true;
+    }
+
+    pub(super) fn changes(&self, prior: &[u8], next: &[u8]) -> Option<patch::Changes> {
+        if prior.len() != next.len() {
+            return None;
         }
-        let mut literals = self.literals.as_slice();
-        for (saved, part) in self.blocks.iter().zip(bytes.chunks(BLOCK)) {
-            if let Some(word) = saved {
-                if pattern(part) != Some(*word) {
-                    return false;
-                }
-            } else {
-                let Some(rest) = literals.strip_prefix(part) else { return false };
-                literals = rest;
+        if let Some(saved) = self.surface.as_ref().filter(|s| s.complete()) {
+            if saved.len != next.len() {
+                return None;
             }
+            // Even a dense refusal is final. A stale caller alias cannot
+            // grant a cheaper repeat against a different predecessor.
+            return patch::changed_blocks(next, BLOCK, saved.matching_blocks(next));
         }
-        literals.is_empty()
+        if self.require_upload { None } else { patch::compare(prior, next) }
+    }
+
+    pub(super) fn uploaded(&mut self, full: Option<&[u8]>, patched: Option<&[u8]>) {
+        if full.is_some() {
+            self.require_upload = false;
+        }
+        if let Some(saved) = &mut self.surface {
+            let verified = patched.filter(|_| saved.complete());
+            saved.replace(full.or(verified));
+        }
     }
 }
 
@@ -120,6 +164,57 @@ mod tests {
         }
         raw["repeat_surface"] = refused;
         assert!(!parse(raw).permits_repeat(true, true));
+    }
+
+    #[test]
+    fn a_partial_second_span_keeps_the_dispatched_owner_even_when_the_retry_aliases_the_failed_picture() {
+        let mut owner = Owner::new(true);
+        let base = vec![16; BLOCK * 32];
+        let mut next = base.clone();
+        next[1] ^= 1;
+        next[BLOCK * 27] ^= 64;
+        owner.uploaded(Some(&base), None);
+        let changes = owner.changes(&base, &next).unwrap();
+        let mut slot = vec![99; base.len()];
+        let result = changes.write(&next, |at, part| {
+            if at != 0 {
+                slot[at as usize] = part[0];
+                return Err(super::super::VideoError::Request("partial write".into()));
+            }
+            slot[..part.len()].copy_from_slice(part);
+            Ok(())
+        });
+        assert!(result.is_err());
+        owner.failed_write();
+        assert!(owner.changes(&next, &base).unwrap().spans.is_empty());
+        let retry = owner.changes(&next, &next).unwrap();
+        let mut received = base.clone();
+        retry
+            .write(&next, |at, part| {
+                let start = at as usize;
+                received[start..start + part.len()].copy_from_slice(part);
+                Ok(())
+            })
+            .unwrap();
+        assert_ne!(slot, received);
+        assert_eq!(received, next);
+        owner.uploaded(None, Some(&next));
+        assert!(owner.surface.as_ref().unwrap().proves(&next));
+        assert!(!owner.changes(&base, &base).unwrap().spans.is_empty());
+        let dense = vec![222; base.len()];
+        assert!(owner.changes(&dense, &dense).is_none());
+    }
+
+    #[test]
+    fn unproven_retries_require_a_fresh_surface_after_failure() {
+        let mut owner = Owner::default();
+        let bytes = vec![16; BLOCK * 16];
+        owner.failed_write();
+        assert!(owner.changes(&bytes, &bytes).is_none());
+        owner.uploaded(None, None);
+        assert!(owner.changes(&bytes, &bytes).is_none());
+        owner.uploaded(Some(&bytes), None);
+        assert!(owner.changes(&bytes, &bytes).unwrap().spans.is_empty());
     }
 
     #[test]
