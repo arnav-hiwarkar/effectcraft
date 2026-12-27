@@ -64,9 +64,10 @@ def trial(args, rate, arm, scenes, root):
     packets = json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-show_entries", "packet=flags", "-of", "json", movie],
         timeout=120))["packets"]
-    if len(packets) != args.frames or any("K" not in packets[i]["flags"] for i in args.cuts):
+    sync = [i for i, packet in enumerate(packets) if "K" in packet["flags"]]
+    if len(packets) != args.frames or not {0, *args.cuts}.issubset(sync):
         raise ValueError("missing frames or non-sync scene start")
-    return elapsed, movie, digest(stream)
+    return elapsed, movie, digest(stream), sync
 
 
 def verdict(times, metrics):
@@ -80,12 +81,17 @@ def measure(args, scenes, emit):
     for rate in args.kbps:
         samples = {"base": [], "head": []}
         hashes = {}
+        expected_sync = None
         with tempfile.TemporaryDirectory(dir=args.receipt.parent) as scratch:
             root = Path(scratch)
             for arm in ORDER:
                 with tempfile.TemporaryDirectory(dir=root) as run:
-                    wall, movie, fingerprint = trial(args, rate, arm, scenes, Path(run))
-                    emit(target=rate, arm=arm, wall_us=wall, hevc_sha256=fingerprint)
+                    wall, movie, fingerprint, sync = trial(args, rate, arm, scenes, Path(run))
+                    emit(target=rate, arm=arm, wall_us=wall, hevc_sha256=fingerprint, sync=sync)
+                    if expected_sync is None:
+                        expected_sync = sync
+                    elif sync != expected_sync:
+                        raise ValueError("unmatched keyframe schedule")
                     if hashes.setdefault(arm, fingerprint) != fingerprint:
                         raise ValueError("unstable bitstream across repeats")
                     if not samples[arm]:
@@ -127,13 +133,15 @@ def main():
         def emit(**row):
             print(json.dumps(row, allow_nan=False), file=receipt, flush=True)
 
-        source = digest(args.reference)
+        tools = [args.reference, args.reducer, Path(shutil.which("ffmpeg")), Path(shutil.which("ffprobe"))]
+        identities = list(map(digest, tools))
         emit(case=args.case, size=args.size, frames=args.frames, cuts=args.cuts, workers=args.workers,
-             regime="HW/fresh-process/pre-rendered", kbps=args.kbps, reference_sha256=source,
-             reducer_sha256=digest(args.reducer), ffmpeg_sha256=digest(Path(shutil.which("ffmpeg"))))
+             regime="HW/fresh-process/pre-rendered", kbps=args.kbps, reference_sha256=identities[0],
+             reducer_sha256=identities[1], ffmpeg_sha256=identities[2], ffprobe_sha256=identities[3],
+             ideal_speed_bound=min(args.workers, args.frames / max(n for _, n in scenes)))
         summary = measure(args, scenes, emit)
-        if source != digest(args.reference):
-            raise ValueError("reference changed")
+        if identities != list(map(digest, tools)):
+            raise ValueError("reference or tool changed")
         emit(complete=True, **summary)
         print(json.dumps(summary))
 
