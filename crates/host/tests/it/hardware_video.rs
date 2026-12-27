@@ -1742,3 +1742,20 @@ fn an_unusable_software_encoder_leaves_the_built_in_one_to_make_the_movie() {
         assert!(std::fs::read(&path).expect("the movie") == want, "{why}: not the built-in encoder's movie");
     }
 }
+
+#[test]
+fn installed_encoder_requires_a_trusted_app_folder_and_defers_launch() {
+    use effectcraft_host::hardware::{installed_helper_path, installed_video_helper};
+
+    let app = tempfile::tempdir().unwrap();
+    let name = effectcraft_helper_host::video::program_file_name();
+    File::create(app.path().join(&name)).unwrap();
+    assert!(installed_helper_path(app.path()).is_none());
+    let helpers = app.path().join("helpers");
+    std::fs::create_dir(&helpers).unwrap();
+    let program = helpers.join(name);
+    File::create(&program).unwrap();
+    assert_eq!(installed_helper_path(app.path()), Some(program));
+    assert!(installed_video_helper(app.path()).is_some());
+    assert!(installed_helper_path(Path::new(".")).is_none());
+}

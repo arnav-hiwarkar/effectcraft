@@ -13,7 +13,7 @@ mod software;
 mod vt;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -31,6 +31,26 @@ use crate::FileExporter;
 /// The most an export's exchange file may take: two pictures with room for their packets, and the
 /// packets of the frames the encoder holds back.
 const MAX_EXCHANGE: u64 = 256 << 20;
+
+/// Look only beside the running application. The caller supplies its trusted
+/// executable directory, never a project directory or the working directory.
+pub fn installed_helper_path(exe_dir: &Path) -> Option<PathBuf> {
+    if !exe_dir.is_absolute() {
+        return None;
+    }
+    effectcraft_helper_host::video::find_video_helper_in(exe_dir)
+}
+
+/// Opt in to the bundled helper. Finding a file says nothing about device
+/// support. The same handshake and session negotiation run when the job opens.
+pub fn installed_video_helper(exe_dir: &Path) -> Option<VideoHelperEncoder> {
+    let program = installed_helper_path(exe_dir)?;
+    Some(VideoHelperEncoder::new(move || {
+        let mut cmd = Command::new(&program);
+        cmd.arg(HELPER_ARG);
+        cmd
+    }))
+}
 
 /// The API an operator expects a trusted video helper to advertise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
