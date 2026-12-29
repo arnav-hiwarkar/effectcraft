@@ -2445,13 +2445,13 @@ async fn write_movie_stream<'a>(
     };
     // The sound up to each boundary not yet reached by `end`.
     let mut heard = 0;
-    let mut audio_after = |audio: &mut MovieAudio, mux: &mut Writer, end: u64, cursor: &mut i64| -> Result<()> {
+    let mut audio_after = |audio: &mut MovieAudio, mux: &mut Writer, end: u64, cursor: &mut i64| -> Result<u64> {
         while let Some(next) = window.next_end(heard, total).filter(|next| *next <= end) {
             let until = if next == total { span_end } else { job.settings.frame_time(comp, next) };
             audio.until(job, mux, until, cursor)?;
             heard = next;
         }
-        Ok(())
+        Ok(heard)
     };
     for run in &pending {
         holds.write(run, first_end, |video| write_video(&mut audio, &mut mux, video, &mut capture))?;
@@ -2533,10 +2533,11 @@ async fn write_movie_stream<'a>(
                 // The sound that came before it when it was made comes before it now. (What was
                 // last in a shorter output need not be last in this one.)
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
+                let mixed = audio_after(&mut audio, &mut mux, taken.min(total), &mut cursor)?;
                 if let Some(probe) = &mut manifest {
+                    probe.check_mix(start + index, mixed, window.mixed_through(taken, total));
                     probe.observe(start + index, p, taken, window.next_end(start + index, total));
                 }
-                audio_after(&mut audio, &mut mux, taken.min(total), &mut cursor)?;
                 let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
                 write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
                 // A complete cached stream may be much longer than a GOP.
@@ -2618,7 +2619,8 @@ async fn write_movie_stream<'a>(
                             holds.write(&run, end, |video| write_video(&mut audio, &mut mux, video, &mut capture))
                         })?;
                     }
-                    audio_after(&mut audio, &mut mux, end, &mut cursor)
+                    audio_after(&mut audio, &mut mux, end, &mut cursor)?;
+                    Ok(())
                 })
                 .await?;
             done?;

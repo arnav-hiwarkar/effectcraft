@@ -44,6 +44,11 @@ impl Window<'_> {
         (start < total).then(|| ((start / self.group + 1) * self.group).min(total))
     }
 
+    /// Last complete mix boundary at or before `end`, including a short final group.
+    pub fn mixed_through(&self, end: u64, total: u64) -> u64 {
+        if end >= total { total } else { end - end % self.group }
+    }
+
     pub fn ends_group(&self, end: u64, total: u64) -> bool {
         end == total || end.is_multiple_of(self.group)
     }
@@ -404,6 +409,10 @@ mod tests {
             i = end;
         }
         assert_eq!(groups, [5, 10, 11]);
+        for taken in 0..=11 {
+            let heard = groups.iter().copied().take_while(|&end| end <= taken).last().unwrap_or(0);
+            assert_eq!(window.mixed_through(taken, 11), heard);
+        }
     }
 
     #[test]

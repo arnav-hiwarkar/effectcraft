@@ -57,6 +57,15 @@ pub(super) struct Manifest<F> {
 }
 
 impl<F: Fn(&[u8]) -> Option<bool>> Manifest<F> {
+    // Only compare writers if replay actually reached the boundary implied
+    // by the packet history. A scheduling discrepancy invalidates the summary.
+    pub(super) fn check_mix(&mut self, index: u64, mixed: u64, expected: u64) {
+        if !self.invalid && mixed != expected {
+            self.invalid = true;
+            log::info!(target: "effectcraft_export", "AVC link shadow declined sample={index} replay_mix={mixed} expected_mix={expected}");
+        }
+    }
+
     pub(super) fn observe(&mut self, index: u64, packet: &EncodedPacket, taken: u64, window_end: Option<u64>) {
         if self.invalid {
             return;
@@ -160,6 +169,21 @@ mod tests {
         assert_eq!(counts, (2, 1));
         last.after = u32::MAX;
         assert_eq!(run(&predicted, &last).1, (2, 2));
+    }
+
+    #[test]
+    fn replay_must_reach_the_predicted_mix_before_the_packet() {
+        let (entry, idr, predicted) = pictures();
+        let run = |mixed| {
+            let mut probe = start(&entry, (64, 64), FrameRate::FPS_29_97, 0, true, true).unwrap();
+            probe.observe(0, &idr, 0, Some(1));
+            probe.check_mix(1, mixed, 1);
+            probe.observe(1, &predicted, 1, Some(2));
+            probe.finish(2)
+        };
+        assert_eq!(run(1), Some((1, 0)));
+        assert!(run(0).is_none());
+        assert!(run(2).is_none());
     }
 
     #[test]
