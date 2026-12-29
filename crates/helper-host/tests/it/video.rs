@@ -1228,6 +1228,34 @@ fn check_probe_refusals(exe: &Path) -> bool {
     all
 }
 
+pub fn session_pool(exe: &Path, enabled: bool) -> Result<bool, VideoError> {
+    let launch = || VideoHelper::start_for_export(command(exe, "ok"), options(5_000), Duration::from_secs(20), None);
+    let mut first = launch()?;
+    let mut second =
+        VideoHelper::start_reserved(command(exe, "ok"), options(5_000), Instant::now() + Duration::from_secs(20), None, true, std::sync::Arc::new(()))?;
+    // Releasing the device reservation or closing a job doesn't reap the helper.
+    second.set_reservation(None)?;
+    let packets = encode(&mut first, 3)?;
+    let third = named(command(exe, "ok"));
+    if !enabled {
+        return third.map(|_| true);
+    }
+    if !matches!(third, Err(VideoError::EngineBusy)) {
+        return Ok(false);
+    }
+    // A full pool refuses before spawn. A failed spawn returns its slot.
+    let missing = || named(Command::new(exe.join("missing")));
+    if !matches!(missing(), Err(VideoError::EngineBusy)) {
+        return Ok(false);
+    }
+    drop(first);
+    if !matches!(missing(), Err(VideoError::Request(_))) {
+        return Ok(false);
+    }
+    let mut replacement = named(command(exe, "ok"))?;
+    Ok(matches!(launch(), Err(VideoError::EngineBusy)) && encode(&mut replacement, 3)? == packets)
+}
+
 fn check_bridge_admission(exe: &Path) -> Result<bool, VideoError> {
     blocklist::clear();
     let mut nvenc = command(exe, "drain_reuse");
@@ -1296,6 +1324,16 @@ fn check_retired_slots(exe: &Path) -> bool {
 
 pub fn run_checks(exe: &Path) -> bool {
     let mut all = check_probe_isolation(exe);
+    // Isolate the host setting without mutating the test runner's environment.
+    for setting in ["unset", "1"] {
+        let mut cmd = Command::new(exe);
+        cmd.args(["--check-session-pool", setting]).env_remove("EFFECTCRAFT_ENCODER_SESSION_POOL");
+        if setting == "1" {
+            cmd.env("EFFECTCRAFT_ENCODER_SESSION_POOL", setting);
+        }
+        let status = cmd.status();
+        all &= check("video: optional session pool bounds export helpers through teardown", status.as_ref().is_ok_and(|s| s.success()), (setting, status));
+    }
     all &= check_malformed_probes(exe);
     all &= check_probe_refusals(exe);
     let admission = check_bridge_admission(exe);
@@ -1392,7 +1430,12 @@ pub fn run_checks(exe: &Path) -> bool {
     }
     let missing = VideoHelper::start(Path::new("/no/such/effectcraft-helper-video"));
     all &= check("video: a missing helper is an error", missing.is_err(), missing.as_ref().err());
+    all &= check_job_lifecycle(exe);
+    all
+}
 
+fn check_job_lifecycle(exe: &Path) -> bool {
+    let mut all = true;
     // Crashes, hangs and broken replies stop the helper and fail the export.
     let t0 = Instant::now();
     let crash = failure(exe, "crash_on_frame_2", 20_000);
