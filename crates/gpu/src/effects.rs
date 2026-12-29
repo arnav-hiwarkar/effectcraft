@@ -231,6 +231,7 @@ pub(crate) struct GpuFx<'e, 'g> {
 
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
+        e.stack = e.g.placement.begin();
         GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, original: None, levels, require_resident: false }
     }
 
@@ -249,12 +250,13 @@ impl<'e, 'g> GpuFx<'e, 'g> {
     /// The result: (image, offset, scale); `None` when a step failed.
     pub fn finish(mut self) -> Option<(GpuImage, [f64; 2], f64)> {
         drop(self.upload_pending());
+        if let Some(stack) = self.e.stack.take() {
+            self.e.g.placement.finish(stack, self.b.is_some());
+        }
         self.b.map(|b| (b.img, b.offset, b.scale))
     }
-}
 
-impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
-    fn gpu(&mut self, steps: &[FxStep]) -> bool {
+    fn try_all(&mut self, steps: &[FxStep]) -> bool {
         let input = self.upload_pending().filter(|_| !self.require_resident && self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return false };
         let original = b.clone();
@@ -265,10 +267,10 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         false
     }
 
-    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
+    fn try_prefix(&mut self, steps: &[FxStep]) -> usize {
         if self.require_resident {
             // An isolated draw that declines restarts from its CPU source.
-            return if self.gpu(steps) { steps.len() } else { 0 };
+            return if self.try_all(steps) { steps.len() } else { 0 };
         }
         if needs_cpu(steps) {
             return 0;
@@ -276,6 +278,24 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         let input = self.upload_pending().filter(|_| self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return 0 };
         advance(self.e, steps, b, self.levels, false, self.original.as_ref(), input)
+    }
+}
+
+impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
+    fn gpu(&mut self, steps: &[FxStep]) -> bool {
+        let accepted = self.try_all(steps);
+        if let Some(stack) = &mut self.e.stack {
+            stack.gpu(if accepted { steps.len() } else { 0 }, steps.len());
+        }
+        accepted
+    }
+
+    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
+        let done = self.try_prefix(steps);
+        if let Some(stack) = &mut self.e.stack {
+            stack.gpu(done, steps.len());
+        }
+        done
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
@@ -294,6 +314,9 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         };
         // The renderer still quantises inside each callback. Preserve the
         // device size check even if a later effect would shrink the image.
+        if let Some(stack) = &mut self.e.stack {
+            stack.cpu_callbacks += 1;
+        }
         let out = f(input);
         self.host = self.e.g.fits(out.img.width, out.img.height).then_some(out);
     }

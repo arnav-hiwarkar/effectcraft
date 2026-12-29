@@ -441,3 +441,41 @@ fn adjustment_support_composes_per_axis_and_declines_large_prefixes() {
     assert!(size(&running).is_none());
     assert!(size(&spatial).is_none());
 }
+
+/// A late decline must preserve both the accepted prefix and the ordinary CPU
+/// crossing. The final frame download must never count against the effect stack.
+#[test]
+fn placement_preserves_pixels_and_traffic_with_and_without_a_decline() {
+    let Some(g) = gpu() else { return };
+    for decline in [false, true] {
+        let mut effects = vec![("ec.channel.invert", vec![])];
+        if decline {
+            effects.push(("ec.color.cckernel", vec![("blendWithOriginal", n(40.0))]));
+        }
+        let s = adjustment_scene(BitDepth::Bpc32, &effects, false);
+        let render = |flag| {
+            // Separate counters and upload caches on the same device.
+            let mut ctx = g.ctx.without_kernel("grade_chain");
+            ctx.placement = crate::placement::Placement::from_flag(flag);
+            let device = crate::Gpu::from_context(ctx);
+            let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
+            let image = device.render(&r, s.cid, Tick::ZERO).unwrap();
+            (image, device.ctx.transfer_stats(), device.ctx.placement_stats())
+        };
+        let (reference, traffic, off) = render(None);
+        let (observed, measured, on) = render(Some(std::ffi::OsStr::new("1")));
+        assert!(off.is_none());
+        assert_eq!(observed, reference);
+        assert_eq!(measured, traffic);
+        let stats = on.unwrap();
+        let invert = g.ctx.has_kernel("pointwise");
+        let host_steps = u64::from(!invert) + u64::from(decline);
+        assert_eq!((stats.declined_stacks, stats.empty_stacks), (0, 0));
+        assert_eq!(stats.gpu_steps, u64::from(invert));
+        assert_eq!(stats.resident_stacks, u64::from(host_steps == 0));
+        assert_eq!(stats.readback_stacks, u64::from(host_steps != 0));
+        assert_eq!(stats.short_runs, host_steps);
+        assert_eq!(stats.cpu_callbacks, host_steps);
+        assert_eq!(stats.stack_readback_bytes, traffic.float_payload - traffic.frame_payload);
+    }
+}

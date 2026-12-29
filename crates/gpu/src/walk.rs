@@ -16,6 +16,7 @@ use effectcraft_time::Tick;
 
 use crate::context::{Enc, GpuImage};
 use crate::ops;
+use crate::placement::Canvas;
 
 /// Full output dimensions for the YUV encoder, which only accepts whole frames.
 pub(crate) fn frame_size(r: &Renderer, comp_id: ItemId, t: Tick) -> Option<(u32, u32)> {
@@ -130,7 +131,7 @@ pub(crate) fn render_with_tail<'a>(
     if r.depth() == 0
         && let Some((lin, mode, enc)) = out.output_hdr()
     {
-        on_cpu(e, &mut canvas, |img| {
+        on_cpu(e, &mut canvas, Canvas::Hdr, |img| {
             effectcraft_render::color::output_hdr(img, lin, mode, enc);
             pipe.quantize(img);
         })?;
@@ -139,7 +140,8 @@ pub(crate) fn render_with_tail<'a>(
 }
 
 /// Run a CPU drawing step on the canvas (read back, draw, upload).
-fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Option<()> {
+fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, reason: Canvas, f: impl FnOnce(&mut Image)) -> Option<()> {
+    e.g.placement.canvas(reason);
     let mut img = e.download(canvas)?;
     f(&mut img);
     *canvas = e.g.upload_image(&img)?;
@@ -287,7 +289,7 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
     if let Some(prep) = r.prepare_adv_run(ctx, run, (canvas.width, canvas.height)) {
         match crate::adv3d::draw_run(e, &prep, canvas) {
             Some(img) => *canvas = img,
-            None => on_cpu(e, canvas, |img| r.draw_3d_run(ctx, run, img))?,
+            None => on_cpu(e, canvas, Canvas::ThreeD, |img| r.draw_3d_run(ctx, run, img))?,
         }
         return Some(());
     }
@@ -296,13 +298,13 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
     if let Some(split) = r.split_adv_run(ctx, run, (canvas.width, canvas.height)) {
         match draw_split(e, r, ctx, &split, canvas) {
             Some(img) => *canvas = img,
-            None => on_cpu(e, canvas, |img| r.draw_3d_run(ctx, run, img))?,
+            None => on_cpu(e, canvas, Canvas::ThreeD, |img| r.draw_3d_run(ctx, run, img))?,
         }
         return Some(());
     }
     match r.prepare_3d_run_windowed(ctx, run, (canvas.width, canvas.height)).and_then(|prep| crate::classic3d::draw_run(e, &prep, canvas)) {
         Some(img) => *canvas = img,
-        None => on_cpu(e, canvas, |img| r.draw_3d_run(ctx, run, img))?,
+        None => on_cpu(e, canvas, Canvas::ThreeD, |img| r.draw_3d_run(ctx, run, img))?,
     }
     Some(())
 }
@@ -381,7 +383,7 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
         if draw_adjustment(e, r, ctx, layer, canvas).is_some() {
             return Some(());
         }
-        return on_cpu(e, canvas, |img| r.draw_layer_cpu(ctx, layer, img));
+        return on_cpu(e, canvas, Canvas::Adjustment, |img| r.draw_layer_cpu(ctx, layer, img));
     }
     if r.quality(layer) == Quality::Wireframe {
         // The layer's bounds as a one-pixel outline (the CPU's pixels).
