@@ -892,6 +892,7 @@ pub struct GpuContext {
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
     pub(crate) placement: crate::placement::Placement,
+    pub(crate) equalize_input: bool,
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
@@ -1231,6 +1232,7 @@ impl GpuContext {
             pictures: Default::default(),
             upload_staging: crate::upload::Staging::new(plan_limits),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
+            equalize_input: std::env::var_os("EFFECTCRAFT_GPU_EQUALIZE_INPUT").is_some_and(|v| v == "1"),
             upload_full_warned: Default::default(),
             pool,
             staging: Default::default(),
@@ -1846,6 +1848,7 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             placement: Default::default(),
+            equalize_input: self.equalize_input,
             ahead: Default::default(),
             damage: None,
             damage_export_only: false,

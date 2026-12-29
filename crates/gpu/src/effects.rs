@@ -1,7 +1,7 @@
 //! GPU effects: the same steps as the CPU effects in `effectcraft-effects` (padding, blur
 //! radii, parameter conversions), with the pixel loops as compute kernels.
 
-use std::borrow::Cow;
+use std::borrow::Borrow;
 
 use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_raster::Sampling;
@@ -115,7 +115,7 @@ fn advance(
     levels: Option<f32>,
     resident_only: bool,
     original: Option<&GBuf>,
-    mut uploaded: Option<Cow<'_, Buf>>,
+    mut uploaded: Option<impl Borrow<Buf>>,
 ) -> usize {
     e.take_missing();
     let mut i = 0;
@@ -126,7 +126,7 @@ fn advance(
         let (count, next) = if let Some((count, img)) = grade_chain(e, &chain[i..], &b.img, levels) {
             (count, Some(GBuf { img, offset: b.offset, scale: b.scale }))
         } else {
-            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels, tone_input.as_deref());
+            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels, tone_input.as_ref().map(Borrow::borrow));
             (1, if resident_only { e.without_downloads(run) } else { run(e) })
         };
         drop(tone_input);
@@ -199,7 +199,7 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     // An upload after a CPU barrier may already include arbitrary effects.
     let keep_original = original_input && chain.iter().any(|s| s.spec.id == "ec.channel.cccomposite");
     let original = keep_original.then(|| b.clone());
-    let input = deferred.is_none().then_some(Cow::Borrowed(buf));
+    let input = deferred.is_none().then_some(buf);
     let done = advance(e, chain, &mut b, levels, false, original.as_ref(), input);
     if done < chain.len() && (matches!(mode, ChainMode::Atomic) || done == 0 || deferred.is_some()) {
         return None;
@@ -235,6 +235,8 @@ pub(crate) struct GpuFx<'e, 'g> {
     // At most one copy is live. Neither means a failed step.
     b: Option<GBuf>,
     host: Option<Buf>,
+    /// One-shot histogram source for the first step of a direct layer upload.
+    pub(crate) equalize_input: Option<std::sync::Arc<Buf>>,
     // A shared lease on the pre-effect texture, taken after cover or alignment.
     original: Option<GBuf>,
     levels: Option<f32>,
@@ -244,7 +246,7 @@ pub(crate) struct GpuFx<'e, 'g> {
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
         e.stack = e.g.placement.begin();
-        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, original: None, levels, require_resident: false }
+        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, equalize_input: None, original: None, levels, require_resident: false }
     }
 
     /// The caller can restart on its original CPU buffer if any step declines. Avoid
@@ -257,6 +259,24 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         let buf = self.host.take()?;
         self.b = self.e.g.upload_image(&buf.img).map(|img| GBuf { img, offset: buf.offset, scale: buf.scale });
         Some(buf)
+    }
+
+    fn advance_uploaded(&mut self, steps: &[FxStep], pending: Option<Buf>) -> usize {
+        let Some(b) = &mut self.b else { return 0 };
+        // Take even for a different first effect. Equal dimensions after a
+        // grade don't prove pixel identity. Before step one only cover/align
+        // can change the upload, and both grow the grid when they do.
+        let source = self.equalize_input.take().filter(|src| {
+            steps.first().is_some_and(|s| s.spec.id == "ec.color.equalize")
+                && (src.img.width, src.img.height) == (b.img.width, b.img.height)
+                && src.offset == b.offset
+                && src.scale == b.scale
+        });
+        if let Some(src) = source {
+            log::trace!("GPU Equalize has an unchanged layer upload for analysis");
+            return advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref(), Some(src));
+        }
+        advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref(), pending)
     }
 
     /// The result: (image, offset, scale); `None` when a step failed.
@@ -281,10 +301,9 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         if self.host.as_ref().is_some_and(|buf| declines_upload(self.e.g, steps, buf)) {
             return false;
         }
-        let input = self.upload_pending().filter(|_| !self.require_resident && self.e.g.can_wait()).map(Cow::Owned);
-        let Some(b) = &mut self.b else { return false };
-        let original = b.clone();
-        if advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref(), input) == steps.len() {
+        let input = self.upload_pending().filter(|_| !self.require_resident && self.e.g.can_wait());
+        let Some(original) = self.b.clone() else { return false };
+        if self.advance_uploaded(steps, input) == steps.len() {
             return true;
         }
         self.b = Some(original);
@@ -304,13 +323,13 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         if needs_cpu(steps) || self.host.as_ref().is_some_and(|buf| declines_upload(self.e.g, steps, buf)) {
             return 0;
         }
-        let input = self.upload_pending().filter(|_| self.e.g.can_wait()).map(Cow::Owned);
-        let Some(b) = &mut self.b else { return 0 };
-        let done = advance(self.e, steps, b, self.levels, false, self.original.as_ref(), input);
+        let input = self.upload_pending().filter(|_| self.e.g.can_wait());
+        let done = self.advance_uploaded(steps, input);
         self.accepted_prefix(done, steps.len())
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
+        self.equalize_input = None;
         if self.require_resident {
             self.b = None;
             self.host = None;

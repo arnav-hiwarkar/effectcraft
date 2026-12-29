@@ -54,3 +54,20 @@ Compare trace-only and trial on the same moving cards and on a stack with
 Require matching output, at least two real scenes avoiding CPU fallback
 and at least 10% lower whole export time before promotion. Reject any
 undercount, memory regression or more than 2% slowdown on dense controls.
+
+## H57 · Equalize layer input trial
+
+Set `EFFECTCRAFT_GPU_EQUALIZE_INPUT=1` before device creation to let a
+leading Equalize measure the original layer upload. The default is off.
+The histogram still runs on the CPU. The trial avoids a synchronous read
+or an isolated layer restart when the exact pixels are already available.
+It holds a reference through the first step without copying the pixels.
+Shared footage uploads, deferred devices, a changed grid or an earlier
+effect keep the existing path.
+
+With `EFFECTCRAFT_GPU_PLACEMENT=1`, compare resident, readback and declined
+stacks and total transfers after drain. Check both ordinary layers and
+Preserve Transparency. Put Invert first as a control. Require exact frames
+and planes, no memory regression and at least 10% lower whole export time
+on two real scenes before promotion. Reject any pixel change or more than
+2% slowdown on controls.
