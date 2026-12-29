@@ -223,7 +223,8 @@ impl EffectcraftApp {
             }
             all = false;
             if slots > 0 {
-                slots = self.remaining_prefetch(slots, self.request_frame(cid, f, scale));
+                let result = self.request_frame_with(cid, f, scale, frames::Frames::request_playback);
+                slots = self.remaining_prefetch(slots, result);
             }
             if slots == 0 {
                 break;
@@ -282,7 +283,8 @@ impl EffectcraftApp {
                     }
                     first_request.get_or_insert(f);
                 }
-                slots = self.remaining_prefetch(slots, self.request_frame(cid, f, scale));
+                let result = self.request_frame_with(cid, f, scale, frames::Frames::request_playback);
+                slots = self.remaining_prefetch(slots, result);
             }
         }
     }
