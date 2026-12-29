@@ -1,5 +1,7 @@
 //! The wasmi-backed [`EffectPlugin`] (WebAssembly ABI v1 and v2, see the crate docs).
 
+mod census;
+
 use std::sync::Mutex;
 
 use wasmi::{Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, WasmParams, WasmResults};
@@ -104,6 +106,22 @@ fn instantiate(engine: &Engine, module: &Module, abi: u32) -> Result<Inst, Strin
     begin(engine, module)?.finish(abi)
 }
 
+// Sample only the render export. The allocator shares its fuel allowance but is separate work.
+fn guest_call(
+    attempt: &mut Option<census::Attempt<'_>>,
+    store: &mut Store<StoreLimits>,
+    call: impl FnOnce(&mut Store<StoreLimits>) -> Result<i32, wasmi::Error>,
+) -> Result<i32, wasmi::Error> {
+    let Some(a) = attempt else { return call(store) };
+    let before = store.get_fuel().ok();
+    let start = std::time::Instant::now();
+    let result = call(store);
+    let elapsed = start.elapsed();
+    let fuel = before.and_then(|n| n.checked_sub(store.get_fuel().ok()?));
+    a.returned(&result, elapsed, fuel);
+    result
+}
+
 /// A loaded WebAssembly effect plug-in.
 pub struct WasmPlugin {
     manifest: PluginManifest,
@@ -114,6 +132,7 @@ pub struct WasmPlugin {
     module: Module,
     /// Idle instances.
     pool: Mutex<Vec<Inst>>,
+    census: Option<Box<census::Census>>,
 }
 
 impl WasmPlugin {
@@ -142,7 +161,8 @@ impl WasmPlugin {
             return Err(format!("parameter `{}`: WebAssembly plug-ins use plug-in API 1 parameter types (no point3, layer, text or hidden)", p.id));
         }
         let inst = pending.finish(abi)?;
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]) })
+        let census = std::env::var_os("EFFECTCRAFT_WASM_JIT_CENSUS").is_some_and(|v| v == "1").then(|| Box::new(census::Census::new(abi)));
+        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), census })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
@@ -163,6 +183,7 @@ impl WasmPlugin {
     /// ABI 1: parameters, then the pixels; `ec_render`.
     fn render_v1(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64) -> Result<(), String> {
         let n = frame.pixels.len();
+        let mut attempt = self.census.as_ref().map(|c| c.attempt(n));
         let params_bytes = params.flat.len() * 8;
         let total = params_bytes + n * 16;
         if total > i32::MAX as usize {
@@ -180,9 +201,10 @@ impl WasmPlugin {
         inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
         let px_ptr = (base + params_bytes) as i32;
         let r = match &inst.render {
-            Renderer::V1(f) => f
-                .call(&mut inst.store, (px_ptr, frame.width as i32, frame.height as i32, base as i32, params.flat.len() as i32, time, frame.scale))
-                .map_err(|e| format!("ec_render trapped: {e}")),
+            Renderer::V1(f) => guest_call(&mut attempt, &mut inst.store, |store| {
+                f.call(store, (px_ptr, frame.width as i32, frame.height as i32, base as i32, params.flat.len() as i32, time, frame.scale))
+            })
+            .map_err(|e| format!("ec_render trapped: {e}")),
             Renderer::V2(_) => return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into()),
         };
         let r = match r {
@@ -196,6 +218,9 @@ impl WasmPlugin {
         };
         if r.is_ok() {
             self.give_back(inst);
+            if let Some(a) = attempt {
+                a.success();
+            }
         }
         r
     }
@@ -212,6 +237,7 @@ impl WasmPlugin {
         next: Option<(f64, &PluginImage)>,
     ) -> Result<(), String> {
         let n = frame.pixels.len();
+        let mut attempt = self.census.as_ref().map(|c| c.attempt(n));
         let params_bytes = params.flat.len() * 8;
         let frame_bytes = n * 16;
         let total = params_bytes + frame_bytes * 3;
@@ -240,9 +266,9 @@ impl WasmPlugin {
         let prev_time = prev.map_or(0.0, |(t, _)| *t);
         let next_time = next.map_or(0.0, |(t, _)| *t);
         let r = match &inst.render {
-            Renderer::V2(f) => f
-                .call(
-                    &mut inst.store,
+            Renderer::V2(f) => guest_call(&mut attempt, &mut inst.store, |store| {
+                f.call(
+                    store,
                     (
                         px_ptr,
                         frame.width as i32,
@@ -258,7 +284,8 @@ impl WasmPlugin {
                         flags,
                     ),
                 )
-                .map_err(|e| format!("ec_render2 trapped: {e}")),
+            })
+            .map_err(|e| format!("ec_render2 trapped: {e}")),
             Renderer::V1(_) => return Err("the module implements WebAssembly ABI 2 but exports ec_render".into()),
         };
         let r = match r {
@@ -273,6 +300,9 @@ impl WasmPlugin {
         };
         if r.is_ok() {
             self.give_back(inst);
+            if let Some(a) = attempt {
+                a.success();
+            }
         }
         r
     }
@@ -350,7 +380,39 @@ impl EffectPlugin for WasmPlugin {
 
 #[cfg(test)]
 mod tests {
-    use super::neighbour_times;
+    use super::{EffectPlugin, PluginFrame, PluginParams, WasmPlugin, census, neighbour_times};
+    use crate::tests::{gain_module, neighbour_module};
+
+    #[test]
+    fn shadow_counts_real_repeats_and_revokes_them_on_a_late_trap() {
+        let trap = gain_module("org.test.census", "local.get $t f64.const 0.5 f64.gt if unreachable end");
+        for module in [trap, neighbour_module("org.test.census2")] {
+            let mut reference = WasmPlugin::new(module.as_bytes(), "reference").unwrap();
+            reference.census = None;
+            let mut observed = WasmPlugin::new(module.as_bytes(), "observed").unwrap();
+            observed.census = Some(Box::new(census::Census::new(observed.abi)));
+            let census = observed.census.as_ref().unwrap();
+            let render = |plugin: &WasmPlugin, time| {
+                let flat: &[f64] = if plugin.abi == 1 { &[0.5, 0.0, 0.0, 0.0, 1.0] } else { &[] };
+                let params = PluginParams { manifest: plugin.manifest(), flat, texts: &[] };
+                let mut px = [[0.75, -0.0, 0.5, 1.0]];
+                let mut frame = PluginFrame { width: 1, height: 1, pixels: &mut px, scale: 1.0, origin: [0.0; 2], layer_size: [1.0; 2] };
+                (plugin.render(&mut frame, &params, time), px[0].map(f32::to_bits))
+            };
+            for time in [0.0, 0.5, 1.0, 0.0] {
+                let output = render(&observed, time);
+                assert_eq!(output, render(&reference, time));
+                assert_eq!(output.0.is_err(), observed.abi == 1 && time > 0.5);
+                if output.0.is_err() {
+                    assert_eq!(output.1, [0.75, -0.0, 0.5, 1.0].map(f32::to_bits));
+                }
+                if time == 0.5 {
+                    assert_eq!(census.eligible_repeats(), 1);
+                }
+            }
+            assert_eq!(census.eligible_repeats(), if observed.abi == 1 { 0 } else { 3 });
+        }
+    }
 
     /// NTSC frame times do not multiply back exactly; every frame boundary must still get the
     /// frames either side of it, never the frame itself.
