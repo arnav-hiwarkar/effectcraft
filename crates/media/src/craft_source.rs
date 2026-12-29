@@ -2158,10 +2158,14 @@ struct WarmBlock {
     previous: Option<(usize, usize)>,
     frames: Vec<CachedFrame>,
     bytes: usize,
+    future_only: bool,
 }
 
 impl WarmBlock {
-    fn clear(&mut self) {
+    fn clear(&mut self, reason: &str) {
+        if self.future_only {
+            log::debug!("media: dropping {} future pictures ({reason})", self.frames.len());
+        }
         stats::evicted(self.frames.len() as u64);
         *self = Self::default();
     }
@@ -2196,6 +2200,7 @@ impl PacketVideoState {
             cached_bytes: 0,
             last_target: None,
             warm: WarmBlock::default(),
+            bound_preroll: std::env::var("EFFECTCRAFT_BOUND_PREROLL").as_deref() == Ok("1"),
         })
     }
 }
@@ -2242,6 +2247,8 @@ struct PacketVideoState {
     /// Last successfully decoded full-size target in the active GOP.
     last_target: Option<usize>,
     warm: WarmBlock,
+    // Opt in at open until tight-budget alternating seeks have whole-job evidence.
+    bound_preroll: bool,
 }
 
 impl PacketVideoState {
@@ -2320,7 +2327,7 @@ impl PacketVideoState {
             stats::seek();
             cursor
         };
-        active.warm.clear();
+        active.warm.clear("cursor switch");
         stats::evicted(active.decoded.len() as u64);
         active.decoded.clear();
         active.cached_bytes = 0;
@@ -2343,23 +2350,55 @@ impl PacketVideoState {
         stats::evicted((old_len - self.warm.frames.len()) as u64);
     }
 
-    // A return to the same offset predicts a hold on the other layer.
-    // Backward remaps instead reuse preroll. Both require unambiguous stamps.
-    fn park_history(&mut self, track: &isobmff::Track, last: usize, limit: usize, held: bool) {
+    fn trim_cache(&mut self, max_frames: usize, max_bytes: usize, target_pts: i64, want_draft: bool) {
+        let frames = self.decoded.len() + self.warm.frames.len();
+        let bytes = self.cached_bytes.saturating_add(self.warm.bytes);
+        if !self.warm.frames.is_empty() && (bytes > max_bytes || frames > max_frames) {
+            // A single older full picture is expendable only with a strictly
+            // better fallback already present. Larger bursts, reordering and
+            // draft switches keep the original speculative-first eviction.
+            if self.warm.future_only
+                && !want_draft
+                && let [old, next, ..] = self.decoded.as_slice()
+                && !old.draft
+                && !next.draft
+                && old.pts < next.pts
+                && next.pts <= target_pts
+                && frames - 1 <= max_frames
+                && bytes - old.frame.byte_size() <= max_bytes
+            {
+                self.cached_bytes -= self.decoded.remove(0).frame.byte_size();
+                stats::evicted(1);
+                log::trace!("media: dropped preroll to retain future pictures");
+            } else {
+                self.warm.clear("cache pressure");
+            }
+        }
+        stats::evicted(trim_decoded(&mut self.decoded, &mut self.cached_bytes, max_frames, max_bytes, target_pts, want_draft));
+    }
+
+    // Parking by stamp requires one unambiguous presentation order.
+    fn ordered_group(&self, track: &isobmff::Track) -> bool {
         let start = self.gop_start_idx;
-        if last < start || (!held && last == start) || track.entries.len() != 1 || !track.samples[start].is_sync {
-            return;
+        if track.entries.len() != 1 || !track.samples[start].is_sync {
+            return false;
         }
         let tail = &track.samples[start..];
         let len = tail.iter().take(MAX_CACHED_FRAMES + 1).skip(1).position(|s| s.is_sync).map_or(tail.len(), |i| i + 1);
         if len > MAX_CACHED_FRAMES || self.next_decode_idx > start + len {
-            return;
+            return false;
         }
         let group = &tail[..len];
-        if group.iter().any(|s| s.description_index != 1 || s.pts != s.dts || s.duration == 0)
-            || group.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
-            || self.decoded.windows(2).any(|pair| pair[0].pts >= pair[1].pts)
-        {
+        group.iter().all(|s| s.description_index == 1 && s.pts == s.dts && s.duration > 0)
+            && group.windows(2).all(|pair| pair[0].pts < pair[1].pts)
+            && self.decoded.windows(2).all(|pair| pair[0].pts < pair[1].pts)
+    }
+
+    // A return to the same offset predicts a hold on the other layer.
+    // Backward remaps instead reuse preroll. Both require unambiguous stamps.
+    fn park_history(&mut self, track: &isobmff::Track, last: usize, limit: usize, held: bool) {
+        let start = self.gop_start_idx;
+        if last < start || (!held && last == start) || !self.ordered_group(track) {
             return;
         }
         let wanted = if held { &track.samples[last..=last] } else { &track.samples[last.saturating_sub(WARM_FRAMES).max(start)..last] };
@@ -2534,7 +2573,7 @@ impl CraftMediaSource {
     /// reads reuse only pictures already present at the reset.
     fn warm_before_reset(&self, state: &mut PacketVideoState, video_idx: usize, sync: usize, target: usize, budget: usize) {
         let previous = state.warm.previous;
-        state.warm.clear();
+        state.warm.clear("reset");
         let Some(last) = state.last_target.take() else { return };
         let ContainerFile::Isobmff(file) = &self.file else { return };
         if budget == 0
@@ -2574,9 +2613,21 @@ impl CraftMediaSource {
         // The kept window runs from `first` to the last extra packet. Its fed part
         // already counts against the limit, so only the rest can be read ahead.
         let count = WARM_FRAMES.min(fits.saturating_sub(state.next_decode_idx.saturating_sub(first)));
-        if count < 2 {
-            return;
-        }
+        // With large pictures even the history can exhaust the budget. Only
+        // replace a declined window, and only when no packets are in flight.
+        let future_only = count < 2;
+        let (first, count) = if future_only {
+            if !state.bound_preroll {
+                return;
+            }
+            if fits < 2 || state.next_decode_idx != last + 1 || !state.ordered_group(track) {
+                log::debug!("media: declined future pictures (slots={fits}, delayed or unordered GOP)");
+                return;
+            }
+            (last + 1, fits.min(WARM_FRAMES))
+        } else {
+            (first, count)
+        };
         let end = state.next_decode_idx.saturating_add(count).min(track.samples.len());
         let mut through = last;
         for sample in &track.samples[last + 1..end] {
@@ -2586,6 +2637,9 @@ impl CraftMediaSource {
             through += 1;
         }
         if through == last {
+            if future_only {
+                log::debug!("media: no future pictures before GOP boundary");
+            }
             return;
         }
         // Never read into the next GOP. A speculative failure is local to the
@@ -2593,10 +2647,22 @@ impl CraftMediaSource {
         let pts = track.samples[through].pts;
         while state.next_decode_idx <= through {
             if cancelled() || self.feed_video_packet(state, video_idx, pts, false).is_err() {
+                log::debug!("media: cancelled or failed speculative read");
                 return;
             }
         }
+        if future_only {
+            let expected = &track.samples[first..=through];
+            if !state.decoded.iter().rev().take(expected.len()).map(|c| c.pts).eq(expected.iter().rev().map(|s| s.pts)) {
+                log::debug!("media: declined delayed or mismatched future pictures");
+                return;
+            }
+            state.warm.future_only = true;
+        }
         state.park_decoded(limit, |stamp| (track.samples[first].pts..=pts).contains(&stamp));
+        if future_only {
+            log::debug!("media: parked {} future pictures", state.warm.frames.len());
+        }
     }
 
     fn apv_frame(&self, track: &isobmff::Track, video_idx: usize, cache: &ApvFrameCache, time: Tick) -> Result<Arc<VideoFrame>> {
@@ -2668,7 +2734,7 @@ impl MediaSource for CraftMediaSource {
         // Release an over-budget warm block even on an active-cache hit, so a
         // zero-budget request does not retain it until the next miss.
         if state.warm.bytes > budget / 2 {
-            state.warm.clear();
+            state.warm.clear("budget withdrawn");
         }
         if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
             stats::hit();
@@ -2680,6 +2746,9 @@ impl MediaSource for CraftMediaSource {
             && let Some(hit) = cached_picture(&state.warm.frames, target_pts, false)
             && state.warm.previous.is_some_and(|(sync, _)| self.file.sync_sample_before(video_idx, target_idx) == sync)
         {
+            if state.warm.future_only {
+                log::debug!("media: future picture hit");
+            }
             stats::hit();
             return Ok(hit.frame.clone());
         }
@@ -3254,14 +3323,7 @@ fn push_decoded(
         state.cached_bytes = state.cached_bytes.saturating_add(frame.byte_size());
         state.decoded.push(CachedFrame { pts, draft: picture_draft, frame });
     }
-    // Discard speculative pictures before evicting any of the active window.
-    if !state.warm.frames.is_empty()
-        && (state.cached_bytes.saturating_add(state.warm.bytes) > MAX_CACHED_BYTES || state.decoded.len() + state.warm.frames.len() > MAX_CACHED_FRAMES)
-    {
-        state.warm.clear();
-    }
-    let evicted = trim_decoded(&mut state.decoded, &mut state.cached_bytes, MAX_CACHED_FRAMES, MAX_CACHED_BYTES, target_pts, want_draft);
-    stats::evicted(evicted);
+    state.trim_cache(MAX_CACHED_FRAMES, MAX_CACHED_BYTES, target_pts, want_draft);
     Ok(())
 }
 
@@ -6374,6 +6436,80 @@ mod tests {
         assert_eq!(counts(), before, "alternating backwards restarted an already decoded GOP");
         read(56, 0);
         assert!(counts()[1] > before[1], "zero budget retained a parked picture");
+    }
+
+    #[test]
+    fn tight_alternating_seeks_keep_future_pictures_through_preroll() {
+        use std::sync::atomic::Ordering;
+
+        // Scale the UHD case to small real frames: room for 32 pictures total,
+        // with the first excess emission at 26, 25 or 24 active pictures.
+        let movie = generated_h264_movie(120, 40, 0);
+        let control = open_isobmff_with_workers("control.mp4", Arc::new(movie.bytes.clone()), 1).unwrap().unwrap();
+        for (enabled, slots) in [(false, 8), (true, 7), (true, 8), (true, 9)] {
+            let source = Arc::new(CountingKeyReads {
+                bytes: movie.bytes.clone(),
+                reads: movie.keyframes.iter().map(|_| Default::default()).collect(),
+                keyframes: movie.keyframes.clone(),
+            });
+            let media = open_isobmff_with_workers("tight.mp4", source.clone(), 1).unwrap().unwrap();
+            let video = media.video.as_ref().unwrap();
+            {
+                let mut guard = video.lock().unwrap();
+                let VideoState::Packet(state) = &mut *guard else { panic!("expected a packet decoder") };
+                state.bound_preroll = enabled;
+            }
+            let reads = || source.reads[1].load(Ordering::Relaxed);
+            let read = |index, budget| {
+                let time = Tick::from_units(index, 25);
+                let actual = with_read_ahead(budget, || media.video_frame(FrameRequest::full(time))).unwrap();
+                let expected = control.video_frame(FrameRequest::full(time)).unwrap();
+                assert_eq!(actual.pts, expected.pts);
+                let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&actual.data, &expected.data) else {
+                    panic!("expected 8-bit planes");
+                };
+                assert!(planes == original, "different pixels at {time:?}");
+                actual.byte_size()
+            };
+            let target = 32 - slots as i64;
+            let bytes = read(target - 1, 12 << 20);
+            let budget = 2 * slots * bytes;
+            read(60, budget);
+            read(target, budget);
+            {
+                let mut guard = video.lock().unwrap();
+                let VideoState::Packet(state) = &mut *guard else { panic!("expected a packet decoder") };
+                let pts = media.file.target_sample(0, Tick::from_units(target, 25)).unwrap().1;
+                if enabled {
+                    assert!(state.cached_bytes + state.warm.bytes > 32 * bytes);
+                }
+                state.trim_cache(MAX_CACHED_FRAMES, 32 * bytes, pts, false);
+                assert!(state.cached_bytes + state.warm.bytes <= 32 * bytes);
+                assert!(cached_picture(&state.decoded, pts, false).is_some());
+            }
+            let before = reads();
+            read(61, budget);
+            assert_eq!(reads() == before, enabled, "second GOP replay with {slots} slots");
+            read(90, budget); // unexpected third cut
+            read(62, 0);
+            assert!(reads() > before, "withdrawn budget kept the second GOP");
+        }
+    }
+
+    #[test]
+    fn preroll_pressure_preserves_the_only_missing_picture_fallback() {
+        let (_, media, _) = warmed_alternating_source(1, 10, |bytes, _| 2 * bytes * 64);
+        let mut guard = media.video.as_ref().unwrap().lock().unwrap();
+        let VideoState::Packet(state) = &mut *guard else { panic!("expected a packet decoder") };
+        state.warm.future_only = true;
+        let oldest = state.decoded[0].frame.clone();
+        // No exact picture between these stamps. Only the older one can
+        // answer the at-or-before fallback, even under frame-count pressure.
+        state.decoded[0].pts = -2;
+        let cap = state.decoded.len() + state.warm.frames.len() - 1;
+        state.trim_cache(cap, MAX_CACHED_BYTES, -1, false);
+        assert!(state.warm.frames.is_empty());
+        assert!(Arc::ptr_eq(&oldest, &state.decoded[0].frame));
     }
 
     /// Alternate A0, B`ahead`, A1 so the second switch warms the outgoing GOP of the second position.
