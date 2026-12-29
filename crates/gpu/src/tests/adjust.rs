@@ -456,7 +456,7 @@ fn placement_preserves_pixels_and_traffic_with_and_without_a_decline() {
         let render = |flag| {
             // Separate counters and upload caches on the same device.
             let mut ctx = g.ctx.without_kernel("grade_chain");
-            ctx.placement = crate::placement::Placement::from_flag(flag);
+            ctx.placement = crate::placement::Placement::from_flags(flag, None);
             let device = crate::Gpu::from_context(ctx);
             let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
             let image = device.render(&r, s.cid, Tick::ZERO).unwrap();

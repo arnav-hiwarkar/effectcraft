@@ -32,3 +32,25 @@ of that work requires at least 80% exposed share for 5×. Transfer bytes
 cannot establish that share. H28 packing needs at least 12% exposed
 conversion, 1.10× whole export, exact planes and at most 16 logical B/px.
 See the [physical-device protocol](factory/c-memory-gpu.md).
+
+## H57 · Classic 3D overlap trial
+
+A full background can touch 32 separated cards even when only two planes
+cover any one pixel. With tracing alone, `classic_over_limit` counts runs
+the original bound sends to the CPU. For the trial set
+`EFFECTCRAFT_GPU_CLASSIC_OVERLAP=1` before device creation. This also turns
+on placement tracing. Both flags default off.
+
+Only those rejected runs get a second check. `classic_within_limit` counts
+runs proved to fit the shader's 32 fragments per pixel. True overflow,
+more than 1,024 drawn planes, a viewport dimension above 2²⁴ or failed
+scratch reservation keep the CPU fallback. `classic_dispatched` counts the
+subset reaching GPU dispatch after the remaining checks, including atlas
+packing. Compare with `canvas_3d` and transfer totals after drain. Dispatch
+does not guarantee frame completion.
+
+Compare trace-only and trial on the same moving cards and on a stack with
+33 planes sharing one pixel. Check the uninstrumented default separately.
+Require matching output, at least two real scenes avoiding CPU fallback
+and at least 10% lower whole export time before promotion. Reject any
+undercount, memory regression or more than 2% slowdown on dense controls.

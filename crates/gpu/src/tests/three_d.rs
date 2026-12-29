@@ -243,6 +243,53 @@ fn the_gpu_draws_classic_3d_runs_itself() {
 }
 
 #[test]
+fn classic_overlap_keeps_separated_cards_on_device_but_declines_a_stack() {
+    for stacked in [false, true] {
+        let mut s = scene(BitDepth::Bpc8);
+        let bg = three_d(s.solid([0.0, 0.0, 1.0], W, H), [80.0, 50.0, 0.0], 0.0);
+        s.push(bg);
+        for i in 0..32 {
+            let pos = if stacked { [80.0, 50.0, 0.0] } else { [10.0 + 20.0 * (i % 8) as f64, 12.0 + 24.0 * (i / 8) as f64, 0.0] };
+            let card = three_d(s.solid([1.0, 0.0, 0.0], 8, 8), pos, 0.0);
+            s.push(card);
+        }
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let run = r.visible_layers(&ctx);
+        let prep = r.prepare_3d_run_windowed(&ctx, &run, (W, H)).unwrap();
+        let boxes: Vec<_> = prep.planes.iter().filter(|p| p.draw).map(|p| p.bbox).collect();
+        assert_eq!(boxes.len(), run.len());
+        assert_eq!(crate::classic3d::overlap::fits(&boxes, (W, H)), !stacked);
+
+        let Some(g) = gpu() else { continue };
+        let mut device = g.context().without_kernel("pointwise");
+        if !device.has_kernel("classic3d") {
+            continue;
+        }
+        let draw = |device: &crate::GpuContext| {
+            let mut e = crate::context::Enc::new(device);
+            let canvas = e.zeros(W, H);
+            let out = crate::classic3d::draw_run(&mut e, &prep, &canvas)?;
+            Some(e.download(&out).unwrap())
+        };
+        assert!(draw(&device).is_none(), "original overlap bound declines both runs");
+        device.placement = crate::placement::Placement::from_flags(None, Some(std::ffi::OsStr::new("1")));
+        let result = draw(&device);
+        let stats = device.placement_stats().unwrap();
+        assert_eq!(stats.classic_over_limit, 1);
+        assert_eq!(stats.classic_dispatched, u64::from(!stacked));
+        if stacked {
+            assert!(result.is_none(), "never truncate a true overflow");
+        } else {
+            let mut cpu = effectcraft_raster::Image::new(W, H);
+            r.draw_3d_run(&ctx, &run, &mut cpu);
+            assert!(cpu.data.iter().any(|p| p[0] > p[2]));
+            assert_eq!(result.expect("resident draw").to_rgba8(), cpu.to_rgba8());
+        }
+    }
+}
+
+#[test]
 fn packed_matte_windows_match_dense_gpu_planes_including_empty_and_inverted() {
     let Some(g) = gpu() else { return };
     if !g.context().has_kernel("classic3d") {
