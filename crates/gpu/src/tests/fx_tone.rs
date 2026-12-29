@@ -459,3 +459,71 @@ fn manual_shadows_only_read_back_for_clipping() {
         assert_eq!(extra > 0, clip > 0.0);
     }
 }
+
+#[test]
+fn resident_equalize_only_borrows_the_unmodified_layer_upload() {
+    use effectcraft_render::{Backend, Renderer};
+    let Some(g) = super::gpu() else { return };
+    for isolated in [false, true] {
+        for edited in [false, true] {
+            let mut s = Scene::new(BitDepth::Bpc16);
+            let bg = s.solid([0.2, 0.4, 0.6], 97, 61);
+            s.push(bg);
+            let mut layer = s.footage(71, 45);
+            layer.preserve_transparency = isolated;
+            if edited {
+                s.effect(&mut layer, "ec.channel.invert", &[]);
+            }
+            s.effect(&mut layer, "ec.color.equalize", &[("amount", n(75.0))]);
+            s.push(layer);
+            let render = |enabled| {
+                let mut ctx = g.ctx.without_kernel("grade_chain");
+                ctx.equalize_input = enabled;
+                ctx.placement = crate::placement::Placement::from_flags(Some(std::ffi::OsStr::new("1")), None);
+                let device = crate::Gpu::from_context(ctx);
+                let r = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
+                let image = device.render(&r, s.cid, Tick::ZERO).unwrap();
+                (image, device.ctx.transfer_stats(), device.ctx.placement_stats().unwrap())
+            };
+            let (reference, before, baseline) = render(false);
+            let (observed, after, trial) = render(true);
+            assert_eq!(observed, reference);
+            if edited {
+                assert_eq!(trial, baseline);
+                assert_eq!(after, before);
+            } else if !g.ctx.has_kernel("fxt_point") {
+                assert_eq!(trial.declined_stacks, baseline.declined_stacks);
+                assert_eq!(trial.cpu_callbacks, baseline.cpu_callbacks);
+                assert!(after.readbacks <= before.readbacks);
+            } else {
+                assert_eq!(baseline.readback_stacks + baseline.declined_stacks, 1);
+                assert_eq!(trial.resident_stacks, 1);
+                assert_eq!(trial.stack_readback_bytes, 0);
+                assert!(after.readbacks < before.readbacks);
+            }
+        }
+    }
+}
+
+#[test]
+fn isolated_equalize_declines_after_coverage_grows() {
+    use effectcraft_render::{FxStep, FxTarget};
+    let Some(g) = super::gpu() else { return };
+    let input = std::sync::Arc::new(effectcraft_effects::Buf { img: super::pattern(7, 17, 9), offset: [0.0; 2], scale: 1.0 });
+    let mut enc = crate::context::Enc::new(&g.ctx);
+    let src = g.ctx.upload_buf(&input).unwrap();
+    let mut fx = crate::effects::GpuFx::new(&mut enc, src, input.offset, input.scale, None);
+    fx.equalize_input = Some(input);
+    fx.require_resident();
+    let size = [33.0, 9.0];
+    fx.cover(size);
+    let id = "ec.color.equalize";
+    let params = super::particles::params(id, &[]);
+    let step = FxStep {
+        spec: effectcraft_effects::find(id).unwrap(),
+        ctx: effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 0, adjustment: false, env: Default::default() },
+    };
+    let before = g.ctx.transfer_stats();
+    assert_eq!(fx.gpu_prefix(&[step], false), 0);
+    assert_eq!(g.ctx.transfer_stats().readbacks, before.readbacks);
+}
