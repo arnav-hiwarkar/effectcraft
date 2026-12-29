@@ -938,6 +938,55 @@ fn dirty_spans_reach_shared_children_and_matte_users() {
 }
 
 #[test]
+fn dirty_spans_do_not_multiply_through_aligned_precomps() {
+    let (mut p, leaf) = project_with_layer();
+    let mut root = leaf;
+    for _ in 0..8 {
+        let mut parent = p.comp(root).unwrap().clone();
+        parent.layers.clear();
+        for _ in 0..4 {
+            let layer = build::layer(&mut p, &parent, "Aligned", LayerSource::Comp { item: root }, (1920, 1080), None);
+            parent.layers.push(layer);
+        }
+        root = p.add_item("Parent", effectcraft_color::Label::None, None, ItemKind::Comp(parent.into()));
+    }
+    let mut q = p.clone();
+    let cut = Tick::from_seconds_f64(9.5);
+    q.comp_mut(leaf).unwrap().layers[0].out_point = cut;
+    let spans = q.dirty_spans(&p, root, &p.heard_layers(), false).unwrap();
+    assert_eq!(spans.len(), 1);
+    assert!(spans[0].0 < cut && spans[0].1 >= p.comp(leaf).unwrap().duration);
+}
+
+#[test]
+fn dirty_spans_preserve_staggered_and_reversed_one_tick_edits() {
+    let (mut p, leaf) = project_with_layer();
+    let child = p.comp_mut(leaf).unwrap();
+    child.shutter_angle = 0.0;
+    child.shutter_phase = 0.0;
+    let end = child.layers[0].out_point;
+    let cut = end - Tick(1);
+    let (lo, hi) = (cut - child.frame_duration(), end + child.frame_duration());
+    let width = hi - lo;
+    let gap = width + Tick(1);
+    let mut parent = child.clone();
+    parent.layers.clear();
+    // The reverse copy touches zero. Clip another copy to just that point, and
+    // repeat the first placement after both to exercise non-adjacent duplicates.
+    for (start, stretch) in [(gap - lo, 100.0), (hi, -100.0), (Tick::ZERO - hi, 100.0), (gap - lo, 100.0)] {
+        let mut layer = build::layer(&mut p, &parent, "Copy", LayerSource::Comp { item: leaf }, (1920, 1080), None);
+        layer.start_time = start;
+        layer.stretch = stretch;
+        parent.layers.push(layer);
+    }
+    let root = p.add_item("Parent", effectcraft_color::Label::None, None, ItemKind::Comp(parent.into()));
+    let mut q = p.clone();
+    q.comp_mut(leaf).unwrap().layers[0].out_point = cut;
+    let expected = vec![(gap, gap + width), (Tick::ZERO, width), (Tick::ZERO, Tick::ZERO)];
+    assert_eq!(q.dirty_spans(&p, root, &p.heard_layers(), false), Some(expected));
+}
+
+#[test]
 fn dirty_spans_follow_nested_edits_through_shared_layers() {
     let (mut p, inner) = project_with_layer();
     let mut outer = p.comp(inner).unwrap().clone();
