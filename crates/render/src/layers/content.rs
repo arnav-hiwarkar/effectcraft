@@ -30,12 +30,16 @@ impl<T: Artwork> Plan<T> {
     }
 
     fn sample(self, defer: bool, cache: Option<&crate::LayerCache>) -> Sample {
+        self.sample_with(defer, cache, |art| art.estimated_bytes())
+    }
+
+    fn sample_with(mut self, defer: bool, cache: Option<&crate::LayerCache>, estimate: impl FnOnce(&mut T) -> usize) -> Sample {
         let window = self.window;
         let [w, h] = window.size;
         let pixels = (w as usize).saturating_mul(h as usize).saturating_mul(size_of::<effectcraft_raster::Px>());
         // Avoid retaining a complex vector scene for a thumbnail. Require
         // substantial savings to cover unpriced capacity and allocator overhead.
-        let source = if defer && pixels >= 64 * 1024 && self.art.as_ref().is_some_and(|art| art.estimated_bytes() < pixels / 4) {
+        let source = if defer && pixels >= 64 * 1024 && self.art.as_mut().is_some_and(|art| estimate(art) < pixels / 4) {
             Source::Deferred(Box::new(move |cache| self.render(cache)))
         } else {
             Source::Ready(self.render(cache))
@@ -65,6 +69,29 @@ impl Sample {
     }
 }
 
+impl Plan<crate::text::TextGeom> {
+    fn text_sample(self, defer: bool, cache: Option<&crate::LayerCache>, allow_styled: bool) -> Sample {
+        if !defer || !self.art.as_ref().is_some_and(crate::text::TextGeom::is_styled) {
+            return self.sample(defer, cache);
+        }
+        let mut retained = None;
+        let sample = self.sample_with(allow_styled, cache, |g| {
+            let bytes = g.compact_for_shutter();
+            retained = Some(bytes);
+            bytes
+        });
+        let outcome = match (&sample.source, retained) {
+            (Source::Deferred(_), _) => "deferred",
+            _ if !allow_styled => "disabled",
+            (_, None) => "small",
+            _ => "geometry",
+        };
+        let [w, h] = sample.window.size;
+        log::trace!(target: "effectcraft_cover", "cpu_styled_shutter outcome={outcome} width={w} height={h} plan_bytes={}", retained.unwrap_or(0));
+        sample
+    }
+}
+
 impl Renderer<'_> {
     pub(crate) fn content_sample(&self, ctx: &EvalCtx, layer: &Layer, defer: bool) -> Option<Sample> {
         match layer.source {
@@ -76,10 +103,10 @@ impl Renderer<'_> {
                 {
                     log.mark_unkeyed();
                 }
-                Some(
-                    crate::text::prepare_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer))
-                        .sample(defer, self.cache_to_keep()),
-                )
+                static STYLED: std::sync::LazyLock<bool> =
+                    std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_STYLED_SHUTTER").is_some_and(|v| v == "1"));
+                let plan = crate::text::prepare_in(&self.with_reads(ctx), layer, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer));
+                Some(plan.text_sample(defer, self.cache_to_keep(), defer && *STYLED))
             }
             LayerSource::Shape => {
                 let contents = layer.props.sub("contents")?;
@@ -96,8 +123,13 @@ impl Renderer<'_> {
     /// evaluated geometry and a window from the same layout operation.
     pub(crate) fn blurred_source(&self, ctx: &EvalCtx, layer: &Layer, times: &[Tick]) -> Option<Buf> {
         let samples: Vec<_> = times.iter().filter_map(|t| self.content_sample(&ctx.at(*t), layer, true)).collect();
+        self.accumulate_samples(ctx, layer, samples)
+    }
+
+    fn accumulate_samples(&self, ctx: &EvalCtx, layer: &Layer, samples: Vec<Sample>) -> Option<Buf> {
         samples.first()?;
         let Some(SourceWindow { size: [w, h], offset: off, scale }) = SourceWindow::union(samples.iter().map(|s| s.window)) else {
+            log::trace!(target: "effectcraft_cover", "cpu_content_shutter outcome=center_fallback samples={}", samples.len());
             drop(samples);
             return self.source(ctx, layer);
         };
