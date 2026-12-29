@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use effectcraft_project::{Comp, Solid};
 
 use super::{H264Preset, Index, Movie, OutputFormat, Sample, TrackKind, io, isobmff};
+use crate::render_queue::EncoderChoice;
 use crate::{ExportError, Job, Progress, Report, Result};
 
 /// A completed MP4 and its validated, decode-ordered video manifest. The
@@ -22,6 +23,7 @@ pub struct SealedAvcTrack {
 pub enum TrackMismatch {
     Picture,
     Recipe,
+    /// The encoder choice (including fallback) or validated probe differs.
     Provider,
     Description,
     /// Zero-based decode order, including delayed packets.
@@ -67,8 +69,14 @@ impl SealedAvcTrack {
         let picture = crate::cert::soundtrack_picture(&job)
             .ok_or_else(|| ExportError::Unsupported("Track comparison requires generated solids and independent audio".into()))?;
         let (source, report) = Movie::capture(job, limit, crate::intermediate::Capture::SealedAvc, progress).await?;
-        if report.frames != frames || report.timing.movie.is_none() || report.timing.encoder.is_empty() {
+        let Some(movie) = &report.timing.movie else {
+            return Err(io("Missing AVC encoder receipt"));
+        };
+        if report.frames != frames || report.timing.encoder.is_empty() {
             return Err(io("Missing or incomplete AVC encoder receipt"));
+        }
+        if matches!(movie.choice, EncoderChoice::ExternalAccepted | EncoderChoice::LiveProbeAccepted | EncoderChoice::PreparedSettingsAccepted) {
+            log::info!(target: "effectcraft_export", "External AVC encoder accepted ({:?}). Device and driver identity unverified", movie.choice);
         }
         let index = complete_index(&source, report.audio).ok_or_else(|| io("Incomplete AVC track or unsupported timing"))?;
         if cancelled() {
@@ -77,7 +85,8 @@ impl SealedAvcTrack {
         Ok(Self { source, index, picture, report })
     }
 
-    /// Identifies the encoder that ran and any provider refusal.
+    /// Full per-run diagnostics, including provider refusals and measured waits.
+    /// External provider reports cannot attest device or driver identity.
     pub fn report(&self) -> &Report {
         &self.report
     }
@@ -87,8 +96,9 @@ impl SealedAvcTrack {
         &self.source.movie
     }
 
-    /// Shadow evidence only. Equal provider diagnostics do not attest device
-    /// identity. A match never authorizes skipping a render or reusing audio.
+    /// Compare the picture, recipe, encoder choice and probe, then exact video
+    /// samples. Inspect [`Self::report`] separately for provider diagnostics.
+    /// A match never authorizes skipping a render or reusing audio.
     pub fn compare_video(&self, revision: &Self) -> std::result::Result<(), TrackMismatch> {
         self.compare(revision).inspect_err(|reason| {
             log::info!(target: "effectcraft_export", "AVC track comparison declined ({reason:?})");
@@ -109,8 +119,9 @@ impl SealedAvcTrack {
         {
             return Err(TrackMismatch::Recipe);
         }
+        // The encoder label includes per-run measurements such as buffer fill time.
         let provider = |r: &Report| r.timing.movie.as_ref().map(|m| (m.choice, m.probe));
-        if provider(&self.report) != provider(&revision.report) || self.report.timing.encoder != revision.report.timing.encoder {
+        if provider(&self.report) != provider(&revision.report) {
             return Err(TrackMismatch::Provider);
         }
         let (left, right) = (&self.index, &revision.index);
@@ -161,6 +172,49 @@ fn complete_index(source: &Movie, audio: bool) -> Option<Index> {
         _ => return None,
     }
     Index::from_track(source, video)
+}
+
+#[cfg(test)]
+#[test]
+fn sealed_track_wait_times_do_not_mask_packet_equality_or_corruption() {
+    use crate::render_queue::{EncoderProbe, OutputModule, RenderSettings, TimeSpan};
+    use effectcraft_render::{NoFootage, passes::block_on};
+    use effectcraft_time::{FrameRate, Tick};
+    use std::sync::Arc;
+
+    let (project, comp) = crate::cert::visibility_tests::panels(176.0, false);
+    let settings = RenderSettings { time_span: TimeSpan::Custom { start: Tick::ZERO, end: FrameRate::FPS_25.tick_of(2) }, ..Default::default() };
+    let output = OutputModule { h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let capture = |fill| {
+        let job = Job {
+            project: &project,
+            comp,
+            footage: &NoFootage,
+            settings: &settings,
+            output: &output,
+            path: "panels.mp4",
+            expr: None,
+            accel: None,
+            sink: None,
+            options: Default::default(),
+            nested_switches: true,
+        };
+        let mut track = block_on(SealedAvcTrack::render(job, 1 << 20, &mut |_| true)).unwrap();
+        // Simulate two helper receipts over real, independently indexed AVC.
+        let movie = track.report.timing.movie.as_mut().unwrap();
+        movie.choice = EncoderChoice::LiveProbeAccepted;
+        movie.probe = Some(EncoderProbe { checked_packets: Some(2), delay_bound_frames: 0, pair_key: None });
+        track.report.timing.encoder = format!("AVC helper, fill {fill} ns");
+        track
+    };
+    let seed = capture(7);
+    let mut revision = capture(8);
+    assert_eq!(seed.compare_video(&revision), Ok(()));
+    let byte = revision.index.samples[0].bytes.end - 1;
+    Arc::make_mut(&mut revision.source.movie)[byte] ^= 1;
+    assert_eq!(seed.compare_video(&revision), Err(TrackMismatch::Sample(0)));
+    revision.report.timing.movie.as_mut().unwrap().probe.as_mut().unwrap().pair_key = Some(1);
+    assert_eq!(seed.compare_video(&revision), Err(TrackMismatch::Provider));
 }
 
 #[cfg(test)]
