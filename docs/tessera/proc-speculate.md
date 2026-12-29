@@ -44,7 +44,7 @@ one group is ready. The next group may have been refused or interrupted.
 | Aligned groups visited | One | Up to 16, one at a time |
 | Output pixels across all visits | 8 × 2²⁰ | 128 × 2²⁰ |
 | Output pixels per picture | 8 × 2²⁰ | 8 × 2²⁰ |
-| Frames per group | Up to 64 | Up to 64 |
+| Frames per group | Up to 240 | Up to 240 |
 
 For example, 50 HD pictures at 1920 × 1080 need 103,680,000 pixel visits.
 One such group fits the lookahead budget. Two exceed it. Never truncate
@@ -70,6 +70,25 @@ used by a successful export, including the unused tail of a partial hit.
 `wasted` includes time outside successful group captures, such as the
 cost of probing a duplicate. Measure click latency around the host call
 to include the first action check and spool teardown.
+
+## Optional lookahead limit
+
+Call `worker.set_waste_guard(true)` to limit speculative work on an existing
+native worker. The default is off. Use one worker per prediction history.
+If more than 30% of the last settled ticket's sealed frames went unused,
+`prepare_ahead` tries at most the first group with its usual pixel budget.
+The next settled ticket replaces the score. A fully used first group restores
+normal lookahead. Replacing a pending ticket counts as discarding it before
+scoring the new request. An attempt that seals nothing leaves the score alone.
+
+Read `last_unused_frames / last_sealed_frames` from the receipt. Zero sealed
+frames means no history. Count each distinct capture once, even if replayed
+many times. Unfinished work still contributes to cumulative waste.
+`limited_lookaheads` counts requests shortened before eligibility checks,
+including requests that might have stopped early anyway. The score estimates
+neither CPU seconds nor disk bytes. Compare last edit through publication
+with and without the limit, including abandoned predictions and the cost of
+preparing fewer useful groups. There is no automatic editor dispatch.
 
 ## Later rejection criteria
 
