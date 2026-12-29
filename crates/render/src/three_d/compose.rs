@@ -13,6 +13,8 @@
 //! alpha-shaped and coloured shadows through Light Transmission); Shadow Diffusion softens them
 //! with a penumbra that grows with the distance between caster and receiver.
 
+#[cfg(test)]
+mod backdrop;
 mod matte;
 mod penumbra;
 mod shadows;
@@ -798,6 +800,27 @@ fn composite_into<P: Copy + Send>(
     read: impl Fn(P) -> Px + Sync,
     write: impl Fn(Px) -> P + Sync,
 ) {
+    composite_pixels(
+        target,
+        items,
+        lights,
+        casters,
+        seed,
+        (read, write),
+        #[cfg(test)]
+        None,
+    );
+}
+
+fn composite_pixels<P: Copy + Send>(
+    target: Surface<'_, P>,
+    items: &[Item],
+    lights: &[LightState],
+    casters: &[&Item],
+    seed: u32,
+    (read, write): (impl Fn(P) -> Px + Sync, impl Fn(Px) -> P + Sync),
+    #[cfg(test)] demand: Option<&backdrop::Demand>,
+) {
     let shadows = Shadows::new(lights, casters);
     let Surface { data, area, stride } = target;
     let w = (area.x1 - area.x0) as usize;
@@ -820,6 +843,10 @@ fn composite_into<P: Copy + Send>(
                 }
                 for (i, pixel) in pixels.iter_mut().enumerate() {
                     let x = area.x0 as usize + span * FRAGMENT_SPAN + i;
+                    #[cfg(test)]
+                    if demand.is_some_and(|mask| !mask.needs(y * stride + x)) {
+                        continue;
+                    }
                     let xi = x as i64;
                     frags.clear();
                     for (k, it) in candidates.iter().enumerate() {
