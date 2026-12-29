@@ -94,6 +94,14 @@ and installed table are hashed after the render call. Keep the installation
 fixed during the check. These three jobs verify routing on this point only.
 They provide no speed estimate and never qualify another rate or device.
 
+The final record includes `calibration_coverage` for the pinned sweep at
+one exact `frames` count. `candidate_kbps_range` gives the lowest and highest
+candidate rates. Use `candidate_kbps` for the exact list and `excluded_kbps`
+for measured rates missing from the candidate, including gaps inside those
+bounds. Unmeasured rates appear in neither list. The audit checks every
+candidate key against the capture and rejects conflicting workload metadata.
+Only the requested point is replayed. The bounds never authorize hardware.
+
 Append `--measure` to replace the first two jobs with five Software / Auto /
 Auto / Software blocks, followed by one stale-generation check. Each run
 must still reproduce its scored route and bytes. The final record compares

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hardware_auto import audit, confirm, decision_table
+from hardware_auto import audit, calibration_coverage, confirm, decision_table
 from run import digest
 
 
@@ -74,6 +74,16 @@ class AutoReplay(unittest.TestCase):
         auto[5]["render_call_s"] += 0.01
         self.assertTrue(decision_table(capture, replay)["hold"])
 
+    def test_coverage_requires_each_candidate_to_match_the_sweep(self):
+        job = Namespace(codec="hevc", size=[640, 360], frames=30)
+        records = [{}, dict(target=500, arm="head", run=self.hw), {}]
+        workload = dict(codec="hevc", bit_depth=8, width=640, height=360, frames=30, kbps=500)
+        for change in (dict(frames=31), dict(kbps=750), dict(bit_depth=10), dict(codec="h264")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "workload"):
+                calibration_coverage(job, records, [dict(key=self.key, workload=dict(workload, **change))])
+        with self.assertRaises(ValueError):
+            calibration_coverage(job, records, [dict(key=self.key), dict(key="0000000000000011")])
+
     def test_normal_discovery_and_conflicting_generation_are_separate_processes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -91,7 +101,7 @@ class AutoReplay(unittest.TestCase):
             table = root / "candidate.json"
             table.write_text(json.dumps([dict(api="nvenc", generation="tested", quality=[dict(key=self.key)])]))
             job = Namespace(calibration=identity, sha256=dict(hardware=digest(exe), project=digest(project)),
-                            comp="Comp", codec="hevc")
+                            comp="Comp", codec="hevc", size=[640, 360], frames=30)
             records = [{}]
             for arm, row in (("base", self.cpu), ("head", self.hw)):
                 movie = root / arm
@@ -121,8 +131,30 @@ class AutoReplay(unittest.TestCase):
 
             run_audit()
             self.assertEqual(calls, [("--control", False), ("--auto", False), ("--auto", True)])
-            self.assertTrue(json.loads(args.receipt.read_text().splitlines()[-1])["route_verified"])
+            result = json.loads(args.receipt.read_text().splitlines()[-1])
+            self.assertTrue(result["route_verified"])
+            self.assertEqual(result["calibration_coverage"]["candidate_kbps_range"], [500, 500])
 
+            # A measured interior point can fail the quality screen. Replay
+            # still verifies only the requested key at this one frame count.
+            for rate, key in [(750, 17), (1000, 18), (1250, 19)]:
+                records.insert(-1, dict(target=rate, arm="base", run=self.cpu))
+                row = dict(self.hw, probe=dict(pair_key=key), calibration_key=f"{key:016x}")
+                records.insert(-1, dict(target=rate, arm="head", run=row))
+            workload = dict(codec="hevc", bit_depth=8, width=640, height=360, frames=30, kbps=1000)
+            candidate = json.loads(table.read_text())
+            candidate[0]["quality"].append(dict(key=f"{18:016x}", workload=workload))
+            table.write_text(json.dumps(candidate))
+
+            calls.clear()
+            args.kbps = 750
+            args.receipt = root / "gap"
+            with self.assertRaisesRegex(ValueError, "operating point absent"):
+                run_audit()
+            self.assertFalse(calls)
+            self.assertFalse(args.receipt.exists())
+
+            args.kbps = 500
             args.measure = True
             args.receipt = root / "timed"
             calls.clear()
@@ -130,6 +162,11 @@ class AutoReplay(unittest.TestCase):
             run_audit()
             result = json.loads(args.receipt.read_text().splitlines()[-1])
             self.assertFalse(result["hold"])
+            coverage = result["calibration_coverage"]
+            self.assertEqual(coverage["frames"], job.frames)
+            self.assertEqual(coverage["candidate_kbps_range"], [500, 1000])
+            self.assertEqual(coverage["candidate_kbps"], [500, 1000])
+            self.assertEqual(coverage["excluded_kbps"], [750, 1250])
             self.assertEqual(result["installed"]["stale"]["choice"], "OpenDeclined")
             self.assertEqual(calls[:-1], [("--control", False), ("--auto", False),
                                           ("--auto", False), ("--control", False)] * 5)
@@ -153,3 +190,4 @@ class AutoReplay(unittest.TestCase):
             rows = [json.loads(line) for line in args.receipt.read_text().splitlines()]
             self.assertEqual(rows[-1]["arm"], "stale")
             self.assertFalse(any(row.get("route_verified") or row.get("complete") for row in rows))
+            self.assertFalse(any("calibration_coverage" in row for row in rows))

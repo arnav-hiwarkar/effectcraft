@@ -8,7 +8,7 @@ from statistics import median
 import subprocess
 import tempfile
 
-from hardware_corpus import scenes
+from hardware_corpus import Cohort, admitted_rates, scenes
 from hardware_rd import ORDER, block_speedups, read_capture
 from hardware_table import pinned
 from run import digest
@@ -66,6 +66,24 @@ def decision_table(capture, replay):
     return dict(regime="cold/HW", captured_hardware=hardware, installed=installed, hold=hold)
 
 
+def calibration_coverage(job, records, quality):
+    # One pinned sweep has one length. Bounds alone would hide screened-out
+    # rates, and the installed replay only verifies one of the exact keys.
+    sweep = Cohort()
+    for record in records[1:-1]:
+        sweep.observe(record["target"], record["arm"], record["run"])
+    rates = sorted(admitted_rates(sweep.keys, quality))
+    by_key = {row["key"]: row for row in quality}
+    for rate in rates:
+        row = by_key[f"{sweep.keys[rate]:016x}"]
+        expected = dict(codec=job.codec, bit_depth=8, width=job.size[0], height=job.size[1],
+                        frames=job.frames, kbps=rate)
+        if row.get("workload") is not None and row["workload"] != expected:
+            raise ValueError("candidate workload differs from the captured operating point")
+    return dict(frames=job.frames, candidate_kbps_range=[rates[0], rates[-1]],
+                candidate_kbps=rates, excluded_kbps=sorted(set(sweep.keys) - set(rates)))
+
+
 def audit(args):
     root = args.root.resolve()
     index = root / "cohort.json"
@@ -90,7 +108,10 @@ def audit(args):
     candidate_hash = digest(candidate)
     table, = json.loads(candidate.read_text())
     if (table["api"] != identity["api"] or table["generation"] != identity["generation"]
-            or not key or sum(row["key"] == key for row in table["quality"]) != 1):
+            or table.get("render_node") != identity.get("render_node")):
+        raise ValueError("different calibration device")
+    coverage = calibration_coverage(job, records, table["quality"])
+    if args.kbps not in coverage["candidate_kbps"]:
         raise ValueError("operating point absent from this device's candidate")
     exe, project = args.executable.resolve(), args.project.resolve()
     env = os.environ.copy()
@@ -131,7 +152,7 @@ def audit(args):
         pinned(candidate, candidate_hash)
         pinned(index, args.sha256)
         result = decision_table(captured, replay) if args.measure else {}
-        emit(complete=True, route_verified=True, **result)
+        emit(complete=True, route_verified=True, calibration_coverage=coverage, **result)
         if result.get("hold"):
             raise SystemExit(", ".join(result["hold"]))
 
