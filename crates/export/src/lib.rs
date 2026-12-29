@@ -1007,8 +1007,11 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         i = end;
     }
     if let Some(clock) = cx.png_census {
+        // Run the shadow proof only after the last write. It cannot
+        // supply a key, change a representative or affect Auto's choice.
+        let shadow = sequence_census::static_children(cx, comp, st.total);
         sequence_census::emit(format_args!(
-            "done clock_ns={} first_number={f0} total={} ns={} width={w} height={h} bits={} channels={channels:?} gpu_attached={} disk_configured={} disk_active={}",
+            "done clock_ns={} first_number={f0} total={} ns={} width={w} height={h} bits={} channels={channels:?} gpu_attached={} disk_configured={} disk_active={} {shadow}",
             clock.elapsed().as_nanos(),
             st.total,
             st.t0.elapsed().as_nanos(),

@@ -22,6 +22,15 @@ def score(frames, *lines):
 
 
 class Census(unittest.TestCase):
+    def test_static_child_shadow_checks_even_unkeyed_frames_across_batches(self):
+        lines = [batch(i, i + 1, [i], 20).replace("unknown=0", "unknown=1") for i in range(3)]
+        done = "png_census done total=3 ns=100 width=4 height=4 static_child="
+        trace = list(events([*lines, done + "constant unique_visits=29 expanded_visits=38228"]))
+        self.assertEqual(analyze(trace, "aaa")["counts"]["representatives"], 3)
+        with self.assertRaisesRegex(ValueError, "static child"):
+            analyze(trace, "aba")
+        analyze(list(events([*lines, done + "sampling"])), "aba")
+
     def test_deep_hidden_color_low_bit_survives_frame_hashing(self):
         # Original one-pixel samples, differing only below 8-bit precision.
         with tempfile.TemporaryDirectory() as directory:

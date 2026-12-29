@@ -27,6 +27,16 @@ measurement. They have no implied zero or speedup.
 
 ## Interpretation
 
+* The completion record's `static_child=constant` predicts a single
+  picture for a strict progressive CPU job with repeated, flat, full-span
+  solid subcomps. Other values give a decline reason. The shadow walk
+  runs once after writing, within the traced time. `unique_visits` counts
+  layer definitions checked and `expanded_visits` counts a full unbounded
+  held walk per sample, including every placement. The live walk retains
+  its limit. Compare against unknown keys and actual representatives.
+  The analyzer rejects any decoded difference, including across batches.
+  A match only describes these output channels and precision. Compare
+  against independent cache-off renders before considering reuse.
 * Independent hashes identify adjacent equal outputs after rendering.
   Current traces record output depth and channels. FFmpeg must decode the
   requested layout without conversion so even low bits and hidden RGB count.
