@@ -47,10 +47,10 @@ fn set_channels(ctx: &EffectCtx, mut b: Buf) -> Buf {
         route(&mut b, s);
         return b;
     }
-    let own = b.img.clone();
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
+        let own = *px;
         let v: [f32; 4] = std::array::from_fn(|k| {
-            let q = layers[k].and_then(|index| sources[index].1.as_ref()).map_or(own.data[i], |image| image.data[i]);
+            let q = layers[k].and_then(|index| sources[index].1.as_ref()).map_or(own, |image| image.data[i]);
             let (c, a) = unpremul(q);
             pick(s[k], c, a)
         });
@@ -659,6 +659,28 @@ mod tests {
         let out = run_host("ec.channel.setchannels", &[("sourceLayer2", Value::Layer(Some(9)))], sample(), other);
         // Green from the other layer's green; red, blue, alpha from the layer itself.
         assert!(close(out.get(0, 0), [0.2, 0.1, 0.9, 1.0]), "{:?}", out.get(0, 0));
+    }
+
+    #[test]
+    fn set_channels_swaps_original_channels_when_a_selected_layer_is_missing() {
+        // Layer 7 supplies green and alpha. Missing layer 8 and the unset red source
+        // must both read the original pixel, even as the output alpha changes.
+        let host = crate::channel2::tests::FakeHost(Image::filled(3, 1, [0.0, 0.125, 0.0, 0.5]));
+        let env = crate::EffectEnv { host: Some(&host), ..Default::default() };
+        let mut img = Image::new(3, 1);
+        img.set(0, 0, [0.125, 0.0, 0.75, 0.25]);
+        img.set(1, 0, [-0.5, 0.0, 0.25, 1.0]);
+        let params = [
+            ("setRedTo", Value::Enum(2)),
+            ("sourceLayer2", Value::Layer(Some(7))),
+            ("sourceLayer3", Value::Layer(Some(8))),
+            ("setBlueTo", Value::Enum(0)),
+            ("sourceLayer4", Value::Layer(Some(7))),
+        ];
+        let out = crate::run_fx("ec.channel.setchannels", &params, img, 0.0, env).img;
+        assert_eq!(out.get(0, 0), [1.5, 0.125, 0.25, 0.5]);
+        assert_eq!(out.get(1, 0), [0.125, 0.125, -0.25, 0.5]);
+        assert_eq!(out.get(2, 0), [0.0, 0.125, 0.0, 0.5]);
     }
 
     #[test]
