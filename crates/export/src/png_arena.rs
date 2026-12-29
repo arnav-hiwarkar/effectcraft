@@ -2,7 +2,7 @@
 //! or a held frame. The cap applies to idle capacity across all workers.
 use std::sync::{Arc, Mutex};
 
-use effectcraft_render::memory::MemoryHolder;
+use effectcraft_render::memory::{Accountant, MemoryHolder};
 
 use crate::reuse::Reservation;
 
@@ -42,13 +42,18 @@ impl Arena {
     }
 
     fn put(&self, v: Vec<[u8; 3]>) {
+        let reserved = if std::env::var_os("EFFECTCRAFT_PNG_ARENA_HEADROOM").is_some_and(|v| v == "1") { crate::admission::reserved_bytes() } else { 0 };
+        self.put_with_reserved(v, Accountant::global(), reserved);
+    }
+
+    fn put_with_reserved(&self, v: Vec<[u8; 3]>, accountant: &Accountant, reserved: u128) {
         let bytes = v.capacity() * 3;
         // Only idle scratch is cached. Admission failure simply frees the
         // finished writer's buffer. Serialize the aggregate check and insert.
         let limit = self.1.unwrap_or(crate::CACHE_BUDGET).min(IDLE_BYTES);
         if bytes >= 64 << 10
             && bytes <= limit
-            && let Some(reservation) = Reservation::admit(bytes, self.1)
+            && let Some(reservation) = Reservation::admit_with_reserved(bytes, self.1, accountant, reserved)
             && let Ok(mut idle) = self.0.lock()
             && bytes <= limit.saturating_sub(idle.bytes)
         {
@@ -86,6 +91,32 @@ impl Drop for Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_scratch_yields_to_render_windows_and_recovers_after_drain() {
+        let arena = Arena::default();
+        let pixels = vec![[0; 3]; 256 * 128];
+        let count = pixels.capacity();
+        let bytes = count * 3;
+        let accountant = Accountant::new(3 * bytes);
+        let other = Reservation::admit_with_reserved(bytes, None, &accountant, 0).unwrap();
+        let window = bytes as u128;
+        arena.put_with_reserved(pixels, &accountant, window + 1);
+        assert_eq!(accountant.total(), other.bytes());
+        assert_eq!(arena.take(count).capacity(), 0);
+        arena.put_with_reserved(Vec::with_capacity(count), &accountant, window);
+        assert_eq!(accountant.total(), other.bytes() + bytes);
+        let scratch = arena.take(count);
+        assert_eq!(scratch.capacity(), count);
+        arena.put_with_reserved(scratch, &accountant, u128::MAX);
+        assert_eq!(accountant.total(), other.bytes());
+        arena.put_with_reserved(Vec::with_capacity(count), &accountant, 0);
+        assert_eq!(arena.take(count).capacity(), count);
+        assert_eq!(accountant.total(), other.bytes());
+        accountant.set_budget(usize::MAX);
+        arena.put_with_reserved(Vec::with_capacity(count), &accountant, u128::MAX);
+        assert_eq!(arena.take(count).capacity(), count);
+    }
 
     #[test]
     fn nested_writer_cannot_steal_live_pixels_and_later_frames_replace_every_byte() {

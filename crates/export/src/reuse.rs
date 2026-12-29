@@ -41,16 +41,30 @@ impl Reservation {
     }
 
     pub(crate) fn admit(bytes: usize, budget: Option<usize>) -> Option<Arc<dyn MemoryHolder>> {
+        Self::admit_with_reserved(bytes, budget, Accountant::global(), 0)
+    }
+
+    pub(super) fn admit_with_reserved(bytes: usize, budget: Option<usize>, accountant: &Accountant, reserved: u128) -> Option<Arc<dyn MemoryHolder>> {
         if budget.is_some_and(|limit| bytes > limit) {
             return None;
         }
-        let accountant = Accountant::global();
         let holder = Self::new(bytes);
         #[cfg(not(target_arch = "wasm32"))]
         let holder = if credits::enabled() { holder.fund(&credits::SHARED, accountant.budget())? } else { holder };
         let reservation: Arc<dyn MemoryHolder> = Arc::new(holder);
         accountant.register(&reservation);
-        (accountant.total() <= accountant.budget()).then_some(reservation)
+        let cached = accountant.total();
+        let limit = accountant.budget();
+        if cached > limit {
+            return None;
+        }
+        // The new holder is already in cached. Window estimates are separate
+        // from cache holders. Stage credits overlap both and keep their own cap.
+        if limit != usize::MAX && reserved > (limit - cached) as u128 {
+            log::info!(target: "effectcraft_export", "declined {bytes} reuse bytes ({cached} including request + {reserved} window bytes exceeds {limit})");
+            return None;
+        }
+        Some(reservation)
     }
 }
 
