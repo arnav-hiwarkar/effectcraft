@@ -159,7 +159,7 @@ fn needs_cpu(steps: &[FxStep]) -> bool {
 /// Only the first step has a known input extent here. Later steps check their
 /// actual resident image, without speculating about intervening effects.
 fn declines_upload(g: &crate::GpuContext, steps: &[FxStep], buf: &Buf) -> bool {
-    g.upload_staging().limits.is_some()
+    (g.upload_staging().limits.is_some() || g.direct_blur_map.is_some())
         && steps
             .first()
             .is_some_and(|s| s.spec.id == "ec.blur.compound" && crate::fx_noise::compound_plan(g, &s.ctx, buf.img.width, buf.img.height, buf.scale).is_none())
