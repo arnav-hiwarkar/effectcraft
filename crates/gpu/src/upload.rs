@@ -200,17 +200,67 @@ impl Pictures {
     }
 }
 
+/// Per-context counters for EFFECTCRAFT_GPU_UPLOAD_PLAN=1. Only reusable upload buffers
+/// are reserved. Queue writes include small uploads and cold misses, and may overlap a
+/// reservation. Their driver-owned staging is outside this budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadPlanStats {
+    pub compound_declines: u64,
+    pub reservations: u64,
+    pub reservation_declines: u64,
+    pub queue_writes: u64,
+    /// Ready, mapping or in flight, including retired generations.
+    pub reserved_bytes: u64,
+    pub peak_reserved_bytes: u64,
+    /// Subset still awaiting completion after a purge.
+    pub retired_bytes: u64,
+}
+
 #[derive(Default)]
 struct StagingState {
     /// Buffers mapped for writing and not in use, each mapped whole.
     ready: Vec<wgpu::Buffer>,
-    /// Bytes of every staging buffer that exists (ready, being mapped or in flight).
-    total: u64,
+    stats: UploadPlanStats,
     /// Raised by [`Staging::clear`]: a buffer of an earlier generation is dropped when its
     /// mapping completes.
     generation: u64,
     /// Uploads copied through a staging buffer (diagnostics, tests).
     copies: u64,
+}
+
+impl StagingState {
+    fn reserve(&mut self, need: u64, limits: Option<&wgpu::Limits>) -> bool {
+        if limits.is_some_and(|l| need > l.max_buffer_size || need > STAGING_BUDGET) {
+            self.stats.reservation_declines += 1;
+            return false;
+        }
+        // Ready buffers too small for this upload can make room. Never wait for a callback.
+        while self.stats.reserved_bytes.saturating_add(need) > STAGING_BUDGET {
+            let Some(b) = self.ready.pop() else {
+                if limits.is_some() {
+                    self.stats.reservation_declines += 1;
+                }
+                return false;
+            };
+            self.stats.reserved_bytes = self.stats.reserved_bytes.saturating_sub(b.size());
+        }
+        self.stats.reserved_bytes += need;
+        if limits.is_some() {
+            self.stats.reservations += 1;
+            self.stats.peak_reserved_bytes = self.stats.peak_reserved_bytes.max(self.stats.reserved_bytes);
+        }
+        true
+    }
+
+    fn release(&mut self, generation: u64, size: u64) {
+        if self.generation != generation {
+            if self.stats.retired_bytes == 0 {
+                return; // Planning off: clear already forgot this generation.
+            }
+            self.stats.retired_bytes = self.stats.retired_bytes.saturating_sub(size);
+        }
+        self.stats.reserved_bytes = self.stats.reserved_bytes.saturating_sub(size);
+    }
 }
 
 /// Reused upload staging buffers (`MAP_WRITE | COPY_SRC`). A buffer is written while mapped,
@@ -222,24 +272,44 @@ struct StagingState {
 /// or the budget is spent, goes through `Queue::write_texture` instead.
 #[derive(Default)]
 pub(crate) struct Staging {
+    /// Device limits captured once when upload planning is enabled.
+    pub(crate) limits: Option<wgpu::Limits>,
     state: Arc<Mutex<StagingState>>,
 }
 
 /// `bytes_per_row` of a staging copy: rows padded to `COPY_BYTES_PER_ROW_ALIGNMENT`.
-fn padded_row(bytes_per_row: u32) -> u64 {
+pub(crate) fn padded_row(bytes_per_row: u32) -> u64 {
     let row = u64::from(bytes_per_row);
     let a = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     row.div_ceil(a) * a
 }
 
 impl Staging {
+    pub(crate) fn new(limits: Option<wgpu::Limits>) -> Self {
+        Self { limits, ..Default::default() }
+    }
+
+    pub(crate) fn stats(&self) -> Option<UploadPlanStats> {
+        self.limits.is_some().then(|| self.lock().stats)
+    }
+
+    pub(crate) fn decline_compound(&self) {
+        self.lock().stats.compound_declines += 1;
+    }
+
+    pub(crate) fn queue_write(&self) {
+        if self.limits.is_some() {
+            self.lock().stats.queue_writes += 1;
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, StagingState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Bytes of staging buffers that exist (see [`STAGING_BUDGET`]).
     pub(crate) fn bytes(&self) -> u64 {
-        self.lock().total
+        self.lock().stats.reserved_bytes
     }
 
     /// Uploads copied through a staging buffer so far.
@@ -252,28 +322,27 @@ impl Staging {
     /// when their mapping completes.
     pub(crate) fn clear(&self) {
         let mut s = self.lock();
+        // A checkout may even be between reserve and map_async. Reclaim only ready
+        // buffers here. Each outstanding generation releases its own bytes exactly once.
+        let retained = if self.limits.is_some() { s.stats.reserved_bytes - s.ready.iter().map(wgpu::Buffer::size).sum::<u64>() } else { 0 };
         s.ready.clear();
-        // (buffers still in flight are no longer counted: they drop when their mapping ends)
-        s.total = 0;
+        s.stats.reserved_bytes = retained;
+        s.stats.retired_bytes = retained;
         s.generation = s.generation.wrapping_add(1);
     }
 
     /// The callback of a write mapping of `buffer`: once mapped it is ready for the next
-    /// upload; it is dropped (and its bytes uncounted) when mapping failed, and dropped when
-    /// the staging was cleared meanwhile (whose [`Staging::clear`] stopped counting it).
+    /// upload only if it still belongs to the current generation.
     fn on_mapped(&self, buffer: &wgpu::Buffer, generation: u64) -> impl FnOnce(Result<(), wgpu::BufferAsyncError>) + wgpu::WasmNotSend + 'static {
         let state = Arc::downgrade(&self.state);
         let buffer = buffer.clone();
         move |res: Result<(), wgpu::BufferAsyncError>| {
             let Some(state) = state.upgrade() else { return };
             let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if s.generation != generation {
-                return;
-            }
-            if res.is_ok() {
+            if s.generation == generation && res.is_ok() {
                 s.ready.push(buffer);
             } else {
-                s.total = s.total.saturating_sub(buffer.size());
+                s.release(generation, buffer.size());
             }
         }
     }
@@ -299,14 +368,7 @@ impl Staging {
             match best {
                 Some(i) => (Some(s.ready.swap_remove(i)), generation),
                 None => {
-                    // Ready buffers too small for it make room (a size that no longer occurs).
-                    while s.total.saturating_add(need) > STAGING_BUDGET
-                        && let Some(b) = s.ready.pop()
-                    {
-                        s.total = s.total.saturating_sub(b.size());
-                    }
-                    if s.total.saturating_add(need) <= STAGING_BUDGET {
-                        s.total += need;
+                    if s.reserve(need, self.limits.as_ref()) {
                         drop(s);
                         let b = device.create_buffer(&wgpu::BufferDescriptor {
                             label: Some("upload staging"),
@@ -326,10 +388,7 @@ impl Staging {
         {
             let Ok(mut view) = buffer.get_mapped_range_mut(..need) else {
                 // Not mapped after all: give it up (its bytes too).
-                let mut s = self.lock();
-                if s.generation == generation {
-                    s.total = s.total.saturating_sub(buffer.size());
-                }
+                self.lock().release(generation, buffer.size());
                 return false;
             };
             let stride = stride as usize;
@@ -361,7 +420,61 @@ impl Staging {
 
 #[cfg(test)]
 mod tests {
-    use super::padded_row;
+    use super::{STAGING_BUDGET, Staging, padded_row};
+
+    #[test]
+    fn staging_purges_keep_pending_reservations_until_each_callback_retires() {
+        let staging = Staging::new(Some(wgpu::Limits::default()));
+        let first = STAGING_BUDGET * 2 / 3;
+        let second = STAGING_BUDGET - first;
+        let reserve = |size| {
+            let mut state = staging.lock();
+            state.reserve(size, staging.limits.as_ref()).then_some(state.generation)
+        };
+        let a = reserve(first).unwrap();
+        staging.clear();
+        assert!(reserve(first).is_none());
+        let b = reserve(second).unwrap();
+        staging.clear();
+        let full = staging.stats().unwrap();
+        assert_eq!(full.retired_bytes, first + second);
+        assert_eq!(full.peak_reserved_bytes, full.retired_bytes);
+        assert!(full.reservation_declines > 0);
+
+        // A newer callback can retire first. Its replacement must survive the old callback.
+        staging.lock().release(b, second);
+        let c = reserve(second).unwrap();
+        staging.lock().release(a, first);
+        let remaining = staging.stats().unwrap();
+        assert_eq!(remaining.reserved_bytes, second);
+        assert_eq!(remaining.retired_bytes, 0);
+        assert!(remaining.reservations > full.reservations);
+        staging.lock().release(c, second);
+        assert_eq!(staging.bytes(), 0);
+    }
+
+    #[test]
+    fn staging_rejects_a_buffer_larger_than_the_device_allows() {
+        let limits = wgpu::Limits { max_buffer_size: STAGING_BUDGET / 2, ..Default::default() };
+        let mut state = super::StagingState::default();
+        assert!(!state.reserve(limits.max_buffer_size + 1, Some(&limits)));
+        assert!(state.reserve(limits.max_buffer_size, Some(&limits)));
+        assert_eq!(state.stats.reserved_bytes, limits.max_buffer_size);
+    }
+
+    #[test]
+    fn staging_without_planning_forgets_purged_buffers_immediately() {
+        let staging = Staging::new(None);
+        let mut state = staging.lock();
+        assert!(state.reserve(STAGING_BUDGET, staging.limits.as_ref()));
+        let stale = state.generation;
+        drop(state);
+        staging.clear();
+        let mut state = staging.lock();
+        assert!(state.reserve(STAGING_BUDGET, staging.limits.as_ref()));
+        state.release(stale, STAGING_BUDGET);
+        assert!(!state.reserve(1, staging.limits.as_ref()));
+    }
 
     #[test]
     fn staging_rows_are_padded_to_the_copy_alignment() {

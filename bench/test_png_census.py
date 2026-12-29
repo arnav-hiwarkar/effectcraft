@@ -22,6 +22,15 @@ def score(frames, *lines):
 
 
 class Census(unittest.TestCase):
+    def test_static_child_shadow_checks_even_unkeyed_frames_across_batches(self):
+        lines = [batch(i, i + 1, [i], 20).replace("unknown=0", "unknown=1") for i in range(3)]
+        done = "png_census done total=3 ns=100 width=4 height=4 static_child="
+        trace = list(events([*lines, done + "constant unique_visits=29 expanded_visits=38228"]))
+        self.assertEqual(analyze(trace, "aaa")["counts"]["representatives"], 3)
+        with self.assertRaisesRegex(ValueError, "static child"):
+            analyze(trace, "aba")
+        analyze(list(events([*lines, done + "sampling"])), "aba")
+
     def test_deep_hidden_color_low_bit_survives_frame_hashing(self):
         # Original one-pixel samples, differing only below 8-bit precision.
         with tempfile.TemporaryDirectory() as directory:
@@ -134,6 +143,39 @@ class Census(unittest.TestCase):
         self.assertGreater(result["nested_trim_px"], 0)
         self.assertGreater(result["matte_outside_body_px"], 0)
         self.assertNotIn("blur_reused_px", result)
+
+    def test_footage_adds_to_cpu_cuts_but_is_already_in_gpu_totals(self):
+        from png_corpus import summarize
+
+        # Interleaved workers. A writer trace describes the same CPU cut,
+        # and a failed opacity probe still draws the lower stack.
+        layers = cover(["TRACE [worker] effectcraft_cover: " + msg for msg in [
+            "Cpu writers=3 visible=5",
+            "cpu_cover candidates=5 overwritten=2 solid=0",
+            "cpu_cover candidates=6 overwritten=0 solid=1",
+            "GPU visible=6 hidden=4 solid=1",
+            "cpu_footage_decline outcome=not_opaque",
+            "cpu_footage hidden=3",
+            "GPU visible=2 hidden=0 solid=0",
+        ]])
+        self.assertEqual(layers["cpu_cover.candidate_layers"], 5 + 6)
+        self.assertEqual(layers["cpu_cover.overwritten_layers"], 2)
+        self.assertEqual(layers["cpu_cover.hidden_layers"], 2 + 1)
+        self.assertEqual(layers["cpu_footage.hidden_layers"], 3)
+        self.assertEqual(layers["cpu_footage.visits"], layers["cpu_footage_decline.not_opaque"])
+        self.assertEqual(layers["GPU.candidate_layers"], 6 + 2)
+        self.assertEqual(layers["GPU.hidden_layers"], 4)
+        self.assertEqual(layers["GPU.footage_layers"], 4 - 1)
+        row = dict(score("ab", batch(0, 2, [0, 1], 50)), scene="mixed", regime="cold", layers=layers)
+        group, = summarize([row])
+        self.assertIn("GPU.hidden", group["observed_scenes"])
+        self.assertFalse(any(key.endswith("_layers") for key in group["observed_scenes"]))
+
+    def test_impossible_cover_counts_are_not_evidence(self):
+        for messages in [["GPU visible=4 hidden=1 solid=2"], ["cpu_cover candidates=2 overwritten=1 solid=2"],
+                         ["cpu_cover candidates=4 overwritten=0 solid=2", "cpu_footage hidden=2"]]:
+            with self.subTest(messages=messages), self.assertRaises(ValueError):
+                cover(["TRACE effectcraft_cover: " + msg for msg in messages])
 
     def test_return_after_cut_only_moves_unlimited_history_ceiling(self):
         report = score("abab", batch(0, 2, [0, 1], 30), batch(2, 4, [2, 3], 50))

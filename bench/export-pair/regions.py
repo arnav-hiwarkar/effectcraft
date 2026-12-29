@@ -20,7 +20,8 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=(), reveal_tick=None):
     draws = {}
     batches = []
     for line in lines:
-        if not line.startswith(("split_census ", "cpu_regions ", "cpu_band_batch ", "cpu_cover ", "cpu_footage ", "cpu_skip ", "cpu_hold ", "cpu_grade ", "cpu_nested_warm ", "cpu_nested_trim ")):
+        if not line.startswith(("split_census ", "cpu_regions ", "cpu_band_batch ", "cpu_cover ", "cpu_footage ",
+                                "cpu_footage_decline ", "cpu_skip ", "cpu_hold ", "cpu_grade ", "cpu_nested_warm ", "cpu_nested_trim ")):
             continue
         kind, fields = line.split(" ", 1)
         fields, _, regions = fields.partition(" rects=")
@@ -66,7 +67,10 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=(), reveal_tick=None):
             if int(data["layers"]) > 1:
                 culls[scope + "_fused_runs"] += 1
         elif kind == "cpu_footage":
+            culls["footage_covers"] += 1
             culls["footage"] += int(data["hidden"])
+        elif kind == "cpu_footage_decline":
+            culls["footage_decline_" + data["outcome"]] += 1
         elif kind == "cpu_skip":
             if reveal_tick is not None and data["reason"] == "nested_covered" and int(data["tick"]) >= reveal_tick:
                 raise ValueError("precomp still hidden after panel exit")

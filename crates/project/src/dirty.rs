@@ -87,6 +87,14 @@ impl Project {
         let elsewhere = heard.expressions && (outside || !new_c.same_pixels_with(&old_c, true, &|l| heard.contains(comp, l)) || !touched.is_empty());
         let mut spans = b.changed_spans(&a, heard.expressions, &|l| heard.contains(comp, l), elsewhere, &touched)?;
         spans.extend(nested);
+        // Collapse exact repeats before memoizing, or aligned copies multiply them at every
+        // level. Keep first-seen order and all distinct cuts, even when the spans overlap.
+        if spans.is_sorted() {
+            spans.dedup();
+        } else {
+            let mut unique = std::collections::HashSet::new();
+            spans.retain(|&span| unique.insert(span));
+        }
         Some(spans)
     }
 }

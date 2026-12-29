@@ -27,6 +27,16 @@ measurement. They have no implied zero or speedup.
 
 ## Interpretation
 
+* The completion record's `static_child=constant` predicts a single
+  picture for a strict progressive CPU job with repeated, flat, full-span
+  solid subcomps. Other values give a decline reason. The shadow walk
+  runs once after writing, within the traced time. `unique_visits` counts
+  layer definitions checked and `expanded_visits` counts a full unbounded
+  held walk per sample, including every placement. The live walk retains
+  its limit. Compare against unknown keys and actual representatives.
+  The analyzer rejects any decoded difference, including across batches.
+  A match only describes these output channels and precision. Compare
+  against independent cache-off renders before considering reuse.
 * Independent hashes identify adjacent equal outputs after rendering.
   Current traces record output depth and channels. FFmpeg must decode the
   requested layout without conversion so even low bits and hidden RGB count.
@@ -52,11 +62,32 @@ measurement. They have no implied zero or speedup.
   any win. Trace I/O can perturb scheduling and the Auto choice.
 * Layer visits include nested work and trials. Missing layer logs are
   unknown. Matte exterior area and trimmed source pixels describe different
-  operations and are never added to frame savings. A zero cover means no
-  hidden layer was proved. Several underlying eligibility checks can share
-  a decline reason. Inspect observed scene lists, including declines, before
+  operations and are never added to frame savings. Several eligibility checks
+  can share a decline reason. Inspect scene lists, including declines, before
   promoting a path. A firing in fewer than two distinct scenes warrants
   only a cheap check absent template evidence. Repeated trials count once.
+
+## H10 and H19 hidden layers
+
+Use `layers` from one complete trace. Compare counts only within the same
+walker. These are layer visits at the cover check, including nested draws,
+probes and possible fallback. A cached backdrop can bypass the check.
+
+* For CPU, divide `cpu_cover.hidden_layers` **plus** `cpu_footage.hidden_layers`
+  by `cpu_cover.candidate_layers`. The initial cut already includes
+  `cpu_cover.overwritten_layers`. Even after `cpu_cover.no_cover`, a successful
+  footage probe can hide layers. Count `cpu_footage.visits` as successes and
+  `cpu_footage_decline.not_opaque` as failed probes. The raw export-pair
+  report calls these `footage_covers` and `footage_decline_not_opaque`, with
+  `footage` counting layers hidden by successful probes.
+* For GPU, divide `GPU.hidden_layers` by `GPU.candidate_layers`. This check
+  runs after writer filtering. Its hidden total already includes
+  `GPU.footage_layers`.
+
+An absent footage event contributes zero in a complete trace. A missing or
+zero denominator leaves the share unknown. Interleaved records permit only
+an aggregate check of CPU footage totals. Neither share measures saved wall
+time, required media reads or the potential for additional skips.
 
 ## H92 wall split and H97 encode screen
 

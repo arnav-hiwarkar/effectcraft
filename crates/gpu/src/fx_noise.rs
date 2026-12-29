@@ -444,14 +444,54 @@ fn channel_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
+/// The map goes through Enc::image_rows, whose padded stride can cross the storage
+/// binding limit even when the unpadded texture fits. The optional coordinate table
+/// (one float per column and row) and box-pass dispatches are smaller than this map
+/// and its 16×16 pixel dispatches. No layer reads are needed to decide.
+fn compound_fits(limits: &wgpu::Limits, width: u32, height: u32, pad: u32) -> bool {
+    let Some(margin) = effectcraft_effects::pad_within_budget(width, height, pad).checked_mul(2) else { return false };
+    let (Some(w), Some(h)) = (width.checked_add(margin), height.checked_add(margin)) else { return false };
+    let side = w.max(h);
+    if width == 0 || height == 0 || side > limits.max_texture_dimension_2d || side.div_ceil(16) > limits.max_compute_workgroups_per_dimension {
+        return false;
+    }
+    let Some(row) = w.checked_mul(16) else { return false };
+    let stride = crate::upload::padded_row(row);
+    stride <= u64::from(u32::MAX) && stride * u64::from(h) <= limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
+}
+
+fn compound_geometry(limits: Option<&wgpu::Limits>, width: u32, height: u32, blur: f64, scale: f64, adjustment: bool) -> Option<(f64, u32)> {
+    let sigma = blur.max(0.0) * 0.5 * scale;
+    if sigma < 0.05 {
+        return Some((sigma, 0));
+    }
+    let pad = if adjustment {
+        0
+    } else {
+        let radius = (sigma * 3.0).ceil() as u32;
+        if limits.is_some() { radius.checked_add(1)? } else { radius + 1 }
+    };
+    limits.is_none_or(|l| compound_fits(l, width, height, pad)).then_some((sigma, pad))
+}
+
+/// Shared by the host upload check and the actual step, which may follow a resize.
+pub(crate) fn compound_plan(g: &crate::GpuContext, ctx: &EffectCtx, width: u32, height: u32, scale: f64) -> Option<(f64, u32)> {
+    let staging = g.upload_staging();
+    let plan = compound_geometry(staging.limits.as_ref(), width, height, ctx.params.f("maximumBlur"), scale, ctx.adjustment);
+    if plan.is_none() {
+        staging.decline_compound();
+    }
+    plan
+}
+
 fn compound_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
-    let max_sigma = ctx.params.f("maximumBlur").max(0.0) * 0.5 * b.scale;
+    let (max_sigma, pad) = compound_plan(e.g, ctx, b.img.width, b.img.height, b.scale)?;
     if max_sigma < 0.05 {
         return Some(b);
     }
     let invert = ctx.params.b("invertBlur");
-    if !ctx.adjustment {
-        b.pad(e, (max_sigma * 3.0).ceil() as u32 + 1)?;
+    if pad != 0 {
+        b.pad(e, pad)?;
     }
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     // The blur map: the Blur Layer fitted to the buffer (util::fit_layer), else the layer itself.
@@ -607,5 +647,38 @@ fn posterize_time(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             Some(GBuf { img, offset: grid.offset, scale: grid.scale })
         }
         None => Some(b),
+    }
+}
+
+#[cfg(test)]
+mod gpu_plan {
+    use super::{compound_fits, compound_geometry};
+
+    #[test]
+    fn blur_animation_crosses_the_binding_limit_only_on_the_middle_frame() {
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 128 << 20, ..Default::default() };
+        let plan = |blur, scale, adjustment| compound_geometry(Some(&limits), 3840, 2160, blur, scale, adjustment);
+        assert_eq!([4.0, 4.1, 4.0].map(|blur| plan(blur, 1.0, false).is_some()), [true, false, true]);
+        assert!(plan(4.1, 1.0, true).is_some());
+        assert!(plan(4.1, 0.5, false).is_some());
+        assert!(compound_geometry(None, 3840, 2160, 4.1, 1.0, false).is_some());
+    }
+
+    #[test]
+    fn padded_rows_and_device_limits_gate_only_the_required_passes() {
+        let mut limits = wgpu::Limits { max_storage_buffer_binding_size: 128 << 20, ..Default::default() };
+        assert!(compound_fits(&limits, 3872, 2160, 0));
+        assert!(3873 * 2160 * 16 < limits.max_storage_buffer_binding_size);
+        assert!(!compound_fits(&limits, 3873, 2160, 0));
+        limits.max_storage_buffer_binding_size = limits.max_buffer_size;
+        assert!(compound_fits(&limits, 3873, 2160, 0));
+        limits.max_buffer_size = 128 << 20;
+        assert!(!compound_fits(&limits, 3873, 2160, 0));
+        assert!(compound_geometry(Some(&limits), 3873, 2160, 0.0, 1.0, false).is_some());
+        limits.max_texture_dimension_2d = 512;
+        assert!(!compound_fits(&limits, 512, 1, 1));
+        limits.max_compute_workgroups_per_dimension = 1;
+        assert!(!compound_fits(&limits, 1, 17, 0));
+        assert!(!compound_fits(&limits, u32::MAX, 1, 1));
     }
 }

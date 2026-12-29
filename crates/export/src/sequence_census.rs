@@ -6,6 +6,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Cx, Instant};
 
+/// EFFECTCRAFT_PNG_CENSUS=1 compares this prediction with the completed
+/// files offline, even when the ordinary walk refused every key.
+pub(crate) fn static_children(cx: &Cx, comp: &effectcraft_project::Comp, frames: u64) -> String {
+    use crate::JobRenderer::Cpu;
+
+    if frames < 2 || !cx.options.strict_footage || cx.frame_times.is_some() || cx.sink.is_some() {
+        return "static_child=ineligible".into();
+    }
+    if !cx.sound() || cx.choice().is_none_or(|c| c.renderer != Cpu) {
+        return "static_child=renderer".into();
+    }
+    let endpoints = [0, frames - 1].map(|i| cx.settings.sample(comp, i));
+    match cx.renderer_on(Cpu).static_child_visits(cx.comp, endpoints) {
+        Ok((unique, expanded)) => format!("static_child=constant unique_visits={unique} expanded_visits={expanded}"),
+        Err(reason) => format!("static_child={reason}"),
+    }
+}
+
 pub(crate) fn emit(args: std::fmt::Arguments<'_>) {
     // A closed diagnostics pipe must never fail an export.
     let _ = writeln!(std::io::stderr().lock(), "png_census {args}");

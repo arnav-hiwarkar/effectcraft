@@ -314,9 +314,9 @@ impl EffectcraftApp {
         self.session.state.region_of_interest.or(self.ui.viewer.extended)
     }
 
-    /// Request a prefetch frame render (no-op if cached/in flight).
-    pub fn request_frame(&self, comp: ItemId, frame: i64, scale: f64) {
-        self.request_frame_with(comp, frame, scale, frames::Frames::request);
+    /// Request a prefetch frame render, promoting any existing background job.
+    pub fn request_frame(&self, comp: ItemId, frame: i64, scale: f64) -> frames::Admission {
+        self.request_frame_with(comp, frame, scale, frames::Frames::request)
     }
 
     /// Request the frame on screen: rendered before any queued prefetch.
@@ -326,8 +326,8 @@ impl EffectcraftApp {
 
     /// Request a frame nobody waits for (Cache Frames When Idle): rendered on one thread
     /// (`Frames::request_background`).
-    pub fn request_frame_background(&self, comp: ItemId, frame: i64, scale: f64) {
-        self.request_frame_with(comp, frame, scale, frames::Frames::request_background);
+    pub fn request_frame_background(&self, comp: ItemId, frame: i64, scale: f64) -> frames::Admission {
+        self.request_frame_with(comp, frame, scale, frames::Frames::request_background)
     }
 
     /// Whether viewer frames are half floats now (32 bpc, see [`frames::f16_frames`]). Not while
@@ -381,9 +381,9 @@ impl EffectcraftApp {
         comp: ItemId,
         frame: i64,
         scale: f64,
-        request: fn(&frames::Frames, &frames::RenderSource, FrameKey, ItemId, Tick, RenderOpts),
-    ) {
-        let Some(c) = self.session.project.comp(comp) else { return };
+        request: fn(&frames::Frames, &frames::RenderSource, FrameKey, ItemId, Tick, RenderOpts) -> frames::Admission,
+    ) -> frames::Admission {
+        let Some(c) = self.session.project.comp(comp) else { return frames::Admission::Refused };
         let t = c.frame_rate.tick_of(frame);
         let opts = self.frame_opts(comp, scale);
         // A worker can finish an Auto measurement between calls. Hash the exact
@@ -393,7 +393,7 @@ impl EffectcraftApp {
         if cfg!(not(target_arch = "wasm32")) {
             source.gpu_display = opts.backend == effectcraft_engine::render::Backend::Gpu;
         }
-        request(&self.frames, &source, key, comp, t, opts);
+        request(&self.frames, &source, key, comp, t, opts)
     }
 }
 
