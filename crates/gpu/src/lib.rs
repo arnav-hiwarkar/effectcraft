@@ -88,6 +88,7 @@ mod inpaint;
 mod memcap;
 mod ops;
 mod particles;
+pub mod placement;
 mod readback;
 mod upload;
 mod walk;
@@ -622,6 +623,9 @@ impl Accelerator for Gpu {
                 "synchronous float downloads so far, {} active bytes ({} top-level), {} mapped, {} logical copy bytes",
                 t.float_payload, t.frame_payload, t.float_map_bytes, 4 * u128::from(t.float_payload)
             );
+            if let Some(stats) = self.ctx.placement_stats() {
+                log::debug!(target: "effectcraft_gpu", "GPU placement so far {stats:?}");
+            }
             let packed = self.ctx.packed_movie_traffic();
             if let Some(bpp) = packed.bytes_per_pixel() {
                 log::debug!(

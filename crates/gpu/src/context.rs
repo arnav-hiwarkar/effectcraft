@@ -891,6 +891,7 @@ pub struct GpuContext {
     pool: Arc<Mutex<Pool>>,
     /// CPU ↔ GPU traffic (diagnostics: `bench --gpu`).
     pub(crate) transfers: Transfers,
+    pub(crate) placement: crate::placement::Placement,
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
@@ -1234,6 +1235,7 @@ impl GpuContext {
             pool,
             staging: Default::default(),
             transfers: Default::default(),
+            placement: crate::placement::Placement::from_flag(std::env::var_os("EFFECTCRAFT_GPU_PLACEMENT").as_deref()),
             ahead: Default::default(),
             damage: (!cfg!(target_arch = "wasm32") && damage.as_ref().is_none_or(|v| v == "1")).then(Default::default),
             damage_export_only: damage.is_none(),
@@ -1840,6 +1842,7 @@ impl GpuContext {
             pool: self.pool.clone(),
             staging: Default::default(),
             transfers: Default::default(),
+            placement: Default::default(),
             ahead: Default::default(),
             damage: None,
             damage_export_only: false,
@@ -1947,6 +1950,12 @@ impl GpuContext {
 
     pub fn upload_budget(&self) -> usize {
         self.upload_budget.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cumulative GPU walk placement across all users of this context. Disabled
+    /// unless EFFECTCRAFT_GPU_PLACEMENT=1 at context construction.
+    pub fn placement_stats(&self) -> Option<crate::placement::PlacementStats> {
+        self.placement.snapshot()
     }
 
     /// Uploads and readbacks so far (images; uploads of cached layers count once).
@@ -2280,6 +2289,8 @@ impl GpuContext {
 /// Records GPU work for one render (a command encoder submitted at readback or the end).
 pub(crate) struct Enc<'g> {
     pub g: &'g GpuContext,
+    /// Only active while a GpuFx holds this encoder exclusively.
+    pub(crate) stack: Option<crate::placement::Stack>,
     /// Last source-resolution Z texture used in this render. The weak key identifies its
     /// decoded frame without keeping the host's channels alive.
     pub(crate) depth_source: Option<(Weak<AuxChannels>, GpuImage)>,
@@ -2351,6 +2362,7 @@ impl<'g> Enc<'g> {
     fn with_owner(g: &'g GpuContext, owner: u64, lent: bool) -> Enc<'g> {
         Enc {
             g,
+            stack: None,
             depth_source: None,
             byte_source: None,
             damage: None,
@@ -2734,6 +2746,9 @@ impl<'g> Enc<'g> {
         let layout =
             crate::readback::Layout::new(w, h, bpp, self.g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu texture readback: {e}")).ok()?;
         self.g.transfers.count(false, layout.len);
+        if let Some(stack) = &mut self.stack {
+            stack.readback_bytes = stack.readback_bytes.saturating_add(layout.len as u64);
+        }
         let row = layout.row as usize;
         let padded = layout.stride;
         let size = layout.size;
