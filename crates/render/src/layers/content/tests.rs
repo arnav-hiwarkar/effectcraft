@@ -99,3 +99,71 @@ fn incompatible_scales_render_only_the_center_result() {
     assert_ne!(r.raster_scale(&ctx.at(times[0]), &scaled), r.raster_scale(&ctx.at(times[1]), &scaled));
     identical(r.blurred_source(&ctx, &scaled, &times).unwrap(), r.source(&ctx, &scaled).unwrap());
 }
+
+#[test]
+fn styled_shutter_defers_resolved_ink_and_repaints_after_an_edit() {
+    let (mut project, id, mut comp) = scene();
+    comp.enable_motion_blur = true;
+    comp.motion_blur_samples = 4;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = -180.0;
+    let mut layer = build::layer(&mut project, &comp, "Styled", LayerSource::Text, (comp.width, comp.height), None);
+    layer.switches.motion_blur = true;
+    let mut ids = Ids(&mut project.next_id);
+    let mut position = build::text_anim_props(&mut ids, "position", false);
+    position[0].keys = vec![Keyframe::new(Tick::ZERO, Value::Vec3([0.0; 3])), Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Vec3([13.25, 5.75, 0.0]))];
+    let animator = build::text_animator(&mut ids, "Slide", position);
+    layer.props.group_mut("text/animators").unwrap().children.push(animator.into());
+    let r = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    let ctx = EvalCtx::new(&project, id, &comp, FrameRate::FPS_30.tick_of(1));
+    let cache = crate::LayerCache::default();
+    let mut cached = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    cached.cache = Some(&cache);
+    let mut previous = None;
+    for stroke_over_fill in [false, true] {
+        let mut doc = TextDoc { text: "Ink".into(), size: 110.0, apply_stroke: true, stroke_width: 5.0, stroke_over_fill, ..Default::default() };
+        doc.apply_style(1..2, |s| s.fill = [0.8, 0.2, 0.1, 1.0]);
+        layer.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
+        let times = r.content_times(&ctx, &layer).unwrap();
+        let prepare = |t| {
+            let at = ctx.at(t);
+            crate::text::prepare_in(&at, &layer, r.raster_scale(&at, &layer), r.raster_clip(&at, &layer))
+        };
+        let samples: Vec<_> = times.iter().map(|&t| prepare(t).text_sample(true, Some(&cache), true)).collect();
+        assert!(samples.iter().all(|s| matches!(s.source, Source::Deferred(_))));
+        assert_ne!(samples[0].window.offset, samples[1].window.offset);
+        assert!(matches!(prepare(times[0]).text_sample(true, None, false).source, Source::Ready(_)));
+        let expected = eager(&r, &ctx, &layer, &times);
+        if let Some(before) = previous {
+            assert!(cache.stats().entries > 0, "the edit should encounter a warm glyph cache");
+            assert!(expected.img.data != before, "stroke order must visibly change the reference");
+        }
+        previous = Some(expected.img.data.clone());
+        identical(cached.accumulate_samples(&ctx, &layer, samples).unwrap(), expected);
+    }
+}
+
+#[test]
+fn variable_title_keeps_small_and_overbudget_samples_eager() {
+    let (mut project, id, comp) = scene();
+    let mut layer = build::layer(&mut project, &comp, "Axes", LayerSource::Text, (comp.width, comp.height), None);
+    let doc = TextDoc { text: "Axis".into(), size: 110.0, variations: vec![("wght".into(), 550.0)], ..Default::default() };
+    layer.props.prop_mut("text/sourceText").unwrap().value = Value::Text(Box::new(doc));
+    let ctx = EvalCtx::new(&project, id, &comp, Tick::ZERO);
+    let prepare = |scale| crate::text::prepare_in(&ctx, &layer, scale, None);
+    assert!(matches!(prepare(0.1).text_sample(true, None, true).source, Source::Ready(_)));
+    assert!(matches!(prepare(1.0).text_sample(true, None, false).source, Source::Ready(_)));
+    let deferred = prepare(1.0).text_sample(true, None, true);
+    assert!(matches!(deferred.source, Source::Deferred(_)));
+
+    // Same ink, but excess capacity in just one outline exceeds the budget.
+    let mut heavy = prepare(1.0);
+    let [w, h] = heavy.window.size;
+    let path = &mut heavy.art.as_mut().unwrap().glyphs[0].local;
+    let mut elements = std::mem::take(path).into_elements();
+    elements.reserve((w * h) as usize);
+    *path = kurbo::BezPath::from_vec(elements);
+    let ready = heavy.text_sample(true, None, true);
+    assert!(matches!(ready.source, Source::Ready(_)));
+    identical(deferred.render(None), ready.render(None));
+}

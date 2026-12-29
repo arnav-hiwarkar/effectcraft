@@ -95,10 +95,24 @@ scale or an excessive union still selects the center-time source.
 This policy applies independently of the process governor. A raster below
 64 KiB stays in pixels. Larger samples defer painting only if the geometry
 estimate is less than a quarter of their pixel bytes. Text documents with
-style runs or variable font axes stay eager. A mixed shutter can retain
-several eager pictures alongside the current deferred sample. Geometry,
+style runs or variable font axes stay eager by default. A mixed shutter
+can retain several eager pictures alongside the current deferred sample. Geometry,
 paint scratch and the union still need memory, and the process receipt
 does not measure them.
+
+Set `EFFECTCRAFT_STYLED_SHUTTER=1` before launch to try deferred painting
+for styled text in this same shutter path. After layout and animation,
+each eligible sample keeps its placed glyphs and paint order and drops
+the document’s heap allocations. The estimate counts the plan and the
+capacities of the glyph and outline buffers. This changes storage only
+within the shutter. It adds no cache entries across edits.
+
+With `RUST_LOG=effectcraft_cover=trace`, `cpu_styled_shutter` reports
+`disabled`, `small`, `geometry` (too large) or `deferred` per styled
+sample with a raster window. A zero `plan_bytes` means the renderer skipped
+the estimate. A rejected union logs `cpu_content_shutter` with
+`outcome=center_fallback`. Plan bytes exclude paint scratch, cached masks
+and the accumulator. Measure process peak and whole export time separately.
 
 For example, sixteen 3840 × 2160 float RGBA sources occupy about 2 GiB.
 One such source needs about 127 MiB. With an equally sized accumulator,

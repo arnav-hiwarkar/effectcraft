@@ -1441,6 +1441,34 @@ pub(crate) fn prepare_in(ctx: &EvalCtx, layer: &Layer, s: f64, clip: Option<kurb
     Plan::new(geom, window, s)
 }
 
+impl TextGeom {
+    pub(crate) fn is_styled(&self) -> bool {
+        !self.doc.runs.is_empty() || !self.doc.variations.is_empty()
+    }
+
+    /// Only for a 2D paint plan after shaping, animation and window selection.
+    /// Paint still reads stroke_over_fill. All run and axis effects are now in
+    /// the placed glyphs, so release the owned document allocations before retention.
+    pub(crate) fn compact_for_shutter(&mut self) -> usize {
+        self.doc.text = String::new();
+        self.doc.font = String::new();
+        self.doc.style = String::new();
+        self.doc.paragraphs = Vec::new();
+        self.doc.runs = Vec::new();
+        self.doc.variations = Vec::new();
+
+        // The deferred closure captures the whole Plan. BezPath only exposes
+        // capacity through its owned vector. Move it out and back without copying.
+        let bytes = size_of::<crate::layers::content::Plan<Self>>().saturating_add(self.glyphs.capacity().saturating_mul(size_of::<PlacedGlyph>()));
+        self.glyphs.iter_mut().fold(bytes, |n, g| {
+            let path = std::mem::take(&mut g.local).into_elements();
+            let bytes = path.capacity().saturating_mul(size_of::<kurbo::PathEl>());
+            g.local = BezPath::from_vec(path);
+            n.saturating_add(bytes)
+        })
+    }
+}
+
 impl crate::layers::content::Artwork for TextGeom {
     fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64, cache: Option<&crate::LayerCache>) -> Image {
         let mut img = Image::new(w, h);
@@ -1453,7 +1481,7 @@ impl crate::layers::content::Artwork for TextGeom {
         use std::mem::size_of_val;
 
         // Styled documents may own further per-run fonts and axes.
-        if !self.doc.runs.is_empty() || !self.doc.variations.is_empty() {
+        if self.is_styled() {
             return usize::MAX;
         }
         let doc = &self.doc;
