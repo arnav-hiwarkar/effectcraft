@@ -338,6 +338,8 @@ pub(super) type CycleChecks = std::sync::Mutex<std::collections::HashMap<(ItemId
 impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
+        static ANIMATED_PANEL_COVER: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_ANIMATED_PANEL_COVER").is_some_and(|v| v == "1"));
         Renderer {
             #[cfg(test)]
             full_canvas_reference: false,
@@ -357,6 +359,7 @@ impl<'a> Renderer<'a> {
             accel: None,
             gpu_export: false,
             gpu_cover_union: false,
+            animated_panel_cover: *ANIMATED_PANEL_COVER,
             fuse_window_grades: false,
             clip: None,
             part: None,

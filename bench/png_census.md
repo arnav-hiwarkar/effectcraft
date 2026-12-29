@@ -98,6 +98,15 @@ zero denominator leaves the share unknown. Interleaved records permit only
 an aggregate check of CPU footage totals. Neither share measures saved wall
 time, required media reads or the potential for additional skips.
 
+For a strict CPU export, set `EFFECTCRAFT_ANIMATED_PANEL_COVER=1` before
+launch to try skipping one independent shape behind two keyed or static
+solid panels. By default only static panels qualify. Coverage is checked
+at each sample. A fractional edge, a gap, non-unit opacity, motion blur
+or an expression on either panel declines the cut. Compare
+`cpu_cover.hidden_layers` and `cpu_cover.no_cover` with the flag unset
+on the same sequence, including a one-column reveal. Check RGBA against
+a fresh full draw and measure untraced export time through close.
+
 ## H92 wall split and H97 encode screen
 
 With a current capture, `stages.wall_ns` partitions elapsed time through

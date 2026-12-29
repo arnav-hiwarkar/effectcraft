@@ -419,8 +419,7 @@ fn a_parent_opens_the_panel_seam_during_a_clipped_shutter() {
     }
 }
 
-#[test]
-fn plain_shape_under_static_panels_reappears_through_a_single_column() {
+fn shape_under_panels() -> (Project, ItemId) {
     let (mut p, id, comp) = setup();
     p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
     let mut shape = build::layer(&mut p, &comp, "Artwork", LayerSource::Shape, (0, 0), None);
@@ -432,13 +431,81 @@ fn plain_shape_under_static_panels_reappears_through_a_single_column() {
     let mut left = solid(&mut p, &comp, [0.2; 3], 100, 100);
     left.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
     let right = solid(&mut p, &comp, [0.4; 3], 100, 100);
+    p.comp_mut(id).unwrap().layers.extend([right, left, shape]);
+    (p, id)
+}
+
+#[test]
+fn keyed_panels_skip_the_shape_only_while_the_seam_is_closed() {
+    use crate::pipeline::MASKED_SOURCE_BUILDS;
+
+    let (mut p, id) = shape_under_panels();
+    let comp = p.comp_mut(id).unwrap();
+    let reveal = comp.frame_duration();
+    let position = |x| Value::Vec3([x, 50.0, 0.0]);
+    comp.layers[0].props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, position(150.0)), Keyframe::new(reveal, position(151.0))];
+
+    let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    r.job = Some(1);
+    for (t, covered) in [(Tick::ZERO, true), (reveal, false), (Tick::ZERO, true)] {
+        let reference = every_layer_drawn(&p, id, t);
+        let mut draw = |enabled| {
+            r.animated_panel_cover = enabled;
+            MASKED_SOURCE_BUILDS.set(0);
+            let image = r.comp_frame_cpu(id, t);
+            assert_eq!(image, reference);
+            assert!(image.data.iter().zip(&reference.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+            MASKED_SOURCE_BUILDS.get()
+        };
+        let baseline = draw(false);
+        let trial = draw(true);
+        if covered {
+            assert!(trial < baseline);
+        } else {
+            assert_eq!(trial, baseline);
+            assert!(reference.get(100, 50)[3] > reference.get(100, 0)[3]);
+        }
+    }
+}
+
+#[test]
+fn keyed_panel_cover_declines_fades_shutters_and_expressions() {
+    let (mut p, id) = shape_under_panels();
+    let comp = p.comp_mut(id).unwrap();
+    let fade = comp.frame_duration();
+    let right = &mut comp.layers[0];
+    right.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 50.0, 0.0]);
+    right.props.prop_mut("transform/opacity").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0)), Keyframe::new(fade, Value::Scalar(99.0))];
+    let hidden = |p: &Project, t| {
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.job = Some(1);
+        r.animated_panel_cover = true;
+        let ctx = r.ctx(id, p.comp(id).unwrap(), t);
+        assert_eq!(r.comp_frame_cpu(id, t), every_layer_drawn(p, id, t));
+        r.covered_below(&ctx, &r.visible_layers(&ctx), (200, 100))
+    };
+    assert!(hidden(&p, Tick::ZERO) > 0);
+    assert_eq!(hidden(&p, fade), 0);
+    p.comp_mut(id).unwrap().layers[0].switches.motion_blur = true;
+    assert_eq!(hidden(&p, Tick::ZERO), 0);
+    let right = &mut p.comp_mut(id).unwrap().layers[0];
+    right.switches.motion_blur = false;
+    right.props.prop_mut("transform/opacity").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    assert_eq!(hidden(&p, Tick::ZERO), 0);
+}
+
+#[test]
+fn plain_shape_under_static_panels_reappears_through_a_single_column() {
+    let (mut p, id) = shape_under_panels();
+    let layers = &p.comp(id).unwrap().layers;
+    let right = layers[0].clone();
     let mut matted = right.clone();
-    matted.track_matte = Some(TrackMatte { layer: shape.id, kind: MatteKind::Alpha });
+    matted.track_matte = Some(TrackMatte { layer: layers[2].id, kind: MatteKind::Alpha });
     let mut blurred = right.clone();
     add_effect(&mut p, &mut blurred, "ec.blur.gaussian", [100.0, 100.0], &[("blurriness", Value::Scalar(6.0))]);
     let mut screen = right.clone();
     screen.blend_mode = BlendMode::Screen;
-    p.comp_mut(id).unwrap().layers.extend([right.clone(), left, shape]);
     let cases = [
         (right.clone(), 150.0, true),
         (right.clone(), 151.0, false),
