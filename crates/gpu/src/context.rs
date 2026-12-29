@@ -1198,6 +1198,7 @@ impl GpuContext {
             init_resource(&device, "dummy storage buffer", || buffer_init(&device, &queue, Some("dummy"), &[0u8; 16], wgpu::BufferUsages::STORAGE))?;
         let dummy_tex = init_resource(&device, "dummy texture view", || dummy.create_view(&Default::default()))?;
         let max_dim = device.limits().max_texture_dimension_2d;
+        let plan_limits = std::env::var_os("EFFECTCRAFT_GPU_UPLOAD_PLAN").is_some_and(|v| v == "1").then(|| device.limits());
         let memcap = crate::memcap::MemCap::new(&info);
         let pool_budget = if memcap.cap() > 0 { POOL_BUDGET.min((memcap.cap() / 4) as usize) } else { 0 };
         let metal = metal::WorkingSet::for_adapter(&info, memcap.cap());
@@ -1227,7 +1228,7 @@ impl GpuContext {
             uploads: Mutex::new(Uploads::default()),
             lut_tables: Default::default(),
             pictures: Default::default(),
-            upload_staging: Default::default(),
+            upload_staging: crate::upload::Staging::new(plan_limits),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
             upload_full_warned: Default::default(),
             pool,
@@ -1833,7 +1834,7 @@ impl GpuContext {
             uploads: Mutex::new(Uploads::default()),
             lut_tables: Default::default(),
             pictures: Default::default(),
-            upload_staging: Default::default(),
+            upload_staging: crate::upload::Staging::new(self.upload_staging.limits.clone()),
             upload_budget: std::sync::atomic::AtomicUsize::new(self.upload_budget()),
             upload_full_warned: Default::default(),
             pool: self.pool.clone(),
@@ -2080,6 +2081,7 @@ impl GpuContext {
             self.upload_staging.write(&self.device, &self.queue, texture, data, bytes_per_row)
         };
         if !staged {
+            self.upload_staging.queue_write();
             self.queue.write_texture(
                 texture.as_image_copy(),
                 data,
@@ -2134,8 +2136,11 @@ impl GpuContext {
         self.queue.submit([enc.finish()])
     }
 
-    /// The upload staging buffers (tests).
-    #[cfg(test)]
+    /// Upload planning diagnostics, enabled at device creation by EFFECTCRAFT_GPU_UPLOAD_PLAN=1.
+    pub fn upload_plan_stats(&self) -> Option<crate::UploadPlanStats> {
+        self.upload_staging.stats()
+    }
+
     pub(crate) fn upload_staging(&self) -> &crate::upload::Staging {
         &self.upload_staging
     }
@@ -2823,7 +2828,7 @@ impl<'g> Enc<'g> {
     /// through `data`: (buffer, row length in pixels).
     pub fn image_rows(&mut self, img: &GpuImage) -> (wgpu::Buffer, u32) {
         self.uses(img);
-        let row = (img.width * 16).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let row = crate::upload::padded_row(img.width * 16) as u32;
         let buf = self.g.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("image rows"),
             size: row as u64 * img.height as u64,
@@ -2949,6 +2954,35 @@ fn bulk_upload_eviction_matches_repeated_scans_including_ties() {
         assert_eq!(actual, expected);
         assert!(visits <= 3 * entries.len());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_plan_declines_before_upload_then_runs_the_next_legal_blur() {
+    use effectcraft_render::{Accelerator, FxStep};
+
+    let Some(shared) = crate::tests::gpu() else { return };
+    let mut ctx = shared.context().without_kernel("classic3d");
+    // Exercise the UHD boundary at tiny sizes. Both maps have a 32-pixel stride,
+    // but only the first fits the simulated device's 30-row binding.
+    ctx.upload_staging = crate::upload::Staging::new(Some(wgpu::Limits { max_storage_buffer_binding_size: 32 * 30 * 16, ..ctx.device.limits() }));
+    let gpu = crate::Gpu::from_context(ctx);
+    let input = Buf { img: crate::tests::pattern(7, 16, 16), offset: [0.0; 2], scale: 1.0 };
+    let spec = effectcraft_effects::find("ec.blur.compound").unwrap();
+    let run = |blur| {
+        let mut params = effectcraft_effects::Params::default();
+        params.values.insert("maximumBlur".into(), crate::tests::n(blur));
+        let ctx = effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [16.0; 2], seed: 0, adjustment: false, env: Default::default() };
+        gpu.effects(&[FxStep { spec, ctx }], &input, None)
+    };
+    let first = run(4.0).unwrap();
+    let before = gpu.context().transfer_stats();
+    assert!(run(4.1).is_none());
+    assert_eq!(gpu.context().transfer_stats(), before);
+    assert!(gpu.context().upload_plan_stats().unwrap().compound_declines > 0);
+    let next = run(4.0).unwrap();
+    assert_eq!(first.offset, next.offset);
+    assert_eq!(first.img, next.img);
 }
 
 #[cfg(test)]
