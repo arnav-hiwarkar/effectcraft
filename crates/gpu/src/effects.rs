@@ -156,6 +156,15 @@ fn needs_cpu(steps: &[FxStep]) -> bool {
     steps.first().is_some_and(|s| !effectcraft_effects::catalog::gpu_supported(s.spec.id, &s.ctx))
 }
 
+/// Only the first step has a known input extent here. Later steps check their
+/// actual resident image, without speculating about intervening effects.
+fn declines_upload(g: &crate::GpuContext, steps: &[FxStep], buf: &Buf) -> bool {
+    g.upload_staging().limits.is_some()
+        && steps
+            .first()
+            .is_some_and(|s| s.spec.id == "ec.blur.compound" && crate::fx_noise::compound_plan(g, &s.ctx, buf.img.width, buf.img.height, buf.scale).is_none())
+}
+
 pub(crate) enum ChainMode {
     Atomic,
     Prefix { original_input: bool },
@@ -164,7 +173,7 @@ pub(crate) enum ChainMode {
 /// Run a chain of GPU effects (one upload, one readback), quantising after each when `levels`
 /// is set. Deferred keys always describe the entire chain, even for prefix callers.
 pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option<f32>, mode: ChainMode) -> Option<(usize, Buf)> {
-    if !e.g.can_readback() || buf.img.is_empty() || needs_cpu(chain) {
+    if !e.g.can_readback() || buf.img.is_empty() || needs_cpu(chain) || declines_upload(e.g, chain, buf) {
         return None;
     }
     // Deferred readbacks (a browser worker): served by key once the bytes arrived.
@@ -255,6 +264,9 @@ impl<'e, 'g> GpuFx<'e, 'g> {
 
 impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     fn gpu(&mut self, steps: &[FxStep]) -> bool {
+        if self.host.as_ref().is_some_and(|buf| declines_upload(self.e.g, steps, buf)) {
+            return false;
+        }
         let input = self.upload_pending().filter(|_| !self.require_resident && self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return false };
         let original = b.clone();
@@ -270,7 +282,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
             // An isolated draw that declines restarts from its CPU source.
             return if self.gpu(steps) { steps.len() } else { 0 };
         }
-        if needs_cpu(steps) {
+        if needs_cpu(steps) || self.host.as_ref().is_some_and(|buf| declines_upload(self.e.g, steps, buf)) {
             return 0;
         }
         let input = self.upload_pending().filter(|_| self.e.g.can_wait()).map(Cow::Owned);
