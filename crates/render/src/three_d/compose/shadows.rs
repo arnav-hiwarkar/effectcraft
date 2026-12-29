@@ -4,9 +4,11 @@
 //! filtering and colour transmission in stack order.
 
 use super::{Item, LightKind, LightState, Mat4, Vec3, occlusion, vec3};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const BINS: usize = 128;
 const INDEXED_LIGHTS: usize = 16;
+const INDEXED_CASTERS: usize = u64::BITS as usize;
 const LIMIT: f64 = 1e7;
 
 type Directions = [[u64; BINS]; 3];
@@ -19,58 +21,99 @@ enum Table {
 pub(super) struct Shadows<'a> {
     casters: &'a [&'a Item<'a>],
     tables: Vec<Option<Table>>,
+    indexed_full_scans: Option<AtomicU64>,
+}
+
+impl Drop for Shadows<'_> {
+    fn drop(&mut self) {
+        // All parallel rows have finished. Report once, including runs with no fallbacks.
+        if let Some(count) = &mut self.indexed_full_scans {
+            log::debug!("Classic shadow prefix: {} indexed-ray full scans", count.get_mut());
+        }
+    }
 }
 
 impl<'a> Shadows<'a> {
     pub(super) fn new(lights: &[LightState], casters: &'a [&'a Item<'a>]) -> Self {
+        // Keep larger runs opt-in until setup cost and dense scenes have been timed.
+        let prefix = casters.len() > INDEXED_CASTERS && std::env::var_os("EFFECTCRAFT_CLASSIC_SHADOW_PREFIX").is_some_and(|v| v == "1");
+        Self::build(lights, casters, prefix)
+    }
+
+    fn build(lights: &[LightState], casters: &'a [&'a Item<'a>], prefix: bool) -> Self {
         // Bound setup and memory. Small runs and unindexed lights keep the scan.
         let mut tables = Vec::new();
-        if (4..=64).contains(&casters.len()) {
+        let mut indexed_full_scans = None;
+        if casters.len() >= 4 && (casters.len() <= INDEXED_CASTERS || prefix) {
+            let indexed = &casters[..casters.len().min(INDEXED_CASTERS)];
             for l in lights.iter().take(INDEXED_LIGHTS) {
                 tables.push(match l.kind {
                     LightKind::Point | LightKind::Spot if l.casts_shadows && bounded(l.pos) => {
                         let mut table = Box::new([[0; BINS]; 3]);
-                        for (i, c) in casters.iter().enumerate() {
+                        for (i, c) in indexed.iter().enumerate() {
                             insert(&mut table, i, c.winv, c.bounds, l.pos, l.shadow_diffusion);
                         }
                         Some(Table::Radial(table))
                     }
                     LightKind::Parallel if l.casts_shadows => {
-                        Parallel::new(l.dir, l.shadow_diffusion, casters.iter().map(|c| (c.winv, c.bounds))).map(Table::Parallel)
+                        Parallel::new(l.dir, l.shadow_diffusion, indexed.iter().map(|c| (c.winv, c.bounds))).map(Table::Parallel)
                     }
                     _ => None,
                 });
             }
+            if prefix && log::log_enabled!(log::Level::Debug) {
+                indexed_full_scans = Some(AtomicU64::new(0));
+                let indexed_lights = tables.iter().flatten().count();
+                let casting = lights.iter().filter(|l| l.casts_shadows && l.kind != LightKind::Ambient).count();
+                log::debug!(
+                    "Classic shadow prefix: {indexed_lights} indexed lights, {} unindexed casting lights, {} tail casters",
+                    casting - indexed_lights,
+                    casters.len() - indexed.len()
+                );
+            }
         }
-        Self { casters, tables }
+        Self { casters, tables, indexed_full_scans }
     }
 
     pub(super) fn transmission(&self, receiver: &Item, li: usize, l: &LightState, p: Vec3) -> [f32; 3] {
         let mut tr = [1.0f32; 3];
-        let mut visit = |c: &Item| {
+        self.visit_candidates(li, l, p, |c| {
             if c.layer.id != receiver.layer.id {
                 let o = occlusion(c, p, l);
                 for k in 0..3 {
                     tr[k] *= o[k];
                 }
             }
-        };
+        });
+        tr
+    }
+
+    #[inline]
+    fn visit_candidates(&self, li: usize, l: &LightState, p: Vec3, mut visit: impl FnMut(&Item)) {
         let mask = match self.tables.get(li) {
             Some(Some(Table::Radial(table))) if bounded(p) && p != l.pos => Some(candidates(table, p - l.pos)),
             Some(Some(Table::Parallel(table))) if bounded(p) => Some(table.candidates(p)),
+            Some(Some(_)) => {
+                if let Some(count) = &self.indexed_full_scans {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            }
             _ => None,
         };
-        if let Some(mut mask) = mask {
+        // The low bits precede the unindexed tail in stack order, even for an empty mask.
+        let scan = if let Some(mut mask) = mask {
             while mask != 0 {
                 visit(self.casters[mask.trailing_zeros() as usize]);
                 mask &= mask - 1;
             }
+            self.casters.get(INDEXED_CASTERS..).unwrap_or_default()
         } else {
-            for c in self.casters {
-                visit(c);
-            }
+            self.casters
+        };
+        for c in scan {
+            visit(c);
         }
-        tr
     }
 }
 
@@ -187,7 +230,7 @@ impl Parallel {
         let mut start = [f64::INFINITY; 3];
         let mut end = [f64::NEG_INFINITY; 3];
         let count = casters.len();
-        let mut boxes = [None; 64];
+        let mut boxes = [None; INDEXED_CASTERS];
         let boxes = boxes.get_mut(..count)?;
         for (slot, (winv, bounds)) in boxes.iter_mut().zip(casters) {
             // Two signed components of the position enter each coordinate.
@@ -225,6 +268,95 @@ impl Parallel {
 #[cfg(test)]
 mod tests {
     use super::{BINS, Mat4, Parallel, Vec3, candidates, insert, vec3};
+
+    #[test]
+    fn sparse_prefix_and_ordered_tail_match_full_shadow_scan() {
+        use super::super::gather;
+        use super::{AtomicU64, LightKind, Ordering, Shadows};
+        use crate::three_d::tests::{light, set, setup_sized, solid3};
+        use crate::{NoFootage, Renderer};
+        use effectcraft_keyframe::Value;
+        use effectcraft_time::Tick;
+
+        let out = (200, 100);
+        let (mut p, cid, comp) = setup_sized(out.0, out.1);
+        let recv = solid3(&mut p, &comp, [1.0; 3], 200, 100, [100.0, 50.0, 50.0]);
+        let mut key = light(&mut p, &comp, LightKind::Point, [100.0, 50.0, -100.0]);
+        set(&mut key, "lightOptions/castsShadows", Value::Bool(true));
+        set(&mut key, "lightOptions/shadowDiffusion", Value::Scalar(2.0));
+        p.comp_mut(cid).unwrap().layers.extend([recv, key]);
+        // Overlap tinted casters across bit 63. The others must still project into the frame.
+        for i in 0..129 {
+            let x = match i {
+                61..=65 => 100.0,
+                128 => 140.0,
+                _ => 20.0,
+            };
+            let mut caster = solid3(&mut p, &comp, [0.9, 0.2, 0.1], 12, 12, [x, 50.0, 0.0]);
+            set(&mut caster, "materialOptions/castsShadows", Value::Enum(2));
+            set(&mut caster, "materialOptions/lightTransmission", Value::Scalar(65.0));
+            set(&mut caster, "transform/opacity", Value::Scalar(30.0 + f64::from(i % 50)));
+            p.comp_mut(cid).unwrap().layers.push(caster);
+        }
+        let r = Renderer::new(&p, &NoFootage, Default::default());
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let scene = gather(&r, &ctx, &[&ctx.comp.layers[0]], out, true);
+        let receiver = &scene.items[0];
+        let all: Vec<_> = scene.extra.iter().filter(|c| !c.geos.is_empty()).collect();
+        let mut key = scene.lights[0];
+        key.dir = vec3(0.0, 0.0, 1.0);
+        let mut ambient = key;
+        ambient.kind = LightKind::Ambient;
+        ambient.casts_shadows = false;
+        for kind in [LightKind::Point, LightKind::Spot, LightKind::Parallel] {
+            key.kind = kind;
+            let mut lights = [ambient; 17];
+            lights[15..].fill(key);
+            let mut previous_red = 1.0;
+            for n in [63, 64, 65, 66, 127, 128, 129] {
+                let casters = &all[..n];
+                let tail: Vec<_> = casters.iter().skip(64).map(|c| c.layer.id).collect();
+                let mut shadows = Shadows::build(&lights, casters, true);
+                // Enable diagnostics without changing the process-wide logger.
+                shadows.indexed_full_scans = Some(AtomicU64::new(0));
+                let full_scans = || shadows.indexed_full_scans.as_ref().unwrap().load(Ordering::Relaxed);
+                let scan = Shadows::build(&[], casters, false);
+                let center = shadows.transmission(receiver, 15, &key, vec3(100.0, 50.0, 50.0));
+                assert_eq!(full_scans(), 0);
+                if n <= 66 {
+                    assert!(center[0] > center[2] && center[0] < previous_red);
+                    previous_red = center[0];
+                }
+                // Both scans visit the full list, but only the indexed light falls back.
+                for (slot, x, expected_fallbacks) in [(16, 100.0, 0), (15, 2.0 * super::LIMIT, 1)] {
+                    let mut ids = Vec::new();
+                    shadows.visit_candidates(slot, &key, vec3(x, 50.0, 50.0), |c| ids.push(c.layer.id));
+                    assert!(ids.into_iter().eq(casters.iter().map(|c| c.layer.id)));
+                    assert_eq!(full_scans(), expected_fallbacks);
+                }
+                let mut visits = 0;
+                let rays = 80..161;
+                let full = n * rays.len();
+                for x in rays {
+                    let p = vec3(f64::from(x), 50.0, 50.0);
+                    let mut ids = Vec::new();
+                    shadows.visit_candidates(15, &key, p, |c| ids.push(c.layer.id));
+                    visits += ids.len();
+                    assert!(ids.ends_with(&tail));
+                    let expected = scan.transmission(receiver, 15, &key, p);
+                    for slot in [15, 16] {
+                        let actual = shadows.transmission(receiver, slot, &key, p);
+                        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits), "{kind:?} {n} {slot} {x}");
+                    }
+                }
+                assert_eq!(full_scans(), 1, "bounded rays must not add fallbacks");
+                eprintln!("{kind:?} {n} casters, slot 16: {visits}/{full} candidate visits");
+                if n <= 66 {
+                    assert!(visits * 4 <= full, "{kind:?} {n} casters: {visits}/{full} visits");
+                }
+            }
+        }
+    }
 
     #[test]
     fn parallel_offsets_keep_grazing_corners_and_uncertain_casters() {
