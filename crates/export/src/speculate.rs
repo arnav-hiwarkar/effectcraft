@@ -117,6 +117,10 @@ pub struct Receipt {
     pub last_sealed_frames: u64,
     /// Subset of `last_sealed_frames` unused by a successful publication.
     pub last_unused_frames: u64,
+    /// Packet payload in the same distinct captures, excluding cache metadata.
+    pub last_sealed_bytes: u64,
+    /// Subset of `last_sealed_bytes` unused by a successful publication.
+    pub last_unused_bytes: u64,
     /// Multi-group requests reduced to one before ordinary eligibility checks.
     pub limited_lookaheads: u64,
 }
@@ -124,6 +128,7 @@ pub struct Receipt {
 struct Group {
     frames: Range<u64>,
     action: u128,
+    payload_bytes: u64,
     cost: Duration,
     used: AtomicBool,
 }
@@ -202,28 +207,29 @@ impl Spool {
         pool: &'static Pool,
         permitted: &mut dyn FnMut(bool) -> bool,
         done: &mut u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<u64>> {
         // Leave room for a full new movie and its entry envelope.
         let stats = self.cache.stats();
         if stats.limit_bytes.saturating_sub(stats.bytes) < MOVIE + (1 << 20) {
-            return Ok(false);
+            return Ok(None);
         }
         // Extra private strict sink, separate from the ordinary render
         // window. A refusal ends lookahead without a one-frame exception.
         let ceiling = effectcraft_render::memory::Accountant::global().budget();
-        let Some(_sink) = pool.acquire(&[(Stage::Write, MOVIE as usize)], ceiling) else { return Ok(false) };
+        let Some(_sink) = pool.acquire(&[(Stage::Write, MOVIE as usize)], ceiling) else { return Ok(None) };
         let result = capture(job, self, frames, key, permitted, done);
         self.cache.flush();
         if self.cache.stats().failed != 0 {
             return Err(crate::io("could not write the idle export cache"));
         }
         if !result? || !permitted(false) {
-            return Ok(false);
+            return Ok(None);
         }
         // A queued write can be refused. Verify the sealed entry, packet
         // count and first sync sample before admitting this action.
         let count = (frames.end - frames.start) as usize;
-        Ok(self.cache.get_encoded_with_limits(key, SPOOL, count, MOVIE as usize).is_some_and(|u| u.packets.first().is_some_and(|p| p.key)))
+        let verified = self.cache.get_encoded_with_limits(key, SPOOL, count, MOVIE as usize);
+        Ok(verified.filter(|u| u.packets.first().is_some_and(|p| p.key)).map(|u| u.len() as u64))
     }
 }
 
@@ -283,13 +289,17 @@ impl Prepared {
         // once, and only credit it after successful publication.
         receipt.last_sealed_frames = 0;
         receipt.last_unused_frames = 0;
+        receipt.last_sealed_bytes = 0;
+        receipt.last_unused_bytes = 0;
         for group in self.session.groups.iter() {
             let frames = group.frames.end - group.frames.start;
             receipt.last_sealed_frames += frames;
+            receipt.last_sealed_bytes += group.payload_bytes;
             if !published || !group.used.load(Ordering::Relaxed) {
                 receipt.wasted += group.cost;
                 receipt.wasted_frames += frames;
                 receipt.last_unused_frames += frames;
+                receipt.last_unused_bytes += group.payload_bytes;
             }
         }
     }
@@ -300,6 +310,7 @@ pub struct Speculator {
     ready: Option<Prepared>,
     receipt: Receipt,
     waste_guard: bool,
+    payload_guard: bool,
 }
 
 impl Speculator {
@@ -307,6 +318,12 @@ impl Speculator {
     /// only the first group until another ticket settles. Off by default.
     pub fn set_waste_guard(&mut self, enabled: bool) {
         self.waste_guard = enabled;
+    }
+
+    /// Independently limit lookahead after more than 20% unused sealed
+    /// packet bytes on the last settled ticket. Off by default.
+    pub fn set_payload_guard(&mut self, enabled: bool) {
+        self.payload_guard = enabled;
     }
 
     pub fn receipt(&self) -> Receipt {
@@ -347,7 +364,9 @@ impl Speculator {
         self.discard();
         // Score after replacement so the abandoned ticket counts. Keep the
         // ahead pixel budget: Plan::ONE could exclude the first HD group.
-        if self.waste_guard && plan.groups > 1 && self.receipt.last_unused_frames * 10 > self.receipt.last_sealed_frames * 3 {
+        let frames = self.waste_guard && self.receipt.last_unused_frames * 10 > self.receipt.last_sealed_frames * 3;
+        let payload = self.payload_guard && self.receipt.last_unused_bytes > self.receipt.last_sealed_bytes / 5;
+        if plan.groups > 1 && (frames || payload) {
             plan.groups = 1;
             self.receipt.limited_lookaheads += 1;
         }
@@ -485,13 +504,11 @@ impl Batch {
                 if self.groups.iter().any(|g| g.action == key) {
                     continue;
                 }
-                if !spool.write(job, &frames, key, pool, permitted, &mut self.pending)?
-                    || stream.independent_action(frames.clone()) != Some(key)
-                    || !permitted(false)
-                {
+                let Some(payload_bytes) = spool.write(job, &frames, key, pool, permitted, &mut self.pending)? else { break };
+                if stream.independent_action(frames.clone()) != Some(key) || !permitted(false) {
                     break;
                 }
-                self.groups.push(Group { frames, action: key, cost: began.elapsed(), used: AtomicBool::new(false) });
+                self.groups.push(Group { frames, action: key, payload_bytes, cost: began.elapsed(), used: AtomicBool::new(false) });
                 self.pending = 0;
             }
         }
