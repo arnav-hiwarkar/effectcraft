@@ -937,6 +937,34 @@ struct DiskCarry {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DISK_SERIES: usize = 8;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default, Debug)]
+struct CarryStats {
+    skipped: usize,
+    attempted: usize,
+    linked: usize,
+}
+
+/// Use the timeline's live disk index as a negative filter only. A concurrent write
+/// may miss this carry, but a positive still goes through every link and read check.
+/// Keep frame-major order since linking one frame can evict the next donor.
+#[cfg(not(target_arch = "wasm32"))]
+fn carry_kept_frames(dc: &DiskCache, from: u128, to: u128, series: &[(u32, u64)], kept: impl Iterator<Item = i64>, sparse: bool) -> CarryStats {
+    let mut stats = CarryStats::default();
+    for frame in kept {
+        for &(scale, view) in series {
+            let source = disk_cache::frame_key(from, frame, scale, view);
+            if sparse && !dc.contains(disk_cache::Kind::Frame, source) {
+                stats.skipped += 1;
+                continue;
+            }
+            stats.attempted += 1;
+            stats.linked += usize::from(dc.link_frame(source, disk_cache::frame_key(to, frame, scale, view)));
+        }
+    }
+    stats
+}
+
 /// Threads per lane (see [`Queue::lanes`]). A frame's passes are memory-bound and stop scaling
 /// at about 4 threads, so a core per lane (12 frames at once, each on one thread) and 4 cores
 /// per lane cache frames at the same rate (within 3 %, widths 1–4 measured on 12 cores); but the
@@ -1578,6 +1606,7 @@ impl Frames {
         }
         let (carries, scheduled, series, ctx) = (self.disk_carries.clone(), self.carry_scheduled.clone(), self.disk_series.clone(), self.ctx.clone());
         let work = move || {
+            let sparse = std::env::var("EFFECTCRAFT_SPARSE_DISK_CARRY").is_ok_and(|v| v == "1");
             let mut linked = false;
             loop {
                 let todo: Vec<DiskCarry> = carries.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
@@ -1601,13 +1630,12 @@ impl Frames {
                         if a == b {
                             return false;
                         }
-                        let mut linked = false;
-                        for f in (0..n).filter(|f| !c.dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(f))) {
-                            for (scale, view) in &series {
-                                linked |= dc.link_frame(disk_cache::frame_key(a, f, *scale, *view), disk_cache::frame_key(b, f, *scale, *view));
-                            }
+                        let kept = (0..n).filter(|f| !c.dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(f)));
+                        let stats = carry_kept_frames(&dc, a, b, &series, kept, sparse);
+                        if sparse {
+                            log::debug!("Sparse disk carry {stats:?}");
                         }
-                        linked
+                        stats.linked != 0
                     };
                     linked |= std::panic::catch_unwind(std::panic::AssertUnwindSafe(carry)).unwrap_or(false);
                 }

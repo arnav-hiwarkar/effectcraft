@@ -3115,6 +3115,40 @@ fn an_edit_in_a_precomp_reaches_only_where_it_shows() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disk_frames_sparse_carry_only_attempts_resident_donors_and_observes_purges() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 30).unwrap();
+    let series = [(1000, 7), (500, 7), (1000, 8)];
+    let key = |content, frame, i: usize| disk_cache::frame_key(content, frame, series[i].0, series[i].1);
+    let put = |key, byte| dc.put_frame_now(key, 1, 1, &[byte; 4], &ReadFiles::default());
+    let pixels = |key| dc.get_frame(key, None).map(|(image, _)| image.rgba);
+    let kept = || (0..1000).filter(|&f| f != 42);
+    put(key(1, 0, 0), 11);
+    put(key(1, 42, 0), 22); // Dirty even though resident.
+    put(key(1, 999, 1), 33);
+    put(key(1, 999, 2), 44);
+    put(key(2, 999, 2), 55); // A new render beat the carry.
+
+    let sparse = carry_kept_frames(&dc, 1, 2, &series, kept(), true);
+    let full = carry_kept_frames(&dc, 1, 3, &series, kept(), false);
+    assert_eq!(sparse.attempted, full.linked);
+    assert_eq!(sparse.skipped + sparse.attempted, full.attempted);
+    assert!(sparse.attempted * 100 <= full.attempted);
+    assert_eq!(pixels(key(2, 0, 0)), Some(vec![11; 4]));
+    assert_eq!(pixels(key(2, 42, 0)), None);
+    assert_eq!(pixels(key(2, 999, 0)), None);
+    assert_eq!(pixels(key(2, 999, 1)), Some(vec![33; 4]));
+    assert_eq!(pixels(key(2, 999, 2)), Some(vec![55; 4]));
+
+    assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+    assert_eq!(carry_kept_frames(&dc, 1, 2, &series, kept(), true).attempted, 0);
+    put(key(1, 42, 1), 66);
+    assert_eq!(carry_kept_frames(&dc, 1, 2, &series, 0..1000, true).linked, 1);
+    assert_eq!(pixels(key(2, 42, 1)), Some(vec![66; 4]));
+}
+
 /// Frames only on disk (the blue bar) outlive an edit that can't change them: a rename keeps them
 /// all, a trim all but the frames it cut, and undo finds the earlier ones again.
 #[test]
