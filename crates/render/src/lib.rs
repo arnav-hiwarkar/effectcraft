@@ -116,6 +116,8 @@ pub struct Renderer<'a> {
     pub gpu_export: bool,
     /// Opt into the extended GPU rectangle-union proof for controlled comparisons.
     pub gpu_cover_union: bool,
+    /// Recheck keyed solid panels over a shape at each CPU export sample.
+    animated_panel_cover: bool,
     /// Enable channel fusion on a retained CPU damage window.
     pub fuse_window_grades: bool,
     /// The part of the frame to draw ([`Renderer::comp_region`]).

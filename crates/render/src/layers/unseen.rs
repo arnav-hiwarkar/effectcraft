@@ -175,6 +175,21 @@ impl Renderer<'_> {
         if panels.len() < 2 {
             return None;
         }
+        // A keyed panel can close a seam for just one sample. Limit the
+        // experiment to a single independent shape with no other inputs.
+        // Both panels still need settled values, no shutter and exact
+        // whole-pixel placement at this tick. Never reuse the previous cut.
+        let shape = visible[0];
+        let allow_keys = self.animated_panel_cover
+            && first == 1
+            && panels.len() == 2
+            && matches!(shape.source, LayerSource::Shape)
+            && self.independent_2d(ctx, shape)
+            && shape.track_matte.is_none()
+            && shape.layer_styles().is_none()
+            && !shape.switches.adjustment
+            && !has_effects(shape)
+            && settled(ctx, shape);
         let mut rects = [PxRect { x0: 0, y0: 0, x1: width, y1: height }; 9];
         let mut count = 1;
         let mut area = 0_u64;
@@ -184,7 +199,7 @@ impl Renderer<'_> {
                 || layer.track_matte.is_some()
                 || layer.switches.collapse
                 || layer.switches.motion_blur
-                || layer.props.any_animated()
+                || (!allow_keys && layer.props.any_animated())
                 || !self.drawn_plainly(ctx, layer)
                 || self.layer_opacity(ctx, layer) != 1.0
             {
