@@ -21,7 +21,9 @@ impl DirectMap {
     pub(crate) fn pipeline(&self, g: &GpuContext) -> Option<&MapPipeline> {
         self.pipeline
             .get_or_init(|| {
-                if self.limits.max_sampled_textures_per_shader_stage < 3 {
+                let slots = self.limits.max_sampled_textures_per_shader_stage;
+                if slots < 3 {
+                    log::warn!("gpu: using Compound Blur map rows: direct sampling needs 3 sampled textures per shader stage, device allows {slots}");
                     return None;
                 }
                 MapPipeline::build(g).inspect_err(|why| log::warn!("gpu: using Compound Blur map rows: {why}")).ok()
@@ -75,7 +77,8 @@ impl MapPipeline {
 #[cfg(test)]
 #[test]
 fn direct_map_matches_rows_past_the_binding_limit_and_falls_back_without_a_third_texture() {
-    use effectcraft_effects::{Buf, EffectCtx};
+    use effectcraft_effects::{Buf, EffectCtx, EffectEnv, EffectHost, LayerPixels};
+    use effectcraft_keyframe::Value;
     use effectcraft_render::{Accelerator, FxStep};
 
     let Some(shared) = crate::tests::gpu() else { return };
@@ -94,26 +97,46 @@ fn direct_map_matches_rows_past_the_binding_limit_and_falls_back_without_a_third
     let fallback = crate::Gpu::from_context(fallback);
     let input = Buf { img: crate::tests::pattern(7, 16, 16), offset: [0.0; 2], scale: 1.0 };
     let spec = effectcraft_effects::find("ec.blur.compound").unwrap();
-    let run = |gpu: &crate::Gpu, blur, invert| {
+    struct Map;
+    impl EffectHost for Map {
+        fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+            let buf = Buf { img: crate::tests::pattern(11, 13, 9), offset: [0.0; 2], scale: 1.0 };
+            Some(LayerPixels { buf, size: [13.0, 9.0] })
+        }
+
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+    }
+    let env = EffectEnv { host: Some(&Map), ..Default::default() };
+    for stretch in [None, Some(false), Some(true)] {
         let mut params = effectcraft_effects::Params::default();
-        params.values.insert("maximumBlur".into(), crate::tests::n(blur));
-        params.values.insert("invertBlur".into(), effectcraft_keyframe::Value::Bool(invert));
-        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [16.0; 2], seed: 0, adjustment: false, env: Default::default() };
-        gpu.effects(&[FxStep { spec, ctx }], &input, None)
-    };
-    for (blur, invert) in [(4.0, false), (4.1, true), (4.0, true)] {
-        let expected = run(&reference, blur, invert).unwrap();
-        let actual = run(&direct, blur, invert).unwrap();
-        assert_eq!(actual.offset, expected.offset);
-        assert_eq!((actual.img.width, actual.img.height), (expected.img.width, expected.img.height));
-        assert_eq!(bytemuck::cast_slice::<_, u32>(&actual.img.data), bytemuck::cast_slice::<_, u32>(&expected.img.data));
-        let before = fallback.context().transfer_stats();
-        let copied = run(&fallback, blur, invert);
-        if blur > 4.0 {
-            assert!(copied.is_none());
-            assert_eq!(before, fallback.context().transfer_stats());
-        } else {
-            assert_eq!(copied.unwrap().img, expected.img);
+        if let Some(stretch) = stretch {
+            params.values.insert("blurLayer".into(), Value::Layer(Some(1)));
+            params.values.insert("stretchMapToFit".into(), Value::Bool(stretch));
+        }
+        for (blur, invert) in [(4.0, false), (4.1, true), (4.0, true)] {
+            params.values.insert("maximumBlur".into(), crate::tests::n(blur));
+            params.values.insert("invertBlur".into(), Value::Bool(invert));
+            let ctx = || EffectCtx { params: &params, time: 0.0, layer_size: [16.0; 2], seed: 0, adjustment: false, env };
+            let run = |gpu: &crate::Gpu| gpu.effects(&[FxStep { spec, ctx: ctx() }], &input, None);
+            let cpu = (spec.render)(&ctx(), input.clone());
+            let expected = run(&reference).unwrap();
+            let actual = run(&direct).unwrap();
+            assert_eq!((actual.offset, actual.scale), (cpu.offset, cpu.scale));
+            let diff = crate::tests::diff(&cpu.img, &actual.img, 1e-3);
+            assert_eq!(diff.over, 0, "blur {blur}, stretch {stretch:?}, invert {invert}: {diff:?}");
+            assert_eq!(actual.offset, expected.offset);
+            assert_eq!((actual.img.width, actual.img.height), (expected.img.width, expected.img.height));
+            assert_eq!(bytemuck::cast_slice::<_, u32>(&actual.img.data), bytemuck::cast_slice::<_, u32>(&expected.img.data));
+            let before = fallback.context().transfer_stats();
+            let copied = run(&fallback);
+            if blur > 4.0 {
+                assert!(copied.is_none());
+                assert_eq!(before, fallback.context().transfer_stats());
+            } else {
+                assert_eq!(copied.unwrap().img, expected.img);
+            }
         }
     }
 }
