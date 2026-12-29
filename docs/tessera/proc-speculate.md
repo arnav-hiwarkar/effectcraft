@@ -84,9 +84,18 @@ scoring the new request. An attempt that seals nothing leaves the score alone.
 Read `last_unused_frames / last_sealed_frames` from the receipt. Zero sealed
 frames means no history. Count each distinct capture once, even if replayed
 many times. Unfinished work still contributes to cumulative waste.
-`limited_lookaheads` counts requests shortened before eligibility checks,
-including requests that might have stopped early anyway. The score estimates
-neither CPU seconds nor disk bytes. Compare last edit through publication
+
+A short tail can contain a large share of the encoded bytes. Independently
+enable `worker.set_payload_guard(true)` to apply the same one-group limit
+when more than 20% of the last ticket's sealed packet payload went unused.
+This also defaults off. The receipt records `last_unused_bytes` and
+`last_sealed_bytes` from verified packets even with both limits off. These
+counts exclude cache headers and unfinished writes. Measure actual disk
+writes and CPU time separately.
+
+`limited_lookaheads` counts each shortened request once, even if both
+limits apply. It includes requests that might have stopped early during
+eligibility checks anyway. Compare last edit through publication
 with and without the limit, including abandoned predictions and the cost of
 preparing fewer useful groups. There is no automatic editor dispatch.
 

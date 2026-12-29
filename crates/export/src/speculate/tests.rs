@@ -232,6 +232,7 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     // export normally, then a fully consumed ticket restores lookahead.
     let before = worker.receipt();
     assert_eq!(before.last_unused_frames, before.last_sealed_frames - clipped.frames);
+    assert!(before.last_unused_bytes > before.last_unused_frames && before.last_unused_bytes < before.last_sealed_bytes);
     crate::export(&job(), &mut |_| true).unwrap();
     let fresh = std::fs::read(&path).unwrap();
     worker.set_waste_guard(true);
@@ -240,6 +241,8 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     assert_eq!(worker.receipt().prepared, before.prepared + 1);
     let guarded = worker.export(job(), &mut |_| true).unwrap();
     assert_eq!(guarded.timing.reused_frames, clipped.frames);
+    assert_eq!(worker.receipt().last_sealed_bytes, before.last_sealed_bytes - before.last_unused_bytes);
+    assert_eq!(worker.receipt().last_unused_bytes, 0);
     assert_eq!(std::fs::read(&path).unwrap(), fresh);
 
     // Trim away the original first group. The complete tail now starts at
@@ -283,7 +286,46 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     let pending = worker.receipt();
     assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
     assert_eq!(worker.receipt().last_unused_frames, full.frames);
+    assert_eq!(worker.receipt().last_unused_bytes, before.last_sealed_bytes);
     assert_eq!(worker.receipt().prepared, pending.prepared + 1);
+
+    // Discard the one remaining capture. Its payload alone must limit
+    // the next request even after the frame guard is switched off.
+    worker.set_waste_guard(false);
+    worker.set_payload_guard(true);
+    assert_eq!(worker.admit(Plan::ahead(2)).groups, 1);
+    assert_eq!(worker.receipt().last_unused_bytes, worker.receipt().last_sealed_bytes);
+}
+
+#[test]
+fn a_short_expensive_tail_can_limit_lookahead_independently_of_frame_waste() {
+    let mut worker = Speculator::default();
+    let request = || Plan::ahead(4);
+    worker.receipt.last_sealed_frames = 10;
+    worker.receipt.last_unused_frames = 3;
+    worker.receipt.last_sealed_bytes = 100;
+    worker.receipt.last_unused_bytes = 21;
+    assert_eq!(worker.admit(request()).groups, request().groups);
+    worker.set_waste_guard(true);
+    assert_eq!(worker.admit(request()).groups, request().groups);
+
+    worker.set_waste_guard(false);
+    worker.set_payload_guard(true);
+    let limited = worker.admit(request());
+    assert_eq!(limited.groups, 1);
+    assert_eq!(limited.pixels, request().pixels);
+    let count = worker.receipt().limited_lookaheads;
+    assert!(count > 0);
+    worker.receipt.last_unused_bytes = 20;
+    assert_eq!(worker.admit(request()).groups, request().groups);
+    assert_eq!(worker.receipt().limited_lookaheads, count);
+
+    // Two reasons for limiting the same request still count only once.
+    worker.set_waste_guard(true);
+    worker.receipt.last_unused_frames += 1;
+    worker.receipt.last_unused_bytes += 1;
+    assert_eq!(worker.admit(request()).groups, limited.groups);
+    assert_eq!(worker.receipt().limited_lookaheads, count + 1);
 }
 
 #[test]
