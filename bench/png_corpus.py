@@ -26,7 +26,7 @@ def summarize(rows):
             if row["layers"] is not None:
                 traced.add(scene)
                 for decision, count in row["layers"].items():
-                    if count and "." in decision and not decision.endswith(".hidden_layers"):
+                    if count and "." in decision and not decision.endswith("_layers"):
                         observed[decision].add(scene)
         yield dict(format=f"PNG{bits}", channels=channels, regime=regime, gpu_attached=gpu, disk_configured=disk, disk_active=active,
                    scenes=sorted(scenes), with_layer_records=sorted(traced),

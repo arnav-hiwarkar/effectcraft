@@ -35,6 +35,15 @@ class Regions(unittest.TestCase):
         self.assertEqual(shots[1]["missing"], 1)
         self.assertEqual(shots[1]["union_px"], 3 * 32)
 
+    def test_failed_opacity_probe_does_not_hide_layers(self):
+        _, counts = parse_trace([
+            "cpu_footage_decline outcome=not_opaque",
+            "cpu_footage job=Some(3) comp=4 tick=42 hidden=3",
+        ], 8, 4, 2)
+        self.assertEqual(counts["footage_decline_not_opaque"], 1)
+        self.assertEqual(counts["footage_covers"], 1)
+        self.assertEqual(counts["footage"], 3)
+
     def test_a_full_canvas_lookup_does_not_count_as_window_fusion(self):
         _, events = parse_trace([
             "cpu_grade layers=2 pixels=76800 window=false",
