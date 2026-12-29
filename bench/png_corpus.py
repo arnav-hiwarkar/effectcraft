@@ -20,7 +20,9 @@ def summarize(rows):
             scene = row["scene"]
             scenes.add(scene)
             for route in ("held", "disk", "recent", "carry", "cycle", "rgba", "matte", "partial",
-                          "no_draw_shared", "repeat_draw_requests", "repeat_representatives"):
+                          "no_draw_shared", "repeat_draw_requests", "repeat_representatives",
+                          "repeat_keyed_representatives", "repeat_unkeyed_representatives",
+                          "repeat_unclassified_representatives"):
                 if row["counts"].get(route, 0):
                     observed[route].add(scene)
             if row["layers"] is not None:
