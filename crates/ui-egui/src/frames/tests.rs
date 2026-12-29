@@ -516,6 +516,72 @@ fn a_newer_viewer_frame_calls_off_the_one_rendering() {
     assert_eq!(f.inflight(), 0, "released");
 }
 
+/// Scrub away and back while a worker validates a disk entry. Only a miss needs
+/// a fresh render, and only the replacement should do that work with the opt-in.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_preview_during_disk_lookup_preserves_the_replacement() {
+    use effectcraft_engine::project::{Layer, Property, Value};
+    use effectcraft_engine::render::EvalCtx;
+    use effectcraft_engine::render::reads::{FileStamp, ReadFile};
+    use serde_json::json;
+
+    struct Probe(AtomicBool);
+    impl ExprHost for Probe {
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
+            self.0.store(true, Ordering::Relaxed);
+            Ok(value.clone())
+        }
+    }
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 16, "height": 16, "duration": 1})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let layer = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    s.execute("prop.setExpression", json!({"layer": layer, "path": "transform/opacity", "expression": "value"})).unwrap();
+    let opts = RenderOpts::default();
+    let a = FrameKey { comp: cid.0, ..key(1, 0, opts_hash(&opts)) };
+    let b = FrameKey { frame: 1, ..a };
+    let next = s.project.comp(cid).unwrap().frame_rate.tick_of(b.frame);
+    let red = [255, 0, 0, 255].repeat(256);
+    for (enabled, hit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut frames = Frames { skip_cancelled_renders: enabled, ..Default::default() };
+        frames.set_remote(Some(Arc::new(Idle))); // Drive the local worker one job at a time.
+        let frames = Arc::new(frames);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let dk = frame_disk_key(&frames.content_keys, &s.project, &a, a.opts);
+        let files = [ReadFile::new("/virtual", FileStamp::Virtual)].into_iter().collect();
+        assert!(disk.put_frame(dk, 16, 16, &red, &files, Some(&|_| Some((1, 1))), 0));
+        disk.flush();
+        let probe = Arc::new(Probe(AtomicBool::new(false)));
+        let src = RenderSource { project: s.project.clone(), expr: Some(probe.clone()), disk: Some(disk), ..idle_source() };
+        let mut worker = frames.worker();
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        let viewer = frames.clone();
+        worker.virtual_id = Some(Arc::new(move |_| {
+            viewer.request_urgent(&src, b, cid, next, opts);
+            assert_eq!(viewer.request_urgent(&src, a, cid, Tick::ZERO, opts), Admission::Joined);
+            hit.then_some((1, 1))
+        }));
+        assert!(worker.run_next(None));
+        assert_eq!(probe.0.swap(false, Ordering::Relaxed), !enabled && !hit, "first attempt with enabled={enabled}, hit={hit}");
+        assert_eq!(frames.is_cached(&a), hit);
+        assert_eq!(frames.urgent_pending(), !hit);
+        assert_eq!(worker.run_next(None), !hit, "only a miss needs the replacement");
+        assert_eq!(probe.0.load(Ordering::Relaxed), !hit);
+        let Some(FrameImage::Cpu(image)) = frames.get(&a) else { panic!("missing settled preview") };
+        assert_eq!(image.size, [16, 16]);
+        assert_eq!(image.as_raw(), red.as_slice(), "settled A with enabled={enabled}, hit={hit}");
+        assert!(!frames.is_cached(&b));
+        assert_eq!(frames.inflight(), 0);
+        assert!(!frames.urgent_pending());
+        let q = frames.queue.lock().unwrap();
+        assert!(q.jobs.is_empty() && q.requeue.is_empty());
+        assert!(q.running.is_empty() && q.running_cancels.is_empty());
+    }
+}
+
 /// Quitting while frames render: `main` returned with a worker still inside a frame's GPU work,
 /// and the process's exit handlers tore the device down under it (SIGSEGV or abort at exit).
 /// `shutdown` returns only once the running frame is done, and the queued ones never start.
