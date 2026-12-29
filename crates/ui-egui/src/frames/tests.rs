@@ -4681,6 +4681,65 @@ fn a_side_pane_waits_for_its_newest_frame_only() {
     assert_eq!(f.inflight(), 2);
 }
 
+#[test]
+fn hidden_pane_pruning_skips_only_unstarted_unclaimed_work() {
+    for enabled in [false, true] {
+        let holding = Arc::new(Holding::default());
+        let mut f = Frames { prune_hidden_panes: enabled, ..Default::default() };
+        f.set_remote(Some(holding.clone()));
+        let src = idle_source();
+        let comp = ItemId(1);
+        let ask = |k, pos| f.request_pane(&src, k, comp, Tick::ZERO, RenderOpts::default(), pos);
+        let (running, stale, shared, claimed) = (key(1, 0, 0), key(1, 1, 0), key(1, 2, 0), key(1, 3, 0));
+        ask(running, 0);
+        assert_eq!(f.dispatch_remote(), 1);
+        ask(stale, 0);
+        ask(shared, 1);
+        ask(shared, 2);
+        ask(claimed, 3);
+        f.request_urgent(&src, claimed, comp, Tick::ZERO, RenderOpts::default());
+
+        // Only the second consumer of the shared frame remains a side pane.
+        f.retain_panes(&[2]);
+        assert_eq!(f.dispatch_remote(), if enabled { 2 } else { 3 });
+        for (_, done) in holding.jobs.lock().unwrap().drain(..) {
+            done(Ok(RemoteFrame { width: 1, height: 1, pixels: RemotePixels::Rgba8(vec![0, 0, 0, 255]), ms: 1.0 }));
+        }
+        assert!(f.is_cached(&running) && f.is_cached(&shared) && f.is_cached(&claimed));
+        assert_eq!(f.is_cached(&stale), !enabled);
+        assert_eq!(f.inflight(), 0, "a hidden key cannot block a later request");
+        if enabled {
+            ask(stale, 0);
+            assert_eq!(f.dispatch_remote(), 1, "the pane can reopen");
+        }
+    }
+}
+
+#[test]
+fn hidden_pane_pruning_preserves_a_replacement_claimed_by_prefetch() {
+    for prefetch in [false, true] {
+        let mut f = Frames { prune_hidden_panes: true, ..Default::default() };
+        f.set_remote(Some(Arc::new(Holding::default())));
+        let src = idle_source();
+        let k = key(1, 0, 0);
+        {
+            let mut q = f.queue.lock().unwrap();
+            q.running.insert(k);
+            q.running_cancels.push(RunningCancel { key: k, cancel: Arc::new(AtomicBool::new(true)), urgent: false, background: true, remote: false });
+        }
+        f.inflight.lock().unwrap().insert(k);
+        f.request_pane(&src, k, ItemId(1), Tick::ZERO, RenderOpts::default(), 0);
+        if prefetch {
+            assert_eq!(f.request(&src, k, ItemId(1), Tick::ZERO, RenderOpts::default()), Admission::Joined);
+        }
+        f.retain_panes(&[]);
+        assert_eq!(f.inflight(), 1, "the cancelled worker owns the key until release");
+        f.worker().release(k, false, false);
+        assert_eq!(f.dispatch_remote(), usize::from(prefetch));
+        assert_eq!(f.inflight(), usize::from(prefetch));
+    }
+}
+
 /// #3845: side-pane frames do not go to the disk cache (drafts through Top, Front and Right would
 /// take its room from the viewer's frames).
 #[test]
