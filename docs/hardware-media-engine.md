@@ -21,20 +21,41 @@ rendering available while selecting the built-in video encoder.
 - `--video-encoder software` bypasses video helpers. Both software and auto
   also work with `render --queue`.
 - `--video-encoder hardware --video-helper vt-probe=/absolute/path/to/helper`
-  prefers a trusted, explicitly selected provider for one H.264 or HEVC
-  bitrate render. Every helper must require a live probe. This does not
-  certify quality parity. A saved HEVC quality setting stays in effect and
-  causes the bitrate probe to decline. Use `--bitrate` to request bitrate
-  control explicitly. Software fallback remains possible before input.
-  Add `--require-hardware` to fail if a named API cannot accept the job.
-  The JSON receipt then includes `requireHardwareApi` set to true. An API
-  probe alone cannot confirm physical execution or matched quality.
+  requires an encoder-reported hardware session for one H.264 or HEVC
+  bitrate render. Each helper must use a named live probe. The host tries
+  candidates in order. A bridge that only confirms the API cannot satisfy
+  this choice. If no session qualifies or the first submission fails, the
+  render fails and leaves the previous movie in place. A saved HEVC quality
+  setting still applies. Use `--bitrate` to request bitrate control explicitly.
 
-The choice applies to this invocation. Omit the selector to keep existing
+The choice applies to this invocation. Deadline proxy renders use their own
+exporter and reject the selector. Omitting the selector preserves existing
 helper commands, including external software encoders and raw VT trials.
-Deadline proxy renders use their own exporter and reject the selector.
-With `--json`, compare `requestedVideoEncoder` with each output's
-`timing.encoder` to see which path ran.
+With a named probe, `--require-hardware` alone requires the API and disables
+software fallback. Combining it with forced Hardware retains the stricter
+session requirement. Neither option certifies quality parity.
+
+## Reading an encoder decision
+
+With `--json`, compare `requestedVideoEncoder` with each rendered item's
+`timing.movie.choice` and `timing.encoder`. The latter includes provider
+details or the reason for a refusal. `requireHardwareSession` records forced
+Hardware and `requireHardwareApi` records the separate API flag.
+
+Set `EFFECTCRAFT_ENCODER_TRACE=1` to include `timing.movie.encoder_attempt`
+on successful movies that went through external encoder admission. It is
+absent by default and when no external open was attempted, including a
+complete cache hit before Auto selection. This switch changes no routing.
+
+- `evidence` distinguishes `Declined`, `External`, `HardwareApiOnly` and
+  `HardwareSessionReported`. It describes the first open. The final choice
+  still reports a later retry or cache hit.
+- `open_seconds` includes request validation, resource admission, helper
+  startup and all candidates tried. A refusal can precede helper launch.
+- `discarded_seconds` appears only for a software retry after a confirmed
+  pre-dispatch refusal. It includes the open, speculative work and teardown.
+  Both durations fall within `timing.wall_seconds`. Never add them together.
+  A terminal failure returns an error without a successful movie receipt.
 
 ## What reaches an encoder
 

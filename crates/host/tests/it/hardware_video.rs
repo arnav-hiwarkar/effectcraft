@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use craft_video::{h264, hevc};
-use effectcraft_engine::project::render_queue::{EncoderChoice, OutputFormat, OutputModule, RateControlMode, RenderLog, RenderQueueItem, RenderSettings};
+use effectcraft_engine::project::render_queue::{
+    EncoderChoice, EncoderEvidence, OutputFormat, OutputModule, RateControlMode, RenderLog, RenderQueueItem, RenderSettings,
+};
 use effectcraft_engine::render::disk_cache::DiskCache;
 use effectcraft_engine::render_queue::CANCELLED;
 use effectcraft_engine::{ExportJob, ExportResult, Exporter};
@@ -449,6 +451,7 @@ fn isolated(name: &str, kib: Option<u32>, env: &[(&str, &str)], test: impl FnOnc
         }
     };
     for key in [
+        "EFFECTCRAFT_ENCODER_TRACE",
         "EFFECTCRAFT_FALLBACK_HISTORY",
         "EFFECTCRAFT_CONTINUOUS_SPILL",
         "EFFECTCRAFT_SPLICE_REPLAY",
@@ -605,7 +608,9 @@ fn a_movie_through_the_helper_is_the_software_movie_byte_for_byte() {
             let want = software(&module(format), dir.path());
             let r = export(&HardwareExporter::new(helper("ok")), &module(format), &path, None, &mut |_| true).expect("export");
             assert_eq!(r.frames, FRAMES);
-            let encoder = r.timing.expect("timing").encoder;
+            let timing = r.timing.expect("timing");
+            assert!(timing.movie.unwrap().encoder_attempt.is_none());
+            let encoder = timing.encoder;
             assert!(
                 encoder.contains("external encoder (it does not say that it is hardware): stand-in, not hardware")
                     && !encoder.contains("hardware encoder:")
@@ -1348,8 +1353,20 @@ fn bridge(provider: VideoProvider, scenario: &'static str) -> VideoAdapter {
 }
 
 #[test]
+fn forced_hardware_rejects_an_api_only_bridge_before_publication() {
+    alone("forced_hardware_rejects_an_api_only_bridge_before_publication", None, || {
+        let (dir, path) = earlier();
+        let encoder = VideoHelperEncoder::from_adapters(vec![bridge(VideoProvider::Vaapi, "bridge_ok")]).unwrap();
+        let exporter = HardwareExporter::confirmed(encoder).unwrap();
+        let error = export(&exporter, &module(OutputFormat::Hevc), &path, None, &mut |_| true).expect_err("no software or API-only substitution");
+        assert!(error.contains("physical hardware session unconfirmed"), "{error}");
+        only_the_earlier_render(dir.path(), &path, "API-only bridge");
+    });
+}
+
+#[test]
 fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_hardware() {
-    alone("live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_hardware", None, || {
+    isolated("live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_hardware", None, &[("EFFECTCRAFT_ENCODER_TRACE", "1")], || {
         for success in [false, true] {
             effectcraft_helper_host::blocklist::clear();
             let (dir, path) = earlier();
@@ -1368,6 +1385,10 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
             let result = export(&HardwareExporter::new(encoder), &om, &path, None, &mut |_| true).expect("movie");
             let timing = result.timing.expect("timing");
             let movie = timing.movie.unwrap();
+            let attempt = movie.encoder_attempt.expect("first open recorded");
+            assert_eq!(attempt.evidence, if success { EncoderEvidence::HardwareApiOnly } else { EncoderEvidence::Declined });
+            assert!(attempt.open_seconds <= timing.wall_seconds);
+            assert!(attempt.discarded_seconds.is_none());
             let receipt = timing.encoder;
             assert!(!receipt.contains("hardware encoder:"), "{receipt}");
             assert!(receipt.contains("NVENC missing or inconsistent live probe") && receipt.contains("QSV missing or inconsistent live probe"), "{receipt}");
@@ -1466,7 +1487,7 @@ impl HardwareJob for OpenedJob<'_> {
 
 #[test]
 fn local_first_frame_refusal_restarts_only_before_dispatch() {
-    alone("local_first_frame_refusal_restarts_only_before_dispatch", None, || {
+    isolated("local_first_frame_refusal_restarts_only_before_dispatch", None, &[("EFFECTCRAFT_ENCODER_TRACE", "1")], || {
         let (project, comp) = project();
         let settings = RenderSettings { time_span: effectcraft_engine::project::render_queue::TimeSpan::LengthOfComp, ..Default::default() };
         let provider = ShortPlane(helper("ok"), false);
@@ -1498,6 +1519,10 @@ fn local_first_frame_refusal_restarts_only_before_dispatch() {
         let movie = report.timing.movie.unwrap();
         assert_eq!(movie.choice, EncoderChoice::DeclinedBeforeDispatch);
         assert!(movie.probe.is_none());
+        let attempt = movie.encoder_attempt.expect("retry retained the cost of the discarded provider");
+        assert_eq!(attempt.evidence, EncoderEvidence::External);
+        let discarded = attempt.discarded_seconds.unwrap();
+        assert!(attempt.open_seconds <= discarded && discarded <= report.timing.wall_seconds);
         let encoder = report.timing.encoder;
         assert!(
             encoder.contains("built-in software encoder") && encoder.contains("before first frame dispatch") && encoder.contains("job's size"),

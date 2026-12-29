@@ -47,7 +47,7 @@ impl Movie {
         } else {
             EncoderChoice::BuiltInDefault
         };
-        let receipt = MovieReceipt { content: content(comp), choice, probe: None, forecast: None };
+        let receipt = MovieReceipt { encoder_attempt: None, content: content(comp), choice, probe: None, forecast: None };
         Self { receipt, traffic: None, anchor: None, callbacks: 0.0 }
     }
 
@@ -63,6 +63,10 @@ impl Movie {
             None if !first_attempt => EncoderChoice::DeclinedBeforeDispatch,
             None => self.receipt.choice,
         };
+    }
+
+    pub(crate) fn record_attempt(&mut self, attempt: crate::render_queue::EncoderAttempt) {
+        self.receipt.encoder_attempt = Some(attempt);
     }
 
     pub(crate) fn observing(&self) -> bool {
@@ -113,7 +117,7 @@ mod tests {
     use crate::render_queue::EncoderProbe;
 
     fn movie(content: MovieContent) -> Movie {
-        let receipt = MovieReceipt { content, choice: EncoderChoice::BuiltInDefault, probe: None, forecast: None };
+        let receipt = MovieReceipt { encoder_attempt: None, content, choice: EncoderChoice::BuiltInDefault, probe: None, forecast: None };
         Movie { receipt, traffic: None, anchor: None, callbacks: 0.0 }
     }
 

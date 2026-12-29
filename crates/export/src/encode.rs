@@ -1641,6 +1641,7 @@ struct MovieSetup<'a> {
     samples: u64,
     keyint: u32,
     external: Option<crate::hardware::Hardware<'a>>,
+    attempt: Option<(Instant, crate::render_queue::EncoderAttempt)>,
     reuse: Option<Reuse<Packet>>,
     even: bool,
     beside: &'static Beside,
@@ -1697,7 +1698,17 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
     let brand = tracks.brand;
     let prores = (fmt == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
     let keyint = job.output.keyint(rate.as_f64());
+    let started = (try_external
+        && job.options.hardware.is_some()
+        && crate::hardware::takes(fmt)
+        && std::env::var_os("EFFECTCRAFT_ENCODER_TRACE").is_some_and(|v| v == "1"))
+    .then(Instant::now);
     let external = if try_external { crate::hardware::open(job, w, h, rate, codes)? } else { None };
+    let attempt = started.map(|start| {
+        let open_seconds = start.elapsed().as_secs_f64();
+        let evidence = external.as_ref().map_or(crate::render_queue::EncoderEvidence::Declined, crate::hardware::Hardware::evidence);
+        (start, crate::render_queue::EncoderAttempt { evidence, open_seconds, discarded_seconds: None })
+    });
     let prime = total > 1 && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
     let beside = if (prime || total > window.frames) && !job.deferred() { Beside::shared() } else { &SERIAL };
     // Frame reuse compares each frame with the previous one, so its frames encode one at a time.
@@ -1732,7 +1743,7 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
         log::info!(target: "effectcraft_export", "Even groups do not apply to this output: its usual rate control is used");
     }
 
-    Ok(MovieSetup { tracks, channels, codes, span_end, cursor, samples, keyint, external, reuse, even, beside, limits, window })
+    Ok(MovieSetup { tracks, channels, codes, span_end, cursor, samples, keyint, external, attempt, reuse, even, beside, limits, window })
 }
 
 fn check_movie_stop(job: &Cx) -> Result<()> {
@@ -2081,7 +2092,17 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         if let Some(movie) = &mut st.movie {
             movie.select(receipt.as_ref(), try_external);
         }
+        let attempt = setup.attempt;
         let result = movie_attempt(job, comp, st, &mut companions, setup).await;
+        if let Some((started, mut attempt)) = attempt
+            && let Some(movie) = &mut st.movie
+        {
+            // Retain the first open even when select() clears its probe on retry.
+            if matches!(result, Ok(None)) {
+                attempt.discarded_seconds = Some(started.elapsed().as_secs_f64());
+            }
+            movie.record_attempt(attempt);
+        }
         let result = match result {
             Ok(None) => continue,
             Ok(Some(report)) => Ok(report),
@@ -2240,7 +2261,7 @@ async fn write_movie_stream<'a>(
 ) -> Result<Option<Report>> {
     check_movie_stop(job)?;
     let fmt = job.output.format;
-    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, reuse, even, beside, limits, window } = setup;
+    let MovieSetup { tracks, channels, codes, span_end, mut cursor, samples, keyint, external, reuse, even, beside, limits, window, .. } = setup;
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
     crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
