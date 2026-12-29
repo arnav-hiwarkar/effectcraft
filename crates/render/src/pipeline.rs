@@ -2536,6 +2536,15 @@ impl<'a> Renderer<'a> {
         if nested.is_some() {
             self.note_unkeyed();
         }
+        // Count once after the nested fallback, even when there is no key to look up.
+        let outcome = match (self.cache, key, nested) {
+            (None, _, _) => "no_cache",
+            (_, _, Some(_)) => "nested",
+            (_, Some(_), _) => "direct",
+            _ => "refused",
+        };
+        log::trace!(target: "effectcraft_cover", "cpu_content_key job={:?} comp={} tick={} layer={} outcome={outcome}",
+            self.job, ctx.comp_id.0, ctx.time.0, layer.id.0);
         if let Some((b, files)) = self.cached(key) {
             if let Some(t) = timing.as_deref_mut() {
                 t.cached = true;

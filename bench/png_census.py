@@ -111,6 +111,12 @@ def cover(lines):
             counts["matte_outside_body_px"] += int(fields["frame"]) - int(fields["pixels"])
         elif route == "cpu_blur" and outcome == "reused":
             counts["blur_reused_px"] += int(fields["pixels"])
+        elif route in ("cpu_dependency_walk", "cpu_held_walk"):
+            require(outcome in ("complete", "refused") and fields.get("visits", "").isdigit(),
+                    "invalid proof walk")
+            counts[f"{route}.{outcome}_visits"] += int(fields["visits"])
+        elif route == "cpu_content_key":
+            require(outcome in ("direct", "nested", "refused", "no_cache"), "invalid content key")
         elif route in ("Cpu", "Gpu") and "writers" in fields:
             route += "_writers"
         counts[route + "." + (outcome or "visits")] += 1
