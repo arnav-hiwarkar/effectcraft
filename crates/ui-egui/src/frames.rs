@@ -844,7 +844,19 @@ pub fn comp_has_effects(project: &Project, comp: ItemId) -> bool {
     false
 }
 
+/// Outcome of a frame request under the queue lock. Only an admission
+/// adds a key to the in-flight set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Admitted,
+    Joined,
+    Cached,
+    Refused,
+}
+
 pub struct Frames {
+    /// Opt in to charging prefetch slots by admission while testing fill and first-frame latency.
+    pub(crate) prefetch_admissions: bool,
     cache: Arc<Mutex<Cache>>,
     /// The preview frames in the common memory budget (#3271), held here (registered weakly).
     _memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder>,
@@ -909,6 +921,8 @@ pub struct Frames {
     /// The disk series (scale, view and options hash) each comp's frames are cached in.
     #[cfg(not(target_arch = "wasm32"))]
     disk_series: Arc<Mutex<HashMap<u64, Vec<(u32, u64)>>>>,
+    /// Opt in until wide-view paint and concurrent writer latency are verified.
+    batch_disk_probes: bool,
 }
 
 /// An edit's kept frames, to find on disk under the comp's new content key: those of `comp` in
@@ -924,6 +938,34 @@ struct DiskCarry {
 /// Disk series remembered per comp (see [`Frames::disk_series`]).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DISK_SERIES: usize = 8;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default, Debug)]
+struct CarryStats {
+    skipped: usize,
+    attempted: usize,
+    linked: usize,
+}
+
+/// Use the timeline's live disk index as a negative filter only. A concurrent write
+/// may miss this carry, but a positive still goes through every link and read check.
+/// Keep frame-major order since linking one frame can evict the next donor.
+#[cfg(not(target_arch = "wasm32"))]
+fn carry_kept_frames(dc: &DiskCache, from: u128, to: u128, series: &[(u32, u64)], kept: impl Iterator<Item = i64>, sparse: bool) -> CarryStats {
+    let mut stats = CarryStats::default();
+    for frame in kept {
+        for &(scale, view) in series {
+            let source = disk_cache::frame_key(from, frame, scale, view);
+            if sparse && !dc.contains(disk_cache::Kind::Frame, source) {
+                stats.skipped += 1;
+                continue;
+            }
+            stats.attempted += 1;
+            stats.linked += usize::from(dc.link_frame(source, disk_cache::frame_key(to, frame, scale, view)));
+        }
+    }
+    stats
+}
 
 /// Threads per lane (see [`Queue::lanes`]). A frame's passes are memory-bound and stop scaling
 /// at about 4 threads, so a core per lane (12 frames at once, each on one thread) and 4 cores
@@ -995,6 +1037,7 @@ impl Frames {
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
+            prefetch_admissions: std::env::var("EFFECTCRAFT_PREFETCH_ADMISSIONS").is_ok_and(|v| v == "1"),
             cache,
             _memory: memory,
             inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -1038,6 +1081,7 @@ impl Frames {
             carry_scheduled: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             disk_series: Arc::default(),
+            batch_disk_probes: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TIMELINE_DISK_BATCH").is_some_and(|v| v == "1"),
         }
     }
 
@@ -1419,17 +1463,13 @@ impl Frames {
             return vec![];
         }
         let remote = self.remote.as_ref().filter(|r| r.disk());
-        let contains = |k: u128| match (&src.disk, remote) {
-            (Some(dc), _) => dc.contains(disk_cache::Kind::Frame, k),
-            (None, Some(r)) => r.disk_contains(k),
-            (None, None) => false,
-        };
         if src.disk.is_none() && remote.is_none() {
             return vec![];
         }
+        let view = base.view ^ opts_hash(opts);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.note_disk_series(base.comp, base.scale, base.view ^ opts_hash(opts));
+            self.note_disk_series(base.comp, base.scale, view);
             self.carry_disk(src);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1445,15 +1485,22 @@ impl Frames {
         let content = content_key(&self.content_keys, &src.project, base.revision, base.comp);
         let ram = self.cached_snapshot(base);
         let mut at = ram.partition_point(|&frame| frame < start);
-        let oh = opts_hash(opts);
-        (start..end)
-            .filter(|f| {
-                let in_ram = ram.get(at) == Some(f);
-                at += usize::from(in_ram);
-                !in_ram
-            })
-            .filter(|f| contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh)))
-            .collect()
+        let candidates = (start..end).filter(|f| {
+            let in_ram = ram.get(at) == Some(f);
+            at += usize::from(in_ram);
+            !in_ram
+        });
+        match (&src.disk, remote) {
+            (Some(dc), _) if self.batch_disk_probes => dc.indexed_frames(content, base.scale, view, candidates),
+            (Some(dc), _) => {
+                static SCALAR_PAINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let count = SCALAR_PAINTS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                log::trace!("Timeline disk batching off, scalar paints {count}");
+                candidates.filter(|f| dc.contains(disk_cache::Kind::Frame, disk_cache::frame_key(content, *f, base.scale, view))).collect()
+            }
+            (None, Some(r)) => candidates.filter(|f| r.disk_contains(disk_cache::frame_key(content, *f, base.scale, view))).collect(),
+            (None, None) => vec![],
+        }
     }
 
     /// Write the RAM frames of `base`'s series that the disk cache lacks: frames an edit kept
@@ -1565,6 +1612,7 @@ impl Frames {
         }
         let (carries, scheduled, series, ctx) = (self.disk_carries.clone(), self.carry_scheduled.clone(), self.disk_series.clone(), self.ctx.clone());
         let work = move || {
+            let sparse = std::env::var("EFFECTCRAFT_SPARSE_DISK_CARRY").is_ok_and(|v| v == "1");
             let mut linked = false;
             loop {
                 let todo: Vec<DiskCarry> = carries.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
@@ -1588,13 +1636,12 @@ impl Frames {
                         if a == b {
                             return false;
                         }
-                        let mut linked = false;
-                        for f in (0..n).filter(|f| !c.dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(f))) {
-                            for (scale, view) in &series {
-                                linked |= dc.link_frame(disk_cache::frame_key(a, f, *scale, *view), disk_cache::frame_key(b, f, *scale, *view));
-                            }
+                        let kept = (0..n).filter(|f| !c.dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(f)));
+                        let stats = carry_kept_frames(&dc, a, b, &series, kept, sparse);
+                        if sparse {
+                            log::debug!("Sparse disk carry {stats:?}");
                         }
-                        linked
+                        stats.linked != 0
                     };
                     linked |= std::panic::catch_unwind(std::panic::AssertUnwindSafe(carry)).unwrap_or(false);
                 }
@@ -1791,16 +1838,16 @@ impl Frames {
         self.worker().start_pool();
     }
 
-    /// Queue a prefetch frame (no-op if cached or already queued/rendering).
-    pub fn request(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
-        self.request_with(src, key, comp, t, opts, Want::Prefetch);
+    /// Queue a prefetch frame, promoting any existing background job.
+    pub fn request(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) -> Admission {
+        self.request_with(src, key, comp, t, opts, Want::Prefetch)
     }
 
     /// Queue a frame nobody waits for (Cache Frames When Idle): as [`Frames::request`], but it
     /// renders on a lane, one thread, and leaves the pool to the viewer's frame (see
     /// [`Queue::idle_lanes`]).
-    pub fn request_background(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
-        self.request_with(src, key, comp, t, opts, Want::Background);
+    pub fn request_background(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) -> Admission {
+        self.request_with(src, key, comp, t, opts, Want::Background)
     }
 
     /// Queue the frame the side pane at layout position `pos` (0 to 3) of a 2- or 4-view layout
@@ -1850,8 +1897,8 @@ impl Frames {
     }
 
     /// Queue the frame the viewer is showing: it jumps ahead of every prefetch job.
-    pub fn request_urgent(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
-        self.request_with(src, key, comp, t, opts, Want::Viewer);
+    pub fn request_urgent(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) -> Admission {
+        self.request_with(src, key, comp, t, opts, Want::Viewer)
     }
 
     /// An urgent (viewer) frame is queued or rendering.
@@ -1877,7 +1924,7 @@ impl Frames {
         }
     }
 
-    fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) {
+    fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) -> Admission {
         let urgent = want == Want::Viewer;
         let pane = match want {
             Want::Pane(p) => Some(p),
@@ -1886,7 +1933,7 @@ impl Frames {
         // The queue is locked first and held through the cache check, as a finishing job holds
         // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
         // this request claims either lands claimed or is found here.
-        let Ok(mut q) = self.queue.lock() else { return };
+        let Ok(mut q) = self.queue.lock() else { return Admission::Refused };
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
@@ -1921,12 +1968,12 @@ impl Frames {
             })
             .unwrap_or(false);
         if cached {
-            return;
+            return Admission::Cached;
         }
         if q.background_suspended && !urgent {
-            return;
+            return Admission::Refused;
         }
-        let Ok(mut inf) = self.inflight.lock() else { return };
+        let Ok(mut inf) = self.inflight.lock() else { return Admission::Refused };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len() + q.requeue.len();
         q.jobs.retain(|j| j.key.revision >= key.revision);
@@ -2021,7 +2068,8 @@ impl Frames {
                 }
                 drop(inf);
                 drop(q);
-                return;
+                // The replacement inherits the cancelled job's in-flight key.
+                return Admission::Joined;
             }
             // A queued or running idle-cache frame asked for as prefetch leaves the background
             // (and moves to the pool when paused).
@@ -2048,7 +2096,7 @@ impl Frames {
             if wake_pool {
                 self.start_pool();
             }
-            return;
+            return Admission::Joined;
         }
         q.seq += 1;
         let seq = q.seq;
@@ -2073,6 +2121,7 @@ impl Frames {
             // rendered by `pump` after this UI frame
             ctx.request_repaint();
         }
+        Admission::Admitted
     }
 
     /// A render worker sharing this cache's queue, cache and in-flight set.

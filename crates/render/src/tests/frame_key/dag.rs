@@ -115,3 +115,123 @@ proptest! {
         }
     }
 }
+
+/// H05 shadow replay. A fresh renderer always supplies the pixels. Even the
+/// redo after process restart must reproduce both the saved key and RGBA bits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn replay_nested_edit_histories() {
+    use std::io::{Read, Seek, Write};
+    use std::process::Command;
+
+    const REPLAY: &str = "EFFECTCRAFT_DAG_REDO";
+    const SEEK: [i64; 6] = [4, 0, 5, 1, 3, 2];
+    let mut redo = std::env::var_os(REPLAY).map(|path| std::fs::File::open(path).unwrap());
+    let mut saved = tempfile::NamedTempFile::new().unwrap();
+    let mut shadow = HashMap::<u128, Vec<u8>>::new();
+    let mut histories = 0;
+    let mut changed = 0;
+    let mut hits = 0;
+    for seed in 0..64 {
+        // Four half-frame offsets, with and without mixing. Distinct echo
+        // opacities make all 64 starting contexts observable.
+        let (mut a, nodes) = graph(&[(0, 1 + seed % 4, seed & 4 != 0, false)]);
+        let root = nodes[1];
+        prop(&mut a, root, 0, "transform/opacity").value = Value::Scalar(15.0 + seed as f64);
+
+        // Unknown reads in a shared child must refuse the whole frame.
+        let mut opaque = a.clone();
+        prop(&mut opaque, nodes[0], 0, "transform/opacity").expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+        let r = Renderer::new(&opaque, &NoFootage, RenderOpts::default());
+        assert!(r.frame_key(root, at(3), &FrameKeys::for_export(&r, root, 6)).is_none(), "seed {seed}");
+
+        for op in ["keyframe", "trim", "slip", "matte", "opacity", "ripple", "in", "tick"] {
+            let mut b = a.clone();
+            match op {
+                "keyframe" => edit(&mut b, &nodes, (0, seed as usize % 3, seed % 7)),
+                "trim" => edit(&mut b, &nodes, (1, 0, 2 + seed % 4)),
+                "slip" => edit(&mut b, &nodes, (2, 0, 2)),
+                "matte" => edit(&mut b, &nodes, (5, 0, 0)),
+                "opacity" => edit(&mut b, &nodes, (7, 0, 6)),
+                "ripple" => edit(&mut b, &nodes, (8, 0, 1)),
+                "in" => edit(&mut b, &nodes, (9, 0, 4)),
+                "tick" => layer(&mut b, nodes[0], 0).in_point = Tick(1),
+                _ => unreachable!(),
+            }
+            let mut sample = |project: &Project, step: &str| {
+                let r = Renderer::new(project, &NoFootage, RenderOpts::default());
+                let plan = FrameKeys::for_export(&r, root, SEEK.len() as u64);
+                SEEK.map(|k| {
+                    let label = format!("seed {seed}, {op}, {step}, frame {k}");
+                    let key = r.frame_key(root, at(k), &plan).expect(&label);
+                    let fresh = r.comp_frame(root, at(k));
+                    let pixels: Vec<_> = fresh
+                        .width
+                        .to_ne_bytes()
+                        .into_iter()
+                        .chain(fresh.height.to_ne_bytes())
+                        .chain(fresh.data.iter().flatten().flat_map(|v| v.to_ne_bytes()))
+                        .collect();
+                    if let Some(prior) = shadow.get(&key) {
+                        assert!(prior == &pixels, "stale hit: {label}");
+                        hits += 1;
+                    } else {
+                        shadow.insert(key, pixels);
+                    }
+                    key
+                })
+            };
+            histories += 1;
+            if let Some(file) = &mut redo {
+                for (k, key) in SEEK.into_iter().zip(sample(&b, "redo")) {
+                    let mut prior = [0; 16];
+                    file.read_exact(&mut prior).unwrap();
+                    assert_eq!(key, u128::from_ne_bytes(prior), "miss after restart: seed {seed}, {op}, frame {k}");
+                    let mut prior = vec![0; shadow[&key].len()];
+                    file.read_exact(&mut prior).unwrap();
+                    assert!(prior == shadow[&key], "stale after restart: seed {seed}, {op}, frame {k}");
+                }
+                continue;
+            }
+
+            let original = sample(&a, "seed");
+            let edited = sample(&b, "edit");
+            assert_eq!(sample(&a, "undo"), original, "miss on undo: seed {seed}, {op}");
+            let heard = a.heard_layers().union(&b.heard_layers());
+            let damage = b.dirty_spans(&a, root, &heard, false);
+            let undo_damage = a.dirty_spans(&b, root, &heard, false);
+            let mut witnessed = false;
+            for (k, (old, new)) in SEEK.into_iter().zip(original.into_iter().zip(edited)) {
+                // Mutant: omit the sole edit and use A's key at every seek.
+                // It must return a wrong picture at least once per history.
+                if shadow[&old] != shadow[&new] {
+                    witnessed = true;
+                    changed += 1;
+                    for (step, spans) in [("edit", &damage), ("undo", &undo_damage)] {
+                        assert!(
+                            spans.as_ref().is_none_or(|spans| spans.iter().any(|&(s, e)| s <= at(k) && at(k) <= e)),
+                            "missed {step} damage: seed {seed}, {op}, frame {k}"
+                        );
+                    }
+                }
+                saved.write_all(&new.to_ne_bytes()).unwrap();
+                saved.write_all(&shadow[&new]).unwrap();
+            }
+            assert!(witnessed, "invisible edit: seed {seed}, {op}");
+        }
+    }
+    assert!(histories >= 512);
+    if let Some(mut file) = redo {
+        assert_eq!(file.stream_position().unwrap(), file.metadata().unwrap().len());
+        eprintln!("verified all redos");
+        return;
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::frame_key::dag::replay_nested_edit_histories", "--nocapture"])
+        .env(REPLAY, saved.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success() && log.contains("verified all redos"), "{log}");
+    eprintln!("{histories} witnessed edits, {changed} changed frames, {hits} shadow hits before restart");
+}

@@ -70,18 +70,39 @@ def events(lines):
 def cover(lines):
     """Layer visits include probes and nested draws. Never add these to frame counts."""
     counts = Counter()
+    max_footage_hidden = 0
     for line in lines:
         _, marker, message = line.partition(" effectcraft_cover: ")
         if not marker:
             continue
         route = message.split()[0]
-        fields = dict(re.findall(r"(\w+)=(\w+)", message))
+        fields = dict(re.findall(r"(\w+)=(-?\w+)", message))
         outcome = fields.get("outcome", fields.get("reason"))
         if route in ("cpu_cover", "GPU"):
-            hidden = (int(fields["solid"]) + int(fields["overwritten"]) if route == "cpu_cover"
-                      else int(fields["hidden"]))
+            solid = int(fields["solid"])
+            if route == "cpu_cover":
+                candidates = int(fields["candidates"])
+                overwritten = int(fields["overwritten"])
+                hidden = solid + overwritten
+                counts["cpu_cover.overwritten_layers"] += overwritten
+            else:
+                # first_seen includes the footage cut in the GPU prefix.
+                candidates = int(fields["visible"])
+                hidden = int(fields["hidden"])
+                counts["GPU.footage_layers"] += hidden - solid
+            # A nonempty stack must retain at least the cover itself.
+            limit = candidates - 1 if candidates else 0
+            require(0 <= solid <= hidden <= limit, "invalid cover counts")
+            if route == "cpu_cover":
+                max_footage_hidden += limit - hidden
+            counts[route + ".candidate_layers"] += candidates
             counts[route + ".hidden_layers"] += hidden
             outcome = "hidden" if hidden else "no_cover"
+        elif route == "cpu_footage":
+            # Only a successful opacity probe emits this additional cut.
+            hidden = int(fields["hidden"])
+            require(hidden > 0, "invalid footage cut")
+            counts["cpu_footage.hidden_layers"] += hidden
         elif route == "cpu_nested_trim":
             removed = int(fields["before"]) - int(fields["after"])
             counts["nested_trim_px"] += removed
@@ -99,6 +120,9 @@ def cover(lines):
         elif route in ("Cpu", "Gpu") and "writers" in fields:
             route += "_writers"
         counts[route + "." + (outcome or "visits")] += 1
+    # Workers and nested draws can interleave. Check the aggregate without
+    # assuming a footage event belongs to the last CPU stack in the log.
+    require(counts["cpu_footage.hidden_layers"] <= max_footage_hidden, "CPU footage cuts exceed remaining layers")
     return dict(counts) or None
 
 
@@ -146,6 +170,8 @@ def analyze(trace, hashes):
     area = done["width"] * done["height"]
     require(total == len(hashes) and total > 0 and area > 0 and wall > 0, "invalid output")
     identical = {i for i in range(1, total) if hashes[i] == hashes[i - 1]}
+    if done.get("static_child") == "constant":
+        require(len(identical) == total - 1, "static child prediction disagrees with decoded PNGs")
     # An oracle with unlimited history can also catch returns after cuts.
     # This is a separate ceiling, never additive to adjacent repeats.
     seen = set()

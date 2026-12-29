@@ -3,10 +3,10 @@
 use std::sync::{Arc, OnceLock};
 
 use effectcraft_color::BlendMode;
-use effectcraft_project::{Layer, MatteKind};
+use effectcraft_project::{Layer, LightKind, MatteKind};
 use rayon::prelude::*;
 
-use super::{Item, Matte3d, Surface, composite_into, prepare_all, scene_lights};
+use super::{Item, LightState, Matte3d, Surface, composite_into, prepare_all, scene_lights};
 use crate::color::PxRect;
 use crate::layers::{join_rect, matte_factor};
 use crate::{EvalCtx, Renderer};
@@ -75,6 +75,32 @@ impl ScreenMatte {
 }
 
 const EMPTY: PxRect = PxRect { x0: 0, y0: 0, x1: 0, y1: 0 };
+
+/// A zero factor only guarantees rejection after shading if the fragment is
+/// finite: infinity times zero is NaN, which passes the RGB insertion test.
+/// Check the actual padded buffer once per consumer, never the provider.
+pub(super) fn enable_early_mattes(items: &mut [Item], lights: &[LightState]) {
+    // Conservative magnitudes, not clamps. With taps <= 2^10, two linear
+    // interpolations stay below 2^14. Straight RGB divides by alpha > 1e-6.
+    // Ambient gain is below 2^32 (1024 lights, colour and material <= 2^10).
+    // Repremultiplication and up to 64 shutter additions stay below 2^88.
+    // Even unused diffuse/specular coefficients multiply zero in shade().
+    let bounded = |x: &f32| x.abs() <= 1024.0;
+    let ambient = lights.len() <= 1024 && lights.iter().all(|l| l.kind == LightKind::Ambient && l.color.iter().all(bounded));
+    let (mut eligible, mut declined) = (0, 0);
+    for it in items.iter_mut().filter(|it| it.draw && it.matte.is_some()) {
+        let unlit = lights.is_empty() || !it.mat.accepts_lights;
+        it.early_matte = !it.bicubic
+            && (unlit || (ambient && bounded(&it.mat.ambient) && it.mat.diffuse.is_finite() && it.mat.specular.is_finite()))
+            && it.buf.img.data.iter().flatten().all(bounded);
+        if it.early_matte {
+            eligible += 1;
+        } else {
+            declined += 1;
+        }
+    }
+    log::debug!("Classic early matte planes: {eligible} eligible, {declined} declined");
+}
 
 /// Each prepared item's bounds already include every surviving shutter
 /// sample, the sampling margin and the full frame for near-plane crossings.
@@ -295,4 +321,85 @@ fn tiny_moving_consumers_bound_large_flat_and_projected_providers() {
             }
         }
     }
+}
+
+#[test]
+fn early_matte_skips_only_exact_zeros_on_the_absolute_grid() {
+    use super::gather;
+    use crate::NoFootage;
+    use crate::three_d::tests::{light, setup_sized, solid3};
+    use effectcraft_time::Tick;
+    use std::sync::atomic::Ordering;
+
+    let out = (161, 83);
+    let (mut p, cid, comp) = setup_sized(out.0, out.1);
+    let card = solid3(&mut p, &comp, [0.8, 0.6, 0.2], out.0, out.1, [80.5, 41.5, 0.0]);
+    let fill = light(&mut p, &comp, LightKind::Ambient, [0.0; 3]);
+    p.comp_mut(cid).unwrap().layers.extend([card, fill]);
+    let r = Renderer::new(&p, &NoFootage, Default::default());
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+    let mut scene = gather(&r, &ctx, &[&ctx.comp.layers[0]], out, true);
+    assert!(!scene.lights.is_empty());
+    let items = &mut scene.items;
+    Arc::make_mut(&mut items[0].buf).pad_sides([7, 3, 1, 5]);
+
+    // The input grid, destination rectangle and padded texture have distinct strides.
+    let area = PxRect { x0: 15, y0: 9, x1: 143, y1: 73 };
+    let draw = |items: &[Item], lights: &[LightState]| {
+        let mut data = vec![[0.0; 4]; ((area.x1 - area.x0) * (area.y1 - area.y0)) as usize];
+        let target = Surface { data: &mut data, area, stride: out.0 as usize };
+        composite_into(target, items, lights, &[], 0, |p| p, |p| p);
+        let calls = items[0].fragment_calls.swap(0, Ordering::Relaxed);
+        (data.into_iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(), calls)
+    };
+    let window = PxRect { x0: 70, y0: 30, x1: 86, y1: 38 };
+    let mut aperture = vec![1.0; 16 * 8];
+    aperture[0] = 1e-12;
+    let checker = (0..out.0 * out.1).map(|i| if i % 2 == 0 { -0.0 } else { 0.5 }).collect();
+    for (kind, rect, values) in [
+        (MatteKind::Alpha, window, aperture),
+        (MatteKind::LumaInverted, window, vec![0.0; 16 * 8]),
+        (MatteKind::Luma, PxRect { x0: 0, y0: 0, x1: out.0, y1: out.1 }, checker),
+    ] {
+        items[0].matte = Some(Arc::new(ScreenMatte::new(values, rect, kind, out)));
+        items[0].early_matte = false;
+        let (reference, before) = draw(items, &scene.lights);
+        enable_early_mattes(items, &scene.lights);
+        let (actual, after) = draw(items, &scene.lights);
+        assert_eq!(actual, reference, "{kind:?}");
+        let visible = actual.iter().filter(|px| px[3] != 0).count();
+        assert_eq!(before, actual.len());
+        assert!(visible > 0 && visible < before);
+        assert_eq!(after, visible);
+        if kind == MatteKind::Alpha {
+            assert_eq!(after, ((window.x1 - window.x0) * (window.y1 - window.y0)) as usize);
+            assert!(after * 10 <= before * 3, "{before} -> {after}");
+            let faint = ((window.y0 - area.y0) * (area.x1 - area.x0) + window.x0 - area.x0) as usize;
+            let alpha = f32::from_bits(actual[faint][3]);
+            assert!(alpha > 0.0 && alpha < 1e-9);
+        } else if kind == MatteKind::LumaInverted {
+            assert_ne!(actual[0][3], 0);
+        }
+    }
+
+    // A directional light can introduce non-finite terms even for bounded
+    // textures. Only a receiver ignoring that light can take the shortcut.
+    let key = LightState { kind: LightKind::Parallel, ..scene.lights[0] };
+    enable_early_mattes(items, &[key]);
+    let (lit, lit_calls) = draw(items, &[key]);
+    items[0].mat.accepts_lights = false;
+    enable_early_mattes(items, &[key]);
+    let (_, unlit_calls) = draw(items, &[key]);
+    assert_eq!(lit_calls, lit.len());
+    assert!(unlit_calls < lit_calls);
+
+    // Zero times overflowing shutter RGB must still reach the normal blend.
+    items[0].matte = Some(Arc::new(ScreenMatte::new(vec![], EMPTY, MatteKind::Alpha, out)));
+    let it = &mut items[0];
+    it.geos.push(it.geos[0]);
+    Arc::make_mut(&mut it.buf).img.data.fill([f32::MAX, 0.0, 0.0, 1.0]);
+    enable_early_mattes(items, &[]);
+    let (pixels, calls) = draw(items, &[]);
+    assert_eq!(calls, pixels.len());
+    assert!(pixels.iter().any(|px| f32::from_bits(px[0]).is_nan()));
 }

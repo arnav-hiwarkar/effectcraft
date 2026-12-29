@@ -19,6 +19,8 @@ use super::{KeyHasher, KeyState, hash_values, mask_motion_blur, per_character_ex
 use crate::Renderer;
 use crate::eval::EvalCtx;
 
+mod static_child;
+
 /// Layer visits before a comp is taken as moving (repeated precomps multiply).
 const MAX_VISITS: usize = 20_000;
 /// Nesting before a comp is taken as moving (the renderer's own limit is 16).

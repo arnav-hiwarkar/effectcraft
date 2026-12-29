@@ -110,8 +110,9 @@ fn export_suspension_drops_prefetch_and_resumes_without_losing_cached_frames() {
     frames.suspend_background(true);
     assert_eq!(frames.inflight(), 0, "queued automatic frames must release their admission keys");
     assert!(frames.is_cached(&base), "an export must not purge the preview");
-    frames.request_background(&src, idle, cid, Tick::ZERO, opts);
-    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.request_background(&src, idle, cid, Tick::ZERO, opts), Admission::Refused);
+    assert_eq!(frames.request(&src, prefetch, cid, Tick::ZERO, opts), Admission::Refused);
+    assert_eq!(frames.request(&src, base, cid, Tick::ZERO, opts), Admission::Cached);
     assert_eq!(frames.inflight(), 0, "new automatic work waits for the export");
     frames.request_urgent(&src, idle, cid, Tick::ZERO, opts);
     assert_eq!(frames.inflight(), 1, "explicit viewer requests still work");
@@ -208,6 +209,36 @@ fn disk_indicator_range_tracks_live_membership() {
     let changed = FrameKey { view: base.view + 1, ..base };
     assert!(frames.disk_frames(&src, &changed, 10..13, &opts).is_empty());
     assert!(frames.disk_frames(&src, &base, 10..13, &RenderOpts { draft: true, ..opts }).is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disk_indicator_tracks_native_batches_ram_and_folder_changes() {
+    let (mut frames, mut src, base, opts, remote, content) = disk_fixture(&[4]);
+    frames.batch_disk_probes = true;
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path().join("first"), 1 << 20).unwrap();
+    src.disk = Some(disk.clone());
+    let blue = |src: &RenderSource| frames.disk_frames(src, &base, 3..520, &opts);
+    assert!(blue(&src).is_empty());
+    for f in [2, 3, 65, 256, 519, 520] {
+        let key = disk_cache::frame_key(content, f, base.scale, base.view ^ opts_hash(&opts));
+        disk.put_frame_now(key, 1, 1, &[1; 4], &ReadFiles::default());
+    }
+    disk.rescan();
+    assert_eq!(blue(&src), [3, 65, 256, 519]);
+    insert(&frames, FrameKey { frame: 65, ..base });
+    assert_eq!(blue(&src), [3, 256, 519]);
+    assert!(frames.disk_frames(&src, &base, 3..520, &RenderOpts { draft: true, ..opts }).is_empty());
+    src.disk = Some(DiskCache::open(dir.path().join("second"), 1 << 20).unwrap());
+    assert!(blue(&src).is_empty());
+    assert_eq!(remote.probes.load(Ordering::Relaxed), 0);
+    src.disk = None;
+    assert_eq!(blue(&src), [4]);
+
+    frames.batch_disk_probes = false;
+    src.disk = Some(disk);
+    assert_eq!(frames.disk_frames(&src, &base, 3..520, &opts), [3, 256, 519]);
 }
 
 #[test]
@@ -993,6 +1024,55 @@ impl RemoteFrames for Holding {
     }
 }
 
+/// Two running holes at the end of a loop leave two starts after the wrap.
+/// Hold the jobs through both passes so no worker timing can free a slot.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prefetch_charges_only_new_jobs_in_playback_cache_first_and_idle() {
+    use effectcraft_engine::preview;
+
+    for (playing, caching) in [(true, false), (true, true), (false, false)] {
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("comp.new", serde_json::json!({"width": 32, "height": 18, "duration": 1})).unwrap();
+        let cid = session.active_comp_id().unwrap();
+        let comp = session.active_comp().unwrap();
+        let fr = comp.frame_rate;
+        let end = fr.frame_at(comp.work_area.1 - comp.frame_duration());
+        let first = end - 1;
+        let preset = preview::PreviewPreset { include_audio: false, cache_before_playback: caching, ..Default::default() };
+        let plan = preview::plan(&preset, comp, fr.tick_of(first));
+        session.set_time(plan.origin);
+        let mut app = crate::EffectcraftApp::new(session);
+        let holding = Arc::new(Holding::default());
+        app.frames.set_remote(Some(holding.clone()));
+        // Playback looks two frames ahead per lane, idle fills one per lane.
+        app.frames.queue.lock().unwrap().lanes = if playing { 2 } else { 4 };
+        app.ui.cache_when_idle = true;
+        app.last_activity = (0.0, app.session.revision);
+        app.playback.playing = playing;
+        app.playback.caching = caching;
+        let now = 1.5;
+        app.playback.start_wall = now;
+        app.playback.start_frame = first;
+        app.playback.plan = playing.then_some(plan);
+        for f in [first, end] {
+            app.request_frame_background(cid, f, 1.0);
+        }
+        assert_eq!(app.frames.dispatch_remote(), 2);
+        let ctx = egui::Context::default();
+        app.frames.prefetch_admissions = false;
+        app.advance_playback(&ctx, 1.0, now, false, cid);
+        assert_eq!(app.frames.dispatch_remote(), 0, "the control spends both slots on joins");
+        app.frames.prefetch_admissions = true;
+        app.advance_playback(&ctx, 1.0, now, false, cid);
+        assert_eq!(app.frames.dispatch_remote(), 2, "playing={playing}, caching={caching}");
+        assert_eq!(app.frames.inflight(), holding.slots(), "no excess work queued");
+        let jobs = holding.jobs.lock().unwrap();
+        assert_eq!(jobs[2].0.t, fr.tick_of(0));
+        assert_eq!(jobs[3].0.t, fr.tick_of(1));
+    }
+}
+
 /// #4185: a remote background frame the viewer asks for while it renders is the viewer's frame
 /// and counts as urgent (it is not requested a second time); a remote render can't be called
 /// off, so its result is still the frame.
@@ -1251,7 +1331,7 @@ fn off_mode_orders_idle_frames_ahead_of_playhead_by_distance() {
     f.request_background(&src, f1, a, Tick::ZERO, RenderOpts::default());
     f.request_background(&src, f2, a, Tick::ZERO, RenderOpts::default());
     // Playback prefetch asks for frame 2 (promoting it) and farther frames 4 and 5.
-    f.request(&src, f2, a, Tick::ZERO, RenderOpts::default());
+    assert_eq!(f.request(&src, f2, a, Tick::ZERO, RenderOpts::default()), Admission::Joined);
     f.request(&src, FrameKey { comp: a.0, ..key(1, 4, 0) }, a, Tick::ZERO, RenderOpts::default());
     f.request(&src, FrameKey { comp: a.0, ..key(1, 5, 0) }, a, Tick::ZERO, RenderOpts::default());
     f.set_playhead(Some(playhead(0, false)));
@@ -1379,7 +1459,7 @@ fn export_suspension_drops_non_urgent_replacements_and_keeps_urgent_ones() {
     // Viewer asks for ka, then a prefetch for ka arrives while ka's called-off render still runs:
     // the replacement stays urgent.
     f.request_urgent(&src, ka, a, Tick::ZERO, RenderOpts::default());
-    f.request(&src, ka, a, Tick::ZERO, RenderOpts::default());
+    assert_eq!(f.request(&src, ka, a, Tick::ZERO, RenderOpts::default()), Admission::Joined);
     assert!(f.queue.lock().unwrap().requeue.get(&ka).expect("urgent replacement").urgent);
 
     // An urgent request for kb demotes ka's replacement.
@@ -3063,6 +3143,40 @@ fn an_edit_in_a_precomp_reaches_only_where_it_shows() {
             );
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disk_frames_sparse_carry_only_attempts_resident_donors_and_observes_purges() {
+    let dir = tempfile::tempdir().unwrap();
+    let dc = DiskCache::open(dir.path(), 1 << 30).unwrap();
+    let series = [(1000, 7), (500, 7), (1000, 8)];
+    let key = |content, frame, i: usize| disk_cache::frame_key(content, frame, series[i].0, series[i].1);
+    let put = |key, byte| dc.put_frame_now(key, 1, 1, &[byte; 4], &ReadFiles::default());
+    let pixels = |key| dc.get_frame(key, None).map(|(image, _)| image.rgba);
+    let kept = || (0..1000).filter(|&f| f != 42);
+    put(key(1, 0, 0), 11);
+    put(key(1, 42, 0), 22); // Dirty even though resident.
+    put(key(1, 999, 1), 33);
+    put(key(1, 999, 2), 44);
+    put(key(2, 999, 2), 55); // A new render beat the carry.
+
+    let sparse = carry_kept_frames(&dc, 1, 2, &series, kept(), true);
+    let full = carry_kept_frames(&dc, 1, 3, &series, kept(), false);
+    assert_eq!(sparse.attempted, full.linked);
+    assert_eq!(sparse.skipped + sparse.attempted, full.attempted);
+    assert!(sparse.attempted * 100 <= full.attempted);
+    assert_eq!(pixels(key(2, 0, 0)), Some(vec![11; 4]));
+    assert_eq!(pixels(key(2, 42, 0)), None);
+    assert_eq!(pixels(key(2, 999, 0)), None);
+    assert_eq!(pixels(key(2, 999, 1)), Some(vec![33; 4]));
+    assert_eq!(pixels(key(2, 999, 2)), Some(vec![55; 4]));
+
+    assert_eq!(dc.clear().delete(|_, _| true), Some(0));
+    assert_eq!(carry_kept_frames(&dc, 1, 2, &series, kept(), true).attempted, 0);
+    put(key(1, 42, 1), 66);
+    assert_eq!(carry_kept_frames(&dc, 1, 2, &series, 0..1000, true).linked, 1);
+    assert_eq!(pixels(key(2, 42, 1)), Some(vec![66; 4]));
 }
 
 /// Frames only on disk (the blue bar) outlive an edit that can't change them: a rename keeps them

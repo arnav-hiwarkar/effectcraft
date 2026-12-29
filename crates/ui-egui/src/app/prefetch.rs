@@ -98,7 +98,7 @@ impl PlaybackPass<'_> {
 impl EffectcraftApp {
     /// RAM preview: advance at the preview's frame rate when frames are cached; otherwise hold
     /// and keep rendering ahead (the green cache bar fills, then playback runs in real time).
-    pub(super) fn advance_playback(&mut self, ctx: &egui::Context, scale: f64, now: f64, input_active: bool, cid: ItemId) {
+    pub(crate) fn advance_playback(&mut self, ctx: &egui::Context, scale: f64, now: f64, input_active: bool, cid: ItemId) {
         let Some(c) = self.session.project.comp_arc(cid) else { return };
         let fr = c.frame_rate;
         let plan = self.playback.plan.filter(|_| self.playback.playing);
@@ -180,11 +180,26 @@ impl EffectcraftApp {
         }
     }
 
+    /// The pass already counted in-flight keys. A join (including a promotion or
+    /// replacement) or a cache hit since the snapshot needs no additional slot.
+    /// A refusal (e.g. export suspension) applies to the rest of this window.
+    fn remaining_prefetch(&self, slots: usize, result: frames::Admission) -> usize {
+        use frames::Admission;
+        let admissions = self.frames.prefetch_admissions;
+        let remaining = match (admissions, result) {
+            (false, _) | (_, Admission::Admitted) => slots.saturating_sub(1),
+            (true, Admission::Joined | Admission::Cached) => slots,
+            (true, Admission::Refused) => 0,
+        };
+        log::trace!("prefetch admissions={admissions} result={result:?} slots={slots} remaining={remaining}");
+        remaining
+    }
+
     /// Cache Before Playback: the range in play order, then start the clock. A range larger than
     /// the RAM preview budget is cut to the frames that fit (caching more would evict the first
     /// ones and never finish). Returns true when this pass handled the preview.
     fn cache_preview(&mut self, pass: &PlaybackPass<'_>) -> bool {
-        let PlaybackPass { ctx, comp, cid, scale, now, frame_rate: fr, series, plan, ahead, mut queued, .. } = *pass;
+        let PlaybackPass { ctx, comp, cid, scale, now, frame_rate: fr, series, plan, ahead, queued, .. } = *pass;
         if !self.playback.caching {
             return false;
         }
@@ -201,15 +216,17 @@ impl EffectcraftApp {
             ctx.request_repaint();
             return true;
         }
-        let order: Vec<i64> = (0..n).filter_map(|k| p.frame_after(p.first, k)).collect();
-        for f in order {
+        let mut slots = (ahead as usize).saturating_sub(queued);
+        for f in (0..n).filter_map(|k| p.frame_after(p.first, k)) {
             if self.frames.is_cached(&FrameKey { frame: f, ..series }) {
                 continue;
             }
             all = false;
-            if queued < ahead as usize {
-                self.request_frame(cid, f, scale);
-                queued += 1;
+            if slots > 0 {
+                slots = self.remaining_prefetch(slots, self.request_frame(cid, f, scale));
+            }
+            if slots == 0 {
+                break;
             }
         }
         self.playback.waiting = !all;
@@ -231,7 +248,7 @@ impl EffectcraftApp {
     /// cached run. It stays ahead × 3 frames wide: workers spread over the whole preview render
     /// frames with different layers at once (on the GPU, an atlas each: #1812).
     fn prefetch_playback(&self, pass: &PlaybackPass<'_>, fit_ahead: i64) {
-        let PlaybackPass { cid, scale, plan, cur, ahead, series, mut queued, video, .. } = *pass;
+        let PlaybackPass { cid, scale, plan, cur, ahead, series, queued, video, .. } = *pass;
         let FrameWindow { first: wa, last: wb } = pass.window;
         let frame = |k: i64| match plan {
             Some(p) => p.frame_after(cur, k),
@@ -249,14 +266,23 @@ impl EffectcraftApp {
                 .map_or(0, |(k, _)| k),
             None => 0,
         };
+        let mut slots = (ahead as usize).saturating_sub(queued);
+        let mut first_request = None;
         for k in first..(first + ahead * 3).min(fit_ahead) {
-            if queued >= ahead as usize || !video {
+            if slots == 0 || !video {
                 break;
             }
             let Some(f) = frame(k) else { break };
             if uncached(f) {
-                self.request_frame(cid, f, scale);
-                queued += 1;
+                // Joins no longer spend slots. Stop when a short loop repeats
+                // the first request from this same cache snapshot.
+                if self.frames.prefetch_admissions {
+                    if first_request == Some(f) {
+                        break;
+                    }
+                    first_request.get_or_insert(f);
+                }
+                slots = self.remaining_prefetch(slots, self.request_frame(cid, f, scale));
             }
         }
     }
@@ -628,9 +654,9 @@ impl EffectcraftApp {
         let cur = comp.frame_rate.frame_at(self.session.time()).clamp(wa, wb);
         let fit = self.frames_that_fit(comp, scale).min(n);
         // One thread each (`Frames::request_background`), so every frame thread takes one.
-        let slots = self.frames_parallelism().max(1);
         let cid = ItemId(series.comp);
-        let mut queued = if self.ui.only_cache_active_comp { self.frames.inflight_for(cid) } else { self.frames.inflight() };
+        let queued = if self.ui.only_cache_active_comp { self.frames.inflight_for(cid) } else { self.frames.inflight() };
+        let mut slots = self.frames_parallelism().max(1).saturating_sub(queued);
         let mut pending = false;
         for k in 0..fit {
             let f = wa + (cur - wa + k).rem_euclid(n);
@@ -638,11 +664,12 @@ impl EffectcraftApp {
                 continue;
             }
             pending = true;
-            if queued >= slots {
+            if slots > 0 {
+                slots = self.remaining_prefetch(slots, self.request_frame_background(cid, f, scale));
+            }
+            if slots == 0 {
                 break;
             }
-            self.request_frame_background(ItemId(series.comp), f, scale);
-            queued += 1;
         }
         if pending {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

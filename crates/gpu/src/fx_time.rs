@@ -175,13 +175,46 @@ fn timewarp(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     render_plan(e, &plan)
 }
 
+/// Only interned Layered steps repeat masked indices. Keep these uploads separate
+/// from Whole/Mix (uncropped) and release each texture at its final motion pass.
+fn layered_uploads<T: Clone>(steps: &[(TwStep, f32)], mut upload: impl FnMut(usize) -> Option<T>) -> impl FnMut(usize) -> Option<T> {
+    let mut uses = std::collections::HashMap::<usize, (usize, Option<T>)>::new();
+    for (step, _) in steps {
+        if let TwStep::Layered { fg, bg, .. } = step {
+            for i in [fg[0], fg[1], bg[0], bg[1]] {
+                uses.entry(i).or_default().0 += 1;
+            }
+        }
+    }
+    move |i| {
+        let Some((left, image)) = uses.get_mut(&i) else { return upload(i) };
+        if *left <= 1 {
+            return image.take().or_else(|| upload(i));
+        }
+        *left -= 1;
+        if image.is_none() {
+            *image = Some(upload(i)?);
+        }
+        image.clone()
+    }
+}
+
 /// Render a prepared Timewarp plan (also Pixel Motion Blur's, `effectcraft_effects::pmb_plan`):
 /// every step to an image on the GPU, then the weighted average.
 fn render_plan(e: &mut Enc, plan: &effectcraft_effects::TimewarpPlan) -> Option<GBuf> {
     // Pixel Motion's in-between frame of frames a, b along motion field `flow`.
-    let motion = |e: &mut Enc, a: usize, bi: usize, w: f32, flow: usize| -> Option<GpuImage> {
-        let pa = e.g.upload_image(&effectcraft_effects::timewarp_crop(&plan.frames[a], &plan.pm))?;
-        let pb = e.g.upload_image(&effectcraft_effects::timewarp_crop(&plan.frames[bi], &plan.pm))?;
+    let g = e.g;
+    let steps = if effectcraft_effects::TimewarpPlan::intern_endpoints() { plan.steps.as_slice() } else { &[] };
+    let mut cropped = layered_uploads(steps, |i| {
+        let image = g.upload_image(&effectcraft_effects::timewarp_crop(&plan.frames[i], &plan.pm));
+        if image.is_none() {
+            log::debug!("Timewarp: cropped upload failed for frame {i}, declining GPU plan");
+        }
+        image
+    });
+    let mut motion = |e: &mut Enc, a: usize, bi: usize, w: f32, flow: usize| -> Option<GpuImage> {
+        let pa = cropped(a)?;
+        let pb = cropped(bi)?;
         let f = &plan.flows[flow];
         let v: Vec<f32> = f.v.iter().flat_map(|q| [q[0], q[1]]).collect();
         let data = e.data(&v);
@@ -225,4 +258,26 @@ fn render_plan(e: &mut Enc, plan: &effectcraft_effects::TimewarpPlan) -> Option<
         average(e, &imgs, &weights)?
     };
     Some(on_grid(img, &plan.grid))
+}
+
+#[test]
+fn layered_crops_upload_once_and_release_after_last_use() {
+    let steps = [(TwStep::Layered { fg: [2, 3, 0], bg: [4, 5, 1], w: 0.5, show: 0 }, 1.0 / 16.0); 16];
+    let mut uploads = vec![];
+    {
+        let mut crop = layered_uploads(&steps, |i| {
+            uploads.push(i);
+            Some(std::rc::Rc::new(i))
+        });
+        for step in 0..steps.len() {
+            for i in 2..6 {
+                let image = crop(i).unwrap();
+                assert_eq!(*image, i);
+                assert_eq!(std::rc::Rc::strong_count(&image) == 1, step + 1 == steps.len());
+            }
+        }
+    }
+    assert_eq!(uploads, [2, 3, 4, 5]);
+    let mut failed = layered_uploads(&steps, |_| None::<usize>);
+    assert_eq!(failed(2), None);
 }
