@@ -6,6 +6,7 @@
 mod aac_worker;
 mod even;
 pub(crate) mod fragment;
+mod link_manifest;
 #[cfg(not(target_arch = "wasm32"))]
 mod matched;
 mod period_packets;
@@ -2401,7 +2402,14 @@ async fn write_movie_stream<'a>(
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
     let first = gops.first();
-    let (vt, mut audio) = tracks.add(job, comp, first.sample_entry(), first.media_start(), &mut mux)?;
+    let entry = first.sample_entry();
+    let mut manifest = if fmt == OutputFormat::H264 && std::env::var_os("EFFECTCRAFT_AVC_LINK_SHADOW").is_some_and(|v| v == "1") {
+        let whole = stream.is_some() && !even && job.rate_reuse != crate::kept::RateReuse::Groups && link.is_none() && first_run.is_none();
+        link_manifest::start(&entry, (w, h), rate, delay, whole, with_audio).map(Box::new)
+    } else {
+        None
+    };
+    let (vt, mut audio) = tracks.add(job, comp, entry, first.media_start(), &mut mux)?;
 
     let mut holds = if stream.is_none() && companions.is_none() && !using_external && reuse.is_none() && capture.is_none() {
         raw_holds::Holds::new(job, rate)
@@ -2525,6 +2533,9 @@ async fn write_movie_stream<'a>(
                 // The sound that came before it when it was made comes before it now. (What was
                 // last in a shorter output need not be last in this one.)
                 let taken = if p.after == u32::MAX { end } else { (start + u64::from(p.after)).saturating_sub(1) };
+                if let Some(probe) = &mut manifest {
+                    probe.observe(start + index, p, taken, window.next_end(start + index, total));
+                }
                 audio_after(&mut audio, &mut mux, taken.min(total), &mut cursor)?;
                 let sample = WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.offset, is_sync: p.key };
                 write_video(&mut audio, &mut mux, Video::Ready(sample), &mut None)?;
@@ -2626,6 +2637,9 @@ async fn write_movie_stream<'a>(
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = finish_movie_files(job, file, companions, linked, holds.saved)?;
+    if let Some(probe) = manifest {
+        probe.report(total);
+    }
     Ok(Some(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() }))
 }
 

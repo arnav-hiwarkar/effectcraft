@@ -125,7 +125,7 @@ pub(super) fn avc_sps(c: &AvcConfig) -> Result<avc::params::Sps, String> {
 
 /// Validate the captured configuration once. A type-5 NAL alone does not
 /// establish an intra picture referencing this movie's parameter sets.
-pub(crate) fn assembly_avc(c: &AvcConfig, size: (u32, u32)) -> Option<impl Fn(&[u8]) -> Option<bool>> {
+pub(crate) fn assembly_avc(c: &AvcConfig, size: (u32, u32)) -> Option<impl Fn(&[u8]) -> Option<bool> + use<>> {
     let sps = avc_sps(c).ok()?;
     if !sps.frame_mbs_only || sps.crop_rect() != (0, 0, size.0, size.1) {
         return None;
