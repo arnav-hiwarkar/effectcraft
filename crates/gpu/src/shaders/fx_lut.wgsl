@@ -605,6 +605,7 @@ fn fxl_run(c0: vec3<f32>) -> vec3<f32> {
 }
 
 // u[0].x = 0: OCIO pixels (unpremul); 1: colour ÷ alpha (Image::map_straight).
+// f[0].xy = output levels and reciprocal, or zero for an unrounded store.
 @compute @workgroup_size(16, 16)
 fn fxl_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -615,12 +616,12 @@ fn fxl_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = textureLoad(src, p, 0);
     let a = px.w;
     if (a <= 0.0) {
-        textureStore(out, p, px);
+        store_q(p, px, P.f[0].x, P.f[0].y);
         return;
     }
     var c = unpremul_rgb(px.xyz, a);
     if (P.u[0].x == 0u && a <= 1e-6) {
         c = vec3<f32>(0.0);
     }
-    textureStore(out, p, vec4<f32>(fxl_run(c) * a, a));
+    store_q(p, vec4<f32>(fxl_run(c) * a, a), P.f[0].x, P.f[0].y);
 }

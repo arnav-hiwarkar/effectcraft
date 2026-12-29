@@ -13,7 +13,7 @@ use crate::ops;
 /// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::is_gpu_effect`,
 /// must match), plus the expression controls (pass-throughs).
 pub fn supports(id: &str) -> bool {
-    id.starts_with("ec.control.") || DIRECT.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
+    id.starts_with("ec.control.") || DIRECT.contains(&id) || crate::fx_lut::IDS.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
 }
 
 const DIRECT: &[&str] = effectcraft_effects::gpu_ids::DIRECT;
@@ -31,7 +31,6 @@ const MODULES: &[(&[&str], FxApply)] = &[
     (crate::fx_warp::IDS, crate::fx_warp::apply),
     (crate::fx_extra::IDS, crate::fx_extra::apply),
     (crate::fx_depth::IDS, crate::fx_depth::apply),
-    (crate::fx_lut::IDS, crate::fx_lut::apply),
     (crate::fx_sim::IDS, crate::fx_sim::apply),
     (crate::fx_particles::IDS, crate::fx_particles::apply),
     (crate::fx_vr::IDS, crate::fx_vr::apply),
@@ -132,16 +131,20 @@ fn advance(
         };
         drop(tone_input);
         let Some(mut next) = next else {
+            log::trace!("GPU effect declined at {i}: {}", step.spec.id);
             e.take_missing();
             return i;
         };
         e.mem_gate();
         if e.take_missing() {
+            log::trace!("GPU kernel unavailable at {i}: {}", step.spec.id);
             return i;
         }
         if let Some(l) = levels {
+            log::trace!("GPU post-effect depth {}: levels={l} dispatch={}", step.spec.id, next.img.levels != Some(l));
             next.img = ops::quantize(e, &next.img, l);
             if e.take_missing() {
+                log::trace!("GPU quantizer unavailable at {i}: {}", step.spec.id);
                 return i;
             }
         }
@@ -396,6 +399,11 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf
         "ec.perspective.dropshadow" => drop_shadow(e, ctx, b),
         "ec.distort.transform" => transform(e, ctx, b),
         "ec.color.curves" => curves(e, ctx, b, levels),
+        _ if crate::fx_lut::IDS.contains(&id) => {
+            // Opt in at process start until exact parity is established across adapters.
+            static FUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GPU_LUT_STORE").is_some_and(|v| v == "1"));
+            crate::fx_lut::apply(e, id, ctx, b, levels.filter(|l| matches!(*l, 255.0 | 32768.0) && *FUSE))
+        }
         "ec.color.huesaturation" if !effectcraft_effects::huesat_ranges_identity(ctx) => crate::fx_tone::hue_saturation(e, ctx, b),
         "ec.color.levels" if !effectcraft_effects::levels_channels_identity(ctx) => crate::fx_tone::levels(e, ctx, b),
         "ec.channel.invert" if (4..=11).contains(&ctx.params.e("channel")) => crate::fx_tone::invert(e, ctx, b),
