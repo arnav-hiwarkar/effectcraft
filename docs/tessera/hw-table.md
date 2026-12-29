@@ -98,6 +98,13 @@ quality gates and startup deadline still apply. Explicit adapter lists keep
 their original order. Install the updated host before the new table because
 older readers reject unknown fields.
 
+Set `EFFECTCRAFT_AUTO_REQUIRE_WORKLOAD=1` before starting a native session to
+exclude legacy rows from both probe ranking and live key checks. Auto validates
+the full table first and logs how many rows it excludes per affected provider.
+If no workload matches, the software planner keeps its reuse options. This
+experiment is off by default. It can skip a usable legacy device and make an
+export slower. Regenerate the table to supply workload metadata.
+
 The generated `worst_scene_bd_pct_vmaf` is a BD-rate percentage at matched
 VMAF, not a change in VMAF points. Regenerate older tables and pair profiles.
 Without this field, both automatic and paired admission decline.

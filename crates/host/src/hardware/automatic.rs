@@ -18,13 +18,13 @@ const WINDOWS_AUTO: &[VideoProvider] = &[VideoProvider::Nvenc, VideoProvider::Am
 const OTHER_AUTO: &[VideoProvider] = &[VideoProvider::VideoToolbox, VideoProvider::Nvenc, VideoProvider::Amf, VideoProvider::Qsv, VideoProvider::Vaapi];
 const AUTO: &[VideoProvider] = if cfg!(windows) { WINDOWS_AUTO } else { OTHER_AUTO };
 
-fn providers(program: &Path, bytes: &[u8], allowed: &[VideoProvider]) -> Option<Vec<VideoAdapter>> {
+fn providers(program: &Path, bytes: &[u8], allowed: &[VideoProvider], require_workload: bool) -> Option<Vec<VideoAdapter>> {
     let tables: Vec<InstalledCalibration> = serde_json::from_slice(bytes).ok()?;
     if !(1..=allowed.len()).contains(&tables.len()) {
         return None;
     }
     let mut adapters = Vec::new();
-    for table in tables {
+    for mut table in tables {
         let provider = VideoProvider::advertised(&table.api)?;
         if !allowed.contains(&provider) || !table.qualified() || adapters.iter().any(|a: &VideoAdapter| a.provider == Some(provider)) {
             return None;
@@ -32,6 +32,9 @@ fn providers(program: &Path, bytes: &[u8], allowed: &[VideoProvider]) -> Option<
         let node = table.render_node;
         if node.is_some() && !(cfg!(target_os = "linux") && matches!(provider, VideoProvider::Vaapi | VideoProvider::Qsv)) {
             return None;
+        }
+        if require_workload {
+            table.require_workload();
         }
         let program = program.to_owned();
         let mut adapter = VideoAdapter::probe(provider, move || {
@@ -100,7 +103,8 @@ fn load(program: &Path) -> Option<Vec<VideoAdapter>> {
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    providers(program, &bytes, AUTO)
+    let require_workload = std::env::var_os("EFFECTCRAFT_AUTO_REQUIRE_WORKLOAD").is_some_and(|v| v == "1");
+    providers(program, &bytes, AUTO, require_workload)
 }
 
 pub(crate) fn installed() -> Option<HardwareExporter> {
@@ -138,7 +142,9 @@ mod tests {
         let mut legacy = table("amf", 8.0, 30);
         legacy["quality"][0].as_object_mut().unwrap().remove("workload");
         let tables = json!([legacy, table("qsv", 2.0, 30), table("nvenc", 5.0, 90), table("vaapi", 3.0, 30)]);
-        let adapters = providers(&std::env::current_exe().unwrap(), &serde_json::to_vec(&tables).unwrap(), OTHER_AUTO).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let bytes = serde_json::to_vec(&tables).unwrap();
+        let adapters = providers(&program, &bytes, OTHER_AUTO, false).unwrap();
         let movie = HardwareRequest {
             codec: HardwareCodec::Hevc,
             bit_depth: 8,
@@ -154,7 +160,7 @@ mod tests {
             matrix: 1,
         };
         let native = serde_json::to_vec(&tables.as_array().unwrap()[..3]).unwrap();
-        let windows = providers(&std::env::current_exe().unwrap(), &native, WINDOWS_AUTO).unwrap();
+        let windows = providers(&program, &native, WINDOWS_AUTO, false).unwrap();
         let ranked = candidates(windows.iter(), movie).into_iter().filter_map(|a| a.provider).collect::<Vec<_>>();
         assert_eq!(ranked, [VideoProvider::Qsv, VideoProvider::Amf]);
         let order = |r| candidates(adapters.iter(), r).into_iter().filter_map(|a| a.provider).collect::<Vec<_>>();
@@ -170,6 +176,16 @@ mod tests {
         }
         assert!(candidates(adapters[1..].iter(), HardwareRequest { height: 720, ..movie }).is_empty());
         assert!(!adapters[1].calibration.as_ref().unwrap().accepts(123));
+
+        let strict = providers(&program, &bytes, OTHER_AUTO, true).unwrap();
+        let ranked = candidates(strict.iter(), movie).into_iter().filter_map(|a| a.provider).collect::<Vec<_>>();
+        assert_eq!(ranked, [VideoProvider::Vaapi, VideoProvider::Qsv]);
+        assert!(candidates(strict.iter(), HardwareRequest { height: 720, ..movie }).is_empty());
+
+        // Filtering legacy rows must not hide a duplicate of a retained key.
+        let mut duplicate = tables[1].clone();
+        duplicate["quality"].as_array_mut().unwrap().push(tables[0]["quality"][0].clone());
+        assert!(providers(&program, &serde_json::to_vec(&[duplicate]).unwrap(), OTHER_AUTO, true).is_none());
     }
 
     #[test]
@@ -181,7 +197,7 @@ mod tests {
             }]
         });
         let program = std::env::current_exe().unwrap();
-        let parse = |value: serde_json::Value| providers(&program, &serde_json::to_vec(&value).unwrap(), AUTO);
+        let parse = |value: serde_json::Value| providers(&program, &serde_json::to_vec(&value).unwrap(), AUTO, false);
         let adapters = parse(json!([table])).unwrap();
         assert_eq!((adapters[0].command)().get_program(), program.as_os_str());
         assert!(parse(json!([table, table])).is_none());
@@ -190,7 +206,7 @@ mod tests {
             let mut foreign = table.clone();
             foreign["api"] = json!(api);
             let mixed = serde_json::to_vec(&json!([table, foreign])).unwrap();
-            assert!(providers(&program, &mixed, WINDOWS_AUTO).is_none(), "{api}");
+            assert!(providers(&program, &mixed, WINDOWS_AUTO, false).is_none(), "{api}");
         }
         for key in ["0123456789ABCDEF", "+123456789abcdef"] {
             let mut invalid = table.clone();

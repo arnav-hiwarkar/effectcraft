@@ -94,6 +94,17 @@ impl InstalledCalibration {
             })
     }
 
+    /// Apply after validating the complete installation table. Filter once so
+    /// the preflight score and the live key check see the same evidence.
+    pub fn require_workload(&mut self) {
+        let before = self.quality.len();
+        self.quality.retain(|q| q.workload.is_some());
+        let removed = before - self.quality.len();
+        if removed != 0 {
+            log::info!("automatic hardware: excluded {removed} {} calibration rows without workload metadata", self.api);
+        }
+    }
+
     /// A missing row rules out this movie only when all rows have workload
     /// metadata. Legacy tables retain their live probe at lower priority.
     /// Use the slowest matching score when cadence or GOP are ambiguous.
@@ -296,6 +307,14 @@ mod tests {
         table.quality[1].workload = None;
         assert!(table.accepts_movie(11, other));
         assert!(!table.accepts_movie(10, other));
+
+        // A matching workload must not lend its priority to a legacy live key.
+        assert!(table.probe_priority(other).is_some());
+        table.require_workload();
+        assert!(table.probe_priority(other).is_none());
+        assert!(table.probe_priority(movie).is_some());
+        assert!(table.accepts_movie(10, movie));
+        assert!(!table.accepts_movie(11, movie));
     }
 
     #[test]
