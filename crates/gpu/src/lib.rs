@@ -88,7 +88,7 @@ mod inpaint;
 mod memcap;
 mod ops;
 mod particles;
-mod placement;
+pub mod placement;
 mod readback;
 mod upload;
 mod walk;
@@ -104,7 +104,6 @@ use effectcraft_raster::Image;
 use effectcraft_raster::yuv::Yuv420;
 use effectcraft_render::{Accelerator, FxStep, MovieBytes, MoviePack, Pending420, Renderer};
 use effectcraft_time::Tick;
-pub use placement::PlacementStats;
 pub use wgpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use yuv::lease::{DeviceSurfaceFence, DeviceSurfaceSubmission, PackedConsumer, PackedError, PackedFormat, PackedSubmission};

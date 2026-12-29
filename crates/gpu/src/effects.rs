@@ -256,7 +256,16 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         self.b.map(|b| (b.img, b.offset, b.scale))
     }
 
-    fn try_all(&mut self, steps: &[FxStep]) -> bool {
+    fn accepted_prefix(&mut self, done: usize, requested: usize) -> usize {
+        if let Some(stack) = &mut self.e.stack {
+            stack.accepted(done, requested);
+        }
+        done
+    }
+}
+
+impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
+    fn gpu(&mut self, steps: &[FxStep]) -> bool {
         let input = self.upload_pending().filter(|_| !self.require_resident && self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return false };
         let original = b.clone();
@@ -267,35 +276,23 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         false
     }
 
-    fn try_prefix(&mut self, steps: &[FxStep]) -> usize {
+    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
+        // Include preflight refusals even when no kernel gets to run.
+        if let Some(stack) = &mut self.e.stack {
+            stack.requests += 1;
+        }
         if self.require_resident {
             // An isolated draw that declines restarts from its CPU source.
-            return if self.try_all(steps) { steps.len() } else { 0 };
+            let done = if self.gpu(steps) { steps.len() } else { 0 };
+            return self.accepted_prefix(done, steps.len());
         }
         if needs_cpu(steps) {
             return 0;
         }
         let input = self.upload_pending().filter(|_| self.e.g.can_wait()).map(Cow::Owned);
         let Some(b) = &mut self.b else { return 0 };
-        advance(self.e, steps, b, self.levels, false, self.original.as_ref(), input)
-    }
-}
-
-impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
-    fn gpu(&mut self, steps: &[FxStep]) -> bool {
-        let accepted = self.try_all(steps);
-        if let Some(stack) = &mut self.e.stack {
-            stack.gpu(if accepted { steps.len() } else { 0 }, steps.len());
-        }
-        accepted
-    }
-
-    fn gpu_prefix(&mut self, steps: &[FxStep], _original_input: bool) -> usize {
-        let done = self.try_prefix(steps);
-        if let Some(stack) = &mut self.e.stack {
-            stack.gpu(done, steps.len());
-        }
-        done
+        let done = advance(self.e, steps, b, self.levels, false, self.original.as_ref(), input);
+        self.accepted_prefix(done, steps.len())
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {

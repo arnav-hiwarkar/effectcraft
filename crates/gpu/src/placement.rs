@@ -46,13 +46,14 @@ pub(crate) struct Stack {
     pub readback_bytes: u64,
     pub cpu_callbacks: u64,
     gpu_steps: u64,
-    short_runs: u64,
+    pub requests: u64,
+    complete: u64,
 }
 
 impl Stack {
-    pub fn gpu(&mut self, accepted: usize, requested: usize) {
+    pub fn accepted(&mut self, accepted: usize, requested: usize) {
         self.gpu_steps = self.gpu_steps.saturating_add(accepted as u64);
-        self.short_runs += u64::from(accepted < requested);
+        self.complete += u64::from(accepted == requested);
     }
 }
 
@@ -87,7 +88,7 @@ impl Placement {
         *outcome = outcome.saturating_add(1);
         stats.stack_readback_bytes = stats.stack_readback_bytes.saturating_add(stack.readback_bytes);
         stats.gpu_steps = stats.gpu_steps.saturating_add(stack.gpu_steps);
-        stats.short_runs = stats.short_runs.saturating_add(stack.short_runs);
+        stats.short_runs = stats.short_runs.saturating_add(stack.requests.saturating_sub(stack.complete));
         stats.cpu_callbacks = stats.cpu_callbacks.saturating_add(stack.cpu_callbacks);
     }
 
@@ -122,10 +123,14 @@ mod tests {
         let mut resident = p.begin().unwrap();
         let mut analysis = p.begin().unwrap();
         let mut declined = p.begin().unwrap();
-        resident.gpu(2, 2);
+        resident.requests += 1;
+        resident.accepted(2, 2);
         analysis.readback_bytes = 16;
-        analysis.gpu(1, 1);
-        declined.gpu(1, 3);
+        analysis.requests += 1;
+        analysis.accepted(1, 1);
+        // One partial prefix, then a preflight refusal before a kernel runs.
+        declined.requests += 2;
+        declined.accepted(1, 3);
         declined.readback_bytes = 64;
         p.finish(p.begin().unwrap(), true);
         p.finish(declined, false);
@@ -139,7 +144,7 @@ mod tests {
         assert_eq!((before.canvas_3d, before.canvas_adjustment, before.canvas_hdr), (1, 1, 0));
         p.finish(resident, true);
         let after = p.snapshot().unwrap();
-        assert_eq!((after.resident_stacks, after.gpu_steps, after.short_runs), (1, 4, 1));
+        assert_eq!((after.resident_stacks, after.gpu_steps, after.short_runs), (1, 4, 2));
         assert_eq!(after.stack_readback_bytes, before.stack_readback_bytes);
     }
 }

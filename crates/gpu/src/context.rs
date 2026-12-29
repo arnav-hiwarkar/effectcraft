@@ -1953,7 +1953,7 @@ impl GpuContext {
 
     /// Cumulative GPU walk placement across all users of this context. Disabled
     /// unless EFFECTCRAFT_GPU_PLACEMENT=1 at context construction.
-    pub fn placement_stats(&self) -> Option<crate::PlacementStats> {
+    pub fn placement_stats(&self) -> Option<crate::placement::PlacementStats> {
         self.placement.snapshot()
     }
 
