@@ -412,14 +412,53 @@ impl Stage<'_> {
 }
 
 fn map_pixels<P: Copy>(pixels: &mut [P], get: impl Fn(P) -> Option<P>, fallback: impl Fn(&mut [P])) {
+    // Opt in at process start until the cost on dense footage is known.
+    static RETRY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_POINTWISE_RETRY").is_some_and(|v| v == "1"));
+    map_spans(pixels, get, fallback, *RETRY);
+}
+
+fn map_spans<P: Copy>(mut pixels: &mut [P], get: impl Fn(P) -> Option<P>, fallback: impl Fn(&mut [P]), retry: bool) {
+    const SPAN: usize = 512;
+    while !pixels.is_empty() {
+        let done = map_prefix(pixels, &get, &|misses| {
+            if retry {
+                log::trace!(target: "effectcraft_cover", "cpu_grade sparse_repair={}", misses.len());
+            }
+            fallback(misses);
+        });
+        pixels = &mut pixels[done..];
+        if pixels.is_empty() {
+            return;
+        }
+        // After either bailout, skip at least one span. Keep consecutive
+        // dense spans in one fallback so they share a palette and setup.
+        // Probes only choose where to restart. map_prefix checks every pixel.
+        if !retry {
+            return fallback(pixels);
+        }
+        // An odd stride avoids sampling just one column of a tiled pattern.
+        let skip = pixels
+            .chunks_exact(SPAN)
+            .enumerate()
+            .skip(1)
+            .find(|(_, span)| span.iter().step_by(SPAN / 8 - 1).take(8).all(|p| get(*p).is_some()))
+            .map_or(pixels.len(), |(i, _)| i * SPAN);
+        log::trace!(target: "effectcraft_cover", "cpu_grade fallback={skip} retry={}", pixels.len() - skip);
+        fallback(&mut pixels[..skip]);
+        pixels = &mut pixels[skip..];
+    }
+}
+
+/// Return the number of pixels fully evaluated, including sparse repairs.
+fn map_prefix<P: Copy>(pixels: &mut [P], get: &impl Fn(P) -> Option<P>, fallback: &impl Fn(&mut [P])) -> usize {
     // Keep sparse antialiased edges off the hot path. If misses are
     // common, switch the rest of the chunk back to the ordinary run.
     if pixels.iter().take(32).all(|p| get(*p).is_none()) {
-        return fallback(pixels);
+        return 0;
     }
     let mut at = Vec::new();
     let mut other = Vec::new();
-    let mut done = 0;
+    let mut done = pixels.len();
     for (i, p) in pixels.iter_mut().enumerate() {
         if let Some(q) = get(*p) {
             *p = q;
@@ -438,9 +477,7 @@ fn map_pixels<P: Copy>(pixels: &mut [P], get: impl Fn(P) -> Option<P>, fallback:
             pixels[i] = q;
         }
     }
-    if done != 0 {
-        fallback(&mut pixels[done..]);
-    }
+    done
 }
 
 /// A photo may have millions of distinct colours before a tint and only
@@ -557,6 +594,65 @@ mod tests {
     use effectcraft_effects::{EffectCtx, Params, find};
     use effectcraft_keyframe::Value;
     use effectcraft_project::{BitDepth, Project};
+
+    #[test]
+    fn table_recovers_after_dense_edges_and_repairs_unprobed_misses() {
+        use std::cell::Cell;
+
+        let mut project = Project::default();
+        project.settings.bit_depth = BitDepth::Bpc8;
+        let pipe = Pipe::of(&project.settings);
+        let spec = find("ec.color.exposure").unwrap();
+        let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
+        params.values.insert("master/exposure".into(), Value::Scalar(-0.37));
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [1.0; 2], seed: 0, adjustment: false, env: Default::default() };
+        let steps = [FxStep { spec, ctx }];
+        let n = 32 * 1024;
+        let table = Channels::new(pipe, &steps, n, &[]).unwrap();
+        // The first hit in the third case bypasses the initial 32-pixel
+        // test and forces the second bailout during sparse repair.
+        for edge in [0..32, 0..256, 1..257, 0..n] {
+            let mut pixels: Vec<_> = (0..n).map(|i| effectcraft_raster::expand_u8([i as u8, (i >> 8) as u8, !i as u8, 255])).collect();
+            for p in &mut pixels[edge.clone()] {
+                p[0] = p[0].next_up();
+                assert!(table.get(*p).is_none());
+            }
+            // A second translucent edge can trip the density limit again
+            // after a successful restart. The final isolated misses include
+            // values that rounding to the nearest code would hide.
+            if edge.start == 1 {
+                pixels[1300..1650].fill([0.2, 0.1, 0.35, 0.49]);
+            }
+            if edge.end < n {
+                pixels[n - 3][1] = pixels[n - 3][1].next_up();
+                pixels[n - 2] = [0.2, 0.1, 0.35, 0.49];
+                pixels[n - 1][2] = -0.0;
+            }
+            let off_grid = pixels.iter().filter(|p| table.get(**p).is_none()).count();
+            let expected = evaluate(pipe, &steps, pixels.clone());
+            let calls = Cell::new(0);
+            let repaired = Cell::new(0);
+            let misses = Cell::new(0);
+            map_spans(
+                &mut pixels,
+                |p| table.get(p),
+                |rest| {
+                    calls.set(calls.get() + 1);
+                    repaired.set(repaired.get() + rest.len());
+                    misses.set(misses.get() + rest.iter().filter(|p| table.get(**p).is_none()).count());
+                    by_colour(|data| evaluate(pipe, &steps, data), rest);
+                },
+                true,
+            );
+            assert!(pixels.iter().zip(expected).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)));
+            assert_eq!(misses.get(), off_grid);
+            if edge.end == n {
+                assert_eq!(calls.get(), 1);
+            } else {
+                assert!(repaired.get() < n / 4);
+            }
+        }
+    }
 
     #[test]
     fn channel_tables_preserve_coloured_inputs_including_invert_modes() {
