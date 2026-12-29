@@ -71,6 +71,10 @@ pub(crate) struct Item<'a> {
     draw: bool,
     /// Screen-space factors shared by every plane of this layer.
     matte: Option<Arc<ScreenMatte>>,
+    /// Only set for this CPU run after checking the final buffer and lights.
+    early_matte: bool,
+    #[cfg(test)]
+    fragment_calls: std::sync::atomic::AtomicUsize,
     preserve: bool,
     /// World → layer (for shadow rays) and the buffer's layer-space bounds.
     winv: Mat4,
@@ -467,6 +471,9 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         draw: in_run && mat.casts_shadows != 2,
         mat,
         matte: None,
+        early_matte: false,
+        #[cfg(test)]
+        fragment_calls: Default::default(),
         preserve: layer.preserve_transparency,
         winv: world.inverse().unwrap_or(Mat4::IDENTITY),
         bounds,
@@ -630,7 +637,10 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         return;
     }
     let out = (canvas.width, canvas.height);
-    let g = gather(r, ctx, run, out, true);
+    let mut g = gather(r, ctx, run, out, true);
+    if g.items.iter().any(|it| it.matte.is_some()) && std::env::var_os("EFFECTCRAFT_EARLY_MATTE").is_some_and(|v| v == "1") {
+        matte::enable_early_mattes(&mut g.items, &g.lights);
+    }
     let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
     composite(canvas, &g.items, &g.lights, &casters, run[0].id.0 as u32);
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
@@ -826,12 +836,14 @@ fn composite_into<P: Copy + Send>(
                         if xi < it.bbox[0] || xi >= it.bbox[2] {
                             continue;
                         }
+                        let factor = || it.matte.as_ref().map(|m| m.factor(x, y, stride));
+                        let early = if it.early_matte { factor() } else { None };
+                        if early == Some(0.0) {
+                            continue;
+                        }
                         if let Some((z, px)) = fragment(it, x as f64 + 0.5, y as f64 + 0.5, lights, &shadows) {
-                            let px = match &it.matte {
-                                Some(m) => {
-                                    let f = m.factor(x, y, stride);
-                                    [px[0] * f, px[1] * f, px[2] * f, px[3] * f]
-                                }
+                            let px = match early.or_else(factor) {
+                                Some(f) => [px[0] * f, px[1] * f, px[2] * f, px[3] * f],
                                 None => px,
                             };
                             if px[3] > 0.0 || px[0] != 0.0 || px[1] != 0.0 || px[2] != 0.0 {
@@ -881,6 +893,8 @@ fn before(a: &(f64, usize, Px, usize), b: &(f64, usize, Px, usize)) -> bool {
 
 /// Shaded premultiplied fragment of a plane at an output pixel centre, with its depth.
 fn fragment(it: &Item, sx: f64, sy: f64, lights: &[LightState], shadows: &Shadows) -> Option<(f64, Px)> {
+    #[cfg(test)]
+    it.fragment_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Each requested sub-sample weighs 1/n, including those dropped for having no geometry.
     let n = it.samples.max(it.geos.len());
     let mut acc = [0.0f32; 4];
