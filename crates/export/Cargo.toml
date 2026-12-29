@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Shadow comparison only. Ordinary exports never retain a movie for this.
+sealed-track = []
+
 [dependencies]
 effectcraft-color = { workspace = true }
 effectcraft-time = { workspace = true }

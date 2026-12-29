@@ -44,6 +44,13 @@ struct Movie {
     frames: u64,
 }
 
+enum Capture<'a> {
+    ProRes,
+    AvcCuts(&'a [Tick]),
+    #[cfg(feature = "sealed-track")]
+    SealedAvc,
+}
+
 impl ProResIntermediate {
     /// Render into memory instead of writing the job's path. Choose the Proxy
     /// profile for an offline intermediate. The byte limit covers the encoded
@@ -52,7 +59,7 @@ impl ProResIntermediate {
         if job.output.format != OutputFormat::ProRes || crate::wants_audio(&job) || job.sink.is_some() {
             return Err(ExportError::Unsupported("An intermediate requires a video-only ProRes job without another sink".into()));
         }
-        Movie::capture(job, limit, None, progress).await.map(|movie| Self(Arc::new(movie)))
+        Movie::capture(job, limit, Capture::ProRes, progress).await.map(|(movie, _)| Self(Arc::new(movie)))
     }
 
     pub fn bytes(&self) -> Arc<[u8]> {
@@ -84,7 +91,7 @@ impl ProResIntermediate {
 }
 
 impl Movie {
-    async fn capture(job: Job<'_>, limit: u64, cuts: Option<&[Tick]>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Self> {
+    async fn capture(job: Job<'_>, limit: u64, kind: Capture<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<(Self, Report)> {
         let rate = job.settings.rate(job.project.comp(job.comp).ok_or(ExportError::NoComp)?);
         let movie = Arc::new(OnceLock::new());
         let captured = movie.clone();
@@ -97,12 +104,17 @@ impl Movie {
         capture.options.log = RenderLog::ErrorsOnly;
         capture.options.kept = None;
         capture.options.storage = None;
-        let report = match cuts {
-            Some(times) => crate::export_cut_groups_async(&capture, times, progress).await?,
-            None => crate::export_async(&capture, progress).await?,
+        let report = match kind {
+            Capture::AvcCuts(times) => crate::export_cut_groups_async(&capture, times, progress).await?,
+            Capture::ProRes => crate::export_async(&capture, progress).await?,
+            #[cfg(feature = "sealed-track")]
+            Capture::SealedAvc => {
+                crate::export_with_setup(&capture, progress, crate::kept::RateReuse::Whole, false, Default::default(), |cx| cx.sealing_avc = true, |_| {})
+                    .await?
+            }
         };
         let movie = movie.get().filter(|m| m.len() as u64 == report.bytes).ok_or_else(|| io("Missing intermediate movie"))?;
-        Ok(Self {
+        let source = Self {
             movie: movie.clone(),
             index: OnceLock::new(),
             output: capture.output.clone(),
@@ -112,7 +124,8 @@ impl Movie {
             size: (report.width, report.height),
             rate,
             frames: report.frames,
-        })
+        };
+        Ok((source, report))
     }
 
     fn matches_picture(&self, footage: &effectcraft_project::Footage) -> bool {

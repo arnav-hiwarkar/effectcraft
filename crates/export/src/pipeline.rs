@@ -764,6 +764,8 @@ pub(crate) struct Cx<'a> {
     pub(crate) linked_samples: std::sync::OnceLock<u64>,
     pub(crate) cut_groups: Option<crate::cuts::Cuts>,
     pub(crate) intermediate: Option<Box<crate::ProResIntermediate>>,
+    #[cfg(feature = "sealed-track")]
+    pub(crate) sealing_avc: bool,
     master: master::Master,
     pub(crate) passed_through: std::sync::OnceLock<&'static str>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1136,6 +1138,8 @@ impl<'a> Cx<'a> {
             linked_samples: Default::default(),
             cut_groups: None,
             intermediate: None,
+            #[cfg(feature = "sealed-track")]
+            sealing_avc: false,
             master: Default::default(),
             passed_through: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

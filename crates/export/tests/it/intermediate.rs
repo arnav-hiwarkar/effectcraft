@@ -963,3 +963,96 @@ fn avc_bridge_restarts_after_a_full_interval_and_refuses_changed_pictures() {
     pool.add_bytes("bridge.mp4", Arc::from([0u8]));
     assert_eq!(AvcIntermediate::census(&target, &sources), AvcEligibility::Unverified);
 }
+
+#[cfg(feature = "sealed-track")]
+#[test]
+fn sealed_track_keeps_all_video_across_a_gain_edit_but_refuses_picture_changes() {
+    use craft_media::isobmff::open;
+    use effectcraft_export::render_queue::H264Preset;
+    use effectcraft_export::{SealedAvcTrack, TrackMismatch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("sound.wav");
+    crate::support::write_tone(&wav, 2.0);
+    let (mut p, id) = crate::support::project(Some(&wav));
+    let pool = MediaPool::new();
+    let settings = RenderSettings::default();
+    let output = OutputModule { audio: AudioOutput::On, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let render = |p: &Project| block_on(SealedAvcTrack::render(job(p, id, &pool, &settings, &output, "seed.mp4"), 1 << 20, &mut |_| true)).unwrap();
+    let seed = render(&p);
+    p.comp_mut(id).unwrap().layers[1].props.prop_mut("audio/levels").unwrap().value = Value::Vec2([-12.0, -12.0]);
+    let revision = render(&p);
+    seed.compare_video(&revision).unwrap();
+    let a = open(seed.bytes()).unwrap();
+    let b = open(revision.bytes()).unwrap();
+    assert_eq!(a.tracks[0].samples.len() as u64, seed.report().frames);
+    assert_eq!(b.tracks[0].samples.len(), a.tracks[0].samples.len());
+    for i in 0..a.tracks[0].samples.len() {
+        assert_eq!(a.read_sample(seed.bytes(), 0, i).unwrap(), b.read_sample(revision.bytes(), 0, i).unwrap());
+    }
+    assert!((0..a.tracks[1].samples.len()).any(|i| a.read_sample(seed.bytes(), 1, i).unwrap() != b.read_sample(revision.bytes(), 1, i).unwrap()));
+
+    // Same layer IDs, range and number of pictures, different referenced solid.
+    let LayerSource::Solid { item } = p.comp(id).unwrap().layers[0].source else { panic!() };
+    let ItemKind::Solid(solid) = &mut p.items.get_mut(&item).unwrap().kind else { panic!() };
+    solid.color = [0.0, 1.0, 0.0];
+    assert_eq!(seed.compare_video(&render(&p)), Err(TrackMismatch::Picture));
+
+    // A solo soundtrack can hide the solid. It must never be stripped as independent.
+    p.comp_mut(id).unwrap().layers[1].switches.solo = true;
+    let solo = job(&p, id, &pool, &settings, &output, "seed.mp4");
+    assert!(matches!(block_on(SealedAvcTrack::render(solo, 1 << 20, &mut |_| true)), Err(ExportError::Unsupported(_))));
+}
+
+#[cfg(feature = "sealed-track")]
+#[test]
+fn sealed_track_requires_commit_and_records_actual_provider_fallback() {
+    use effectcraft_export::render_queue::{EncoderChoice, H264Preset};
+    use effectcraft_export::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, SealedAvcTrack, TrackMismatch};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Refuse {
+        opened: AtomicBool,
+        required: bool,
+    }
+    impl HardwareVideo for Refuse {
+        fn requires_hardware_api(&self) -> bool {
+            self.required
+        }
+
+        fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+            self.opened.store(true, Ordering::Relaxed);
+            Err(HardwareRefusal::Declined("unavailable".into()))
+        }
+    }
+
+    let pool = MediaPool::new();
+    let (p, id) = crate::support::project(None);
+    let settings = RenderSettings::default();
+    let output = OutputModule { audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("previous.mp4");
+    std::fs::write(&dest, b"previous").unwrap();
+    let make = || job(&p, id, &pool, &settings, &output, dest.to_str().unwrap());
+    assert!(block_on(SealedAvcTrack::render(make(), 1, &mut |_| true)).is_err());
+    let cancelled = block_on(SealedAvcTrack::render(make(), 1 << 20, &mut |progress| progress.done < progress.total));
+    assert!(matches!(cancelled, Err(ExportError::Cancelled)));
+
+    let seed = block_on(SealedAvcTrack::render(make(), 1 << 20, &mut |_| true)).unwrap();
+    let provider = Refuse { opened: AtomicBool::new(false), required: false };
+    let mut request = make();
+    request.options.hardware = Some(&provider);
+    request.sink = Some(&|_, _| {});
+    effectcraft_export::export(&request, &mut |_| true).unwrap();
+    assert!(!provider.opened.load(Ordering::Relaxed));
+    request.sink = None;
+    let fallback = block_on(SealedAvcTrack::render(request, 1 << 20, &mut |_| true)).unwrap();
+    assert!(provider.opened.load(Ordering::Relaxed));
+    assert_eq!(fallback.report().timing.movie.as_ref().unwrap().choice, EncoderChoice::OpenDeclined);
+    assert_eq!(seed.compare_video(&fallback), Err(TrackMismatch::Provider));
+    let required = Refuse { opened: AtomicBool::new(false), required: true };
+    let mut forced = make();
+    forced.options.hardware = Some(&required);
+    assert!(matches!(block_on(SealedAvcTrack::render(forced, 1 << 20, &mut |_| true)), Err(ExportError::Encode(_))));
+    assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+}

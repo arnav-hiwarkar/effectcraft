@@ -115,6 +115,8 @@ pub use hardware::{
     av1_sample_is_key,
 };
 pub use intermediate::ProResIntermediate;
+#[cfg(feature = "sealed-track")]
+pub use intermediate::avc::sealed::{SealedAvcTrack, TrackMismatch};
 pub use intermediate::avc::{AvcEligibility, AvcIntermediate};
 pub use out::{Sink, SinkBudget};
 pub(crate) use pipeline::Cx;
