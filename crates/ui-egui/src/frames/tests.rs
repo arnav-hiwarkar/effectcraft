@@ -211,6 +211,36 @@ fn disk_indicator_range_tracks_live_membership() {
     assert!(frames.disk_frames(&src, &base, 10..13, &RenderOpts { draft: true, ..opts }).is_empty());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disk_indicator_tracks_native_batches_ram_and_folder_changes() {
+    let (mut frames, mut src, base, opts, remote, content) = disk_fixture(&[4]);
+    frames.batch_disk_probes = true;
+    let dir = tempfile::tempdir().unwrap();
+    let disk = DiskCache::open(dir.path().join("first"), 1 << 20).unwrap();
+    src.disk = Some(disk.clone());
+    let blue = |src: &RenderSource| frames.disk_frames(src, &base, 3..520, &opts);
+    assert!(blue(&src).is_empty());
+    for f in [2, 3, 65, 256, 519, 520] {
+        let key = disk_cache::frame_key(content, f, base.scale, base.view ^ opts_hash(&opts));
+        disk.put_frame_now(key, 1, 1, &[1; 4], &ReadFiles::default());
+    }
+    disk.rescan();
+    assert_eq!(blue(&src), [3, 65, 256, 519]);
+    insert(&frames, FrameKey { frame: 65, ..base });
+    assert_eq!(blue(&src), [3, 256, 519]);
+    assert!(frames.disk_frames(&src, &base, 3..520, &RenderOpts { draft: true, ..opts }).is_empty());
+    src.disk = Some(DiskCache::open(dir.path().join("second"), 1 << 20).unwrap());
+    assert!(blue(&src).is_empty());
+    assert_eq!(remote.probes.load(Ordering::Relaxed), 0);
+    src.disk = None;
+    assert_eq!(blue(&src), [4]);
+
+    frames.batch_disk_probes = false;
+    src.disk = Some(disk);
+    assert_eq!(frames.disk_frames(&src, &base, 3..520, &opts), [3, 256, 519]);
+}
+
 #[test]
 fn disk_indicator_range_is_bounded() {
     let (frames, src, base, opts, disk, _) = disk_fixture(&[0, 1, 99_999]);

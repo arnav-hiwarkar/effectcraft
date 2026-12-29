@@ -921,6 +921,8 @@ pub struct Frames {
     /// The disk series (scale, view and options hash) each comp's frames are cached in.
     #[cfg(not(target_arch = "wasm32"))]
     disk_series: Arc<Mutex<HashMap<u64, Vec<(u32, u64)>>>>,
+    /// Opt in until wide-view paint and concurrent writer latency are verified.
+    batch_disk_probes: bool,
 }
 
 /// An edit's kept frames, to find on disk under the comp's new content key: those of `comp` in
@@ -1079,6 +1081,7 @@ impl Frames {
             carry_scheduled: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             disk_series: Arc::default(),
+            batch_disk_probes: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TIMELINE_DISK_BATCH").is_some_and(|v| v == "1"),
         }
     }
 
@@ -1460,17 +1463,13 @@ impl Frames {
             return vec![];
         }
         let remote = self.remote.as_ref().filter(|r| r.disk());
-        let contains = |k: u128| match (&src.disk, remote) {
-            (Some(dc), _) => dc.contains(disk_cache::Kind::Frame, k),
-            (None, Some(r)) => r.disk_contains(k),
-            (None, None) => false,
-        };
         if src.disk.is_none() && remote.is_none() {
             return vec![];
         }
+        let view = base.view ^ opts_hash(opts);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.note_disk_series(base.comp, base.scale, base.view ^ opts_hash(opts));
+            self.note_disk_series(base.comp, base.scale, view);
             self.carry_disk(src);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1486,15 +1485,22 @@ impl Frames {
         let content = content_key(&self.content_keys, &src.project, base.revision, base.comp);
         let ram = self.cached_snapshot(base);
         let mut at = ram.partition_point(|&frame| frame < start);
-        let oh = opts_hash(opts);
-        (start..end)
-            .filter(|f| {
-                let in_ram = ram.get(at) == Some(f);
-                at += usize::from(in_ram);
-                !in_ram
-            })
-            .filter(|f| contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh)))
-            .collect()
+        let candidates = (start..end).filter(|f| {
+            let in_ram = ram.get(at) == Some(f);
+            at += usize::from(in_ram);
+            !in_ram
+        });
+        match (&src.disk, remote) {
+            (Some(dc), _) if self.batch_disk_probes => dc.indexed_frames(content, base.scale, view, candidates),
+            (Some(dc), _) => {
+                static SCALAR_PAINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let count = SCALAR_PAINTS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                log::trace!("Timeline disk batching off, scalar paints {count}");
+                candidates.filter(|f| dc.contains(disk_cache::Kind::Frame, disk_cache::frame_key(content, *f, base.scale, view))).collect()
+            }
+            (None, Some(r)) => candidates.filter(|f| r.disk_contains(disk_cache::frame_key(content, *f, base.scale, view))).collect(),
+            (None, None) => vec![],
+        }
     }
 
     /// Write the RAM frames of `base`'s series that the disk cache lacks: frames an edit kept
