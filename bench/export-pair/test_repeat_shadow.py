@@ -18,7 +18,10 @@ class RepeatShadow(unittest.TestCase):
             project = cmd[cmd.index("--project") + 1]
             pictures = "abc" if project == "seed" else edit
             reused = 0
-            if "--disk-cache" in cmd:
+            # A calibrated session can default to hardware with different bytes
+            # and no software cache reuse, even with the CPU compositor.
+            encoder = cmd[cmd.index("--video-encoder") + 1] if "--video-encoder" in cmd else "hardware"
+            if encoder == "software" and "--disk-cache" in cmd:
                 key = (cmd[cmd.index("--disk-cache") + 1], project)
                 if key in cache:
                     pictures = cache[key]
@@ -30,7 +33,7 @@ class RepeatShadow(unittest.TestCase):
                 if hits is not None:
                     reused = hits
             decoded[movie] = pictures
-            movie.write_bytes(pictures.encode() + (suffix if movie.stem == arm else b""))
+            movie.write_bytes(encoder.encode() + pictures.encode() + (suffix if movie.stem == arm else b""))
             timing = dict(frames=3)
             if reused:
                 timing["reused_frames"] = reused

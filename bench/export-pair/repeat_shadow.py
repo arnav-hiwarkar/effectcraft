@@ -28,7 +28,8 @@ def shadow(binary, seed, revision, comp, size, frames):
         def render(label, project, *, reference=None, repeat=False):
             movie = root / f"{label}.mp4"
             command = [binary, "render", "--json", "--project", project, "--comp", comp,
-                       "--format", "h264", "--audio", "off", "--out", movie]
+                       "--format", "h264", "--video-encoder", "software",
+                       "--audio", "off", "--out", movie]
             if reference is not None:
                 command.extend(["--disk-cache", root / "cache"])
             receipt = json.loads(subprocess.check_output(command, env=env, timeout=900))
