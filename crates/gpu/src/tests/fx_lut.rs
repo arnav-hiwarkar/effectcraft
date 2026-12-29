@@ -96,6 +96,76 @@ fn apply_color_lut() {
     effect_case("ec.utility.applylut", &[("lut", s("/nonexistent/grade.cube"))]);
 }
 
+/// Compare both store paths on the same device, independent of the process switch.
+/// A zero-alpha pixel may still carry RGB when it reaches a float effect.
+#[test]
+fn lut_store_matches_separate_rounding_and_preserves_declined_prefix() {
+    use crate::context::Enc;
+    use crate::effects::{GBuf, GpuFx};
+    use crate::tests::particles::params;
+    use effectcraft_effects::{EffectCtx, Params, find};
+    use effectcraft_render::{FxStep, FxTarget};
+
+    fn step<'a>(id: &str, params: &'a Params) -> FxStep<'a> {
+        let ctx = EffectCtx { params, time: 0.0, layer_size: [73.0, 41.0], seed: 0, adjustment: false, env: Default::default() };
+        FxStep { spec: find(id).unwrap(), ctx }
+    }
+
+    let Some(g) = crate::tests::gpu() else { return };
+    if !g.ctx.has_kernel("fxl_point") {
+        return;
+    }
+    let id = "ec.utility.applylut";
+    let empty = params(id, &[]);
+    let lut = params(id, &[("lut", s(&cube_1d_3d()))]);
+    let decline = params("ec.color.cckernel", &[("blendWithOriginal", n(40.0))]);
+    let chain = [step(id, &empty), step(id, &lut), step("ec.color.cckernel", &decline)];
+    let no_quantizer = g.ctx.without_kernel("quantize");
+    let enabled = std::env::var_os("EFFECTCRAFT_GPU_LUT_STORE").is_some_and(|v| v == "1");
+    for levels in [255.0_f32, 32768.0] {
+        let mut input = crate::tests::pattern(13, 73, 41);
+        input.data[0] = [0.25, 0.0, 0.0, 0.0];
+        let half = ((levels * 0.25).floor() + 0.5) / levels;
+        for (p, a) in input.data[1..].iter_mut().zip([1e-6_f32.next_down(), 1e-6, 1e-6_f32.next_up(), half.next_down(), half, half.next_up(), -0.1, 1.5]) {
+            *p = [-0.2, 1.4, 0.3, a];
+        }
+        let src = g.ctx.upload_image(&input).unwrap();
+        let mut e = Enc::new(&g.ctx);
+        let run = |e: &mut Enc, img, depth| {
+            let b = GBuf { img, offset: [0.0; 2], scale: 1.0 };
+            crate::fx_lut::apply(e, id, &chain[1].ctx, b, depth).unwrap().img
+        };
+        let float = run(&mut e, src.clone(), None);
+        assert_eq!(e.download(&float).unwrap().data[0], input.data[0]);
+        let separate = crate::ops::quantize(&mut e, &float, levels);
+        let want = e.download(&separate).unwrap();
+        let fused = run(&mut e, src.clone(), Some(levels));
+        let before = e.pending_dispatches();
+        let out = crate::ops::quantize(&mut e, &fused, levels);
+        assert_eq!(e.pending_dispatches(), before, "redundant quantizer");
+        let got = e.download(&out).unwrap();
+        for (i, (a, b)) in got.data.iter().zip(&want.data).enumerate() {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "levels {levels}, pixel {i}");
+        }
+
+        // Only the opt-in dispatch can finish the LUT without the standalone kernel.
+        let mut isolated = Enc::new(&no_quantizer);
+        let mut fx = GpuFx::new(&mut isolated, src.clone(), [0.0; 2], 1.0, Some(levels));
+        assert_eq!(fx.gpu_prefix(&chain[1..2], false), usize::from(enabled));
+        let (last, _, _) = fx.finish().unwrap();
+        assert_eq!(&isolated.download(&last).unwrap(), if enabled { &want } else { &input });
+
+        // An empty program owes rounding even though it emits no LUT dispatch.
+        let rounded = crate::ops::quantize(&mut e, &src, levels);
+        let reference = run(&mut e, rounded, None);
+        let reference = crate::ops::quantize(&mut e, &reference, levels);
+        let mut fx = GpuFx::new(&mut e, src, [0.0; 2], 1.0, Some(levels));
+        assert_eq!(fx.gpu_prefix(&chain, false), 2);
+        let (prefix, _, _) = fx.finish().unwrap();
+        assert_eq!(e.download(&prefix).unwrap(), e.download(&reference).unwrap());
+    }
+}
+
 /// Check the actual GPU effect dispatch and CPU oracle on every render, including a change
 /// of dispatch parameters and a reload at the same path.
 #[test]

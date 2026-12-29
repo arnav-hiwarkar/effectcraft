@@ -45,9 +45,10 @@ const fn search_steps(n: usize) -> u32 {
 const _: () = assert!(search_steps(MAX_FLOATS) <= SHADER_MAX_STEPS);
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
-pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, levels: Option<f32>) -> Option<GBuf> {
     let (ops, straight) = effectcraft_effects::color_program(id, ctx)?;
     if ops.is_empty() {
+        log::trace!("LUT store {id}: empty program, retain input depth");
         return Some(b);
     }
     let mut tables = Tables::default();
@@ -57,8 +58,13 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     let mut p = Params::default();
     p.u[0][0] = (straight == Straight::Divide) as u32;
     p.u[0][1] = steps;
-    let out = e.scratch(b.img.width, b.img.height);
+    p.f[0] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
+    let mut out = e.scratch(b.img.width, b.img.height);
+    log::trace!("LUT store {id}: dispatch requested, fused levels={levels:?}");
     e.color_pixels("fxl_point", &p, &b.img, &out, &buf, tables.as_ref());
+    // Both shader exits round. advance checks for a missing kernel before
+    // the ordinary post-effect quantizer can consume this tag.
+    out.levels = levels;
     Some(GBuf { img: out, ..b })
 }
 
