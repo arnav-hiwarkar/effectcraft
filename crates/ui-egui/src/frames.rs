@@ -857,6 +857,8 @@ pub enum Admission {
 pub struct Frames {
     /// Opt in to charging prefetch slots by admission while testing fill and first-frame latency.
     pub(crate) prefetch_admissions: bool,
+    /// Opt in to withdrawing unstarted side-pane renders when the layout hides them.
+    prune_hidden_panes: bool,
     cache: Arc<Mutex<Cache>>,
     /// The preview frames in the common memory budget (#3271), held here (registered weakly).
     _memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder>,
@@ -1038,6 +1040,7 @@ impl Frames {
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
             prefetch_admissions: std::env::var("EFFECTCRAFT_PREFETCH_ADMISSIONS").is_ok_and(|v| v == "1"),
+            prune_hidden_panes: std::env::var("EFFECTCRAFT_PRUNE_HIDDEN_PANES").is_ok_and(|v| v == "1"),
             cache,
             _memory: memory,
             inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -1881,8 +1884,8 @@ impl Frames {
     /// frame for any other position. A position the layout hides, the active one, or one of a
     /// viewer no longer drawn would never draw the frame it asked for, so never release it.
     pub fn retain_panes(&self, side: &[usize]) {
-        let Ok(mut c) = self.cache.lock() else { return };
-        let c = &mut *c;
+        let Ok(mut cache) = self.cache.lock() else { return };
+        let c = &mut *cache;
         let mut released = false;
         for (pos, (slot, landed)) in c.panes.iter_mut().zip(c.landed.iter_mut()).enumerate() {
             if !side.contains(&pos) && (slot.is_some() || landed.is_some()) {
@@ -1890,9 +1893,23 @@ impl Frames {
                 released = true;
             }
         }
-        if released {
-            c.evict_to_budget();
-            c.evict_gpu();
+        if !released {
+            return;
+        }
+        c.evict_to_budget();
+        c.evict_gpu();
+        drop(cache);
+        if self.prune_hidden_panes {
+            // Recheck demand in request_with's lock order. Another pane may have joined
+            // the same key, or a worker may have started it while we released the cache.
+            let (Ok(mut q), Ok(c), Ok(mut inf)) = (self.queue.lock(), self.cache.lock(), self.inflight.lock()) else {
+                log::warn!("preview queue unavailable, keeping hidden pane jobs");
+                return;
+            };
+            let before = q.jobs.len() + q.requeue.len();
+            let hidden = |j: &Job| j.pane.is_some_and(|p| !side.contains(&usize::from(p)));
+            drop_jobs(&mut q, &mut inf, |j| hidden(j) && !j.urgent && !c.waited_for(&j.key), |_| false);
+            log::debug!("preview layout change: dropped {} of {before} pending jobs", before - q.jobs.len() - q.requeue.len());
         }
     }
 
@@ -1996,6 +2013,12 @@ impl Frames {
             // A queued frame someone else asks for is no side pane's frame any more: it lands as
             // theirs, and the pane's next frame does not drop it.
             for j in q.jobs.iter_mut().filter(|j| j.key == key) {
+                j.pane = None;
+            }
+            // A pending replacement can also gain a non-pane consumer before the layout changes.
+            if self.prune_hidden_panes
+                && let Some(j) = q.requeue.get_mut(&key)
+            {
                 j.pane = None;
             }
         }
