@@ -135,6 +135,28 @@ class Census(unittest.TestCase):
         self.assertGreater(result["matte_outside_body_px"], 0)
         self.assertNotIn("blur_reused_px", result)
 
+    def test_proof_work_stays_with_its_outcome_before_lookup(self):
+        prefix = "TRACE [worker] effectcraft_cover: "
+        result = cover([prefix + msg for msg in [
+            "cpu_dependency_walk visits=8 outcome=refused",
+            "cpu_dependency_walk visits=3 outcome=complete",
+            "cpu_dependency_walk visits=2 outcome=refused",
+            "cpu_held_walk visits=17 outcome=refused",
+            "cpu_content_key outcome=no_cache",
+            "cpu_content_key outcome=nested",
+            "cpu_content_key outcome=refused",
+            "cpu_content_key outcome=direct",
+        ]])
+        self.assertEqual(result["cpu_dependency_walk.refused_visits"], 8 + 2)
+        self.assertEqual(result["cpu_dependency_walk.refused"], 2)
+        self.assertEqual(result["cpu_dependency_walk.complete_visits"], 3)
+        self.assertEqual(result["cpu_held_walk.refused_visits"], 17)
+        self.assertEqual(result["cpu_content_key.refused"], 1)
+        self.assertEqual(result["cpu_content_key.nested"], 1)
+        self.assertNotIn("cpu_content_key.miss", result)
+        with self.assertRaises(ValueError):
+            cover([prefix + "cpu_held_walk outcome=refused"])
+
     def test_return_after_cut_only_moves_unlimited_history_ceiling(self):
         report = score("abab", batch(0, 2, [0, 1], 30), batch(2, 4, [2, 3], 50))
         self.assertEqual(report["verdict"], "kill_principal")

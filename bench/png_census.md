@@ -58,6 +58,23 @@ measurement. They have no implied zero or speedup.
   promoting a path. A firing in fewer than two distinct scenes warrants
   only a cheap check absent template evidence. Repeated trials count once.
 
+## H03 / H10 work before cache lookup
+
+Under `layers`, `cpu_content_key` counts one decision per processed layer
+request. Divide `.refused` by the sum of `.direct`, `.nested` and `.refused`
+to measure refusals with a cache attached. Direct and nested keys can
+each hit or miss. A refusal skips lookup. Keep `.no_cache` separate.
+
+`cpu_dependency_walk` counts layer dependency proofs (including input
+prefixes and probes, excluding footprints). `cpu_held_walk` counts started
+job-local held-picture proofs, including nested probes. Each reports
+`.complete` and `.refused` walks and the corresponding `.complete_visits`
+and `.refused_visits` charged to their budgets. Repeated references count
+each time. Reaching the limit alone does not establish why a walk stopped.
+A completed walk can still yield no usable key. Keep both populations
+separate from content requests, frame counts and cache hits. An absent
+route provides no denominator. Use untraced runs for timings.
+
 ## H92 wall split and H97 encode screen
 
 With a current capture, `stages.wall_ns` partitions elapsed time through

@@ -7,6 +7,8 @@ use effectcraft_project::essential::EgKind;
 use effectcraft_project::{ItemId, ItemKind, Layer, LayerId, LayerSource, LightKind, Node, PropGroup};
 use std::hash::Hash;
 
+const MAX_VISITS: usize = 1024;
+
 pub(super) fn hash(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, effects: super::EffectScope) -> Option<()> {
     // A footprint runs no effects: nothing they read is in its pixels or its key.
     let limit = match effects {
@@ -14,8 +16,12 @@ pub(super) fn hash(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, effects: sup
         super::EffectScope::All => None,
         super::EffectScope::First(n) => Some(n),
     };
-    let mut deps = Dependencies { h, path: vec![(ctx.comp_id, layer.id)], remaining: 1024, other_times: super::reads_other_times(layer, None) };
-    deps.effects(ctx, layer, limit)
+    let mut deps = Dependencies { h, path: vec![(ctx.comp_id, layer.id)], remaining: MAX_VISITS, other_times: super::reads_other_times(layer, None) };
+    let result = deps.effects(ctx, layer, limit);
+    // A failed walk can consume its entire budget without ever reaching LayerCache::get.
+    log::trace!(target: "effectcraft_cover", "cpu_dependency_walk comp={} tick={} layer={} visits={} outcome={}",
+        ctx.comp_id.0, ctx.time.0, layer.id.0, MAX_VISITS - deps.remaining, if result.is_some() { "complete" } else { "refused" });
+    result
 }
 
 struct Dependencies<'a> {

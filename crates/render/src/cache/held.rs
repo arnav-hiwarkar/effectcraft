@@ -146,7 +146,11 @@ impl Renderer<'_> {
         // preceding layer buffers again and split the first frame of a CPU hold.
         // Keep the separate across-edit and damage walks unchanged.
         let renderer = self.with_accel(self.active_accel());
-        Walk::new(&renderer).comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0)?;
+        let mut walk = Walk::new(&renderer);
+        let result = walk.comp(&mut h, &ctx, self.comp_motion_blur(&ctx), 0);
+        log::trace!(target: "effectcraft_cover", "cpu_held_walk job={:?} comp={} tick={} visits={} outcome={}",
+            self.job, comp.0, t.0, MAX_VISITS - walk.visits, if result.is_some() { "complete" } else { "refused" });
+        result?;
         Some(h.key())
     }
 }
