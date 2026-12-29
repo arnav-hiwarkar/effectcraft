@@ -776,20 +776,24 @@ fn times_mask(img: &Image, m: &[f32], invert: bool) -> Image {
 
 /// Another layer (layer parameter `id`) at the comp times matching source layer times `times`,
 /// fitted onto `grid`. `None` when no layer is chosen.
-fn fetch_layer(ctx: &EffectCtx, id: &str, times: &[f64], grid: &Buf) -> Option<Vec<Image>> {
+fn fetch_layer(ctx: &EffectCtx, id: &str, requests: &[f64], times: &[f64], grid: &Buf) -> Option<Vec<Image>> {
     let lid = ctx.params.get(id)?.as_layer()?;
     let host = ctx.env.host?;
     let me = ctx.params.get(&crate::layer_source_id(id)).is_none_or(|v| v.as_enum() != 0);
     let shift = ctx.env.comp_time - ctx.time;
-    Some(
-        times
-            .iter()
-            .map(|t| match host.layer_at(lid, t + shift, me) {
+    let mut images = Vec::with_capacity(times.len());
+    for &t in requests {
+        // The host can be stateful. Even a failed first read owns its slot. Later reads
+        // still run in order, but only the first occurrence is ever selected by idx.
+        let frame = host.layer_at(lid, t + shift, me);
+        if times.get(images.len()).is_some_and(|next| next.to_bits() == t.to_bits()) {
+            images.push(match frame {
                 Some(lp) => fit_layer(ctx, grid, &lp, false),
                 None => Image::new(grid.img.width, grid.img.height),
-            })
-            .collect(),
-    )
+            });
+        }
+    }
+    Some(images)
 }
 
 /// One output instant of a Timewarp: a frame, a cross-fade of two, or the in-between frame
@@ -817,6 +821,11 @@ pub struct TimewarpPlan {
 }
 
 impl TimewarpPlan {
+    /// Opt in to sharing external-layer endpoints and their cropped GPU uploads within one plan.
+    pub fn intern_endpoints() -> bool {
+        std::env::var_os("EFFECTCRAFT_TIMEWARP_INTERN").is_some_and(|v| v == "1")
+    }
+
     pub fn render_cpu(&self) -> Buf {
         let f = &self.frames;
         let imgs: Vec<Image> = self
@@ -891,28 +900,46 @@ fn share_shutter_frames(times: &mut Vec<f64>) {
 /// layer passes through). With a Matte Layer the frames the instants need (masked by the matte,
 /// or the matte itself for Show Matte) are prepared here and join [`TimewarpPlan::frames`].
 pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
+    build_timewarp_plan(ctx, TimewarpPlan::intern_endpoints())
+}
+
+fn build_timewarp_plan(ctx: &EffectCtx, intern: bool) -> Option<TimewarpPlan> {
     ctx.env.host?;
     // Instants of source time (with weights) across the shutter; each needs the frame at or
     // before it and the next one.
     let (instants, mut times, fps) = timewarp_instants(ctx);
-    // External layers are sampled per request, even for repeated times.
-    if ["matteLayer", "warpLayer"].iter().all(|id| ctx.params.get(id).and_then(Value::as_layer).is_none()) {
+    let external = ["matteLayer", "warpLayer"].iter().any(|id| ctx.params.get(id).and_then(Value::as_layer).is_some());
+    let requests = (external && intern).then(|| times.clone());
+    if !external || intern {
         share_shutter_frames(&mut times);
     }
+    let requests = requests.as_deref().unwrap_or(&times);
     let method = ctx.params.e("method");
     let one = method > 0 && ctx.params.b("tuning/buildFromOneImage");
     // The source with its masks, without the effects above Timewarp.
     let fr = fetch_with(ctx, &times, 0)?;
     let pm = PixelMotion::from(ctx, fr.grid.scale);
-    let mattes = fetch_layer(ctx, "matteLayer", &times, &fr.grid);
-    let warps = fetch_layer(ctx, "warpLayer", &times, &fr.grid);
+    let mattes = fetch_layer(ctx, "matteLayer", requests, &times, &fr.grid);
+    let warps = fetch_layer(ctx, "warpLayer", requests, &times, &fr.grid);
     let matte_ch = ctx.params.e("matteChannel");
     let show = ctx.params.e("show");
     let idx = |t: f64| times.iter().position(|q| (q - t).abs() < 1e-9).unwrap_or(0);
     let mut frames = fr.imgs;
-    let add = |frames: &mut Vec<Image>, img: Image| {
-        frames.push(img);
-        frames.len() - 1
+    // One plan fixes the grid and channel. A slot selects both the source and the
+    // first matching matte, but foreground, background and grey remain distinct.
+    let mut derived = std::collections::HashMap::new();
+    let mut endpoint = |frames: &mut Vec<Image>, i: usize, mask: Option<&[f32]>, view: u32| {
+        let Some(mask) = mask.filter(|_| (1..=3).contains(&view)) else { return i };
+        if let Some(&index) = derived.get(&(i, view)) {
+            return index;
+        }
+        let image = if view == 3 { matte_image(mask, &frames[i]) } else { times_mask(&frames[i], mask, view == 2) };
+        let index = frames.len();
+        frames.push(image);
+        if intern {
+            derived.insert((i, view), index);
+        }
+        index
     };
     // Motion fields: one per source frame pair and kind (whole frame, matte foreground, matte
     // background).
@@ -933,32 +960,12 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
         let step = if method == 0 || frac < 1e-4 || (one && method == 1) {
             // Whole frames (Build From One Image with Frame Mix: the nearest frame).
             let pick = if method == 0 || frac < 1e-4 { 0.0 } else { frac.round() };
-            let i = if pick < 0.5 { i0 } else { i1 };
-            let base = &frames[i];
-            let derived = match (show, &ma, &mb) {
-                (1, Some(m), _) if pick < 0.5 => Some(times_mask(base, m, false)),
-                (2, Some(m), _) if pick < 0.5 => Some(times_mask(base, m, true)),
-                (1, _, Some(m)) => Some(times_mask(base, m, false)),
-                (2, _, Some(m)) => Some(times_mask(base, m, true)),
-                (3, Some(m), _) => Some(matte_image(if pick < 0.5 { m } else { mb.as_ref().unwrap_or(m) }, base)),
-                _ => None,
-            };
-            TwStep::Whole(match derived {
-                Some(img) => add(&mut frames, img),
-                None => i,
-            })
+            let (i, mask) = if pick < 0.5 { (i0, &ma) } else { (i1, &mb) };
+            TwStep::Whole(endpoint(&mut frames, i, mask.as_deref(), show))
         } else if method == 1 {
-            match (&ma, &mb, show) {
-                (Some(m0), Some(m1), 3) => {
-                    let (a, b) = (matte_image(m0, &frames[i0]), matte_image(m1, &frames[i1]));
-                    TwStep::Mix(add(&mut frames, a), add(&mut frames, b), frac)
-                }
-                (Some(m0), Some(m1), 1 | 2) => {
-                    let (a, b) = (times_mask(&frames[i0], m0, show == 2), times_mask(&frames[i1], m1, show == 2));
-                    TwStep::Mix(add(&mut frames, a), add(&mut frames, b), frac)
-                }
-                _ => TwStep::Mix(i0, i1, frac),
-            }
+            let a = endpoint(&mut frames, i0, ma.as_deref(), show);
+            let b = endpoint(&mut frames, i1, mb.as_deref(), show);
+            TwStep::Mix(a, b, frac)
         } else {
             // Pixel Motion: vectors from the warp layer if any, else from the layer. The field of
             // the whole frame pair is built only where it is used: a Matte Layer without a Warp
@@ -985,24 +992,27 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
             match (&ma, &mb) {
                 (Some(m0), Some(m1)) => {
                     // Foreground and background each move on their own vectors.
-                    let (fa, fb) = (times_mask(&frames[i0], m0, false), times_mask(&frames[i1], m1, false));
-                    let (ga, gb) = (times_mask(&frames[i0], m0, true), times_mask(&frames[i1], m1, true));
+                    let (fa, fb) = (endpoint(&mut frames, i0, Some(m0), 1), endpoint(&mut frames, i1, Some(m1), 1));
+                    let (ga, gb) = (endpoint(&mut frames, i0, Some(m0), 2), endpoint(&mut frames, i1, Some(m1), 2));
                     let (fg_flow, bg_flow) = if warps.is_some() {
                         let flow = keyed(&mut flows, &frames);
                         (flow, flow)
                     } else {
-                        let fg_flow = cached(&mut flows, FlowKind::Foreground, &|| timewarp_flow(&fa, &fb, &pm));
-                        let bg_flow = cached(&mut flows, FlowKind::Background, &|| timewarp_flow(&ga, &gb, &pm));
+                        let fg_flow = cached(&mut flows, FlowKind::Foreground, &|| timewarp_flow(&frames[fa], &frames[fb], &pm));
+                        let bg_flow = cached(&mut flows, FlowKind::Background, &|| timewarp_flow(&frames[ga], &frames[gb], &pm));
                         (fg_flow, bg_flow)
                     };
-                    let fg = [add(&mut frames, fa), add(&mut frames, fb), fg_flow];
-                    let bg = [add(&mut frames, ga), add(&mut frames, gb), bg_flow];
+                    let fg = [fa, fb, fg_flow];
+                    let bg = [ga, gb, bg_flow];
                     TwStep::Layered { fg, bg, w: frac, show }
                 }
                 _ => TwStep::Motion { a: i0, b: i1, w: frac, flow: keyed(&mut flows, &frames) },
             }
         };
         steps.push((step, wgt));
+    }
+    if intern && external {
+        log::debug!("Timewarp: {} endpoint requests, {} source slots, {} plan images", requests.len(), times.len(), frames.len());
     }
     Some(TimewarpPlan { grid: fr.grid, frames, steps, flows: flows.into_iter().map(|(_, f)| f).collect(), pm })
 }
@@ -1219,6 +1229,89 @@ mod tests {
             let out = run_fx("ec.time.pixelmotionblur", &[], Image::filled(6, 4, [0.0, 0.0, 0.0, 1.0]), t, env);
             let shown = out.img.get(2, 2)[0] / 0.05;
             assert!((shown - n as f32).abs() < 0.5, "frame {n} is nearest source frame {n}, not {shown}");
+        }
+    }
+
+    #[test]
+    fn timewarp_interns_masked_endpoints_without_skipping_host_reads() {
+        #[derive(Default)]
+        struct Reads(std::sync::Mutex<Vec<(u64, f64)>>);
+        impl EffectHost for Reads {
+            fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn self_at(&self, t: f64, effects: usize) -> Option<Buf> {
+                assert_eq!(effects, 0);
+                self.0.lock().unwrap().push((0, t));
+                Sequence24.self_at(t, effects)
+            }
+            fn layer_at(&self, id: u64, t: f64, _: bool) -> Option<LayerPixels> {
+                let mut calls = self.0.lock().unwrap();
+                let first = calls.last().is_some_and(|(layer, _)| *layer == 0);
+                calls.push((id, t));
+                // The first matte is missing. Later successes at that time must not replace it.
+                if first {
+                    return None;
+                }
+                let a = calls.len() as f32 / 128.0;
+                let buf = Buf { img: Image::filled(6, 4, [a; 4]), offset: [0.0; 2], scale: 1.0 };
+                Some(LayerPixels { buf, size: [6.0, 4.0] })
+            }
+        }
+
+        let spec = crate::find("ec.time.timewarp").unwrap();
+        let size = [6.0, 4.0];
+        let mut params = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+        for (key, value) in [
+            ("adjustTimeBy", Value::Enum(1)),
+            ("sourceFrame", num(10.25)),
+            ("matteLayer", Value::Layer(Some(1))),
+            ("motionBlur/enableMotionBlur", Value::Bool(true)),
+            ("motionBlur/shutterControl", Value::Enum(1)),
+            ("motionBlur/shutterSamples", num(16.0)),
+        ] {
+            params.values.insert(key.into(), value);
+        }
+
+        for (method, show, warp) in [(2, 0, false), (2, 1, true), (1, 3, false), (0, 2, false)] {
+            params.values.insert("method".into(), Value::Enum(method));
+            params.values.insert("show".into(), Value::Enum(show));
+            params.values.insert("warpLayer".into(), Value::Layer(warp.then_some(2)));
+            // With Warp Layer span two pairs, sharing the middle frame across both roles.
+            params.values.insert("motionBlur/shutterAngle".into(), num(if warp { 540.0 } else { 180.0 }));
+            let build = |intern| {
+                let host = Reads::default();
+                let env = EffectEnv { host: Some(&host), frame_rate: 24.0, comp_time: 1.0, ..Default::default() };
+                let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env };
+                let plan = build_timewarp_plan(&ctx, intern).unwrap();
+                (plan, host.0.into_inner().unwrap())
+            };
+            let (reference, before) = build(false);
+            let (plan, after) = build(true);
+            let pairs = if warp { 2 } else { 1 };
+            let mut expected: Vec<_> = (10..=10 + pairs).map(|f| (0, f as f64 / 24.0)).collect();
+            for id in 1..=if warp { 2 } else { 1 } {
+                for f in 10..10 + pairs {
+                    expected.extend([f, f + 1].map(|n| (id, n as f64 / 24.0 + 1.0)).repeat(16 / pairs));
+                }
+            }
+            assert_eq!(before, expected);
+            assert_eq!(after, expected);
+            assert_eq!(plan.steps.len(), 16);
+            assert!(plan.frames.len() < reference.frames.len());
+            if method == 2 {
+                assert_eq!(reference.frames.len(), 16 * (2 + 4));
+                assert_eq!(plan.frames.len(), (pairs + 1) * 3);
+                assert_eq!(plan.flows.len(), 2);
+                let TwStep::Layered { fg, .. } = plan.steps[0].0 else { panic!("missing matte") };
+                assert_eq!(plan.frames[fg[0]].data[0][3], 0.0);
+                assert!(plan.frames[fg[1]].data[0][3] > 0.0);
+            }
+            let bits = |plan: &TimewarpPlan| plan.render_cpu().img.data.into_iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&plan), bits(&reference));
         }
     }
 
