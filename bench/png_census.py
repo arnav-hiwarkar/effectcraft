@@ -140,6 +140,8 @@ def analyze(trace, hashes):
     area = done["width"] * done["height"]
     require(total == len(hashes) and total > 0 and area > 0 and wall > 0, "invalid output")
     identical = {i for i in range(1, total) if hashes[i] == hashes[i - 1]}
+    if done.get("static_child") == "constant":
+        require(len(identical) == total - 1, "static child prediction disagrees with decoded PNGs")
     # An oracle with unlimited history can also catch returns after cuts.
     # This is a separate ceiling, never additive to adjacent repeats.
     seen = set()
