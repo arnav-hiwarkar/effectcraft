@@ -549,7 +549,13 @@ fn request(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> std::resul
     if codec == HardwareCodec::H264 && !matches!(om.h264_preset, H264Preset::Balanced | H264Preset::Auto) {
         return Err("the video helper cannot set the requested H.264 preset".into());
     }
-    if cx.sink.is_some() {
+    // Only the bounded, strict AVC comparison owns its sink through commit.
+    // Ordinary callbacks and cut intermediates remain file-only for helpers.
+    #[cfg(feature = "sealed-track")]
+    let private_capture = cx.sealing_avc;
+    #[cfg(not(feature = "sealed-track"))]
+    let private_capture = false;
+    if cx.sink.is_some() && !private_capture {
         return Err("hardware encoding writes to files only".into());
     }
     if cx.settings.field_render != FieldRender::Off {

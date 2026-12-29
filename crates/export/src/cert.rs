@@ -946,6 +946,35 @@ fn independent(layer: &Layer) -> bool {
     layer.has_video() && independent_settings(layer)
 }
 
+/// Keep the complete generated picture and each referenced solid in stack
+/// order. Only independent audio can be absent from this snapshot. Even an
+/// inactive layer must prove it cannot read the soundtrack or another file.
+#[cfg(feature = "sealed-track")]
+pub(crate) fn soundtrack_picture(job: &Job<'_>) -> Option<(Comp, Vec<effectcraft_project::Solid>)> {
+    let comp = job.project.comp(job.comp)?;
+    if !(1..=MAX_LAYERS).contains(&comp.layers.len()) || !generated_pixels(job, comp) {
+        return None;
+    }
+    let mut solids = Vec::new();
+    for (i, layer) in comp.layers.iter().enumerate() {
+        if comp.layers.iter().take(i).any(|other| other.id == layer.id) || !layer.effects()?.children.is_empty() {
+            return None;
+        }
+        if !soundtrack(job, layer) {
+            Source::solid(job, layer, true)?;
+            let LayerSource::Solid { item } = layer.source else { return None };
+            let ItemKind::Solid(solid) = &job.project.item(item)?.kind else { return None };
+            solids.push(solid.clone());
+        }
+    }
+    if solids.is_empty() {
+        return None;
+    }
+    let mut picture = comp.clone();
+    picture.layers.retain(|layer| matches!(layer.source, LayerSource::Solid { .. }));
+    Some((picture, solids))
+}
+
 fn independent_settings(layer: &Layer) -> bool {
     layer.track_matte.is_none() && !layer.switches.motion_blur && standalone_settings(layer)
 }

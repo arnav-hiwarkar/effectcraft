@@ -1,5 +1,8 @@
 //! Only an immutable movie produced by our independent AVC encoders can
 //! supply packets. A demuxer's sync flag cannot establish a closed group.
+#[cfg(feature = "sealed-track")]
+pub(crate) mod sealed;
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -55,6 +58,10 @@ impl Index {
     fn read(source: &Movie) -> Option<Self> {
         let movie = isobmff::open(source.movie.as_ref()).ok()?;
         let [track] = movie.tracks.as_slice() else { return None };
+        Self::from_track(source, track)
+    }
+
+    fn from_track(source: &Movie, track: &isobmff::Track) -> Option<Self> {
         let [entry] = track.entries.as_slice() else { return None };
         let CodecConfig::Avc(avc) = &entry.codec else { return None };
         let picture = crate::hardware::assembly_avc(avc, source.size)?;
@@ -114,9 +121,9 @@ impl AvcIntermediate {
         {
             return Err(ExportError::Unsupported("An AVC intermediate requires video-only RGB, an explicit preset and a private MP4 sink".into()));
         }
-        let source = Arc::new(Movie::capture(job, limit, Some(cuts), progress).await?);
+        let (source, _) = Movie::capture(job, limit, super::Capture::AvcCuts(cuts), progress).await?;
         let index = Index::read(&source).ok_or_else(|| io("AVC intermediate failed closed-group validation"))?;
-        Ok(Self { source, index: Arc::new(index) })
+        Ok(Self { source: Arc::new(source), index: Arc::new(index) })
     }
 
     /// Register these immutable bytes as footage at their native interpretation.
