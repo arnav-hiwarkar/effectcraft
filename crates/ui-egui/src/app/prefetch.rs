@@ -98,7 +98,7 @@ impl PlaybackPass<'_> {
 impl EffectcraftApp {
     /// RAM preview: advance at the preview's frame rate when frames are cached; otherwise hold
     /// and keep rendering ahead (the green cache bar fills, then playback runs in real time).
-    pub(super) fn advance_playback(&mut self, ctx: &egui::Context, scale: f64, now: f64, input_active: bool, cid: ItemId) {
+    pub(crate) fn advance_playback(&mut self, ctx: &egui::Context, scale: f64, now: f64, input_active: bool, cid: ItemId) {
         let Some(c) = self.session.project.comp_arc(cid) else { return };
         let fr = c.frame_rate;
         let plan = self.playback.plan.filter(|_| self.playback.playing);
@@ -208,7 +208,7 @@ impl EffectcraftApp {
             }
             all = false;
             if queued < ahead as usize {
-                self.request_frame(cid, f, scale);
+                self.request_frame_with(cid, f, scale, frames::Frames::request_playback);
                 queued += 1;
             }
         }
@@ -255,7 +255,7 @@ impl EffectcraftApp {
             }
             let Some(f) = frame(k) else { break };
             if uncached(f) {
-                self.request_frame(cid, f, scale);
+                self.request_frame_with(cid, f, scale, frames::Frames::request_playback);
                 queued += 1;
             }
         }

@@ -4952,3 +4952,154 @@ fn a_nested_alpha_matte_tracks_the_replacements_proxy() {
 fn a_nested_alpha_matte_tracks_opacity_on_a_replaced_audio_slot() {
     check_replacement_matte(true);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn foreground_reserve_only_serves_the_current_playback_grid() {
+    let (mut frames, src, series, opts, _, _) = disk_fixture(&[]);
+    frames.set_remote(None);
+    frames.playback_reserve = true;
+    // Hold dispatch so the next suspension sweep sees the queued job.
+    frames.queue.lock().unwrap().idle_lanes.clear();
+    let cid = ItemId(series.comp);
+    let head = Playhead { series, step: 2, ..playhead(0, false) };
+    frames.set_playhead(Some(head));
+    frames.suspend_background(true);
+    let next = FrameKey { frame: 2, ..series };
+    let request = |key: FrameKey| frames.request_playback(&src, key, cid, src.project.comp(cid).unwrap().frame_rate.tick_of(key.frame), opts);
+    frames.request_background(&src, next, cid, Tick::ZERO, opts);
+    frames.request(&src, next, cid, Tick::ZERO, opts);
+    request(FrameKey { frame: 1, ..series });
+    request(FrameKey { revision: series.revision + 1, ..next });
+    request(FrameKey { scale: 500, ..next });
+    assert_eq!(frames.inflight(), 0);
+    request(next);
+    request(FrameKey { frame: 4, ..series });
+    frames.suspend_background(true);
+    assert_eq!(frames.inflight(), 1);
+    assert!(frames.inflight.lock().unwrap().contains(&next));
+    frames.set_playhead(None);
+    assert_eq!(frames.inflight(), 0, "stop must revoke queued playback");
+    frames.set_playhead(Some(head));
+    request(next);
+    {
+        let mut q = frames.queue.lock().unwrap();
+        let job = q.jobs.pop().unwrap();
+        q.running.insert(job.key);
+    }
+    request(FrameKey { frame: 4, ..series });
+    assert_eq!(frames.inflight(), 1, "dispatch must not free the slot");
+    frames.worker().release(next, false, false);
+    request(next);
+    assert_eq!(frames.inflight(), 1, "a failed frame can be retried");
+    frames.set_playhead(None);
+    request(next);
+    assert_eq!(frames.inflight(), 0);
+    frames.suspend_background(false);
+    frames.request(&src, next, cid, src.project.comp(cid).unwrap().frame_rate.tick_of(next.frame), opts);
+    wait_for_renders(&frames);
+    assert!(frames.is_cached(&next));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn foreground_reserve_completes_cache_first_while_export_stays_paused() {
+    use effectcraft_engine::project::render_queue::OutputFormat;
+    use effectcraft_engine::{ExportJob, ExportResult, Exporter, Session};
+    use effectcraft_host::FileExporter;
+    use serde_json::json;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    // Stop at a real GIF writer checkpoint with the export window still live.
+    struct Gate(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl Exporter for Gate {
+        fn formats(&self) -> Vec<OutputFormat> {
+            FileExporter::default().formats()
+        }
+
+        fn export(&self, job: &ExportJob, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            let mut first = true;
+            FileExporter::default().export(job, &mut |done, total| {
+                if first && done > 0 {
+                    first = false;
+                    self.0.send(()).unwrap();
+                    self.1.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+                }
+                progress(done, total)
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.gif");
+    let (entered, ready) = mpsc::channel();
+    let (advance, gate) = mpsc::channel();
+    let mut s = Session::default();
+    s.exporter = Some(Arc::new(FileExporter::default()));
+    s.execute("comp.new", json!({"width": 32, "height": 18, "duration": 1, "frameRate": 12})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let layer = s.execute("layer.newSolid", json!({"width": 4, "height": 4, "color": "#ff0000"})).unwrap()["layer"].clone();
+    for (time, x) in [(0, 4), (1, 28)] {
+        s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": time, "value": [x, 9]})).unwrap();
+    }
+    s.execute("playback.settings.set", json!({"shortcut":"spacebar", "cacheBeforePlayback":true, "range":"entireDuration", "playFrom":"rangeStart"})).unwrap();
+    let control = dir.path().join("control.gif");
+    s.execute("renderQueue.add", json!({"format":"gif", "output":control})).unwrap();
+    s.execute("renderQueue.render", json!({"wait":true})).unwrap();
+    s.exporter = Some(Arc::new(Gate(entered, Mutex::new(gate))));
+    s.execute("renderQueue.add", json!({"format":"gif", "output":path})).unwrap();
+    let mut app = crate::EffectcraftApp::new(s);
+    app.session.execute("renderQueue.render", json!({"wait":false})).unwrap();
+    ready.recv_timeout(Duration::from_secs(20)).unwrap();
+    app.session.execute("renderQueue.pause", json!({})).unwrap();
+    advance.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !app.session.render_progress().unwrap().paused {
+        assert!(app.session.is_rendering() && Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+
+    let ctx = egui::Context::default();
+    app.play(0.0);
+    let plan = app.playback.plan.unwrap();
+    let series = app.frame_series(cid, 1.0);
+    let tick = |app: &mut crate::EffectcraftApp, now| {
+        app.frames.suspend_background(app.session.is_rendering());
+        app.advance_playback(&ctx, 1.0, now, false, cid);
+    };
+    app.frames.playback_reserve = false;
+    app.request_frame_urgent(cid, plan.first, 1.0);
+    wait_for_renders(&app.frames);
+    for now in [0.0, 3.0, 11.0] {
+        tick(&mut app, now);
+        assert!(app.playback.caching && app.playback.waiting);
+        assert_eq!(&*app.frames.cached_snapshot(&series), &[plan.first]);
+        assert_eq!(app.frames.inflight(), 0);
+    }
+
+    // Drive each lane completion explicitly, without resuming the export.
+    app.frames.playback_reserve = true;
+    app.frames.queue.lock().unwrap().idle_lanes.clear();
+    let worker = app.frames.worker();
+    let rate = app.session.project.comp(cid).unwrap().frame_rate;
+    for frame in plan.frames().skip(1) {
+        tick(&mut app, 12.0);
+        assert_eq!(app.frames.inflight(), 1);
+        assert!(worker.run_next(Some(0)));
+        let key = FrameKey { frame, ..series };
+        let FrameImage::Cpu(actual) = app.frames.get(&key).unwrap() else { panic!("expected CPU frame") };
+        let fresh = Renderer::new(&app.session.project, &effectcraft_engine::render::NoFootage, app.frame_opts(cid, 1.0)).comp_frame(cid, rate.tick_of(frame));
+        assert_eq!(actual.pixels, to_color_image(&fresh).pixels, "frame {frame}");
+    }
+    tick(&mut app, 13.0);
+    assert!(app.playback.playing && !app.playback.caching && !app.playback.waiting);
+    assert_eq!(app.playback.plan, Some(plan));
+    assert!(app.session.render_progress().unwrap().paused);
+    app.session.execute("renderQueue.resume", json!({})).unwrap();
+    while app.session.is_rendering() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    app.session.poll_render();
+    assert_eq!(std::fs::read(path).unwrap(), std::fs::read(control).unwrap());
+}

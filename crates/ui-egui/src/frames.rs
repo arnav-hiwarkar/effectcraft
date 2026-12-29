@@ -257,6 +257,12 @@ pub struct Playhead {
 }
 
 impl Playhead {
+    // Distance alone rounds down between skipped frames. Admission also requires
+    // the exact revision, which cache equality deliberately ignores.
+    fn reaches(&self, key: &FrameKey) -> bool {
+        self.series.revision == key.revision && self.ahead(key).is_some() && (key.frame - self.start) % self.step.max(1) == 0
+    }
+
     /// How many frames the preview shows before it reaches `k` (0: on screen); `None` for
     /// frames it doesn't reach (other series, outside the range, behind it without looping).
     pub fn ahead(&self, k: &FrameKey) -> Option<i64> {
@@ -890,6 +896,10 @@ pub struct Frames {
     /// remote/test renderers.
     remote_set: Arc<AtomicBool>,
     remote_busy: Arc<Mutex<usize>>,
+    /// EFFECTCRAFT_PLAYBACK_QUEUE_RESERVE=1 admits one native playback miss
+    /// during export. This bounds concurrent claims only. Preview cache limits
+    /// still apply and the encoder can retain its own buffers while paused.
+    playback_reserve: bool,
     /// Disk keys [`Frames::persist_missing`] is converting (the disk cache tracks them once
     /// queued, so an evicted or refused frame is written again).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1027,6 +1037,7 @@ impl Frames {
             remote: None,
             #[cfg(not(target_arch = "wasm32"))]
             remote_set: Arc::default(),
+            playback_reserve: cfg!(not(target_arch = "wasm32")) && std::env::var("EFFECTCRAFT_PLAYBACK_QUEUE_RESERVE").is_ok_and(|v| v == "1"),
             remote_busy: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             persisted: Arc::default(),
@@ -1713,6 +1724,13 @@ impl Frames {
         #[cfg(not(target_arch = "wasm32"))]
         let moved = q.playhead.is_some() != playhead.is_some();
         q.playhead = playhead;
+        // A stopped or replaced plan must not send its reserved job to the paused pool.
+        if q.background_suspended
+            && self.playback_reserve
+            && let Ok(mut inf) = self.inflight.lock()
+        {
+            drop_jobs(&mut q, &mut inf, |j| !j.urgent && !playhead.is_some_and(|p| p.reaches(&j.key)), |_| false);
+        }
         // (called once per frame of the window while a preview plays)
         let more_gpu = q.ui_frame(playhead.map(|_| web_time::Instant::now()));
         if let Some(p) = playhead
@@ -1796,6 +1814,11 @@ impl Frames {
         self.request_with(src, key, comp, t, opts, Want::Prefetch);
     }
 
+    /// The active preview's range walk, distinct from idle and passive viewers.
+    pub(crate) fn request_playback(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
+        self.request_with(src, key, comp, t, opts, Want::Playback);
+    }
+
     /// Queue a frame nobody waits for (Cache Frames When Idle): as [`Frames::request`], but it
     /// renders on a lane, one thread, and leaves the pool to the viewer's frame (see
     /// [`Queue::idle_lanes`]).
@@ -1871,8 +1894,15 @@ impl Frames {
     /// finish normally; cached frames and explicit viewer requests remain available.
     pub fn suspend_background(&self, suspended: bool) {
         let Ok(mut q) = self.queue.lock() else { return };
+        // On entry drain the ordinary backlog. During suspension the only new
+        // nonurgent job allowed is the single playback miss. Repeated UI ticks
+        // must leave it queued until its lane starts.
+        let keep_playback = q.background_suspended && self.playback_reserve && q.playhead.is_some();
         q.background_suspended = suspended;
-        if suspended && let Ok(mut inf) = self.inflight.lock() {
+        if suspended
+            && !keep_playback
+            && let Ok(mut inf) = self.inflight.lock()
+        {
             drop_jobs(&mut q, &mut inf, |j| !j.urgent, |_| false);
         }
     }
@@ -1923,10 +1953,33 @@ impl Frames {
         if cached {
             return;
         }
-        if q.background_suspended && !urgent {
-            return;
+        let reserved = q.background_suspended && !urgent;
+        if reserved {
+            if want != Want::Playback {
+                return;
+            }
+            let refusal = if !self.playback_reserve {
+                Some("disabled")
+            } else if !q.playhead.is_some_and(|p| p.reaches(&key)) {
+                Some("outside playback")
+            } else if self.remote.is_some() || q.lanes == 0 {
+                Some("no local lane")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                log::trace!("export playback frame={} refused={reason}", key.frame);
+                return;
+            }
         }
         let Ok(mut inf) = self.inflight.lock() else { return };
+        // The in-flight set spans queueing through cache publication or
+        // failure. Claim under the same locks as a normal frame request.
+        if reserved && !inf.is_empty() {
+            log::trace!("export playback frame={} refused=busy", key.frame);
+            return;
+        }
+        let want = if want == Want::Playback { Want::Prefetch } else { want };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len() + q.requeue.len();
         q.jobs.retain(|j| j.key.revision >= key.revision);
@@ -2057,6 +2110,9 @@ impl Frames {
         #[cfg(not(target_arch = "wasm32"))]
         let on_lane = q.on_lane(&job);
         q.jobs.push(job);
+        if reserved {
+            log::trace!("export playback frame={} admitted", key.frame);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if on_lane {
             self.start_lanes(&mut q, 1);
@@ -2738,6 +2794,7 @@ fn gpu_attempt<T>(gpu: &Gpu, render: impl FnOnce() -> T) -> Result<T, GpuAttempt
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Want {
     Viewer,
+    Playback,
     Prefetch,
     Background,
     /// The side pane at this layout position (see [`Frames::request_pane`]).

@@ -376,7 +376,7 @@ impl EffectcraftApp {
         }
     }
 
-    fn request_frame_with(
+    pub(super) fn request_frame_with(
         &self,
         comp: ItemId,
         frame: i64,
