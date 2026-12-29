@@ -267,12 +267,21 @@ impl EffectcraftApp {
             None => 0,
         };
         let mut slots = (ahead as usize).saturating_sub(queued);
+        let mut first_request = None;
         for k in first..(first + ahead * 3).min(fit_ahead) {
             if slots == 0 || !video {
                 break;
             }
             let Some(f) = frame(k) else { break };
             if uncached(f) {
+                // Joins no longer spend slots. Stop when a short loop repeats
+                // the first request from this same cache snapshot.
+                if self.frames.prefetch_admissions {
+                    if first_request == Some(f) {
+                        break;
+                    }
+                    first_request.get_or_insert(f);
+                }
                 slots = self.remaining_prefetch(slots, self.request_frame(cid, f, scale));
             }
         }
