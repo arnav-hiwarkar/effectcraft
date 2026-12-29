@@ -41,6 +41,23 @@ columns separately show maximum peaks. A missing or rejected case withholds
 all aggregates. Runs below five pairs are screens. Keep compressed-only and
 full-corpus summaries separate.
 
+## Shadow check for repeat exports
+
+Run this opt-in check with one EffectCraft CLI build and two fixed projects containing
+the same length composition and a visible picture edit. Supply the coded size and
+frame count. Keep external media unchanged throughout the run.
+
+```sh
+python3 -B bench/export-pair/repeat_shadow.py "$CLI" seed.ecproj edit.ecproj --comp Main --size 1920 1080 --frames 60
+```
+
+The check renders silent CPU H.264 movies in a temporary directory. For each project
+it compares a fresh export with the first export into a shared private cache and an
+unchanged repeat. It requires identical decoded pictures and file hashes, zero
+encoded frames reused on the first export of each version and full reuse on both
+repeats. A mismatch reports the first zero-based frame index when pictures differ.
+This checks one cache history and makes no speed or audio claim.
+
 ## Diagnosing a changed Main10 sample
 
 Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.
