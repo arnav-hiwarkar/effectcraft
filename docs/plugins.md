@@ -184,6 +184,22 @@ author, source, params}]}`.
   plug-in gets one instance per thread).
 * A failed render (an error code, a trap, running out of fuel) leaves the frame unchanged.
 
+### Measuring repeated WebAssembly calls
+
+Set `EFFECTCRAFT_WASM_JIT_CENSUS=1` before loading a module on desktop or CLI. This optional
+diagnostic leaves wasmi in charge of every render. It writes cumulative `wasm_jit_census`
+lines to stderr at load and after each render attempt. Capture one job per process. For each
+anonymous `load`, use the largest `attempts` value because workers can finish out of order.
+The ABI, successful nonempty (`ok`) and empty renders, setup failures, traps, nonzero returns
+(`errors`) and readback failures describe that load only. Previewing again starts a new load.
+
+`eligible_repeats` is an optimistic count of successful nonempty calls after the first.
+Any failure or missing fuel sample clears it for the entire load, including later retries.
+It cannot establish safe compilation or guest statelessness. `guest_ns` and `guest_fuel`
+sum all render exports, including failed calls, excluding allocation, neighbour fetches and
+pixel transfers. Concurrent times overlap. Measure whole export time separately with the
+diagnostic off. The counters retain no pixels, parameters, module names or paths.
+
 ### The manifest
 
 Every plug-in describes itself with a JSON manifest:
