@@ -1235,7 +1235,10 @@ impl GpuContext {
             pool,
             staging: Default::default(),
             transfers: Default::default(),
-            placement: crate::placement::Placement::from_flag(std::env::var_os("EFFECTCRAFT_GPU_PLACEMENT").as_deref()),
+            placement: crate::placement::Placement::from_flags(
+                std::env::var_os("EFFECTCRAFT_GPU_PLACEMENT").as_deref(),
+                std::env::var_os("EFFECTCRAFT_GPU_CLASSIC_OVERLAP").as_deref(),
+            ),
             ahead: Default::default(),
             damage: (!cfg!(target_arch = "wasm32") && damage.as_ref().is_none_or(|v| v == "1")).then(Default::default),
             damage_export_only: damage.is_none(),
@@ -1953,7 +1956,7 @@ impl GpuContext {
     }
 
     /// Cumulative GPU walk placement across all users of this context. Disabled
-    /// unless EFFECTCRAFT_GPU_PLACEMENT=1 at context construction.
+    /// unless EFFECTCRAFT_GPU_PLACEMENT or EFFECTCRAFT_GPU_CLASSIC_OVERLAP is 1 at context construction.
     pub fn placement_stats(&self) -> Option<crate::placement::PlacementStats> {
         self.placement.snapshot()
     }

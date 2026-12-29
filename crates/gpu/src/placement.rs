@@ -30,6 +30,12 @@ pub struct PlacementStats {
     pub canvas_3d: u64,
     pub canvas_adjustment: u64,
     pub canvas_hdr: u64,
+    /// Runs rejected by the original Classic 3D fragment bound.
+    pub classic_over_limit: u64,
+    /// Of those, runs proved safe by the optional pixel depth check.
+    pub classic_within_limit: u64,
+    /// Of those, runs reaching dispatch after all other admission checks.
+    pub classic_dispatched: u64,
 }
 
 pub(crate) enum Canvas {
@@ -39,7 +45,10 @@ pub(crate) enum Canvas {
 }
 
 #[derive(Default)]
-pub(crate) struct Placement(Option<Box<Mutex<PlacementStats>>>);
+pub(crate) struct Placement {
+    stats: Option<Box<Mutex<PlacementStats>>>,
+    classic_overlap: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct Stack {
@@ -58,12 +67,29 @@ impl Stack {
 }
 
 impl Placement {
-    pub fn from_flag(flag: Option<&OsStr>) -> Self {
-        Self((flag == Some(OsStr::new("1"))).then(Default::default))
+    pub fn from_flags(trace: Option<&OsStr>, overlap: Option<&OsStr>) -> Self {
+        let on = Some(OsStr::new("1"));
+        let classic_overlap = overlap == on;
+        Self { stats: (classic_overlap || trace == on).then(Default::default), classic_overlap }
+    }
+
+    pub fn recheck_classic(&self, fits: impl FnOnce() -> bool) -> bool {
+        let admitted = self.classic_overlap && fits();
+        if let Some(mut stats) = self.totals() {
+            stats.classic_over_limit = stats.classic_over_limit.saturating_add(1);
+            stats.classic_within_limit = stats.classic_within_limit.saturating_add(u64::from(admitted));
+        }
+        admitted
+    }
+
+    pub fn classic_dispatch(&self) {
+        if let Some(mut stats) = self.totals() {
+            stats.classic_dispatched = stats.classic_dispatched.saturating_add(1);
+        }
     }
 
     fn totals(&self) -> Option<std::sync::MutexGuard<'_, PlacementStats>> {
-        Some(self.0.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner))
+        Some(self.stats.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub fn snapshot(&self) -> Option<PlacementStats> {
@@ -71,7 +97,7 @@ impl Placement {
     }
 
     pub fn begin(&self) -> Option<Stack> {
-        self.0.as_ref().map(|_| Stack::default())
+        self.stats.as_ref().map(|_| Stack::default())
     }
 
     pub fn finish(&self, stack: Stack, ready: bool) {
@@ -110,7 +136,7 @@ mod tests {
     #[test]
     fn placement_requires_explicit_opt_in() {
         for flag in [None, Some(OsStr::new("0")), Some(OsStr::new("true"))] {
-            let p = Placement::from_flag(flag);
+            let p = Placement::from_flags(flag, None);
             assert!(p.begin().is_none());
             p.canvas(Canvas::Hdr);
             assert!(p.snapshot().is_none());
@@ -118,8 +144,23 @@ mod tests {
     }
 
     #[test]
+    fn tracing_alone_never_retries_classic_and_later_vetoes_do_not_count_as_dispatches() {
+        let on = Some(OsStr::new("1"));
+        let trace = Placement::from_flags(on, None);
+        assert!(!trace.recheck_classic(|| panic!("trace changed admission")));
+        assert_eq!(trace.snapshot().unwrap().classic_over_limit, 1);
+        let trial = Placement::from_flags(None, on);
+        assert!(!trial.recheck_classic(|| false));
+        assert!(trial.recheck_classic(|| true)); // later atlas refusal
+        assert!(trial.recheck_classic(|| true));
+        trial.classic_dispatch();
+        let s = trial.snapshot().unwrap();
+        assert_eq!((s.classic_over_limit, s.classic_within_limit, s.classic_dispatched), (3, 2, 1));
+    }
+
+    #[test]
     fn overlapping_stacks_keep_analysis_reads_and_declines_separate() {
-        let p = Placement::from_flag(Some(OsStr::new("1")));
+        let p = Placement::from_flags(Some(OsStr::new("1")), None);
         let mut resident = p.begin().unwrap();
         let mut analysis = p.begin().unwrap();
         let mut declined = p.begin().unwrap();

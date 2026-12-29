@@ -15,9 +15,7 @@ use effectcraft_render::three_d::{LightState, Matte3d, PlaneGeo, Run3d};
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops::mode_id;
 
-/// Fragments kept per pixel (`MAX_FRAGS` in the shader). Runs that could stack more planes on
-/// one pixel render on the CPU.
-const MAX_FRAGS: usize = 32;
+pub(crate) mod overlap;
 
 /// Little-endian words for the shader's storage structs.
 #[derive(Default)]
@@ -290,9 +288,11 @@ pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage)
     if boxes.is_empty() {
         return Some(canvas.clone());
     }
-    if max_overlap(&boxes) > MAX_FRAGS
-        || run.planes.iter().any(|p| p.winv.0[3] != [0.0, 0.0, 0.0, 1.0] || p.geos.iter().any(|g| g.world.0[3] != [0.0, 0.0, 0.0, 1.0]))
-    {
+    let retry = max_overlap(&boxes) > overlap::MAX_FRAGS;
+    if retry && !e.g.placement.recheck_classic(|| overlap::fits(&boxes, (w, h))) {
+        return None;
+    }
+    if run.planes.iter().any(|p| p.winv.0[3] != [0.0, 0.0, 0.0, 1.0] || p.geos.iter().any(|g| g.world.0[3] != [0.0, 0.0, 0.0, 1.0])) {
         return None;
     }
     let limits = e.g.device.limits();
@@ -367,6 +367,9 @@ pub(crate) fn draw_run<M: Matte>(e: &mut Enc, run: &Run3d<M>, canvas: &GpuImage)
         (w.div_ceil(16), h.div_ceil(16)),
         Some([&pb, &gb, &lb, &cb]),
     );
+    if retry {
+        e.g.placement.classic_dispatch();
+    }
     Some(out)
 }
 
