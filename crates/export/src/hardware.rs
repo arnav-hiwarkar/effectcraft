@@ -920,6 +920,17 @@ impl Hardware<'_> {
         self.job.prefers_early_submit()
     }
 
+    pub(crate) fn evidence(&self) -> crate::render_queue::EncoderEvidence {
+        use crate::render_queue::EncoderEvidence;
+        if self.job.on_hardware() {
+            EncoderEvidence::HardwareSessionReported
+        } else if self.job.uses_hardware_api() {
+            EncoderEvidence::HardwareApiOnly
+        } else {
+            EncoderEvidence::External
+        }
+    }
+
     pub(crate) fn receipt(&self) -> Receipt {
         let what = if self.job.on_hardware() {
             "hardware encoder"

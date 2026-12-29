@@ -9,6 +9,7 @@ mod hold;
 mod intel;
 mod intent;
 mod nvenc;
+mod requirement;
 #[cfg(target_os = "linux")]
 mod software;
 #[cfg(target_os = "linux")]
@@ -33,6 +34,7 @@ use effectcraft_helper_host::video::client::{EncodeParams, EncodedPacket, Opened
 use effectcraft_helper_host::video::vt::Point;
 use effectcraft_helper_host::video::wire::{Codec, Colour, ColourRange, HELPER_ARG, NvencCq};
 
+use self::requirement::Requirement;
 use crate::FileExporter;
 
 /// The most an export's exchange file may take: two pictures with room for their packets, and the
@@ -385,7 +387,7 @@ impl std::str::FromStr for VideoAdapter {
 pub struct VideoHelperEncoder {
     // Set only by the trusted installed-fleet loader.
     automatic_history: bool,
-    require_api: bool,
+    requirement: Requirement,
     adapters: Vec<VideoAdapter>,
     pub options: Options,
     /// Restrict helper admission to direct imports from the render device.
@@ -425,7 +427,7 @@ impl VideoHelperEncoder {
         Self {
             adapters,
             automatic_history: false,
-            require_api: false,
+            requirement: Requirement::Optional,
             require_device_surface: std::env::var_os("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE").is_some_and(|v| v == "1"),
             options: Options { load_timeout, ..Options::default() },
             start_timeout: Duration::from_secs(30),
@@ -448,7 +450,7 @@ fn failure(e: VideoError) -> ExportError {
 
 impl HardwareVideo for VideoHelperEncoder {
     fn requires_hardware_api(&self) -> bool {
-        self.require_api
+        !self.requirement.allows_fallback()
     }
 
     fn prefer_complete_history(&self) -> bool {
@@ -668,9 +670,8 @@ impl VideoHelperEncoder {
         if adapter.movie_hold {
             job.description.push_str(&format!(", one raw movie input requested for {} matching frames", r.frames));
         }
-        if self.require_api {
-            job.description.push_str(", hardware API required by operator");
-        }
+        let requirement = self.requirement.check(job.uses_hardware_api(), job.on_hardware()).map_err(|why| HardwareRefusal::Declined(why.into()))?;
+        job.description.push_str(requirement);
         if adapter.calibration.is_some() {
             job.description.push_str(", automatic selection with installed BD-rate calibration");
         }
@@ -1270,9 +1271,17 @@ impl HardwareExporter {
         if hardware.adapters.is_empty() || hardware.adapters.iter().any(|a| !a.probe || a.provider.is_none()) {
             return Err("hardware encoding requires a named live probe adapter".into());
         }
-        hardware.require_api = true;
+        hardware.requirement = Requirement::Api;
         hardware.fallback_history = false;
         Ok(Self::new(hardware))
+    }
+
+    /// Forced Hardware also needs the encoder's session readback. A bridge
+    /// that can only prove which API it requested may still run in API mode.
+    pub fn confirmed(hardware: VideoHelperEncoder) -> Result<Self, String> {
+        let mut exporter = Self::required(hardware)?;
+        exporter.hardware.requirement = Requirement::Session;
+        Ok(exporter)
     }
 
     pub fn new(hardware: VideoHelperEncoder) -> Self {
@@ -1323,7 +1332,7 @@ impl Exporter for HardwareExporter {
         self.files.fanout_with(job, followers, Some(&movie), progress)
     }
     fn export_async<'a>(&'a self, job: &'a ExportJob<'a>, progress: &'a mut dyn FnMut(u64, u64) -> bool) -> LocalFuture<'a, Result<ExportResult, String>> {
-        if self.hardware.require_api && (job.staged_timeline || !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc)) {
+        if self.hardware.requires_hardware_api() && (job.staged_timeline || !matches!(job.item.output.format, OutputFormat::H264 | OutputFormat::Hevc)) {
             return Box::pin(async { Err("hardware encoding requires a final H.264 or HEVC movie".into()) });
         }
         // Automatic selection must not replace an explicit request for

@@ -155,8 +155,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            anyway (it fails with exit 1 otherwise)
                                            --video-encoder selects the encoder independently of --gpu. Auto uses
                                            calibrated bundled helpers when available. Software uses built-in codecs.
-                                           Hardware prefers explicit live-probe helpers for H.264 or HEVC bitrate
-                                           output. Quality may differ. Software fallback is possible before input.
+                                           Hardware requires a confirmed hardware session for H.264 or HEVC bitrate
+                                           output. API-only bridges fail. Quality may differ. No software fallback.
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
                                            AV1 output (up to five). vt uses the separate macOS prototype. nvenc, amf,
                                            qsv and vaapi need external video protocol adapters. On Linux, svt-av1,
@@ -1258,9 +1258,6 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         if !adapters.iter().all(VideoAdapter::requires_hardware_probe) {
             return usage_err("--video-encoder hardware requires a live hardware probe for every helper, for example nvenc-probe=ABSOLUTE_PATH");
         }
-        if !args.flag("--require-hardware") {
-            note!("Hardware encoding requested. Quality may differ and software may take over before input.");
-        }
     }
     let mut encoder = VideoHelperEncoder::from_adapters(adapters).map_err(Failure::Usage)?;
     if !points.is_empty() {
@@ -1274,7 +1271,11 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         let Ok(q @ 1..=1000) = point.parse::<u16>() else { return usage_err("--vt-quality-permille must be an integer from 1 to 1000") };
         encoder.vt_quality_permille = Some(q);
     }
-    let exporter = if args.flag("--require-hardware") {
+    let exporter = if choice == Choice::Hardware {
+        let confirmed = HardwareExporter::confirmed(encoder).map_err(Failure::Usage)?;
+        note!("Hardware session required. Software fallback disabled. Quality parity is unverified.");
+        confirmed
+    } else if args.flag("--require-hardware") {
         if format == Some(OutputFormat::Av1) || control == Some(RateControlMode::Quality) || encoder.vt_quality_permille.is_some() {
             return usage_err("--require-hardware needs H.264 or HEVC bitrate output");
         }
@@ -1485,6 +1486,9 @@ fn render_receipt(
         receipt["requireHardwareApi"] = json!(true);
     } else if let Some(choice) = args.opt("--video-encoder") {
         receipt["requestedVideoEncoder"] = json!(choice);
+    }
+    if args.opt("--video-encoder") == Some("hardware") {
+        receipt["requireHardwareSession"] = json!(true);
     }
     memory::finish(&mut receipt, args)?;
     if let Some((name, item)) = pending {
@@ -2369,6 +2373,7 @@ mod tests {
             let receipt = render_receipt(&session, &args, &Default::default(), false, std::time::Instant::now(), None).map_err(Failure::message).unwrap();
             assert_eq!(receipt["requestedVideoEncoder"], "hardware");
             assert_eq!(receipt["requireHardwareApi"] == true, options.contains(&"--require-hardware"));
+            assert_eq!(receipt["requireHardwareSession"] == true, options.contains(&"--video-encoder"));
         }
     }
 

@@ -1737,8 +1737,31 @@ pub struct WallForecast {
     pub predicted_wall_seconds: f64,
 }
 
+/// What the first external encoder established at open, even if a later
+/// retry or a complete software cache hit changed the final movie choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderEvidence {
+    Declined,
+    External,
+    HardwareApiOnly,
+    HardwareSessionReported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EncoderAttempt {
+    pub evidence: EncoderEvidence,
+    /// Includes request validation, resource admission and all provider probes.
+    pub open_seconds: f64,
+    /// Elapsed from open through teardown if the first input was refused
+    /// before dispatch. Includes open_seconds and any speculative rendering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discarded_seconds: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MovieReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_attempt: Option<EncoderAttempt>,
     pub content: MovieContent,
     pub choice: EncoderChoice,
     #[serde(skip_serializing_if = "Option::is_none")]

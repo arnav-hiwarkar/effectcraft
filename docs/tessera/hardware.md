@@ -6,8 +6,9 @@ For an H.264 or HEVC bitrate movie, add `--require-hardware` to a render
 with a trusted live probe such as `--video-helper qsv-probe=/absolute/path/to/helper`.
 Every candidate must use a named probe. The host tries them in order.
 If none opens, or the first input fails before dispatch, the job fails
-and leaves any previous movie intact. Without this flag, explicit helpers
-retain their usual pre-input software fallback. GPU compositing is independent.
+and leaves any previous movie intact. [Forced Hardware](../hardware-media-engine.md#choosing-a-video-encoder-for-a-cli-render)
+also requires session confirmation. Explicit helpers retain pre-input
+software fallback when neither option is supplied. GPU compositing is independent.
 
 This requires the API, not a performance or quality result. A process bridge
 can verify probe packets without confirming physical engine use. Check the
