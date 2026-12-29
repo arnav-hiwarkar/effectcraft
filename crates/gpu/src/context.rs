@@ -1,5 +1,6 @@
 //! Device, pipelines, textures, uploads and readback.
 
+mod compound;
 mod metal;
 
 use std::borrow::Cow;
@@ -864,6 +865,7 @@ pub struct GpuContext {
     pub(crate) median_kernel: crate::fx_noise::MedianKernel,
     bgl: wgpu::BindGroupLayout,
     bgl_ext: wgpu::BindGroupLayout,
+    pub(crate) direct_blur_map: Option<compound::DirectMap>,
     /// Each of `FAMILIES`' modules, built with its first kernel; and their group 0 layout.
     modules: Vec<std::sync::OnceLock<Result<wgpu::ShaderModule, String>>>,
     layout: wgpu::PipelineLayout,
@@ -1207,7 +1209,9 @@ impl GpuContext {
         // Native exports can use the submitted stack automatically. An
         // explicit 1 also enables preview reuse, any other value opts out.
         let damage = std::env::var_os("EFFECTCRAFT_GPU_DAMAGE");
+        let direct_blur_map = std::env::var_os("EFFECTCRAFT_GPU_DIRECT_BLUR_MAP").is_some_and(|v| v == "1").then(|| compound::DirectMap::new(device.limits()));
         Ok(GpuContext {
+            direct_blur_map,
             device,
             queue,
             name,
@@ -1826,6 +1830,7 @@ impl GpuContext {
             median_kernel: self.median_kernel,
             bgl: self.bgl.clone(),
             bgl_ext: self.bgl_ext.clone(),
+            direct_blur_map: self.direct_blur_map.clone(),
             modules: self.modules.clone(),
             layout: self.layout.clone(),
             layout_ext: self.layout_ext.clone(),
@@ -2512,12 +2517,37 @@ impl<'g> Enc<'g> {
         groups: (u32, u32),
         ext: Option<[&wgpu::Buffer; 4]>,
     ) {
-        let KernelImages { src, aux, out } = images;
         let g = self.g;
         let Some(pipe) = g.pipeline(entry) else {
             self.missing = true;
             return;
         };
+        let bg_ext = ext.map(|b| {
+            g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &g.bgl_ext,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: b[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: b[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: b[2].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: b[3].as_entire_binding() },
+                ],
+            })
+        });
+        self.dispatch_bound((entry, pipe), p, images, data, groups, bg_ext.as_ref());
+    }
+
+    fn dispatch_bound(
+        &mut self,
+        (entry, pipe): (&str, &wgpu::ComputePipeline),
+        p: &Params,
+        images: KernelImages<'_>,
+        data: Option<&wgpu::Buffer>,
+        groups: (u32, u32),
+        bg_ext: Option<&wgpu::BindGroup>,
+    ) {
+        let g = self.g;
+        let KernelImages { src, aux, out } = images;
         let ub = g.buffer_init(None, &p.bytes(), wgpu::BufferUsages::UNIFORM);
         let sv = src.texture.create_view(&Default::default());
         let av = aux.map(|a| a.texture.create_view(&Default::default()));
@@ -2533,25 +2563,13 @@ impl<'g> Enc<'g> {
                 wgpu::BindGroupEntry { binding: 4, resource: data.unwrap_or(&g.dummy_buf).as_entire_binding() },
             ],
         });
-        let bg_ext = ext.map(|b| {
-            g.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &g.bgl_ext,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: b[0].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: b[1].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: b[2].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: b[3].as_entire_binding() },
-                ],
-            })
-        });
         let imgs: Vec<&GpuImage> = [Some(src), aux, Some(out)].into_iter().flatten().collect();
         let enc = self.record(&imgs);
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(entry), timestamp_writes: None });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &bg, &[]);
-            if let Some(b) = &bg_ext {
+            if let Some(b) = bg_ext {
                 pass.set_bind_group(1, b, &[]);
             }
             pass.dispatch_workgroups(groups.0.max(1), groups.1.max(1), 1);
@@ -2981,6 +2999,7 @@ fn gpu_plan_declines_before_upload_then_runs_the_next_legal_blur() {
 
     let Some(shared) = crate::tests::gpu() else { return };
     let mut ctx = shared.context().without_kernel("classic3d");
+    ctx.direct_blur_map = None;
     // Exercise the UHD boundary at tiny sizes. Both maps have a 32-pixel stride,
     // but only the first fits the simulated device's 30-row binding.
     ctx.upload_staging = crate::upload::Staging::new(Some(wgpu::Limits { max_storage_buffer_binding_size: 32 * 30 * 16, ..ctx.device.limits() }));

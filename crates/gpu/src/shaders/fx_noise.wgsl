@@ -378,6 +378,10 @@ fn fxn_cb_level(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let m = data[(u32(p.y) * P.u[0].y + u32(p.x)) * 4u];
+    fxn_cb_mix(p, m);
+}
+
+fn fxn_cb_mix(p: vec2<i32>, m: f32) {
     let t = clamp(m, 0.0, 1.0) * 4.0;
     let k = min(u32(floor(t)), 3u);
     if (k != P.u[0].x) {
