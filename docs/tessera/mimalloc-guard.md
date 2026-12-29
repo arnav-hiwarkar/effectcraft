@@ -122,14 +122,21 @@ counts before inferring cache hits. Cuts-only and hardware are unmeasured.
 
 The third arm runs the stock CLI with `EFFECTCRAFT_PNG_RGB_ARENA=1`.
 Only 8-bit RGB PNG packing can reuse scratch. Idle capacity is bounded to
-64 MiB per job, in addition to live buffers. This experiment does not reserve
-stage credits for retained pages. Inspect stderr hits, process peaks and
+64 MiB per job, in addition to live buffers. Idle slots hold retain credits
+when stage metering is active. Inspect stderr hits, process peaks and
 minor faults. A 3840×2160 RGB buffer holds 24,883,200 bytes. Two fit at
 that capacity. Reuse still writes every pixel. RGBA PNG and H.264 are
 negative controls. The stock run always precedes mimalloc to seed its
 guard. Arena position rotates. Guard overhead and admission changes are
 part of the measured executable comparison. Order and filesystem warmth
 can bias small differences.
+
+With the arena enabled, set `EFFECTCRAFT_PNG_ARENA_HEADROOM=1` to count
+live export windows against the finite session budget when returning
+scratch. This defaults off. If cached bytes including the returned buffer
+plus the window snapshot exceed the budget, log the refusal and release
+the buffer. The next frame may need a fresh allocation. This check leaves
+existing slots and render widths alone. It cannot bound later growth or RSS.
 
 Require identical file names, counts and bytes across arms, repeats and
 cache states. Process wall includes startup and drain. Faults cover waited

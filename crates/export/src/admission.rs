@@ -15,6 +15,11 @@ use crate::credits::{self, Permit, Pool, Stage};
 /// callback or a nested Rayon task can run one.
 static RESERVED: Mutex<u128> = Mutex::new(0);
 
+/// Snapshot only. Never hold the window lock while sampling cache holders.
+pub(super) fn reserved_bytes() -> u128 {
+    *RESERVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Held through rendering and encoding, including overlapping batches.
 pub(crate) struct Window<'a> {
     reserved: &'a Mutex<u128>,
