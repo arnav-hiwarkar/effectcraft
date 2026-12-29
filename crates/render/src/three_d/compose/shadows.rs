@@ -4,6 +4,7 @@
 //! filtering and colour transmission in stack order.
 
 use super::{Item, LightKind, LightState, Mat4, Vec3, occlusion, vec3};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const BINS: usize = 128;
 const INDEXED_LIGHTS: usize = 16;
@@ -20,6 +21,16 @@ enum Table {
 pub(super) struct Shadows<'a> {
     casters: &'a [&'a Item<'a>],
     tables: Vec<Option<Table>>,
+    indexed_full_scans: Option<AtomicU64>,
+}
+
+impl Drop for Shadows<'_> {
+    fn drop(&mut self) {
+        // All parallel rows have finished. Report once, including runs with no fallbacks.
+        if let Some(count) = &mut self.indexed_full_scans {
+            log::debug!("Classic shadow prefix: {} indexed-ray full scans", count.get_mut());
+        }
+    }
 }
 
 impl<'a> Shadows<'a> {
@@ -32,6 +43,7 @@ impl<'a> Shadows<'a> {
     fn build(lights: &[LightState], casters: &'a [&'a Item<'a>], prefix: bool) -> Self {
         // Bound setup and memory. Small runs and unindexed lights keep the scan.
         let mut tables = Vec::new();
+        let mut indexed_full_scans = None;
         if casters.len() >= 4 && (casters.len() <= INDEXED_CASTERS || prefix) {
             let indexed = &casters[..casters.len().min(INDEXED_CASTERS)];
             for l in lights.iter().take(INDEXED_LIGHTS) {
@@ -50,6 +62,7 @@ impl<'a> Shadows<'a> {
                 });
             }
             if prefix && log::log_enabled!(log::Level::Debug) {
+                indexed_full_scans = Some(AtomicU64::new(0));
                 let indexed_lights = tables.iter().flatten().count();
                 let casting = lights.iter().filter(|l| l.casts_shadows && l.kind != LightKind::Ambient).count();
                 log::debug!(
@@ -59,7 +72,7 @@ impl<'a> Shadows<'a> {
                 );
             }
         }
-        Self { casters, tables }
+        Self { casters, tables, indexed_full_scans }
     }
 
     pub(super) fn transmission(&self, receiver: &Item, li: usize, l: &LightState, p: Vec3) -> [f32; 3] {
@@ -80,6 +93,12 @@ impl<'a> Shadows<'a> {
         let mask = match self.tables.get(li) {
             Some(Some(Table::Radial(table))) if bounded(p) && p != l.pos => Some(candidates(table, p - l.pos)),
             Some(Some(Table::Parallel(table))) if bounded(p) => Some(table.candidates(p)),
+            Some(Some(_)) => {
+                if let Some(count) = &self.indexed_full_scans {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            }
             _ => None,
         };
         // The low bits precede the unindexed tail in stack order, even for an empty mask.
@@ -253,7 +272,7 @@ mod tests {
     #[test]
     fn sparse_prefix_and_ordered_tail_match_full_shadow_scan() {
         use super::super::gather;
-        use super::{LightKind, Shadows};
+        use super::{AtomicU64, LightKind, Ordering, Shadows};
         use crate::three_d::tests::{light, set, setup_sized, solid3};
         use crate::{NoFootage, Renderer};
         use effectcraft_keyframe::Value;
@@ -297,18 +316,23 @@ mod tests {
             for n in [63, 64, 65, 66, 127, 128, 129] {
                 let casters = &all[..n];
                 let tail: Vec<_> = casters.iter().skip(64).map(|c| c.layer.id).collect();
-                let shadows = Shadows::build(&lights, casters, true);
-                let scan = Shadows { casters, tables: vec![] };
+                let mut shadows = Shadows::build(&lights, casters, true);
+                // Enable diagnostics without changing the process-wide logger.
+                shadows.indexed_full_scans = Some(AtomicU64::new(0));
+                let full_scans = || shadows.indexed_full_scans.as_ref().unwrap().load(Ordering::Relaxed);
+                let scan = Shadows::build(&[], casters, false);
                 let center = shadows.transmission(receiver, 15, &key, vec3(100.0, 50.0, 50.0));
+                assert_eq!(full_scans(), 0);
                 if n <= 66 {
                     assert!(center[0] > center[2] && center[0] < previous_red);
                     previous_red = center[0];
                 }
-                // The unindexed light and an unbounded receiver must each visit the full list.
-                for (slot, x) in [(16, 100.0), (15, 2.0 * super::LIMIT)] {
+                // Both scans visit the full list, but only the indexed light falls back.
+                for (slot, x, expected_fallbacks) in [(16, 100.0, 0), (15, 2.0 * super::LIMIT, 1)] {
                     let mut ids = Vec::new();
                     shadows.visit_candidates(slot, &key, vec3(x, 50.0, 50.0), |c| ids.push(c.layer.id));
                     assert!(ids.into_iter().eq(casters.iter().map(|c| c.layer.id)));
+                    assert_eq!(full_scans(), expected_fallbacks);
                 }
                 let mut visits = 0;
                 let rays = 80..161;
@@ -325,6 +349,7 @@ mod tests {
                         assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits), "{kind:?} {n} {slot} {x}");
                     }
                 }
+                assert_eq!(full_scans(), 1, "bounded rays must not add fallbacks");
                 eprintln!("{kind:?} {n} casters, slot 16: {visits}/{full} candidate visits");
                 if n <= 66 {
                     assert!(visits * 4 <= full, "{kind:?} {n} casters: {visits}/{full} visits");
