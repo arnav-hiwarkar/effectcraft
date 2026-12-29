@@ -237,6 +237,10 @@ pub struct DiskIndex {
     map: HashMap<(Kind, u128), Meta>,
     // A cold export can decline replay without walking unrelated frame and layer entries.
     encoded: usize,
+    // A layer-only cache has nothing to show on the timeline. Removals invalidate
+    // earlier hits in a batched query, while new writes and LRU touches do not.
+    frames: usize,
+    frame_removals: u64,
     total: u64,
     clock: u64,
 }
@@ -250,6 +254,8 @@ impl DiskIndex {
             self.total -= old.bytes;
         } else if kind == Kind::Encoded {
             self.encoded += 1;
+        } else if kind == Kind::Frame {
+            self.frames += 1;
         }
         self.total += bytes;
     }
@@ -273,6 +279,9 @@ impl DiskIndex {
         self.total -= m.bytes;
         if kind == Kind::Encoded {
             self.encoded -= 1;
+        } else if kind == Kind::Frame {
+            self.frames -= 1;
+            self.frame_removals = self.frame_removals.wrapping_add(1);
         }
         Some(m.bytes)
     }
@@ -326,7 +335,12 @@ impl DiskIndex {
     }
 
     pub fn clear(&mut self) {
-        *self = DiskIndex::default();
+        self.replace(DiskIndex::default());
+    }
+
+    fn replace(&mut self, mut next: DiskIndex) {
+        next.frame_removals = self.frame_removals.wrapping_add(1);
+        *self = next;
     }
 }
 
@@ -1321,7 +1335,7 @@ impl DiskCache {
             idx.insert(kind, key, bytes);
         }
         if let Ok(mut g) = self.index.lock() {
-            *g = idx;
+            g.replace(idx);
         }
     }
 
@@ -1439,6 +1453,60 @@ impl DiskCache {
 
     pub fn contains(&self, kind: Kind, key: u128) -> bool {
         self.index.lock().is_ok_and(|g| g.contains(kind, key))
+    }
+
+    /// Timeline membership only. Reads must still validate the entry and its source files.
+    /// Consume no candidates for a cache without frames. Keep hashing, iteration and
+    /// allocation outside the lock so a long timeline cannot monopolize the writer.
+    pub fn indexed_frames(&self, content: u128, scale_milli: u32, view: u64, mut candidates: impl Iterator<Item = i64>) -> Vec<i64> {
+        let Some(start) = self.frame_removals() else { return vec![] };
+        let prefix = frame_key_prefix(content);
+        let key = |frame| frame_key_suffix(prefix, frame, scale_milli, view);
+        let mut hits = Vec::new();
+        const BATCH: usize = 32;
+        let mut frames = [0; BATCH];
+        let mut keys = [0; BATCH];
+        let mut present = [false; BATCH];
+        loop {
+            let mut len = 0;
+            for frame in candidates.by_ref().take(BATCH) {
+                frames[len] = frame;
+                keys[len] = key(frame);
+                len += 1;
+            }
+            if len == 0 {
+                break;
+            }
+            {
+                let Ok(index) = self.index.lock() else { return vec![] };
+                for i in 0..len {
+                    present[i] = index.contains(Kind::Frame, keys[i]);
+                }
+            }
+            hits.extend((0..len).filter(|&i| present[i]).map(|i| frames[i]));
+            if len < BATCH {
+                break;
+            }
+        }
+        if !hits.is_empty() {
+            let Some(end) = self.frame_removals() else { return vec![] };
+            if start != end {
+                // An eviction, purge or rescan raced the scan. Check only positives.
+                // If removals continue, leave the bar pending until the next paint.
+                log::trace!("Timeline disk cache changed, rechecking {} hits", hits.len());
+                hits.retain(|&frame| self.contains(Kind::Frame, key(frame)));
+                if self.frame_removals() != Some(end) {
+                    log::trace!("Timeline disk cache changed again, deferring {} hits", hits.len());
+                    return vec![];
+                }
+            }
+        }
+        hits
+    }
+
+    fn frame_removals(&self) -> Option<u64> {
+        let index = self.index.lock().ok()?;
+        (index.frames != 0).then_some(index.frame_removals)
     }
 
     /// A frame write is queued or in progress.
@@ -3237,9 +3305,17 @@ const FRAME_ENTRY_VERSION: &[u8] = b"frame-entry-files-2";
 
 /// Disk key of one viewer frame.
 pub fn frame_key(content: u128, frame: i64, scale_milli: u32, view: u64) -> u128 {
+    frame_key_suffix(frame_key_prefix(content), frame, scale_milli, view)
+}
+
+fn frame_key_prefix(content: u128) -> Hash128 {
     let mut h = Hash128::default();
     h.write(FRAME_ENTRY_VERSION);
     h.write(&content.to_le_bytes());
+    h
+}
+
+fn frame_key_suffix(mut h: Hash128, frame: i64, scale_milli: u32, view: u64) -> u128 {
     h.write_u64(frame as u64);
     h.write_u64(scale_milli as u64);
     h.write_u64(view);
@@ -3664,6 +3740,45 @@ mod tests {
             }
             assert_eq!(index.encoded, index.keys(Kind::Encoded).len());
         }
+    }
+
+    #[test]
+    fn disk_indicator_skips_a_layer_only_index_even_after_the_last_frame_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let key = frame_key(7, 3, 500, 2);
+        let check_empty = || {
+            let candidates = (0..100_000).inspect(|_| panic!("a frame key was requested from a layer-only cache"));
+            assert!(dc.indexed_frames(7, 500, 2, candidates).is_empty());
+        };
+        dc.index.lock().unwrap().insert(Kind::Layer, key, 10);
+        check_empty();
+        {
+            let mut index = dc.index.lock().unwrap();
+            index.insert(Kind::Frame, key, 10);
+            index.insert(Kind::Frame, key, 12);
+        }
+        assert_eq!(dc.indexed_frames(7, 500, 2, 0..10), [3]);
+        dc.index.lock().unwrap().remove(Kind::Frame, key);
+        check_empty();
+    }
+
+    #[test]
+    fn disk_indicator_rechecks_earlier_hits_when_eviction_races_a_later_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dc = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let key = |f| frame_key(7, f, 500, 2);
+        for f in [0, 1, 512] {
+            dc.index.lock().unwrap().insert(Kind::Frame, key(f), 10);
+        }
+        let candidates = (0..513).inspect(|&f| {
+            if f == 256 {
+                // The first batch has already hit both 0 and 1. The iterator
+                // can lock the index because hashing runs outside the lock.
+                dc.index.lock().unwrap().evict(25);
+            }
+        });
+        assert_eq!(dc.indexed_frames(7, 500, 2, candidates), [1, 512]);
     }
 
     #[test]
