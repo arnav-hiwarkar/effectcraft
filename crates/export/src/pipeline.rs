@@ -1301,6 +1301,8 @@ impl<'a> Cx<'a> {
                 format!("AVC source passthrough ({method}): {copied} samples copied, 0 re-encoded")
             } else if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
+            } else if frames == 0 && self.hardware.get().is_none() && self.options.hardware.is_some_and(|hook| hook.requires_hardware_api()) {
+                format!("{}, hardware required, no encoder receipt", self.output.format.label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if let Some(&copied) = self.linked_samples.get() {
