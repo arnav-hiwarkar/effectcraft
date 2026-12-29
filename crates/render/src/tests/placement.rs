@@ -2037,6 +2037,61 @@ fn inverted_adjustment_patch_keeps_both_opaque_margins_without_a_canvas_allocati
 }
 
 #[test]
+fn fused_burn_and_dodge_match_banded_grades_with_partial_alpha() {
+    use crate::canvas::Canvas;
+
+    let (mut p, id, comp) = setup();
+    p.settings.bit_depth = effectcraft_project::BitDepth::Bpc8;
+    let mut a = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    let mut b = solid(&mut p, &comp, [1.0; 3], 200, 100);
+    a.switches.adjustment = true;
+    b.switches.adjustment = true;
+    a.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(63.0);
+    add_effect_200(&mut p, &mut a, "ec.color.exposure", &[("master/exposure", Value::Scalar(0.4))]);
+    add_effect_200(&mut p, &mut b, "ec.channel.invert", &[]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+    let ctx = r.ctx(id, &comp, Tick::ZERO);
+    // A full-frame clip forces the banded reference even with the process flag on.
+    let reference = Renderer { clip: Some(crate::color::PxRect { x0: 0, y0: 0, x1: 200, y1: 100 }), ..r };
+    let mut pixels: Vec<_> = (0..20000)
+        .map(|i| {
+            let alpha = [255, 127, 255, 0, 255, 127, 255][i % 7];
+            let [red, green, blue] = [i, i * 31, i / 7].map(|v| v as u8 & alpha);
+            [red, green, blue, alpha]
+        })
+        .collect();
+    pixels[17] = [1, 27, 33, 54]; // Rare alpha must go through the original blend.
+    let canvas = |bytes| {
+        if bytes {
+            Canvas::shared(200, 100, std::sync::Arc::new(pixels.clone())).unwrap()
+        } else {
+            let mut img = crate::Image::new(200, 100);
+            for (p, &codes) in img.data.iter_mut().zip(&pixels) {
+                *p = effectcraft_raster::expand_u8(codes);
+            }
+            img.data[23][0] = img.data[23][0].next_up();
+            Canvas::of(img)
+        }
+    };
+    for mode in
+        [BlendMode::ColorBurn, BlendMode::ClassicColorBurn, BlendMode::LinearBurn, BlendMode::ColorDodge, BlendMode::ClassicColorDodge, BlendMode::LinearDodge]
+    {
+        a.blend_mode = mode;
+        let run = [(&a, ctx.opacity(&a) as f32), (&b, 1.0)];
+        for bytes in [true, false] {
+            let mut actual = canvas(bytes);
+            assert!(!r.adjust_by_channel(&ctx, &run, &mut actual, false));
+            assert!(r.adjust_by_channel(&ctx, &run, &mut actual, true));
+            let mut expected = canvas(bytes);
+            assert_eq!(reference.draw_adjustment_run(&ctx, &[&a, &b], &mut expected), 2);
+            assert_eq!(actual.finish(), expected.finish(), "{mode:?} bytes={bytes}");
+        }
+    }
+    b.blend_mode = BlendMode::LighterColor;
+    assert!(!r.adjust_by_channel(&ctx, &[(&a, 1.0), (&b, 1.0)], &mut canvas(true), true));
+}
+
+#[test]
 fn fused_window_grades_repair_rare_alpha_misses_in_local_coordinates() {
     use crate::canvas::{Canvas, PointPixels};
 
@@ -2065,10 +2120,10 @@ fn fused_window_grades_repair_rare_alpha_misses_in_local_coordinates() {
     let expected = expected.finish_part(clip);
     assert_ne!(expected.data[1], data[1]);
     r.fuse_window_grades = true;
-    assert!(r.adjust_by_channel(&ctx, &[(&a, 1.0), (&b, 1.0)], &mut fill));
+    assert!(r.adjust_by_channel(&ctx, &[(&a, 1.0), (&b, 1.0)], &mut fill, false));
     assert_eq!(fill.point_pixels(Some(clip)).0, Some(clip));
     assert_eq!(fill.finish_part(clip), expected);
-    assert!(!r.adjust_by_channel(&ctx, &[(&a, 1.0)], &mut Canvas::new(200, 100)));
+    assert!(!r.adjust_by_channel(&ctx, &[(&a, 1.0)], &mut Canvas::new(200, 100), false));
 }
 
 #[test]

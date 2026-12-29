@@ -1535,7 +1535,11 @@ impl<'a> Renderer<'a> {
             .collect();
         #[cfg(test)]
         super::pipeline::ADJUSTMENT_PASSES.with(|n| n.set(n.get() + run.len()));
-        if !run.is_empty() && !self.adjust_by_channel(ctx, &run, canvas) {
+        static BURN_DODGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_FUSE_BURN_DODGE").is_some_and(|v| v == "1"));
+        if !run.is_empty() && !self.adjust_by_channel(ctx, &run, canvas, *BURN_DODGE) {
+            if *BURN_DODGE {
+                log::trace!(target: "effectcraft_cover", "cpu_grade outcome=bands layers={}", run.len());
+            }
             self.adjust_canvas(ctx, &run, canvas, None);
         }
         run.len()
@@ -1543,12 +1547,13 @@ impl<'a> Renderer<'a> {
 
     /// For independent channels, the whole sequence is one lookup including
     /// layer boundaries. Both blending-space conversions are curves only.
-    pub(super) fn adjust_by_channel(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas) -> bool {
+    pub(super) fn adjust_by_channel(&self, ctx: &EvalCtx, run: &[(&Layer, f32)], canvas: &mut Canvas, burn_dodge: bool) -> bool {
         if (self.clip.is_some() && !self.fuse_window_grades) || self.pipe.levels.is_none() {
             return false;
         }
+        let mut uses_burn_dodge = false;
         for &(layer, _) in run {
-            if !matches!(
+            let common = matches!(
                 layer.blend_mode,
                 BlendMode::Normal
                     | BlendMode::Screen
@@ -1560,8 +1565,23 @@ impl<'a> Renderer<'a> {
                     | BlendMode::Lighten
                     | BlendMode::Darken
                     | BlendMode::Difference
-            ) {
-                return false;
+            );
+            // Burn and Dodge also use only the matching component and alpha,
+            // including the classic modes' fade toward a neutral value.
+            if !common {
+                let supported = matches!(
+                    layer.blend_mode,
+                    BlendMode::ColorBurn
+                        | BlendMode::ClassicColorBurn
+                        | BlendMode::LinearBurn
+                        | BlendMode::ColorDodge
+                        | BlendMode::ClassicColorDodge
+                        | BlendMode::LinearDodge
+                );
+                if !burn_dodge || self.pipe.levels != Some(255.0) || !supported {
+                    return false;
+                }
+                uses_burn_dodge = true;
             }
             if !independent_grade(ctx, layer) {
                 return false;
@@ -1599,7 +1619,7 @@ impl<'a> Renderer<'a> {
         // Miss rows are tightly packed at (0, 0). A global clip here
         // would silently drop translucent or non-quantized samples.
         let local = Renderer { clip: None, ..*self };
-        log::trace!(target: "effectcraft_cover", "cpu_grade layers={} pixels={count} window={}", run.len(), window.is_some());
+        log::trace!(target: "effectcraft_cover", "cpu_grade layers={} pixels={count} window={} burn_dodge={uses_burn_dodge}", run.len(), window.is_some());
         match pixels {
             PointPixels::Bytes(px) => table.map_bytes(px, |row| {
                 let size = (row.len() as u32, 1);
