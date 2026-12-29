@@ -55,7 +55,7 @@ pub(crate) struct Batch {
     pub skipped: u64,
     pub cached: u64,
     pub carried: usize,
-    pub unknown: usize,
+    pub unkeyed: Vec<u64>,
     pub representatives: Vec<u64>,
     pub rgba: AtomicU64,
     pub proof: &'static str,
@@ -83,7 +83,7 @@ impl Batch {
             skipped: 0,
             cached: 0,
             carried: 0,
-            unknown: 0,
+            unkeyed: Vec::new(),
             representatives: Vec::new(),
             rgba: AtomicU64::default(),
             proof,
@@ -98,12 +98,13 @@ impl Batch {
         let matte = cx.matte_hits.load(Ordering::Relaxed) - self.matte;
         let held = end - first - self.skipped - self.cached - self.carried as u64 - self.representatives.len() as u64;
         emit(format_args!(
-            "batch first={first} end={end} ns={ns} skipped={} disk={} recent={recent} carry={} held={held} proof={} unknown={} parts={} slot={} rgba={} matte={matte} renderer={:?} reps={:?}",
+            "batch first={first} end={end} ns={ns} skipped={} disk={} recent={recent} carry={} held={held} proof={} unknown={} unkeyed={:?} parts={} slot={} rgba={} matte={matte} renderer={:?} reps={:?}",
             self.skipped,
             self.cached - recent,
             self.carried,
             self.proof,
-            self.unknown,
+            self.unkeyed.len(),
+            self.unkeyed,
             self.parts,
             self.slot,
             self.rgba.into_inner(),

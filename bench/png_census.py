@@ -57,7 +57,7 @@ def events(lines):
         for field in re.split(r" (?=[a-z_]+=)", data):
             name, value = field.split("=", 1)
             require(name not in fields, "duplicate field")
-            if name in ("pixels", "reps"):
+            if name in ("pixels", "reps", "unkeyed"):
                 value = json.loads(value.replace("(", "[").replace(")", "]"))
             elif value in ("true", "false"):
                 value = value == "true"
@@ -157,6 +157,25 @@ def stage_times(spans, done, encodes):
                 below_1_15x_ceiling=below)
 
 
+def repeat_proofs(batch, reps, repeats):
+    """Partition adjacent repeats by outer run key, preserving ambiguity in older logs."""
+    unknown = batch["unknown"]
+    require(type(unknown) is int, "invalid unkeyed count")
+    if "unkeyed" in batch:
+        indices = batch["unkeyed"]
+        require(isinstance(indices, list) and len(indices) == unknown
+                and all(type(k) is int and k in reps for k in indices)
+                and indices == sorted(set(indices)), "invalid unkeyed representatives")
+        unkeyed = len(repeats.intersection(indices))
+    elif len(repeats) == len(reps):
+        unkeyed = unknown
+    elif unknown in (0, len(reps)):
+        unkeyed = len(repeats) if unknown else 0
+    else:
+        return 0, 0, len(repeats)
+    return len(repeats) - unkeyed, unkeyed, 0
+
+
 def analyze(trace, hashes):
     require(trace and trace[-1][0] == "done", "unfinished sequence")
     done = trace[-1][1]
@@ -240,7 +259,13 @@ def analyze(trace, hashes):
             pixels = dict.fromkeys(reps, area)
         counts["requested_px"] += sum(pixels.values())
         counts["repeat_requested_px"] += sum(pixels[k] for k in identical.intersection(pixels))
-        counts["repeat_representatives"] += len(identical & reps)
+        repeats = identical & reps
+        keyed, unkeyed, unclassified = repeat_proofs(b, reps, repeats)
+        counts["repeat_representatives"] += len(repeats)
+        counts["repeat_keyed_representatives"] += keyed
+        counts["repeat_unkeyed_representatives"] += unkeyed
+        counts["repeat_unclassified_representatives"] += unclassified
+        modes["repeat_no_key=" + reason] += unkeyed
         counts["repeat_draw_requests"] += len(identical.intersection(pixels))
         traced += b["ns"]
         if not recurring.isdisjoint(reps) or not recurring.isdisjoint(pixels):

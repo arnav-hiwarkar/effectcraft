@@ -848,7 +848,9 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let parts = pixel_channels(output).filter(|_| !streamed && reuse.is_none() && cx.draws_parts(comp, w, h));
         if let Some(c) = &mut census {
             c.representatives.clone_from(&ks);
-            c.unknown = runs.iter().filter(|(key, _)| key.is_none()).count();
+            // Keep the actual indices after cache hits and carry. Only the offline
+            // decoder can tell which unkeyed representatives repeat a picture.
+            c.unkeyed = runs.iter().filter(|(key, _)| key.is_none()).filter_map(|(_, run)| run.first().copied()).collect();
             c.parts = if parts.is_some() {
                 "enabled"
             } else if streamed {

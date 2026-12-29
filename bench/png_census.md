@@ -45,6 +45,15 @@ measurement. They have no implied zero or speedup.
   Equality is an oracle for opportunities, never authorization to skip work.
   The unlimited-history column also includes nonadjacent returns. It
   assumes free retention and lookup and overlaps the adjacent column.
+* For adjacent repeats, `repeat_representatives` splits into
+  `repeat_keyed_representatives`, `repeat_unkeyed_representatives` and
+  `repeat_unclassified_representatives`. The census records zero-based
+  `unkeyed` indices after file hits and carry. Compare each representative
+  to the previous output frame, even across batches. Older logs give only
+  the `unknown` count, so mixed batches can leave attribution unclassified.
+  Check `repeat_no_key=…` in `modes` for the batch reason, including
+  bypasses such as renderer probing. These counters describe outer run
+  grouping. They cannot establish actual draw counts or a speedup.
 * A representative enters the encode path, which can still hit a matte or
   RGBA cache. Shared draws report returned whole or patch footprints.
   Other draws count full-frame requests, including potential preview hits.

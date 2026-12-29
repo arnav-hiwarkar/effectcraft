@@ -22,6 +22,37 @@ def score(frames, *lines):
 
 
 class Census(unittest.TestCase):
+    def test_repeat_proof_uses_frame_indices_after_file_hits_and_carry(self):
+        # Only 3 and 5 repeat, across a batch boundary and a disk hit.
+        first = batch(0, 3, [0, 1, 2], 20)
+        mixed = batch(3, 7, [3, 5, 6], 50, disk=1).replace("unknown=0", "unknown=2")
+        row = mixed + " unkeyed=[3, 6]"
+        report = score("abccdde", first, row)
+        counts = report["counts"]
+        self.assertEqual(counts["repeat_unkeyed_representatives"], 1)
+        self.assertEqual(counts["repeat_keyed_representatives"], 1)
+        self.assertEqual(report["modes"]["repeat_no_key=unproven_picture"], 1)
+        swapped = score("abccdde", first, mixed + " unkeyed=[3, 5]")
+        self.assertEqual(swapped["counts"]["repeat_unkeyed_representatives"], counts["repeat_representatives"])
+        carried = batch(3, 5, [4], 30, carry=1) + " unkeyed=[]"
+        self.assertFalse(score("abccd", first, carried)["counts"]["repeat_keyed_representatives"])
+
+    def test_legacy_mixed_proof_stays_unknown_and_bypasses_keep_their_reason(self):
+        mixed = batch(0, 3, [0, 1, 2], 40).replace("unknown=0", "unknown=1")
+        probing = batch(3, 4, [3], 20).replace("eligible unknown=0", "probing unknown=1")
+        report = score("aabb", mixed, probing)
+        counts = report["counts"]
+        self.assertEqual(counts["repeat_unclassified_representatives"], 1)
+        self.assertEqual(counts["repeat_unkeyed_representatives"], 1)
+        self.assertEqual(report["modes"]["repeat_no_key=probing"], 1)
+        self.assertFalse(counts["repeat_keyed_representatives"])
+
+    def test_unkeyed_indices_must_match_representatives_and_count(self):
+        row = batch(0, 3, [0, 2], 40, disk=1).replace("unknown=0", "unknown=2")
+        for indices in ("[0]", "[0, 0]", "[0, 1]", "[2, 0]", "[false, 2]", "[0, 2.0]", "null"):
+            with self.subTest(indices=indices), self.assertRaisesRegex(ValueError, "unkeyed"):
+                score("aaa", row + " unkeyed=" + indices)
+
     def test_static_child_shadow_checks_even_unkeyed_frames_across_batches(self):
         lines = [batch(i, i + 1, [i], 20).replace("unknown=0", "unknown=1") for i in range(3)]
         done = "png_census done total=3 ns=100 width=4 height=4 static_child="
