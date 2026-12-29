@@ -100,7 +100,7 @@ impl Plan {
     }
 }
 
-/// Cumulative work, including unsuccessful attempts. Times are wall durations
+/// Work including unsuccessful attempts. Times are wall durations
 /// on the idle worker. Progress counts exclude any work the codec never reported.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Receipt {
@@ -113,6 +113,12 @@ pub struct Receipt {
     pub idle: Duration,
     pub wasted: Duration,
     pub wasted_frames: u64,
+    /// Distinct captures on the last settled ticket, excluding unfinished work.
+    pub last_sealed_frames: u64,
+    /// Subset of `last_sealed_frames` unused by a successful publication.
+    pub last_unused_frames: u64,
+    /// Multi-group requests reduced to one before ordinary eligibility checks.
+    pub limited_lookaheads: u64,
 }
 
 struct Group {
@@ -273,10 +279,17 @@ impl Prepared {
     }
 
     fn settle(&self, receipt: &mut Receipt, published: bool) {
+        // A repeated action can replay many times. Score each sealed capture
+        // once, and only credit it after successful publication.
+        receipt.last_sealed_frames = 0;
+        receipt.last_unused_frames = 0;
         for group in self.session.groups.iter() {
+            let frames = group.frames.end - group.frames.start;
+            receipt.last_sealed_frames += frames;
             if !published || !group.used.load(Ordering::Relaxed) {
                 receipt.wasted += group.cost;
-                receipt.wasted_frames += group.frames.end - group.frames.start;
+                receipt.wasted_frames += frames;
+                receipt.last_unused_frames += frames;
             }
         }
     }
@@ -286,9 +299,16 @@ impl Prepared {
 pub struct Speculator {
     ready: Option<Prepared>,
     receipt: Receipt,
+    waste_guard: bool,
 }
 
 impl Speculator {
+    /// Opt in per worker. After more than 30% unused sealed frames, try
+    /// only the first group until another ticket settles. Off by default.
+    pub fn set_waste_guard(&mut self, enabled: bool) {
+        self.waste_guard = enabled;
+    }
+
     pub fn receipt(&self) -> Receipt {
         self.receipt
     }
@@ -323,6 +343,17 @@ impl Speculator {
         self.try_prepare(job, start, Plan::ahead(groups), revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
+    fn admit(&mut self, mut plan: Plan) -> Plan {
+        self.discard();
+        // Score after replacement so the abandoned ticket counts. Keep the
+        // ahead pixel budget: Plan::ONE could exclude the first HD group.
+        if self.waste_guard && plan.groups > 1 && self.receipt.last_unused_frames * 10 > self.receipt.last_sealed_frames * 3 {
+            plan.groups = 1;
+            self.receipt.limited_lookaheads += 1;
+        }
+        plan
+    }
+
     fn try_prepare(
         &mut self,
         job: &Job<'_>,
@@ -332,7 +363,7 @@ impl Speculator {
         pool: &'static Pool,
         mut granted: impl FnMut(bool) -> bool,
     ) -> Result<bool> {
-        self.discard();
+        let plan = self.admit(plan);
         let started = Instant::now();
         let current = || !job.options.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) && revision.current() && started.elapsed() <= MAX_AGE;
         let mut interrupted = false;

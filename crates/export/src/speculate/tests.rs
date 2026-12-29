@@ -157,6 +157,8 @@ fn trimming_the_only_recorded_occurrence_keeps_an_identical_later_group() {
     let linked = worker.export(job(&tail), &mut |_| true).unwrap();
     assert_eq!(linked.timing.reused_frames, cold.frames);
     assert_eq!(worker.receipt().wasted_frames, 0);
+    assert_eq!(worker.receipt().last_sealed_frames, u64::from(output.keyframe_interval));
+    assert_eq!(worker.receipt().last_unused_frames, 0);
     assert_eq!(std::fs::read(&path).unwrap(), reference);
 }
 
@@ -226,6 +228,20 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     assert_eq!(clipped.timing.reused_frames, clipped.frames);
     assert_eq!(worker.receipt().wasted_frames - waste, partial.frames - clipped.frames);
 
+    // The unused tail limits the next prediction. The rest must still
+    // export normally, then a fully consumed ticket restores lookahead.
+    let before = worker.receipt();
+    assert_eq!(before.last_unused_frames, before.last_sealed_frames - clipped.frames);
+    crate::export(&job(), &mut |_| true).unwrap();
+    let fresh = std::fs::read(&path).unwrap();
+    worker.set_waste_guard(true);
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
+    assert_eq!(worker.receipt().limited_lookaheads, before.limited_lookaheads + 1);
+    assert_eq!(worker.receipt().prepared, before.prepared + 1);
+    let guarded = worker.export(job(), &mut |_| true).unwrap();
+    assert_eq!(guarded.timing.reused_frames, clipped.frames);
+    assert_eq!(std::fs::read(&path).unwrap(), fresh);
+
     // Trim away the original first group. The complete tail now starts at
     // output zero. Its exact action must still match an independent export.
     let suffix = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(5) }, ..settings.clone() };
@@ -238,6 +254,7 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     assert_eq!(linked.timing.reused_frames, cold.frames);
     assert_eq!(std::fs::read(&path).unwrap(), reference);
     assert_eq!(worker.receipt().wasted_frames - before_tail.wasted_frames, partial.frames - cold.frames);
+    worker.set_waste_guard(false);
 
     // The tail has the same length at output zero, but the moving card
     // occupies different positions. A length match cannot authorize it.
@@ -253,12 +270,20 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     assert_eq!(miss.timing.reused_frames, 0);
 
     let prior = worker.receipt();
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
     let full = worker.export(job(), &mut |_| true).unwrap();
     assert_eq!(full.timing.reused_frames, full.frames);
     assert!(full.timing.reused_frames > partial.timing.reused_frames);
     assert_eq!(worker.receipt().wasted_frames, prior.wasted_frames);
     assert_eq!(POOL.receipt().live, 0);
+
+    // Replacing an unconsumed prediction must charge it before admission.
+    worker.set_waste_guard(true);
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
+    let pending = worker.receipt();
+    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
+    assert_eq!(worker.receipt().last_unused_frames, full.frames);
+    assert_eq!(worker.receipt().prepared, pending.prepared + 1);
 }
 
 #[test]
@@ -275,6 +300,14 @@ fn a_long_hd_group_fits_idle_work_without_expanding_the_render_window() {
     let horizon = ahead.horizon(size, start, total);
     assert!(end <= horizon && horizon < total);
     assert!(ahead.horizon((3840, 2160), start, total) < end);
+    let mut worker = Speculator::default();
+    worker.receipt.last_sealed_frames = interval;
+    worker.receipt.last_unused_frames = interval;
+    let unguarded = worker.admit(Plan::ahead(2));
+    worker.set_waste_guard(true);
+    let limited = worker.admit(ahead);
+    assert!(limited.groups > 0 && limited.groups < unguarded.groups);
+    assert!(limited.horizon(size, start, total) >= end);
     assert!(render_window(size, interval, 4) < render_window((320, 180), interval, 4));
 }
 
