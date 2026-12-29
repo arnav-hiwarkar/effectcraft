@@ -844,7 +844,19 @@ pub fn comp_has_effects(project: &Project, comp: ItemId) -> bool {
     false
 }
 
+/// Outcome of a frame request under the queue lock. Only an admission
+/// adds a key to the in-flight set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Admitted,
+    Joined,
+    Cached,
+    Refused,
+}
+
 pub struct Frames {
+    /// Opt in to charging prefetch slots by admission while testing fill and first-frame latency.
+    pub(crate) prefetch_admissions: bool,
     cache: Arc<Mutex<Cache>>,
     /// The preview frames in the common memory budget (#3271), held here (registered weakly).
     _memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder>,
@@ -995,6 +1007,7 @@ impl Frames {
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
+            prefetch_admissions: std::env::var("EFFECTCRAFT_PREFETCH_ADMISSIONS").is_ok_and(|v| v == "1"),
             cache,
             _memory: memory,
             inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -1791,16 +1804,16 @@ impl Frames {
         self.worker().start_pool();
     }
 
-    /// Queue a prefetch frame (no-op if cached or already queued/rendering).
-    pub fn request(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
-        self.request_with(src, key, comp, t, opts, Want::Prefetch);
+    /// Queue a prefetch frame, promoting any existing background job.
+    pub fn request(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) -> Admission {
+        self.request_with(src, key, comp, t, opts, Want::Prefetch)
     }
 
     /// Queue a frame nobody waits for (Cache Frames When Idle): as [`Frames::request`], but it
     /// renders on a lane, one thread, and leaves the pool to the viewer's frame (see
     /// [`Queue::idle_lanes`]).
-    pub fn request_background(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
-        self.request_with(src, key, comp, t, opts, Want::Background);
+    pub fn request_background(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) -> Admission {
+        self.request_with(src, key, comp, t, opts, Want::Background)
     }
 
     /// Queue the frame the side pane at layout position `pos` (0 to 3) of a 2- or 4-view layout
@@ -1850,8 +1863,8 @@ impl Frames {
     }
 
     /// Queue the frame the viewer is showing: it jumps ahead of every prefetch job.
-    pub fn request_urgent(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) {
-        self.request_with(src, key, comp, t, opts, Want::Viewer);
+    pub fn request_urgent(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) -> Admission {
+        self.request_with(src, key, comp, t, opts, Want::Viewer)
     }
 
     /// An urgent (viewer) frame is queued or rendering.
@@ -1877,7 +1890,7 @@ impl Frames {
         }
     }
 
-    fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) {
+    fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) -> Admission {
         let urgent = want == Want::Viewer;
         let pane = match want {
             Want::Pane(p) => Some(p),
@@ -1886,7 +1899,7 @@ impl Frames {
         // The queue is locked first and held through the cache check, as a finishing job holds
         // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
         // this request claims either lands claimed or is found here.
-        let Ok(mut q) = self.queue.lock() else { return };
+        let Ok(mut q) = self.queue.lock() else { return Admission::Refused };
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
@@ -1921,12 +1934,12 @@ impl Frames {
             })
             .unwrap_or(false);
         if cached {
-            return;
+            return Admission::Cached;
         }
         if q.background_suspended && !urgent {
-            return;
+            return Admission::Refused;
         }
-        let Ok(mut inf) = self.inflight.lock() else { return };
+        let Ok(mut inf) = self.inflight.lock() else { return Admission::Refused };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len() + q.requeue.len();
         q.jobs.retain(|j| j.key.revision >= key.revision);
@@ -2021,7 +2034,8 @@ impl Frames {
                 }
                 drop(inf);
                 drop(q);
-                return;
+                // The replacement inherits the cancelled job's in-flight key.
+                return Admission::Joined;
             }
             // A queued or running idle-cache frame asked for as prefetch leaves the background
             // (and moves to the pool when paused).
@@ -2048,7 +2062,7 @@ impl Frames {
             if wake_pool {
                 self.start_pool();
             }
-            return;
+            return Admission::Joined;
         }
         q.seq += 1;
         let seq = q.seq;
@@ -2073,6 +2087,7 @@ impl Frames {
             // rendered by `pump` after this UI frame
             ctx.request_repaint();
         }
+        Admission::Admitted
     }
 
     /// A render worker sharing this cache's queue, cache and in-flight set.

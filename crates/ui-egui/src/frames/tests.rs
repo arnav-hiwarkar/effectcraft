@@ -110,8 +110,9 @@ fn export_suspension_drops_prefetch_and_resumes_without_losing_cached_frames() {
     frames.suspend_background(true);
     assert_eq!(frames.inflight(), 0, "queued automatic frames must release their admission keys");
     assert!(frames.is_cached(&base), "an export must not purge the preview");
-    frames.request_background(&src, idle, cid, Tick::ZERO, opts);
-    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.request_background(&src, idle, cid, Tick::ZERO, opts), Admission::Refused);
+    assert_eq!(frames.request(&src, prefetch, cid, Tick::ZERO, opts), Admission::Refused);
+    assert_eq!(frames.request(&src, base, cid, Tick::ZERO, opts), Admission::Cached);
     assert_eq!(frames.inflight(), 0, "new automatic work waits for the export");
     frames.request_urgent(&src, idle, cid, Tick::ZERO, opts);
     assert_eq!(frames.inflight(), 1, "explicit viewer requests still work");
@@ -993,6 +994,55 @@ impl RemoteFrames for Holding {
     }
 }
 
+/// Two running holes at the end of a loop leave two starts after the wrap.
+/// Hold the jobs through both passes so no worker timing can free a slot.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prefetch_charges_only_new_jobs_in_playback_cache_first_and_idle() {
+    use effectcraft_engine::preview;
+
+    for (playing, caching) in [(true, false), (true, true), (false, false)] {
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("comp.new", serde_json::json!({"width": 32, "height": 18, "duration": 1})).unwrap();
+        let cid = session.active_comp_id().unwrap();
+        let comp = session.active_comp().unwrap();
+        let fr = comp.frame_rate;
+        let end = fr.frame_at(comp.work_area.1 - comp.frame_duration());
+        let first = end - 1;
+        let preset = preview::PreviewPreset { include_audio: false, cache_before_playback: caching, ..Default::default() };
+        let plan = preview::plan(&preset, comp, fr.tick_of(first));
+        session.set_time(plan.origin);
+        let mut app = crate::EffectcraftApp::new(session);
+        let holding = Arc::new(Holding::default());
+        app.frames.set_remote(Some(holding.clone()));
+        // Playback looks two frames ahead per lane, idle fills one per lane.
+        app.frames.queue.lock().unwrap().lanes = if playing { 2 } else { 4 };
+        app.ui.cache_when_idle = true;
+        app.last_activity = (0.0, app.session.revision);
+        app.playback.playing = playing;
+        app.playback.caching = caching;
+        let now = 1.5;
+        app.playback.start_wall = now;
+        app.playback.start_frame = first;
+        app.playback.plan = playing.then_some(plan);
+        for f in [first, end] {
+            app.request_frame_background(cid, f, 1.0);
+        }
+        assert_eq!(app.frames.dispatch_remote(), 2);
+        let ctx = egui::Context::default();
+        app.frames.prefetch_admissions = false;
+        app.advance_playback(&ctx, 1.0, now, false, cid);
+        assert_eq!(app.frames.dispatch_remote(), 0, "the control spends both slots on joins");
+        app.frames.prefetch_admissions = true;
+        app.advance_playback(&ctx, 1.0, now, false, cid);
+        assert_eq!(app.frames.dispatch_remote(), 2, "playing={playing}, caching={caching}");
+        assert_eq!(app.frames.inflight(), holding.slots(), "no excess work queued");
+        let jobs = holding.jobs.lock().unwrap();
+        assert_eq!(jobs[2].0.t, fr.tick_of(0));
+        assert_eq!(jobs[3].0.t, fr.tick_of(1));
+    }
+}
+
 /// #4185: a remote background frame the viewer asks for while it renders is the viewer's frame
 /// and counts as urgent (it is not requested a second time); a remote render can't be called
 /// off, so its result is still the frame.
@@ -1251,7 +1301,7 @@ fn off_mode_orders_idle_frames_ahead_of_playhead_by_distance() {
     f.request_background(&src, f1, a, Tick::ZERO, RenderOpts::default());
     f.request_background(&src, f2, a, Tick::ZERO, RenderOpts::default());
     // Playback prefetch asks for frame 2 (promoting it) and farther frames 4 and 5.
-    f.request(&src, f2, a, Tick::ZERO, RenderOpts::default());
+    assert_eq!(f.request(&src, f2, a, Tick::ZERO, RenderOpts::default()), Admission::Joined);
     f.request(&src, FrameKey { comp: a.0, ..key(1, 4, 0) }, a, Tick::ZERO, RenderOpts::default());
     f.request(&src, FrameKey { comp: a.0, ..key(1, 5, 0) }, a, Tick::ZERO, RenderOpts::default());
     f.set_playhead(Some(playhead(0, false)));
@@ -1379,7 +1429,7 @@ fn export_suspension_drops_non_urgent_replacements_and_keeps_urgent_ones() {
     // Viewer asks for ka, then a prefetch for ka arrives while ka's called-off render still runs:
     // the replacement stays urgent.
     f.request_urgent(&src, ka, a, Tick::ZERO, RenderOpts::default());
-    f.request(&src, ka, a, Tick::ZERO, RenderOpts::default());
+    assert_eq!(f.request(&src, ka, a, Tick::ZERO, RenderOpts::default()), Admission::Joined);
     assert!(f.queue.lock().unwrap().requeue.get(&ka).expect("urgent replacement").urgent);
 
     // An urgent request for kb demotes ka's replacement.
