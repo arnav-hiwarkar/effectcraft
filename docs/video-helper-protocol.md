@@ -423,6 +423,12 @@ The hook is whole-request-or-nothing, and the choice of encoder is made once, be
   strict replacement (folder lock, identity check, journal, one commit after all checks), also
   when the built-in encoder had to step in, so a failed export leaves any existing destination
   file as it was.
+- **Optional export session pool.** Set `EFFECTCRAFT_ENCODER_SESSION_POOL=1` in the host to
+  limit export helpers to two per process, leaving room for a calibrated pair. A third
+  launch reports a busy bridge before allocating an exchange or starting a child. The
+  slot stays occupied until the host confirms child exit, even after cancellation.
+  Each export still starts a fresh helper and passes the usual device, concurrency and
+  quality checks. This limit is off by default and does not count driver-internal sessions.
 - **Open, for VideoToolbox:** it only gives a configuration with the first frame, so the helper
   encodes one throw-away picture in a second session with the same settings to answer
   `encode.opened`, and checks the real first frame gives the same configuration (else `error`

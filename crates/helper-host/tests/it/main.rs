@@ -315,6 +315,13 @@ const TEST_NAME: &str = "helper_protocol";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let [exe, mode, setting] = args.as_slice()
+        && mode == "--check-session-pool"
+    {
+        let result = video::session_pool(std::path::Path::new(exe), setting == "1");
+        assert_eq!(result, Ok(true));
+        return;
+    }
     if args.iter().any(|a| a == HELPER_ARG) {
         if video::is_fake() {
             if let Err(e) = video::serve_fake() {

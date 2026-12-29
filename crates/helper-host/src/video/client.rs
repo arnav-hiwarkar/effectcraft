@@ -401,11 +401,17 @@ enum Line {
 
 type Reap = Box<dyn FnOnce() + Send>;
 
+struct Permits {
+    engine: Option<Arc<fleet::BridgePermit>>,
+    // Independent of the device reservation, which may change after hello.
+    _session: Option<fleet::SessionSlot>,
+    reservation: Option<Arc<dyn Send + Sync>>,
+}
+
 struct Conn {
     child: Child,
     fallback: Sender<Reap>,
-    engine: Option<Arc<fleet::BridgePermit>>,
-    reservation: Option<Arc<dyn Send + Sync>>,
+    permits: Permits,
     /// Request lines for the writer thread, which owns the helper's stdin: a helper that stops
     /// reading can block that thread, never the export waiting for it.
     input: Sender<Vec<u8>>,
@@ -540,7 +546,7 @@ impl<'a> VideoHelper<'a> {
         }
         self.alive()?;
         if let Some(conn) = &mut self.conn {
-            conn.reservation = reservation;
+            conn.permits.reservation = reservation;
         }
         Ok(())
     }
@@ -560,6 +566,14 @@ impl<'a> VideoHelper<'a> {
         if blocked {
             return Err(VideoError::Helper("the video helper was turned off after it stopped 3 times; retry it in Settings".into()));
         }
+        let session = if start_by.is_some() && std::env::var_os("EFFECTCRAFT_ENCODER_SESSION_POOL").is_some_and(|v| v == "1") {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err(VideoError::Stopped);
+            }
+            Some(fleet::SessionSlot::acquire()?)
+        } else {
+            None
+        };
         let failed = |what: &str, e: std::io::Error| VideoError::Request(format!("can't {what} the frame exchange file: {e}"));
         let exchange = Exchange::create().map_err(|e| failed("create", e))?;
         let file = OpenOptions::new().read(true).write(true).open(exchange.path()).map_err(|e| failed("open", e))?;
@@ -578,8 +592,8 @@ impl<'a> VideoHelper<'a> {
         let vt_sparse_input = isolation::setting(&cmd, "EFFECTCRAFT_VT_SPARSE_INPUT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let nvenc_tail = cmd.get_args().find_map(|arg| arg.to_str()?.strip_prefix("--nvenc-tail=").map(str::to_owned));
         cmd.env_remove("EFFECTCRAFT_HW_PAIR_V1").env_remove("EFFECTCRAFT_HW_PAIR_GENERATION");
-        let mut conn = spawn(&mut cmd).map_err(VideoError::Request)?;
-        conn.reservation = reservation;
+        let permits = Permits { engine: None, reservation, _session: session };
+        let conn = spawn(&mut cmd, permits).map_err(VideoError::Request)?;
         let first = NEXT_JOB.load(std::sync::atomic::Ordering::Relaxed);
         let shared = Some(Shared { exchange, file });
         let mut helper = VideoHelper {
@@ -833,7 +847,7 @@ impl<'a> VideoHelper<'a> {
         self.grow(end)?;
         let msg = self.jobs.open(build).map_err(|e| VideoError::Request(e.to_string()))?;
         if let Some(conn) = &mut self.conn {
-            conn.engine = engine;
+            conn.permits.engine = engine;
         }
         let plan = probe.as_ref().and_then(|probe| probe.plan);
         self.active_device = probe.map(|probe| probe.block_id);
@@ -1228,7 +1242,7 @@ impl<'a> VideoHelper<'a> {
         self.vt_settings = None;
         self.active_device = None;
         if let Some(conn) = &mut self.conn {
-            conn.engine = None;
+            conn.permits.engine = None;
         }
         Ok(())
     }
@@ -1621,7 +1635,7 @@ impl<'a> VideoHelper<'a> {
             // export thread, including when the probe exhausted its budget.
             let mut child = conn.child;
             drop(conn.input);
-            let task = reap_task(move || child.wait().map(|_| ()), conn.engine, conn.reservation);
+            let task = reap_task(move || child.wait().map(|_| ()), conn.permits);
             dispatch_reap(task, conn.fallback, spawn_reaper);
         }
         if !count {
@@ -1740,16 +1754,12 @@ impl Drop for VideoHelper<'_> {
     }
 }
 
-fn reap_task(
-    wait: impl FnOnce() -> std::io::Result<()> + Send + 'static,
-    engine: Option<Arc<fleet::BridgePermit>>,
-    reservation: Option<Arc<dyn Send + Sync>>,
-) -> Reap {
+fn reap_task(wait: impl FnOnce() -> std::io::Result<()> + Send + 'static, permits: Permits) -> Reap {
     Box::new(move || {
         if let Err(e) = wait() {
             log::warn!("video helper: could not confirm child exit: {e}");
-            // Cannot prove teardown. Retain both credits until host exit.
-            std::mem::forget((engine, reservation));
+            // Cannot prove teardown. Retain all credits until host exit.
+            std::mem::forget(permits);
         }
     })
 }
@@ -1814,7 +1824,7 @@ fn layout(base: u64, in_len: u64, out_len: u64, count: u64) -> (Vec<Slot>, u64) 
     (slots, at)
 }
 
-fn spawn(cmd: &mut Command) -> Result<Conn, String> {
+fn spawn(cmd: &mut Command, permits: Permits) -> Result<Conn, String> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -1825,7 +1835,7 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
     let mut child = cmd.spawn().map_err(|e| format!("can't start the video helper {:?}: {e}", cmd.get_program()))?;
     let (Some(stdin), Some(stdout), stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
-        let _ = child.wait();
+        reap_task(move || child.wait().map(|_| ()), permits)();
         return Err("the video helper's pipes are unavailable".into());
     };
     let (tx, rx) = sync_channel(REPLY_QUEUE);
@@ -1878,7 +1888,7 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
     });
     if let Err(e) = reader.and(writer) {
         let _ = child.kill();
-        let _ = child.wait();
+        reap_task(move || child.wait().map(|_| ()), permits)();
         return Err(format!("can't start a thread for the video helper: {e}"));
     }
     if let Some(err) = stderr {
@@ -1895,7 +1905,7 @@ fn spawn(cmd: &mut Command) -> Result<Conn, String> {
             }
         });
     }
-    Ok(Conn { child, fallback, engine: None, reservation: None, input, written, rx })
+    Ok(Conn { child, fallback, permits, input, written, rx })
 }
 
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -2030,23 +2040,25 @@ mod tests {
                 let _ = self.0.send(());
             }
         }
+        let _peer = fleet::SessionSlot::acquire().unwrap();
         let task = reap_task(
             move || {
                 entered.send(()).unwrap();
                 child.recv().unwrap();
                 Ok(())
             },
-            None,
-            Some(Arc::new(Reservation(release))),
+            Permits { engine: None, _session: Some(fleet::SessionSlot::acquire().unwrap()), reservation: Some(Arc::new(Reservation(release))) },
         );
         let (fallback, pending) = channel();
         let writer = std::thread::spawn(move || run_reap(pending));
         dispatch_reap(task, fallback, spawn);
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        assert!(matches!(fleet::SessionSlot::acquire(), Err(VideoError::EngineBusy)));
         exit.send(()).unwrap();
         released.recv_timeout(Duration::from_secs(5)).unwrap();
         writer.join().unwrap();
+        assert!(fleet::SessionSlot::acquire().is_ok());
     }
 
     #[test]

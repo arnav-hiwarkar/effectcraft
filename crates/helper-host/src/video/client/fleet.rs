@@ -1,11 +1,30 @@
 //! Operator-supplied calibration only. A helper or project cannot grant itself
 //! an extra session. A missing or stale match keeps exclusive admission.
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 
 use super::VideoError;
+
+// Bound speculative launches before hello identifies the device. Leave room
+// for a measured pair. Only BridgePermit can admit concurrent bridge jobs.
+static FREE_SESSIONS: AtomicUsize = AtomicUsize::new(2);
+
+pub(super) struct SessionSlot(());
+
+impl SessionSlot {
+    pub(super) fn acquire() -> Result<Self, VideoError> {
+        FREE_SESSIONS.try_update(Ordering::Relaxed, Ordering::Relaxed, |free| free.checked_sub(1)).map(|_| Self(())).map_err(|_| VideoError::EngineBusy)
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        FREE_SESSIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
