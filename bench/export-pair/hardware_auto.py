@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import os
+import re
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -14,6 +15,44 @@ from hardware_table import pinned
 from run import digest
 
 
+# AVC and HEVC settings from export::pipeline::describe_encoder.
+# Accept short codec labels too, but never an additional route or provider.
+_SOFTWARE_PREFIX = re.compile(
+    r"H\.264(?:, [0-9]+ kbps)?"
+    r"|HEVC(?: \(H\.265\))?(?:, profile Main(?: 10)?, (?:[0-9]+ kbps|constant quality [0-9]+))?"
+)
+
+
+# hardware_export rejects reused frames and emits the entire software label.
+# Keep these counters in export::pipeline order. Unknown suffixes need review.
+_SOFTWARE_COUNTERS = re.compile(
+    r"(?:, [0-9]+ exact CPU preview lookup hits)?"
+    r"(?:, [0-9]+ cached inputs re-encoded)?"
+    r"(?:, [0-9]+ direct CPU row packs)?"
+    r"(?:, [0-9]+ direct CPU Main10 packs)?"
+    r"(?:, [0-9]+ matte encodes reused)?"
+    r"(?:, repeated groups planned [0-9]+ frames, loaded [0-9]+)?"
+    r"(?:, in-movie replay planned [0-9]+ frames, muxed [0-9]+)?"
+)
+
+
+def stale_refusal(row, api):
+    marker = ", built-in software encoder (hardware encoding was not used: "
+    label = row.get("encoder")
+    if (not isinstance(label, str) or row.get("encoder_report", label) != label
+            or label.count(marker) != 1):
+        return False
+    prefix, _, detail = label.partition(marker)
+    cause = "no matching hardware quality calibration"
+    # VT wraps the common refusal inside its prepared-settings diagnostic.
+    if api.casefold() == "videotoolbox":
+        cause = f"VT rate v1 probe or prepared settings unconfirmed ({cause})"
+    refusal = f"{api} {cause})"
+    return (_SOFTWARE_PREFIX.fullmatch(prefix) is not None
+            and detail[:len(refusal)].casefold() == refusal.casefold()
+            and _SOFTWARE_COUNTERS.fullmatch(detail[len(refusal):]) is not None)
+
+
 def confirm(arm, row, expected, key, movie_hash, api):
     if row["frames"] != expected["frames"] or row["renderer_identity"] != expected["renderer_identity"]:
         raise ValueError(f"{arm}: different frame count or renderer")
@@ -23,13 +62,8 @@ def confirm(arm, row, expected, key, movie_hash, api):
             raise ValueError("Auto did not open the calibrated device and settings")
     else:
         choices = {"BuiltInDefault"} if arm == "software" else {"OpenDeclined"}
-        if arm == "stale":
-            # The pinned candidate contains exactly one provider. Ignore trailing
-            # export counters, but never credit another adapter's refusal.
-            marker = ", built-in software encoder (hardware encoding was not used: "
-            reason, closed, _ = row.get("encoder", "").partition(marker)[2].partition(")")
-            if not closed or reason.casefold() != f"{api} no matching hardware quality calibration".casefold():
-                raise ValueError(f"software fallback did not establish a {api} calibration rejection")
+        if arm == "stale" and not stale_refusal(row, api):
+            raise ValueError(f"software fallback did not establish a {api} calibration rejection")
         if row["choice"] not in choices or row["probe"] is not None or row["calibration_key"] is not None:
             raise ValueError(f"{arm}: expected a software result")
     if movie_hash != expected["movie_sha256"]:
