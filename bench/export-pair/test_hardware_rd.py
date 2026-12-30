@@ -63,6 +63,17 @@ class DeferredEvidence(unittest.TestCase):
             actual = label.replace("NVENC", api).replace("3 checked", f"{count} checked")
             run = dict(row, encoder=actual, encoder_report=actual, probe={"checked_packets": count})
             verify_pair(run, "head", 1, Namespace(frames=30, adapter=f"{api.lower()}-probe"), "cpu", 100, None)
+        # Host reports the live probe and may repeat the request in its summary.
+        for mode in ("VBR", "CBR"):
+            live = label.replace("VBR", mode)
+            for suffix in (f" driver controls unverified, {mode} request 100 kbps,",
+                           " driver controls unverified, bitrate request 100 kbps,"):
+                verify_pair(dict(row, encoder=live + suffix, encoder_report=live + suffix),
+                            "head", 1, args, "cpu", 100, None)
+        for bad in (label.replace("100 kbps", "200 kbps"), label.partition("VBR")[0],
+                    label + " VBR request 200 kbps,", label + " CBR request 100 kbps,"):
+            with self.subTest(report=bad), self.assertRaises(ValueError):
+                verify_pair(dict(row, encoder=bad, encoder_report=bad), "head", 1, args, "cpu", 100, None)
         wrong = label.replace("NVENC", "QSV")
         fallback = f"HEVC, built-in software encoder (hardware encoding was not used: {label})"
         automatic = label + " automatic selection with installed BD-rate calibration"
@@ -71,6 +82,22 @@ class DeferredEvidence(unittest.TestCase):
                        *(dict(probe={"checked_packets": n}) for n in (None, 0, 3.0, 4))):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify_pair(dict(row, **change), "head", 1, args, "cpu", 100, None)
+
+    def test_ladder_cannot_collapse_at_engine_bitrate_limits(self):
+        from argparse import Namespace
+        from pathlib import Path
+        import tempfile
+        from hardware_rd import validate
+
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "original"
+            source.write_bytes(bytes(6))
+            job = Namespace(size=[2, 2], frames=1, codec="hevc", reference=source, kbps=[50, 100, 200, 500000])
+            validate(job)
+            for rates in ([1, 2, 300, 400], [100, 200, 500001, 500002]):
+                job.kbps = rates
+                with self.subTest(rates=rates), self.assertRaises(ValueError):
+                    validate(job)
 
     def test_replay_checks_all_runs_and_both_retained_movies(self):
         import argparse
@@ -229,7 +256,7 @@ class WindowsComparison(unittest.TestCase):
             other = label.replace("D3D12VA", "QSV")
             mixed = other + " rejected: " + label
             fallback = f"HEVC, built-in software encoder (hardware encoding was not used: {label})"
-            for change in (dict(encoder_report=other), dict(probe={"checked_packets": 0}),
+            for change in (dict(encoder_report=other), dict(encoder=label.partition("VBR")[0]), dict(probe={"checked_packets": 0}),
                            dict(choice="PreparedSettingsAccepted"), dict(encoder=mixed, encoder_report=mixed),
                            dict(encoder=fallback, encoder_report=fallback)):
                 rows = [json.loads(line) for line in text.splitlines()]
