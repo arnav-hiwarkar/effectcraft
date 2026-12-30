@@ -8,7 +8,7 @@
 //! (`effectcraft_effects::fractal_gpu`) and evaluate the pixels on the GPU. Echo and Posterize
 //! Time fetch the layer's other frames through the effect host like the CPU does, then
 //! accumulate on the GPU. Remove Grain measures the grain level in its sample boxes on the CPU
-//! (one readback) and runs the guided filters, Texture, Unsharp Mask and Preview on the GPU;
+//! (at most one current-frame readback) and runs the guided filters, Texture, Unsharp Mask and Preview on the GPU;
 //! Temporal Filtering and the Noise Samples / Blending Matte views render on the CPU.
 
 use effectcraft_color::BlendMode;
@@ -233,8 +233,14 @@ fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     // The grain level measured in the sample boxes (CPU; only the smoothing uses it).
     let level = if amt > 0.0 {
-        let img = e.download(&b.img)?;
-        effectcraft_effects::remove_grain_level(ctx, &Buf { img, offset: b.offset, scale: b.scale })
+        static SAMPLE_FIRST: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GPU_GRAIN_SOURCE").is_some_and(|v| v == "1"));
+        if *SAMPLE_FIRST {
+            effectcraft_effects::remove_grain_level_lazy(ctx, [b.img.width, b.img.height], b.offset, b.scale, || e.download(&b.img))?
+        } else {
+            let img = e.download(&b.img)?;
+            effectcraft_effects::remove_grain_level(ctx, &Buf { img, offset: b.offset, scale: b.scale })
+        }
     } else {
         1.0
     };
