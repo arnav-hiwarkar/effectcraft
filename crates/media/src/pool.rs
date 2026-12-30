@@ -2445,6 +2445,23 @@ fn same_movie(path: &str, movie: &[u8]) -> bool {
 }
 
 impl FootageSource for MediaPool {
+    fn movie_lane(&self, movie: &Footage) -> Option<Box<dyn FootageSource>> {
+        // Keep the original pool's registered files, diagnostics and cache in
+        // place. Only fork native movies whose open file identity still agrees.
+        let path: Arc<str> = movie.path.as_str().into();
+        let clock = movie.mpeg_picture_clock;
+        let (original, stamp, _) = self.inner.opened(&path, clock);
+        original?;
+        if !matches!(stamp, FileStamp::Native { modified: Some(_), .. }) {
+            return None;
+        }
+        let lane = Self::with_budget(0);
+        lane.set_read_ahead(false);
+        let (opened, other, _) = lane.inner.opened(&path, clock);
+        opened?;
+        (stamp == other).then_some(Box::new(lane) as Box<dyn FootageSource>)
+    }
+
     fn matches_movie(&self, _item: ItemId, footage: &Footage, movie: &Arc<[u8]>) -> bool {
         if footage.kind != FootageKind::Video || footage.missing || footage.has_audio {
             return false;
@@ -3098,6 +3115,19 @@ mod tests {
         let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
         write_dated(&saving, bytes, later);
         std::fs::rename(&saving, path).unwrap();
+    }
+
+    #[test]
+    fn gop_lane_checks_the_original_open_movie_before_forking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        let bytes = movie(8, 4);
+        std::fs::write(&path, &bytes).unwrap();
+        let footage = crate::probe::probe(&path).unwrap();
+        let pool = MediaPool::new();
+        assert!(pool.movie_lane(&footage).is_some());
+        save_over(&path, &bytes);
+        assert!(pool.movie_lane(&footage).is_none());
     }
 
     /// A movie the pool refuses when it opens (Dolby Vision profile 5) plays no conformed sound:
