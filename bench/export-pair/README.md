@@ -627,7 +627,10 @@ python3 -B bench/export-pair/stock_proof.py --run "$OUT" "$OUT/proof"
 Keep manifest.json, jobs.jsonl and screen.json together. The manifest
 labels the guard review as static. The screen reports measured CPU samples
 only. The 5× cold target, full GPU and best hardware scenarios remain
-modelled pending separate physical validation. Five alternating
+modelled pending separate physical validation. Keep jobs.jsonl in the
+runner’s original smoke case order, with all jobs for each case together.
+Reordered or interleaved blocks invalidate the entire schedule and
+withhold all medians. Five alternating
 pairs per smoke case include fresh process and whole export clocks,
 CPU, peak RSS, size and platform counters. Peak KiB and file bytes must
 be positive integers. A file match requires one byte count across all
