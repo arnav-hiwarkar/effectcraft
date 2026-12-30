@@ -468,6 +468,20 @@ fraction includes the cost of reading the old MP4. The residual includes
 startup and I/O, so it cannot isolate mux CPU. This fixed-contract screen
 measures iterative cuts only. It neither exercises the native exporter
 nor licenses reuse across settings, offsets or mutable user files.
+
+### Closed GOP scheduling
+
+Run `python3 gop_shards.py /path/to/export-pair fresh.jsonl` with a driver
+built from this revision. The moving HEVC quality case requests two Rayon
+threads for 60 + 13 frames. Add `--control` with another log for serial
+bitrate mode. The scene reverses direction before the GOP boundary.
+A frozen 13-frame tail fails even if all arms agree. Each run clears inherited
+EffectCraft variables and
+tests unset, zero and one for EFFECTCRAFT_GOP_SHARDS in both orders.
+Compare process_s, wall_s and max_rss_kib only after all six rows pass
+stream, ordered decoded frame and file hash equality. The driver does
+not report actual lane admission. Treat timings as a screen only.
+
 ### Cold one-frame startup screen
 
 Run `python3 startup.py /path/to/export-pair --pairs 5 > startup.jsonl`
@@ -491,14 +505,3 @@ This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
 without the installed adapter's binary verification or packet admission.
 The native control has no external trial. Its output and codec settings
 need not match the proxy. Neither path measures sustained movie throughput.
-
-### Closed GOP scheduling
-
-Run `python3 gop_shards.py /path/to/export-pair fresh.jsonl` with a driver
-built from this revision. The moving HEVC quality case requests two Rayon
-threads for 60 + 13 frames. Add `--control` with another log for serial
-bitrate mode. Each run starts with a clean Effectcraft environment and
-tests unset, zero and one for EFFECTCRAFT_GOP_SHARDS in both orders.
-Compare process_s, wall_s and max_rss_kib only after all six rows pass
-stream, ordered decoded frame and file hash equality. The driver does
-not report actual lane admission. Treat timings as a screen only.

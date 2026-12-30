@@ -9,7 +9,7 @@ FLAG = "EFFECTCRAFT_GOP_SHARDS"
 
 
 def collect(exe, path, control=False):
-    case = ("moving", "hevc" if control else "hevc-cq", 128, 96, 73)
+    case = ("gop-motion", "hevc" if control else "hevc-cq", 128, 96, 73)
     sha = run.digest(exe)
     reference = None
     with path.open("x") as log:
@@ -19,6 +19,8 @@ def collect(exe, path, control=False):
                 row = run.measure(exe, case, path.parent, 2, overrides=overrides)
                 row.update(case=case, rep=rep, shards=flag, threads=2, sha256=sha)
                 print(json.dumps(row), file=log, flush=True)
+                if len(set(row["frames_sha256"][60:])) < 2:
+                    raise ValueError(f"rep={rep} shards={flag} frozen GOP tail")
                 if reference is None:
                     reference = row
                 for key in ("video", "frames_sha256", "file_sha256"):

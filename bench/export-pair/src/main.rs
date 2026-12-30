@@ -206,7 +206,7 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
                 c.layers.push(l);
             }
         }
-        "cards" | "moving" | "matte" | "matte-screen" | "matte-blur" | "motion-blur" | "adjust" | "alpha" => {
+        "cards" | "moving" | "gop-motion" | "matte" | "matte-screen" | "matte-blur" | "motion-blur" | "adjust" | "alpha" => {
             for i in 0..40 {
                 let x = (100 + i % 10 * 160) as f64 * w as f64 / 1920.0;
                 let y = (120 + i / 10 * 200) as f64 * h as f64 / 1080.0;
@@ -215,6 +215,10 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
                     l.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, y, 0.0]);
                 } else {
                     motion(&mut l, x, y);
+                    // Return across the frame during the second GOP so a frozen tail fails comparison.
+                    if name == "gop-motion" {
+                        l.props.prop_mut("transform/position").unwrap().keys.push(Keyframe::new(RATE.tick_of(90), Value::Vec3([x, y, 0.0])));
+                    }
                 }
                 l.switches.motion_blur = c.enable_motion_blur;
                 if name.starts_with("matte") {
