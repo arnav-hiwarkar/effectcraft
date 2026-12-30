@@ -562,7 +562,7 @@ fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
 
 #[test]
 fn isolated_histogram_declines_after_coverage_grows() {
-    for id in ["ec.color.equalize", "ec.color.autolevels"] {
+    for id in ["ec.color.equalize", "ec.color.autolevels", "ec.noise.removegrain"] {
         check_coverage_growth(id);
     }
 }
@@ -574,10 +574,11 @@ fn check_coverage_growth(id: &str) {
     let mut ctx = g.ctx.without_kernel("grade_chain");
     ctx.equalize_input = true;
     ctx.auto_grade_input = true;
+    ctx.grain_input = true;
     let mut enc = crate::context::Enc::new(&ctx);
     let src = ctx.upload_buf(&input).unwrap();
     let mut fx = crate::effects::GpuFx::new(&mut enc, src, input.offset, input.scale, None);
-    fx.histogram_input = Some(input);
+    fx.analysis_input = Some(input);
     fx.require_resident();
     let size = [33.0, 9.0];
     fx.cover(size);

@@ -122,14 +122,15 @@ fn advance(
     while let Some(step) = chain.get(i) {
         // Only the first operation sees the pixels that were uploaded. Take
         // them even for a multi-effect dispatch and release them immediately.
-        let tone_input = uploaded.take().filter(|_| crate::fx_tone::IDS.contains(&step.spec.id));
+        let analysis_input =
+            uploaded.take().filter(|_| crate::fx_tone::IDS.contains(&step.spec.id) || (e.g.grain_input && step.spec.id == "ec.noise.removegrain"));
         let (count, next) = if let Some((count, img)) = grade_chain(e, &chain[i..], &b.img, levels) {
             (count, Some(GBuf { img, offset: b.offset, scale: b.scale }))
         } else {
-            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels, tone_input.as_ref().map(Borrow::borrow));
+            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, b.clone(), original, levels, analysis_input.as_ref().map(Borrow::borrow));
             (1, if resident_only { e.without_downloads(run) } else { run(e) })
         };
-        drop(tone_input);
+        drop(analysis_input);
         let Some(mut next) = next else {
             log::trace!("GPU effect declined at {i}: {}", step.spec.id);
             e.take_missing();
@@ -235,8 +236,8 @@ pub(crate) struct GpuFx<'e, 'g> {
     // At most one copy is live. Neither means a failed step.
     b: Option<GBuf>,
     host: Option<Buf>,
-    /// One-shot histogram source for the first step of a direct layer upload.
-    pub(crate) histogram_input: Option<std::sync::Arc<Buf>>,
+    /// One-shot analysis source for the first step of a direct layer upload.
+    pub(crate) analysis_input: Option<std::sync::Arc<Buf>>,
     // A shared lease on the pre-effect texture, taken after cover or alignment.
     original: Option<GBuf>,
     levels: Option<f32>,
@@ -246,7 +247,7 @@ pub(crate) struct GpuFx<'e, 'g> {
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
         e.stack = e.g.placement.begin();
-        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, histogram_input: None, original: None, levels, require_resident: false }
+        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, analysis_input: None, original: None, levels, require_resident: false }
     }
 
     /// The caller can restart on its original CPU buffer if any step declines. Avoid
@@ -266,9 +267,10 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         // Take even for a different first effect. Equal dimensions after a
         // grade don't prove pixel identity. Before step one only cover/align
         // can change the upload, and both grow the grid when they do.
-        let source = self.histogram_input.take().filter(|src| {
+        let source = self.analysis_input.take().filter(|src| {
             let first = steps.first().map(|s| s.spec.id);
             let enabled = match first {
+                Some("ec.noise.removegrain") => self.e.g.grain_input,
                 // Shadow/Highlight can still need the adjusted texture for clipping.
                 // Keep isolated draws on their existing early-decline path.
                 Some("ec.color.shadowhighlight") => self.e.g.auto_grade_input && !self.require_resident,
@@ -277,7 +279,7 @@ impl<'e, 'g> GpuFx<'e, 'g> {
                 _ => false,
             };
             let same_grid = (src.img.width, src.img.height) == (b.img.width, b.img.height) && src.offset == b.offset && src.scale == b.scale;
-            log::trace!("GPU histogram upload: first={first:?} enabled={enabled} same_grid={same_grid}");
+            log::trace!("GPU analysis upload: first={first:?} enabled={enabled} same_grid={same_grid}");
             enabled && same_grid
         });
         if let Some(src) = source {
@@ -336,7 +338,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
-        self.histogram_input = None;
+        self.analysis_input = None;
         if self.require_resident {
             self.b = None;
             self.host = None;
@@ -406,13 +408,16 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 }
 
-fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>, levels: Option<f32>, tone_input: Option<&Buf>) -> Option<GBuf> {
+fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf, original: Option<&GBuf>, levels: Option<f32>, analysis_input: Option<&Buf>) -> Option<GBuf> {
     // Controls the kernels do not implement render on the CPU.
     if !effectcraft_effects::catalog::gpu_supported(id, ctx) {
         return None;
     }
-    if tone_input.is_some() {
-        return crate::fx_tone::apply_with_input(e, id, ctx, b, tone_input);
+    if let Some(input) = analysis_input {
+        if id == "ec.noise.removegrain" {
+            return crate::fx_noise::remove_grain(e, ctx, b, crate::fx_noise::GrainSample::Upload(input));
+        }
+        return crate::fx_tone::apply_with_input(e, id, ctx, b, analysis_input);
     }
     match id {
         "ec.channel.cccomposite" => crate::fx_pixel2::point(e, id, ctx, b, original),
