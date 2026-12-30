@@ -47,6 +47,24 @@ class Calibration(unittest.TestCase):
             self.assertEqual(env["EFFECTCRAFT_HW_RENDER_NODE"], "/dev/dri/renderD128")
             self.assertNotIn("EFFECTCRAFT_HW_PAIR_V1", env)
 
+    def test_independent_captures_cannot_count_the_same_original_twice(self):
+        from hardware_table import prepare
+        from run import digest
+
+        def scored_scene(root, head, manifest, api, scene, case):
+            return digest(root / scene), [case["capture_sha256"]]
+
+        with tempfile.TemporaryDirectory() as td, patch("hardware_table._scene", scored_scene):
+            root = Path(td)
+            cases = {"demo": {"capture_sha256": "a" * 64}, "title": {"capture_sha256": "b" * 64}}
+            for scene in cases:
+                (root / scene).write_bytes(bytes(6))
+            with self.assertRaisesRegex(ValueError, "title.*demo"):
+                prepare(root, "build", "manifest", "nvenc", cases)
+            (root / "title").write_bytes(bytes([1]) * 6)
+            rows = prepare(root, "build", "manifest", "nvenc", cases)
+            self.assertEqual(rows, [case["capture_sha256"] for case in cases.values()])
+
     def test_failed_builder_never_publishes_partial_stdout(self):
         from argparse import Namespace
         from hardware_corpus import replay, scenes, write
