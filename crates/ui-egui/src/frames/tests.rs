@@ -5214,6 +5214,17 @@ fn foreground_reserve_counts_the_queued_frame_once_when_prefetch_resumes() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn foreground_reserve_completes_cache_first_while_export_stays_paused() {
+    paused_playback(false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn foreground_reserve_runs_two_loops_on_native_lanes_while_paused() {
+    paused_playback(true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn paused_playback(live_lanes: bool) {
     use effectcraft_engine::project::render_queue::OutputFormat;
     use effectcraft_engine::{ExportJob, ExportResult, Exporter, Session};
     use effectcraft_host::FileExporter;
@@ -5287,24 +5298,44 @@ fn foreground_reserve_completes_cache_first_while_export_stays_paused() {
         assert_eq!(app.frames.inflight(), 0);
     }
 
-    // Drive each lane completion explicitly, without resuming the export.
     app.frames.playback_reserve = true;
-    app.frames.queue.lock().unwrap().idle_lanes.clear();
+    if !live_lanes {
+        app.frames.queue.lock().unwrap().idle_lanes.clear();
+    }
+    assert_eq!(plan.frames().count(), 12);
     let worker = app.frames.worker();
     let rate = app.session.project.comp(cid).unwrap().frame_rate;
-    for frame in plan.frames().skip(1) {
-        tick(&mut app, 12.0);
-        assert_eq!(app.frames.inflight(), 1);
-        assert!(worker.run_next(Some(0)));
+    let check_frame = |app: &crate::EffectcraftApp, frame| {
         let key = FrameKey { frame, ..series };
         let FrameImage::Cpu(actual) = app.frames.get(&key).unwrap() else { panic!("expected CPU frame") };
         let fresh = Renderer::new(&app.session.project, &effectcraft_engine::render::NoFootage, app.frame_opts(cid, 1.0)).comp_frame(cid, rate.tick_of(frame));
         assert_eq!(actual.pixels, to_color_image(&fresh).pixels, "frame {frame}");
+    };
+    for frame in plan.frames().skip(1) {
+        tick(&mut app, 12.0);
+        if live_lanes {
+            wait_for_renders(&app.frames);
+        } else {
+            assert_eq!(app.frames.inflight(), 1);
+            assert!(worker.run_next(Some(0)));
+        }
+        assert_eq!(app.frames.cached_snapshot(&series).len(), (frame - plan.first + 1) as usize);
+        check_frame(&app, frame);
     }
     tick(&mut app, 13.0);
     assert!(app.playback.playing && !app.playback.caching && !app.playback.waiting);
     assert_eq!(app.playback.plan, Some(plan));
     assert!(app.session.render_progress().unwrap().paused);
+    if live_lanes {
+        // Sample inside each frame interval to avoid rounding at the boundary.
+        for (index, frame) in plan.frames().chain(plan.frames()).enumerate() {
+            tick(&mut app, 13.0 + (index as f64 + 0.5) / plan.fps);
+            assert!(app.playback.playing && !app.playback.waiting);
+            assert_eq!(rate.frame_at(app.session.time()), frame);
+            check_frame(&app, frame);
+            assert!(app.session.render_progress().unwrap().paused);
+        }
+    }
     app.session.execute("renderQueue.resume", json!({})).unwrap();
     while app.session.is_rendering() {
         assert!(Instant::now() < deadline);

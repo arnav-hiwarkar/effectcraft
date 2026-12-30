@@ -1864,6 +1864,14 @@ impl Frames {
         self.request_with(src, key, comp, t, opts, Want::Prefetch)
     }
 
+    /// Bound both preview walks to one new miss per suspended pass, even if
+    /// a fast lane publishes before the walk reaches the next hole. This is
+    /// only a scheduling hint. request_with still checks the live global set.
+    pub(crate) fn playback_slots(&self, ahead: usize, queued: usize) -> usize {
+        let capacity = if self.playback_reserve && self.queue.lock().is_ok_and(|q| q.background_suspended) { ahead.min(1) } else { ahead };
+        capacity.saturating_sub(queued)
+    }
+
     /// The active preview's range walk, distinct from idle and passive viewers.
     pub(crate) fn request_playback(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts) -> Admission {
         self.request_with(src, key, comp, t, opts, Want::Playback)

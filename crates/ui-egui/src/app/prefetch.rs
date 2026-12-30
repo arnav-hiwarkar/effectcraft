@@ -216,7 +216,7 @@ impl EffectcraftApp {
             ctx.request_repaint();
             return true;
         }
-        let mut slots = (ahead as usize).saturating_sub(queued);
+        let mut slots = self.frames.playback_slots(ahead as usize, queued);
         for f in (0..n).filter_map(|k| p.frame_after(p.first, k)) {
             if self.frames.is_cached(&FrameKey { frame: f, ..series }) {
                 continue;
@@ -267,7 +267,7 @@ impl EffectcraftApp {
                 .map_or(0, |(k, _)| k),
             None => 0,
         };
-        let mut slots = (ahead as usize).saturating_sub(queued);
+        let mut slots = self.frames.playback_slots(ahead as usize, queued);
         let mut first_request = None;
         for k in first..(first + ahead * 3).min(fit_ahead) {
             if slots == 0 || !video {
