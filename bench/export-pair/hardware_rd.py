@@ -138,16 +138,6 @@ def validate(args):
         raise ValueError("need even I420 geometry, complete reference and four or more increasing rates")
 
 
-def verify_run(row, arm, index, frames, renderer):
-    if (row["frames"] != frames or row["renderer_identity"] != renderer or not renderer
-            or row["index"] != index or type(row["wall_us"]) is not int or row["wall_us"] <= 0):
-        raise ValueError("invalid frame count, renderer, launch order or wall time")
-    choices = {"BuiltInDefault"} if arm == "base" else {"LiveProbeAccepted", "PreparedSettingsAccepted"}
-    if (row["choice"] not in choices or (row["probe"] is not None if arm == "base" else not row["probe"])
-            or renderer == "none was needed"):
-        raise ValueError("unexpected encoder choice, probe or passthrough")
-
-
 def child_cpu():
     # One synchronous export at a time. Include descendants reaped by the
     # exporter. Scoring, source hashing and the Python parent are outside.
@@ -195,28 +185,60 @@ def resources(rows):
 
 
 def verify_pair(row, arm, index, args, renderer, target, native):
-    if native is None:
-        return verify_run(row, arm, index, args.frames, renderer)
-    if native not in ("nvenc", "amf", "qsv") or args.adapter != "d3d12va-probe":
-        raise ValueError("expected native Windows control and D3D12VA candidate")
-    verify_run(row, "head", index, args.frames, renderer)
-    api = native if arm == "base" else "d3d12va"
-    # Both arms use a three-packet forced-IDR probe without B pictures. A prepared
-    # settings receipt cannot stand in for these three live packets.
+    if native is not None and (native not in ("nvenc", "amf", "qsv") or args.adapter != "d3d12va-probe"):
+        raise ValueError("unexpected native comparison")
+    if (row["frames"] != args.frames or row["renderer_identity"] != renderer or not renderer
+            or row["index"] != index or type(row["wall_us"]) is not int or row["wall_us"] <= 0):
+        raise ValueError("invalid frame count, renderer, launch order or wall time")
+    if renderer == "none was needed":
+        raise ValueError("unexpected passthrough")
+
+    # Validate every forced run against the requested adapter. A whole block
+    # can agree on the same wrong provider, even with stable movie bytes.
     probe = row["probe"]
-    if (row["choice"] != "LiveProbeAccepted" or not isinstance(probe, dict)
-            or type(probe.get("checked_packets")) is not int or probe["checked_packets"] != 3):
+    label, report = row["encoder"], row.get("encoder_report")
+    if not isinstance(label, str) or not isinstance(report, str):
+        raise ValueError("missing forced encoder report")
+    providers = report.count(", hardware encoder: ") + report.count(", external encoder (")
+    if arm == "base" and native is None:
+        if (row["choice"] != "BuiltInDefault" or probe is not None or row.get("calibration_key") is not None
+                or providers or report != label or ", built-in software encoder (not a hardware encoder)" not in label):
+            raise ValueError("expected forced software without a probe")
+        return
+    if (not isinstance(probe, dict) or "checked_packets" not in probe
+            or "built-in software encoder" in report or providers != 1
+            or ", automatic selection with installed BD-rate calibration" in report):
+        raise ValueError("missing or conflicting forced encoder evidence")
+
+    adapter = f"{native}-probe" if arm == "base" else args.adapter
+    packets = probe["checked_packets"]
+    if adapter == "vt-probe":
+        # VT reports prepared settings, never a forced-IDR packet count.
+        # encoder_identity can normalize adaptive queue depth in the suffix.
+        marker = ", VT helper reported "
+        identity = label.partition(marker)[0]
+        if (row["choice"] != "PreparedSettingsAccepted" or packets is not None
+                or ", hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared " not in identity
+                or identity != report.partition(marker)[0]):
+            raise ValueError("expected prepared VideoToolbox settings")
+        return
+
+    if adapter not in ("nvenc-probe", "amf-probe", "qsv-probe", "vaapi-probe", "mf-probe", "d3d12va-probe"):
+        raise ValueError("unknown forced probe adapter")
+    api = adapter.removesuffix("-probe").upper()
+    # Native comparisons disable B pictures and NVENC trials. Ordinary
+    # live probes may check a reordered picture or a longer NVENC trial.
+    counts = (3, 4, 7) if api == "NVENC" else (3, 4)
+    if native:
+        counts = (3,)
+    if row["choice"] != "LiveProbeAccepted" or type(packets) is not int or packets not in counts:
         raise ValueError("missing live forced-IDR evidence in hardware comparison")
 
     # hardware_export may trim trailing AMF/QSV wait counters for identity.
-    # The active provider must agree with the original, untrimmed report.
-    label, report = row["encoder"], row.get("encoder_report")
     marker = ", external encoder (hardware execution unverified): "
-    if (not isinstance(label, str) or not isinstance(report, str) or not report.startswith(label)
-            or "built-in software encoder" in report or report.count(marker) != 1
-            or report.count(" (helper reported forced IDR,") != 1
-            or not label.partition(marker)[2].startswith(f"{api.upper()} (helper reported forced IDR, 3 checked packets,")
-            or f"{args.native_rate.upper()} request {target} kbps," not in label):
+    if (not report.startswith(label) or report.count(" (helper reported forced IDR,") != 1
+            or not label.partition(marker)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")
+            or (native and f"{args.native_rate.upper()} request {target} kbps," not in label)):
         raise ValueError("wrong provider or rate in hardware comparison")
 
 

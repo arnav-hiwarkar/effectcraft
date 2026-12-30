@@ -49,6 +49,29 @@ class DeferredEvidence(unittest.TestCase):
         self.assertGreater(report["mean_delta_y_db"], -.1)
         self.assertFalse(report["candidate"])
 
+    def test_forced_bridge_requires_matching_live_provider_and_packet_count(self):
+        from argparse import Namespace
+        from hardware_rd import verify_pair
+
+        args = Namespace(frames=30, adapter="nvenc-probe")
+        label = ("HEVC, external encoder (hardware execution unverified): NVENC "
+                 "(helper reported forced IDR, 3 checked packets, device #1), VBR request 100 kbps,")
+        row = dict(index=1, frames=30, renderer_identity="cpu", wall_us=1, encoder=label, encoder_report=label,
+                   choice="LiveProbeAccepted", probe={"checked_packets": 3})
+        verify_pair(row, "head", 1, args, "cpu", 100, None)
+        for api, count in (("QSV", 4), ("NVENC", 7), ("VAAPI", 3), ("MF", 3), ("AMF", 3), ("D3D12VA", 3)):
+            actual = label.replace("NVENC", api).replace("3 checked", f"{count} checked")
+            run = dict(row, encoder=actual, encoder_report=actual, probe={"checked_packets": count})
+            verify_pair(run, "head", 1, Namespace(frames=30, adapter=f"{api.lower()}-probe"), "cpu", 100, None)
+        wrong = label.replace("NVENC", "QSV")
+        fallback = f"HEVC, built-in software encoder (hardware encoding was not used: {label})"
+        automatic = label + " automatic selection with installed BD-rate calibration"
+        for change in (dict(encoder=automatic, encoder_report=automatic), dict(encoder=wrong, encoder_report=wrong), dict(encoder_report=wrong),
+                       dict(encoder=fallback, encoder_report=fallback), dict(choice="PreparedSettingsAccepted"),
+                       *(dict(probe={"checked_packets": n}) for n in (None, 0, 3.0, 4))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_pair(dict(row, **change), "head", 1, args, "cpu", 100, None)
+
     def test_replay_checks_all_runs_and_both_retained_movies(self):
         import argparse
         import json
@@ -60,9 +83,13 @@ class DeferredEvidence(unittest.TestCase):
         def fake_export(command, timeout, env=None):
             control = command[1] == "--control"
             Path(command[5]).write_bytes(command[1].encode())
-            return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=command[1],
-                                   choice="BuiltInDefault" if control else "LiveProbeAccepted",
-                                   probe=None if control else {"pair_key": 3},
+            label = ("HEVC, built-in software encoder (not a hardware encoder)" if control else
+                     'HEVC, hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared {})')
+            identity = label if control else label + ", VT helper reported auto depth cap 4"
+            report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2"
+            return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=identity, encoder_report=report,
+                                   choice="BuiltInDefault" if control else "PreparedSettingsAccepted",
+                                   probe=None if control else {"pair_key": 3, "checked_packets": None},
                                    calibration_key=None if control else f"{3:016x}"))
 
         with tempfile.TemporaryDirectory() as td:
@@ -76,6 +103,17 @@ class DeferredEvidence(unittest.TestCase):
                 capture(args, root)
             _, records, samples = read_capture(root, source)
             self.assertEqual(len(samples), 8)
+            # Uniform substitutions survive the within-arm stability check.
+            manifest = root / "capture.jsonl"
+            text = manifest.read_text()
+            for old, new in [("PreparedSettingsAccepted", "LiveProbeAccepted"),
+                             ('"checked_packets": null', '"checked_packets": 3'),
+                             ("VideoToolbox", "QSV"), ("vt-probe", "qsv-probe"),
+                             ("not a hardware encoder", "hardware encoding was not used: busy")]:
+                manifest.write_text(text.replace(old, new))
+                with self.subTest(new=new), self.assertRaises(ValueError):
+                    read_capture(root, source)
+            manifest.write_text(text)
             movie = samples[-1][2]
             original = movie.read_bytes()
             movie.write_bytes(b"substitute")
