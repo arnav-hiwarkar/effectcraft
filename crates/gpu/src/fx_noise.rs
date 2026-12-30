@@ -107,7 +107,11 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     match id {
         "ec.noise.turbulent" => fractal(e, ctx, b, true),
         "ec.noise.median" | "ec.noise.medianlegacy" | "ec.noise.dustscratches" => median(e, id, ctx, b),
-        "ec.noise.removegrain" => remove_grain(e, ctx, b),
+        "ec.noise.removegrain" => {
+            static SAMPLE_FIRST: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GPU_GRAIN_SOURCE").is_some_and(|v| v == "1"));
+            remove_grain(e, ctx, b, *SAMPLE_FIRST)
+        }
         "ec.noise.noisealpha" => noise_alpha(e, ctx, b),
         "ec.noise.noisehls" => noise_hls(e, ctx, b, ctx.params.f("noisePhase") as f32 / 360.0),
         "ec.noise.noisehlsauto" => noise_hls(e, ctx, b, ctx.time as f32 * ctx.params.f("noiseAnimationSpeed") as f32),
@@ -219,7 +223,7 @@ fn median(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 
 // Remove Grain (noise.rs)
 
-fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+pub(crate) fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf, sample_first: bool) -> Option<GBuf> {
     let pr = ctx.params;
     let amt = pr.f("noiseReductionSettings/noiseReduction") as f32;
     let um_amount = pr.f("unsharpMask/amount") as f32 / 100.0;
@@ -233,10 +237,20 @@ fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     // The grain level measured in the sample boxes (CPU; only the smoothing uses it).
     let level = if amt > 0.0 {
-        static SAMPLE_FIRST: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GPU_GRAIN_SOURCE").is_some_and(|v| v == "1"));
-        if *SAMPLE_FIRST {
-            effectcraft_effects::remove_grain_level_lazy(ctx, [b.img.width, b.img.height], b.offset, b.scale, || e.download(&b.img))?
+        if sample_first {
+            let mut requested_current = false;
+            let level = effectcraft_effects::remove_grain_level_lazy(ctx, [b.img.width, b.img.height], b.offset, b.scale, || {
+                requested_current = true;
+                e.download(&b.img)
+            });
+            let t = &e.g.transfers;
+            let counter = match level {
+                None => &t.grain_declines,
+                Some(_) if requested_current => &t.grain_fallbacks,
+                Some(_) => &t.grain_hits,
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            level?
         } else {
             let img = e.download(&b.img)?;
             effectcraft_effects::remove_grain_level(ctx, &Buf { img, offset: b.offset, scale: b.scale })
