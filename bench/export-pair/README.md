@@ -491,3 +491,23 @@ This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
 without the installed adapter's binary verification or packet admission.
 The native control has no external trial. Its output and codec settings
 need not match the proxy. Neither path measures sustained movie throughput.
+
+### Mac process counters
+
+With two prebuilt binaries named base and head, run from this directory on macOS
+using a fresh receipt path and a workspace-local TMPDIR.
+
+```sh
+mkdir -p "$PWD/tmp"
+export TMPDIR="$PWD/tmp"
+python3 run.py --mac-counters --repeat 3 tmp/mac.jsonl ./base ./head
+python3 compare.py --mac-counters --repeat 3 tmp/mac.jsonl base head
+```
+
+The opt-in field mac_usage records wait4 CPU seconds, peak bytes, page faults
+and context switches for the export process. Zero event counts are allowed.
+These counters cannot establish host idleness or hardware encoder use.
+Comparison requires consistent CPU and RSS totals across each receipt and
+withholds scores for incomplete pairs. Pass the flag during comparison to
+detect a completely absent counter set. Regenerate old Darwin receipts before
+comparison because earlier max_rss_kib values were in bytes on Darwin.

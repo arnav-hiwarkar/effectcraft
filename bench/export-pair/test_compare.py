@@ -3,6 +3,10 @@ import argparse
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from run import mac_usage, peak_kib
 
 from compare import aggregate, delivery_metrics, delivery_screen, summarize
 from run import CPU_FIELDS, SWAP_FIELDS, SMOKE, add_suite_args, host_snapshot, selected_cases
@@ -18,6 +22,28 @@ class Pairs(unittest.TestCase):
     def verdict(self, *rows):
         (result,) = summarize(rows, [self.case], "base", "stock", 1)
         return result[1:]
+
+    def test_mac_counters(self):
+        usage = SimpleNamespace(ru_maxrss=101377, ru_utime=.25, ru_stime=.125,
+                                ru_minflt=1, ru_majflt=0, ru_nvcsw=2, ru_nivcsw=3)
+        with patch("run.sys.platform", "linux"):
+            self.assertEqual(peak_kib(usage), 101377)
+            with self.assertRaises(ValueError):
+                mac_usage(usage)
+        with patch("run.sys.platform", "darwin"):
+            self.assertEqual(peak_kib(usage), 100)
+            counters = mac_usage(usage)
+        rows = [self.base, self.head]
+        result, = summarize(rows, [self.case], "base", "stock", 1, mac_counters=True)
+        self.assertEqual(result[1], "INVALID_MAC_COUNTERS")
+        base = dict(self.base, mac_usage=counters, cpu_s=.375)
+        head = dict(self.head, mac_usage=counters, cpu_s=.375)
+        self.assertEqual(self.verdict(base, head)[0], "FILE_MATCH")
+        self.assertEqual(self.verdict(base, self.head)[0], "INVALID_MAC_COUNTERS")
+        for key, value in (("minor_faults", False), ("major_faults", -1),
+                           ("max_rss_bytes", 1024), ("user_s", .5), ("system_s", float("nan"))):
+            bad = dict(head, mac_usage={**counters, key: value})
+            self.assertEqual(self.verdict(base, bad), ("INVALID_MAC_COUNTERS", None))
 
     def test_linux_counter_units_and_missing_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
