@@ -30,12 +30,17 @@ def verdict(pairs):
             r["files"] != reference or r["frames"] != frames or r["ns"] <= 0 or r["kib"] <= 0
             for r in p.values()) for p in pairs):
         raise ValueError("incomplete trial, invalid measurement or changed output")
+    live_admission = all(
+        p["arena"].get("requested_png_headroom")
+        and 0 <= p["arena"].get("window_declines", -1) < p["arena"].get("window_checks", 0)
+        for p in pairs)
     result = {}
     for arm in ("mi", "arena"):
         speed = median(p["stock"]["ns"] / p[arm]["ns"] for p in pairs)
         peak = max(p[arm]["kib"] / p["stock"]["kib"] for p in pairs)
         result[arm] = dict(speed=speed, worst_peak_ratio=peak,
-                           qualifies=len(pairs) >= 5 and speed >= 1.15 and peak <= 1.10)
+                           qualifies=len(pairs) >= 5 and speed >= 1.15 and peak <= 1.10
+                           and (arm != "arena" or live_admission))
     savings = {a: median(Fraction(p["stock"]["ns"] - p[a]["ns"], p["stock"]["ns"])
                          for p in pairs) for a in result}
     recovery = savings["arena"] / savings["mi"] if savings["mi"] > 0 else None
@@ -46,6 +51,8 @@ def verdict(pairs):
         decision = "prefer guarded mimalloc"
     elif not all(p["arena"]["hits"] > 0 for p in pairs):
         decision = "no consistent arena reuse"
+    elif not live_admission:
+        decision = "no confirmed live window admission"
     elif recovery is None:
         decision = "no positive mimalloc delta"
     elif recovery < 0.5:
@@ -97,7 +104,13 @@ def measure(binary, arm, baseline, project, fmt, channels, cache, dest):
     if timing["frames"] <= 0 or len(files) != (timing["frames"] if fmt == "png" else 1):
         raise ValueError("missing output")
     hits = sum(map(int, re.findall(rb"png_rgb_arena hits=(\d+)", child.stderr)))
-    return dict(ns=ns, kib=mem["peak_kib"], hits=hits, files=files,
+    receipts = re.findall(rb"^png_rgb_arena hits=\d+ idle_bytes=\d+ window_checks=(\d+) window_declines=(\d+)$",
+                          child.stderr, re.MULTILINE)
+    checks = sum(int(c) for c, _ in receipts)
+    declines = sum(int(d) for _, d in receipts)
+    if any(int(d) > int(c) for c, d in receipts):
+        raise ValueError("invalid PNG arena receipt")
+    return dict(window_checks=checks, window_declines=declines, ns=ns, kib=mem["peak_kib"], hits=hits, files=files,
                 requested_png_headroom=env.get("EFFECTCRAFT_PNG_ARENA_HEADROOM") == "1",
                 frames=timing["frames"], reused=timing.get("reused_frames", 0),
                 minor_faults=after.ru_minflt - before.ru_minflt,

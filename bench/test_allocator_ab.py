@@ -9,7 +9,8 @@ from allocator_ab import digest, run_case, verdict
 
 
 def trials(mi=60, arena=80):
-    return [{a: dict(ns=t, frames=1, kib=111 if a == "mi" else 100, hits=2, files={"a": "same"})
+    return [{a: dict(ns=t, frames=1, kib=111 if a == "mi" else 100, hits=2,
+                    requested_png_headroom=a == "arena", window_checks=3, window_declines=1, files={"a": "same"})
              for a, t in zip(("stock", "mi", "arena"), (100, mi, arena))} for _ in range(5)]
 
 
@@ -28,6 +29,15 @@ class AllocatorTests(unittest.TestCase):
         rows[0]["arena"]["hits"] = 0
         self.assertEqual(verdict(rows)["decision"], "no consistent arena reuse")
         self.assertEqual(verdict(rows[:2])["decision"], "screen")
+
+    def test_hits_without_live_admission_cannot_promote(self):
+        rows = trials()
+        arena = rows[-1]["arena"]
+        arena["window_declines"] = arena["window_checks"]
+        self.assertEqual(verdict(rows)["decision"], "no confirmed live window admission")
+        self.assertFalse(verdict(rows)["arena"]["qualifies"])
+        del arena["window_checks"], arena["window_declines"]
+        self.assertEqual(verdict(rows)["decision"], "no confirmed live window admission")
 
     def test_reject_unpaired_and_changed_output(self):
         rows = trials()
@@ -70,7 +80,7 @@ class AllocatorTests(unittest.TestCase):
             memory = dict(allocator="mimalloc" if mi else "system", metric="linux_process_vm_hwm",
                           status="within_limit" if mi else "baseline", peak_kib=123,
                           system_peak_kib=123, telemetry_lost=False)
-            return SimpleNamespace(returncode=0, stderr=b"png_rgb_arena hits=3" if arena else b"",
+            return SimpleNamespace(returncode=0, stderr=b"png_rgb_arena hits=3 idle_bytes=0 window_checks=4 window_declines=1\n" if arena else b"",
                                    stdout=json.dumps(dict(memory=memory, rendered=[dict(timing=dict(frames=1))])))
 
         with tempfile.TemporaryDirectory() as root, patch("allocator_ab.subprocess.run", render):
@@ -80,7 +90,10 @@ class AllocatorTests(unittest.TestCase):
                 path.write_text(name)
                 files[name] = (path, digest(path))
             project = files.pop("scene")[0]
-            result = run_case(files, project, "png", "rgb", 1)
+            with patch("builtins.print") as output:
+                result = run_case(files, project, "png", "rgb", 1)
+            arena = json.loads(output.call_args.args[0])["pair"]["arena"]
+            self.assertEqual((arena["window_checks"], arena["window_declines"]), (4, 1))
             self.assertEqual(result["iterative"]["decision"], "screen")
             self.assertEqual([warm for _, warm in calls], [False] * 3 + [True] * 3)
             self.assertEqual(len({path for path, _ in calls}), 3)
