@@ -10,7 +10,8 @@ from repeat_shadow import digest, shadow
 
 class RepeatShadow(unittest.TestCase):
     def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
-                    identity=False, same_key=False, audit=False, damage=None):
+                    identity=False, same_key=False, audit=False, damage=None,
+                    same_path=False, path_only=False):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
@@ -18,13 +19,14 @@ class RepeatShadow(unittest.TestCase):
         def export(cmd, **kwargs):
             movie = Path(cmd[cmd.index("--out") + 1])
             project = cmd[cmd.index("--project") + 1]
-            pictures = "abc" if project == seed else edit
+            original = project == seed if same_key else project.read_bytes() == b"original"
+            pictures = "abc" if original else edit
             reused = 0
             # A calibrated session can default to hardware with different bytes
             # and no software cache reuse, even with the CPU compositor.
             encoder = cmd[cmd.index("--video-encoder") + 1] if "--video-encoder" in cmd else "hardware"
             if encoder == "software" and "--disk-cache" in cmd:
-                key = (cmd[cmd.index("--disk-cache") + 1], project)
+                key = (cmd[cmd.index("--disk-cache") + 1], project if path_only else (project, digest(project)))
                 if key in cache:
                     pictures = cache[key]
                     reused = len(pictures)
@@ -57,8 +59,23 @@ class RepeatShadow(unittest.TestCase):
             revision.write_bytes(b"original" if same_key else b"edited")
             with (patch("repeat_shadow.subprocess.check_output", export),
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
-                return shadow("cli", seed, revision, "Main", (64, 48), 3,
-                              identity_shadow=identity, sealed_track_audit=audit)
+                report = shadow("cli", seed, revision, "Main", (64, 48), 3,
+                                identity_shadow=identity, sealed_track_audit=audit,
+                                same_path_edit=same_path)
+            self.assertEqual(seed.read_bytes(), b"original")
+            return report
+
+    def test_same_path_edit_invalidates_then_reseals(self):
+        control = self.run_history(audit=True)
+        self.assertNotIn("same_path_edit", control)
+        report = self.run_history(same_path=True)
+        self.assertTrue(report.pop("same_path_edit"))
+        self.assertEqual(report, control)
+
+    def test_path_only_cache_passes_split_paths_but_fails_after_overwrite(self):
+        self.run_history(audit=True, path_only=True)
+        with self.assertRaisesRegex(ValueError, 'edit: first mismatch at frame 1.*"project_changed": 1'):
+            self.run_history(same_path=True, path_only=True)
 
     def test_seal_declines_edit_then_accepts_validated_revision(self):
         control = self.run_history(identity=True)

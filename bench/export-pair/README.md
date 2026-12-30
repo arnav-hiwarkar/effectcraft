@@ -92,6 +92,13 @@ Eligibility describes this file check only. It cannot authorize replay or
 attest the internal packet cache. Even a missing movie leaves the identity
 prediction and fresh control checks in force. No movie is supplied as input.
 
+Use `--same-path-edit` for self-contained projects. It includes the sealed
+track audit and copies both revisions in turn to one temporary project path.
+This tests whether saving over a cached project incorrectly replays old frames.
+The inputs remain untouched. Relative media paths may break in the temporary
+directory. The report includes `same_path_edit: true` and the same four seal
+decisions. The edit must miss and its repeat must hit.
+
 ## Diagnosing a changed Main10 sample
 
 Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.

@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -32,9 +33,10 @@ def audit_seal(prior, key):
 
 
 def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
-           sealed_track_audit=False):
+           sealed_track_audit=False, same_path_edit=False):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
+    sealed_track_audit = sealed_track_audit or same_path_edit
     identity_shadow = identity_shadow or sealed_track_audit
     seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
     rows = {}
@@ -96,9 +98,18 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
                 prior = (key, result, movie)
             return result
 
+        if same_path_edit:
+            # Only overwrite a private copy. Keep the path stable across both
+            # fresh controls and all cache probes to expose path-only keys.
+            working = root / "working.ecproj"
+            shutil.copyfile(seed, working)
+            seed = working
         original = render("original", seed)
         render("seed", seed, reference=original)
         render("repeat", seed, reference=original, repeat=True)
+        if same_path_edit:
+            shutil.copyfile(revision, working)
+            revision = working
         fresh = render("fresh", revision)
         changed = sum(a != b for a, b in zip(original["pictures"], fresh["pictures"], strict=True))
         if not changed:
@@ -108,6 +119,8 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
         render("edit", revision, reference=fresh)
         render("repeat_edit", revision, reference=fresh, repeat=True)
     report = dict(frames=frames, changed_frames=changed, rows=rows)
+    if same_path_edit:
+        report["same_path_edit"] = True
     if identity_shadow:
         report["identity_shadow"] = counts
     if sealed_track_audit:
@@ -127,7 +140,10 @@ if __name__ == "__main__":
                         help="audit project-byte predictions against fresh pictures and movie bytes")
     parser.add_argument("--sealed-track-audit", action="store_true",
                         help="include identity shadow and recheck prior silent movie bytes on disk")
+    parser.add_argument("--same-path-edit", action="store_true",
+                        help="overwrite a temporary self-contained project and include sealed track audit")
     args = parser.parse_args()
     print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
                             args.comp, tuple(args.size), args.frames, identity_shadow=args.identity_shadow,
-                            sealed_track_audit=args.sealed_track_audit)))
+                            sealed_track_audit=args.sealed_track_audit,
+                            same_path_edit=args.same_path_edit)))
