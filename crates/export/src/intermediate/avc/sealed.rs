@@ -105,7 +105,7 @@ impl SealedAvcTrack {
         })
     }
 
-    fn compare(&self, revision: &Self) -> std::result::Result<(), TrackMismatch> {
+    fn identity(&self, revision: &Self) -> std::result::Result<(), TrackMismatch> {
         let (a, b) = (&self.source, &revision.source);
         if self.picture != revision.picture {
             return Err(TrackMismatch::Picture);
@@ -119,6 +119,15 @@ impl SealedAvcTrack {
         {
             return Err(TrackMismatch::Recipe);
         }
+        Ok(())
+    }
+
+    fn compare(&self, revision: &Self) -> std::result::Result<(), TrackMismatch> {
+        self.identity(revision)?;
+        self.compare_packets(revision)
+    }
+
+    fn compare_packets(&self, revision: &Self) -> std::result::Result<(), TrackMismatch> {
         // The encoder label includes per-run measurements such as buffer fill time.
         let provider = |r: &Report| r.timing.movie.as_ref().map(|m| (m.choice, m.probe));
         if provider(&self.report) != provider(&revision.report) {
@@ -129,6 +138,39 @@ impl SealedAvcTrack {
             return Err(TrackMismatch::Description);
         }
         compare_samples(&left.samples, self.bytes(), &right.samples, revision.bytes())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn audit(
+        &self,
+        fresh: &Self,
+        control: &Self,
+        mut current: impl FnMut() -> bool,
+    ) -> std::result::Result<crate::speculate::AvcShadow, crate::speculate::AvcShadowFailure> {
+        use crate::speculate::{AvcShadow as Outcome, AvcShadowFailure as Failure};
+        if std::ptr::eq(self, fresh) || std::ptr::eq(self, control) || std::ptr::eq(fresh, control) {
+            return Err(Failure::RepeatedCapture);
+        }
+        if !current() {
+            return Ok(Outcome::Interrupted);
+        }
+        // Compare the controls even for an identity miss. A broken reference
+        // must not be counted as a correctly rejected prediction.
+        fresh.compare_video(control).map_err(Failure::Control)?;
+        if !current() {
+            return Ok(Outcome::Interrupted);
+        }
+        let outcome = if let Err(reason) = self.identity(fresh) {
+            Outcome::IdentityMiss(reason)
+        } else {
+            self.compare_packets(fresh).map_err(Failure::FalseHit)?;
+            // Equal probe receipts cannot establish external device identity.
+            match self.report.timing.movie.as_ref().map(|m| m.choice) {
+                Some(EncoderChoice::BuiltInDefault | EncoderChoice::BuiltInFormat) => Outcome::Matched { frames: fresh.report.frames },
+                _ => Outcome::UnverifiedProvider,
+            }
+        };
+        Ok(if current() { outcome } else { Outcome::Interrupted })
     }
 }
 
@@ -175,31 +217,38 @@ fn complete_index(source: &Movie, audio: bool) -> Option<Index> {
 }
 
 #[cfg(test)]
-#[test]
-fn sealed_track_wait_times_do_not_mask_packet_equality_or_corruption() {
-    use crate::render_queue::{EncoderProbe, OutputModule, RenderSettings, TimeSpan};
+fn capture_panels((project, comp): &(effectcraft_project::Project, effectcraft_project::ItemId)) -> SealedAvcTrack {
+    use crate::render_queue::{OutputModule, RenderSettings, TimeSpan};
     use effectcraft_render::{NoFootage, passes::block_on};
     use effectcraft_time::{FrameRate, Tick};
-    use std::sync::Arc;
 
-    let (project, comp) = crate::cert::visibility_tests::panels(176.0, false);
     let settings = RenderSettings { time_span: TimeSpan::Custom { start: Tick::ZERO, end: FrameRate::FPS_25.tick_of(2) }, ..Default::default() };
     let output = OutputModule { h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let job = Job {
+        project,
+        comp: *comp,
+        footage: &NoFootage,
+        settings: &settings,
+        output: &output,
+        path: "panels.mp4",
+        expr: None,
+        accel: None,
+        sink: None,
+        options: Default::default(),
+        nested_switches: true,
+    };
+    block_on(SealedAvcTrack::render(job, 1 << 20, &mut |_| true)).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn sealed_track_wait_times_do_not_mask_packet_equality_or_corruption() {
+    use crate::render_queue::EncoderProbe;
+    use std::sync::Arc;
+
+    let panels = crate::cert::visibility_tests::panels(176.0, false);
     let capture = |fill| {
-        let job = Job {
-            project: &project,
-            comp,
-            footage: &NoFootage,
-            settings: &settings,
-            output: &output,
-            path: "panels.mp4",
-            expr: None,
-            accel: None,
-            sink: None,
-            options: Default::default(),
-            nested_switches: true,
-        };
-        let mut track = block_on(SealedAvcTrack::render(job, 1 << 20, &mut |_| true)).unwrap();
+        let mut track = capture_panels(&panels);
         // Simulate two helper receipts over real, independently indexed AVC.
         let movie = track.report.timing.movie.as_mut().unwrap();
         movie.choice = EncoderChoice::LiveProbeAccepted;
@@ -230,4 +279,43 @@ fn sealed_track_checks_the_delayed_tail_even_when_audio_moves_the_bytes() {
     assert!(compare(&revision[..1], b"ab--cd").is_err());
     revision[1].offset = 0;
     assert_eq!(compare(&revision, b"ab--cd"), Err(TrackMismatch::Sample(1)));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn sealed_track_shadow_fails_on_a_wrong_frame_in_either_comparison() {
+    use crate::speculate::{AvcShadow as Outcome, AvcShadowFailure as Failure, Revision, audit_avc};
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    let panels = crate::cert::visibility_tests::panels(176.0, false);
+    let mut donor = capture_panels(&panels);
+    let fresh = capture_panels(&panels);
+    let control = capture_panels(&panels);
+    let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
+    assert_eq!(audit_avc(&donor, &fresh, &control, &revision, Default::default), Ok(Outcome::Interrupted));
+    assert_eq!(donor.audit(&fresh, &fresh, || true), Err(Failure::RepeatedCapture));
+    assert_eq!(donor.audit(&fresh, &control, || true), Ok(Outcome::Matched { frames: fresh.report.frames }));
+    let mut checks = 0;
+    assert_eq!(
+        donor.audit(&fresh, &control, || {
+            checks += 1;
+            if checks == 3 {
+                revision.clock.fetch_add(1, Ordering::Release);
+            }
+            revision.current()
+        }),
+        Ok(Outcome::Interrupted)
+    );
+
+    let last = donor.index.samples.len() - 1;
+    let byte = donor.index.samples[last].bytes.end - 1;
+    Arc::make_mut(&mut donor.source.movie)[byte] ^= 1;
+    assert_eq!(donor.audit(&fresh, &control, || true), Err(Failure::FalseHit(TrackMismatch::Sample(last))));
+    assert_eq!(fresh.audit(&control, &donor, || true), Err(Failure::Control(TrackMismatch::Sample(last))));
+    // A real changed picture is a miss. Simulate a broken prediction by
+    // giving that different render the same picture identity.
+    let mut changed = capture_panels(&crate::cert::visibility_tests::panels(160.0, false));
+    assert_eq!(changed.audit(&fresh, &control, || true), Ok(Outcome::IdentityMiss(TrackMismatch::Picture)));
+    changed.picture = fresh.picture.clone();
+    assert!(matches!(changed.audit(&fresh, &control, || true), Err(Failure::FalseHit(_))));
 }

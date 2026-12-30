@@ -654,5 +654,39 @@ fn capture(job: &Job<'_>, spool: &Spool, frames: &Range<u64>, key: u128, permitt
     Ok(cx.sound())
 }
 
+/// Diagnostic only. No outcome permits packet reuse or skips an export.
+#[cfg(feature = "sealed-track")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum AvcShadow {
+    Interrupted,
+    UnverifiedProvider,
+    IdentityMiss(crate::TrackMismatch),
+    Matched { frames: u64 },
+}
+
+/// Audit a prior sealed track against two independent fresh captures of the
+/// current revision. Only the comparison runs idle. The host funds and retains
+/// all three captures. No spool, ticket or output is produced.
+#[cfg(feature = "sealed-track")]
+pub fn audit_avc(
+    donor: &crate::SealedAvcTrack,
+    fresh: &crate::SealedAvcTrack,
+    control: &crate::SealedAvcTrack,
+    revision: &Revision,
+    sample: impl FnMut() -> Conditions,
+) -> std::result::Result<AvcShadow, AvcShadowFailure> {
+    let mut granted = grants(false, sample);
+    donor.audit(fresh, control, || granted(true) && revision.current())
+}
+
+/// A failed control or a false identity hit invalidates the trial.
+#[cfg(feature = "sealed-track")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum AvcShadowFailure {
+    RepeatedCapture,
+    Control(crate::TrackMismatch),
+    FalseHit(crate::TrackMismatch),
+}
+
 #[cfg(test)]
 mod tests;
