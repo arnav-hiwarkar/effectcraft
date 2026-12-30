@@ -135,3 +135,40 @@ mod tests {
         Ok(())
     }
 }
+
+#[derive(Default)]
+pub struct CancelGate {
+    parked: Option<u64>,
+}
+
+impl CancelGate {
+    pub fn next(&mut self, state: u8, done: u64, credited: bool) -> Result<u8, &'static str> {
+        if !credited || !(1..TOTAL).contains(&done) {
+            return Err("missing foreground credit or incomplete frame range");
+        }
+        match (self.parked, state) {
+            (None, RUNNING) => Ok(POLL),
+            (None, PARKED) => {
+                self.parked = Some(done);
+                Ok(POLL)
+            }
+            (Some(at), PARKED) if at == done => Ok(STOP),
+            _ => Err("lost stable pause before cancellation"),
+        }
+    }
+}
+
+#[test]
+fn cancellation_requires_credit_and_consecutive_incomplete_parked_replies() {
+    for invalid in [(RUNNING, 4), (PARKED, 5), (PARKED, TOTAL), (CLOSED, TOTAL), (STOPPED, 4)] {
+        let mut gate = CancelGate::default();
+        assert_eq!(gate.next(RUNNING, 3, true), Ok(POLL));
+        assert_eq!(gate.next(PARKED, 4, true), Ok(POLL));
+        assert!(gate.next(invalid.0, invalid.1, true).is_err());
+    }
+    let mut gate = CancelGate::default();
+    assert!(gate.next(PARKED, 4, false).is_err());
+    assert!(gate.next(PARKED, TOTAL, true).is_err());
+    assert_eq!(gate.next(PARKED, 4, true), Ok(POLL));
+    assert_eq!(gate.next(PARKED, 4, true), Ok(STOP));
+}
