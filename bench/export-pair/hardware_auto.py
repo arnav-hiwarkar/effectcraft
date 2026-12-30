@@ -186,6 +186,19 @@ def audit(args):
         pinned(candidate, candidate_hash)
         pinned(index, args.sha256)
         result = decision_table(captured, replay) if args.measure else {}
+        if args.calibration_receipt:
+            routes = {}
+            for arm, runs in replay.items():
+                control = controls["head" if arm == "auto" else "base"]
+                routes[arm] = dict(choice=runs[0]["choice"], runs=len(runs), movie_sha256=control["movie_sha256"])
+            result["calibration_receipt"] = dict(
+                version=1, cohort_sha256=args.sha256, candidate_sha256=candidate_hash,
+                helper_sha256=identity["binaries"]["helper"], api=identity["api"],
+                generation=identity["generation"], key=key, scene=args.scene, routes=routes,
+                workload=dict(codec=job.codec, bit_depth=8, width=job.size[0], height=job.size[1],
+                              frames=job.frames, kbps=args.kbps),
+                speed_screen=("hold" if result["hold"] else "pass") if args.measure else "unmeasured",
+            )
         emit(complete=True, route_verified=True, calibration_coverage=coverage, **result)
         if result.get("hold"):
             raise SystemExit(", ".join(result["hold"]))
@@ -196,6 +209,8 @@ def main():
     for name in ("root", "sha256", "executable", "project", "scene", "kbps", "receipt"):
         parser.add_argument(name, type=int if name == "kbps" else str if name in ("sha256", "scene") else Path)
     parser.add_argument("--measure", action="store_true", help="run five software/Auto ABBA blocks before stale fallback")
+    parser.add_argument("--calibration-receipt", action="store_true",
+                        help="include verified calibration, exact workload and routes in the final JSONL row")
     audit(parser.parse_args())
 
 
