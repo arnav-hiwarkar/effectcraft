@@ -32,6 +32,29 @@ class AutoReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             confirm("stale", self.stale, expected, self.key, "different", "nvenc")
 
+    def test_stale_requires_one_complete_provider_refusal(self):
+        expected = dict(self.cpu, movie_sha256="sw")
+        cause = "no matching hardware quality calibration"
+        nested = f"VT rate v1 probe or prepared settings unconfirmed ({cause})"
+        for api in ("VideoToolbox", "nvenc", "qsv", "amf", "vaapi"):
+            label = self.stale["encoder"].replace("NVENC", api.upper())
+            if api == "VideoToolbox":
+                label = label.replace(cause, nested)
+            with self.subTest(api=api):
+                for suffix in ("", ", 30 direct CPU row packs", ", 4 exact CPU preview lookup hits, 26 direct CPU row packs"):
+                    confirm("stale", dict(self.stale, encoder=label + suffix), expected, self.key, "sw", api)
+                for bad in (label[:-1], label + ")", label + ", QSV busy)", label + label,
+                            label.replace(cause, "busy"), label + ", 30 direct CPU row packs, AMF busy",
+                            label.replace(cause, cause + ", QSV busy")):
+                    with self.assertRaises(ValueError, msg=bad):
+                        confirm("stale", dict(self.stale, encoder=bad), expected, self.key, "sw", api)
+                with self.assertRaises(ValueError):
+                    confirm("stale", dict(self.stale, encoder=label, encoder_report=label + ", QSV busy"),
+                            expected, self.key, "sw", api)
+        with self.assertRaises(ValueError):
+            confirm("stale", dict(self.stale, encoder=self.stale["encoder"].replace(cause, nested)),
+                    expected, self.key, "sw", "nvenc")
+
     def test_provider_drift_cannot_reuse_a_good_movie(self):
         expected = dict(self.hw, movie_sha256="hw")
         for bad in (self.cpu, dict(self.hw, calibration_key="other"),
