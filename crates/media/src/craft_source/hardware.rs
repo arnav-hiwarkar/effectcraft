@@ -332,7 +332,8 @@ impl Batch {
 
 #[derive(Default)]
 pub(super) struct Route {
-    pub(super) fallback: Option<Arc<fallback::Outcomes>>,
+    cursor: usize,
+    fallback: Option<Arc<fallback::Outcomes>>,
     tried: bool,
     // Lifetime count of opt-in declines, independent of software decode success.
     software_requests: u64,
@@ -350,6 +351,16 @@ pub(super) struct Route {
 }
 
 impl Route {
+    pub(super) fn for_cursor(cursor: usize) -> Self {
+        Self { cursor, ..Self::default() }
+    }
+
+    // Snapshot the declining cursor before software can swap it out. The
+    // same track and ordinal can be in flight on multiple export workers.
+    pub(super) fn recovery(&self) -> Option<fallback::Recovery> {
+        Some(fallback::Recovery { outcomes: self.fallback.clone()?, cursor: self.cursor, route_total: self.software_requests })
+    }
+
     fn decode_failure(&mut self, prefetched: bool, error: &io::Error) -> &'static str {
         if prefetched && error.kind() == io::ErrorKind::Interrupted {
             return "prefetch_interrupted";
@@ -436,8 +447,9 @@ impl Route {
         let fallback = |route: &mut Self, reason: &'static str| {
             route.software_requests = route.software_requests.saturating_add(1);
             log::debug!(
-                "media: hw_decode route=software_requested track={index} ordinal={target} reason={reason} room_bytes={room} slots={slots} route_total={}",
-                route.software_requests
+                "media: hw_decode route=software_requested track={index} ordinal={target} reason={reason} room_bytes={room} slots={slots} route_total={} cursor={}",
+                route.software_requests,
+                route.cursor
             );
             Ok(None)
         };

@@ -2187,13 +2187,14 @@ impl PacketVideoState {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Process-local trace identity follows the decoder across cursor swaps.
         static NEXT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+        let trace_id = NEXT_CURSOR.fetch_add(1, Ordering::Relaxed);
         Box::new(Self {
-            trace_id: NEXT_CURSOR.fetch_add(1, Ordering::Relaxed),
+            trace_id,
             decoder,
             role,
             parked: None,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            hardware: hardware::Route::default(),
+            hardware: hardware::Route::for_cursor(trace_id),
             next_decode_idx: 0,
             gop_start_idx: 0,
             emitted_max_pts: None,
@@ -2875,11 +2876,11 @@ impl MediaSource for CraftMediaSource {
         }
         // A cursor switch can park the declining route during software decode.
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let fallback = if want_draft { None } else { state.hardware.fallback.clone() };
+        let fallback = if want_draft { None } else { state.hardware.recovery() };
         let result = self.software_picture(state, video_idx, target_idx, target_pts, want_draft, budget);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if let Some(outcomes) = fallback {
-            return outcomes.finish(video_idx, target_idx, target_pts, result);
+        if let Some(recovery) = fallback {
+            return recovery.finish(video_idx, target_idx, target_pts, result);
         }
         result.map(|(frame, _)| frame)
     }
