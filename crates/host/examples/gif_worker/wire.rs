@@ -315,6 +315,14 @@ pub fn drive(
                 return Err("missing resumed foreground frame".into());
             }
             require_eof(input)?;
+            // Close the request queue so the lane exits after its one pending
+            // render. Late pixels earn no credit, but verification still gates publication.
+            drop(requests);
+            for result in replies {
+                if result?.is_empty() {
+                    return Err("empty preview".into());
+                }
+            }
             eprintln!("resumed foreground confirmed at {:?}, closed at {count}/{TOTAL}", evidence.credit);
             return Ok(());
         }
@@ -505,6 +513,59 @@ mod integration {
             }
             assert_eq!(progress.reached_positions(), parked);
             assert_eq!(progress.covered_positions, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn final_preview_is_checked_but_never_credited_after_close() -> io::Result<()> {
+        // Release the last result only at EOF, after every pre-poll check.
+        struct FinalPreview(mpsc::SyncSender<Pixels>, Option<Pixels>);
+        impl Read for FinalPreview {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if let Some(result) = self.1.take() {
+                    let _ = self.0.send(result);
+                }
+                Ok(0)
+            }
+        }
+
+        for invalid in [false, true] {
+            let mut input = Vec::new();
+            let states = [
+                (RUNNING, 1),
+                (RUNNING, 2),
+                (RUNNING, 3),
+                (RUNNING, 4),
+                (PARKED, 5),
+                (PARKED, 5),
+                (PARKED, 5),
+                (RUNNING, 6),
+                (RUNNING, 7),
+                (RUNNING, 8),
+                (RUNNING, 9),
+                (CLOSED, TOTAL),
+            ];
+            for (seq, (state, count)) in states.into_iter().enumerate() {
+                send(&mut input, seq as u64, state, count)?;
+            }
+            let (requests, jobs) = mpsc::sync_channel(7);
+            let (results, replies) = mpsc::sync_channel(6);
+            for pixel in 0..6 {
+                results.send(Ok(vec![pixel])).unwrap();
+            }
+            let last = if invalid { Err("wrong final preview".into()) } else { Ok(vec![6]) };
+            let stream = input.as_slice().chain(FinalPreview(results, Some(last)));
+            let mut progress = Progress::default();
+            let result = drive(stream, io::sink(), false, requests, replies, &mut progress);
+            assert_eq!(jobs.into_iter().count(), 7);
+            assert_eq!(progress.declined(), 1);
+            assert_eq!(progress.resumed, 2);
+            if invalid {
+                assert_eq!(result.unwrap_err().to_string(), "wrong final preview");
+            } else {
+                result.unwrap();
+            }
         }
         Ok(())
     }

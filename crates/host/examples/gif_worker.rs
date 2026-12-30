@@ -11,6 +11,8 @@
 //! worker count, including skipped polls. possible_positions covers the full
 //! trial even on stop. Zero reached means no coverage fraction is available.
 //! Each credited preview must match the generated scene at the requested second.
+//! A preview outstanding at close is declined for coverage. Its verification
+//! must still succeed before publication.
 //! A successful loop still requires worker exit and, on resume, GIF parity checks.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "gif_worker/decode.rs"]
