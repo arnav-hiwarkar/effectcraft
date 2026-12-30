@@ -284,10 +284,16 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
     worker.set_waste_guard(true);
     assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
     let pending = worker.receipt();
+    worker.score_next(IdleForecast { hit_per_mille: 500, saved_ms_on_hit: 1, wasted_ms_on_miss: 1 });
+    assert!(!worker.prepare(&job(), 0, revision.clone(), false, || panic!("refused before sampling")).unwrap());
+    assert_eq!(worker.receipt().score_refusals, 1);
+    assert_eq!(worker.receipt().abandoned_tickets, pending.abandoned_tickets);
     assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
     assert_eq!(worker.receipt().last_unused_frames, full.frames);
     assert_eq!(worker.receipt().last_unused_bytes, before.last_sealed_bytes);
     assert_eq!(worker.receipt().prepared, pending.prepared + 1);
+    assert_eq!(worker.receipt().abandoned_tickets, pending.abandoned_tickets + 1);
+    assert_eq!(worker.receipt().abandoned_groups, pending.abandoned_groups + 2);
 
     // Discard the one remaining capture. Its payload alone must limit
     // the next request even after the frame guard is switched off.
@@ -375,4 +381,15 @@ fn unrelated_grade_does_not_block_idle_work_but_a_nested_grade_does() {
     nested.switches.video = false;
     project.comp_mut(root).unwrap().layers.push(nested);
     assert!(!effect_free(&project, root));
+}
+
+#[test]
+fn idle_score_requires_costs_and_valid_probability() {
+    let forecast = IdleForecast { hit_per_mille: 750, saved_ms_on_hit: 2, wasted_ms_on_miss: 6 };
+    assert_eq!(forecast.score_us(), Some(0));
+    assert_eq!(IdleForecast { hit_per_mille: 751, ..forecast }.score_us(), Some(8));
+    assert_eq!(IdleForecast { hit_per_mille: 749, ..forecast }.score_us(), Some(-8));
+    assert_eq!(IdleForecast { hit_per_mille: 1001, ..forecast }.score_us(), None);
+    assert_eq!(IdleForecast { wasted_ms_on_miss: 0, ..forecast }.score_us(), None);
+    assert_eq!(IdleForecast { saved_ms_on_hit: u64::MAX, ..forecast }.score_us(), Some(750 * i128::from(u64::MAX) - 1500));
 }
