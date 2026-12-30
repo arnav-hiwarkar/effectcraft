@@ -583,10 +583,12 @@ comparison because earlier max_rss_kib values were in bytes on Darwin.
 
 ### Stock default audit and device screen
 
-From a clean fork checkout with Git history through `6fd858fa81`, run
-`python3 -B bench/export-pair/stock_proof.py`. The JSON lists the 26
-reviewed trials and four later GPU and preview trials. #224 and #236
-share a switch. The check compares production guard lines at HEAD to
+From a clean fork checkout with Git history through `90003cf56d`, run
+`python3 -B bench/export-pair/stock_proof.py`. The static inventory covers
+31 reviewed trials including #268 (`EFFECTCRAFT_GOP_RAM`, native only,
+exactly `1` to opt in). #224 and #236 share a switch, leaving 30 distinct
+controls across 27 environment switches, two derived booleans and one
+excluded feature. The check compares production guard lines at HEAD to
 the reviewed commit and checks the overlap parser, derived host defaults
 and Cargo feature separately. A changed guard needs review. This static
 check cannot detect every downstream bypass or establish runtime use.
@@ -602,7 +604,10 @@ sources produced them. On a quiet machine run once in a new directory.
 python3 -B bench/export-pair/stock_proof.py --run "$OUT" "$OUT/proof"
 ```
 
-Keep manifest.json, jobs.jsonl and screen.json together. Five alternating
+Keep manifest.json, jobs.jsonl and screen.json together. The manifest
+labels the guard review as static. The screen reports measured CPU samples
+only. The 5× cold target, full GPU and best hardware scenarios remain
+modelled pending separate physical validation. Five alternating
 pairs per smoke case include fresh process and whole export clocks,
 CPU, peak RSS, size and platform counters. Any missing pair, invalid
 counter, changed frame or file, single paired size or RSS increase, or

@@ -49,6 +49,20 @@ class StockProof(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "binary"):
             self.blockers()
 
+    def test_shared_switch_and_non_environment_controls(self):
+        rows = [{"control": name} for name in (
+            "EFFECTCRAFT_PREFETCH_ADMISSIONS", "EFFECTCRAFT_PREFETCH_ADMISSIONS",
+            "EFFECTCRAFT_GOP_RAM", "sealed-track", "waste_guard")]
+        self.assertEqual(proof.inventory_counts(rows),
+                         dict(trials=5, distinct_controls=4, environment_switches=2))
+
+    def test_missing_mac_counters_block_stock_screen(self):
+        for row in self.rows:
+            del row["host_delta"]
+        result = proof.screen(self.rows, [self.case], self.hashes, True)
+        self.assertIn("INVALID_MAC_COUNTERS", result[0]["blockers"])
+        self.assertEqual(result[0]["evidence"], "no reportable pairs")
+
     def test_changed_guard_requires_review(self):
         old = {"EARLY_MATTE": ("compose.rs", 10, 'v == "1"')}
         new = {"EARLY_MATTE": ("compose.rs", 11, 'v != "1"')}
