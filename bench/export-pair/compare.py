@@ -75,7 +75,8 @@ def summarize(rows, cases, baseline, candidate, repeat, *, host_counters=False, 
             yield case, "INVALID_DIGEST", None
             continue
         ref = all_rows[0]
-        if any(r["video"] != ref["video"] or r["frames_sha256"] != ref["frames_sha256"]
+        if any("video" not in r or r["video"] != ref["video"]
+               or r["frames_sha256"] != ref["frames_sha256"]
                or len(r["frames_sha256"]) != case[-1] for r in all_rows):
             yield case, "DECODE_CHANGED", None
             continue

@@ -15,7 +15,8 @@ class StockProof(unittest.TestCase):
         self.rows = [
             dict(binary=side, sha256=digest, case=self.case, rep=i, threads=4,
                  host_delta=counters, wall_s=1, process_s=2, cpu_s=3, max_rss_kib=100,
-                 size=500, file_sha256="c" * 64, video={"pix_fmt": "rgb24"},
+                 size=500, file_sha256="c" * 64,
+                 video=dict(width=self.case[2], height=self.case[3], codec_name="rawvideo", pix_fmt="rgb24"),
                  frames_sha256=[f"{n:064x}" for n in range(self.case[-1])])
             for i in range(proof.REPEAT)
             for side, digest in (reversed(self.hashes.items()) if i % 2 else self.hashes.items())
@@ -53,6 +54,37 @@ class StockProof(unittest.TestCase):
             with self.subTest(fault=fault):
                 result, = proof.screen(rows, [self.case], self.hashes, False)
                 self.assertIn("INVALID_SCHEDULE", result["blockers"])
+                self.assertFalse(result["medians_base_stock"])
+
+    def test_matching_streams_must_fit_the_requested_export(self):
+        for scene, codec, name, pix, wrong_pix in (
+            ("moving", "main10", "hevc", "yuv420p10le", "yuv420p"),
+            ("alpha", "prores", "prores", "yuva444p10le", "yuv444p10le"),
+        ):
+            case = (scene, codec, *self.case[2:])
+            video = dict(width=case[2], height=case[3], codec_name=name, pix_fmt=pix)
+            for stream in (video, {}, dict(video, pix_fmt=" "), dict(video, width=case[2] // 2),
+                           dict(video, codec_name="h264"), dict(video, pix_fmt=wrong_pix)):
+                with self.subTest(case=case, stream=stream):
+                    rows = [dict(row, case=case, video=stream) for row in self.rows]
+                    result, = proof.screen(rows, [case], self.hashes, False)
+                    if stream == video:
+                        self.assertFalse(result["blockers"])
+                    else:
+                        self.assertIn("INVALID_STREAM", result["blockers"])
+                        self.assertFalse(result["medians_base_stock"])
+
+    def test_one_malformed_stream_withholds_medians(self):
+        for field in ("video", "width"):
+            with self.subTest(field=field):
+                rows = self.rows[:-1] + [self.rows[-1].copy()]
+                if field == "video":
+                    del rows[-1]["video"]
+                else:
+                    # Equal to an integer in Python, but not an ffprobe dimension.
+                    rows[-1]["video"] = dict(rows[-1]["video"], width=float(self.case[2]))
+                result, = proof.screen(rows, [self.case], self.hashes, False)
+                self.assertTrue(result["blockers"])
                 self.assertFalse(result["medians_base_stock"])
 
     def test_wrong_frame_or_bytes(self):

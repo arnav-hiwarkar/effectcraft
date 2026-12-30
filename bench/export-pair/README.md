@@ -646,7 +646,10 @@ withhold all medians. Five alternating
 pairs per smoke case include fresh process and whole export clocks,
 CPU, peak RSS, size and platform counters. Peak KiB and file bytes must
 be positive integers. A file match requires one byte count across all
-repetitions of both arms, even if stock is smaller. Any missing pair, invalid
+repetitions of both arms, even if stock is smaller. Even when both arms
+agree, the screen rechecks the recorded stream against the case geometry,
+codec, Main10 depth and alpha requirements before reporting medians.
+Any missing pair, invalid
 counter, changed frame or file, single paired size or RSS increase, or
 median paired export or process time ratio above 1 (stock/base) blocks
 the screen. Linux swap or over 3% steal also blocks it. Investigate noise
