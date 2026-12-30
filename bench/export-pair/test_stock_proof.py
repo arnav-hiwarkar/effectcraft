@@ -17,11 +17,33 @@ class StockProof(unittest.TestCase):
                  host_delta=counters, wall_s=1, process_s=2, cpu_s=3, max_rss_kib=100,
                  size=500, file_sha256="c" * 64, video={"pix_fmt": "rgb24"},
                  frames_sha256=[f"{n:064x}" for n in range(self.case[-1])])
-            for i in range(proof.REPEAT) for side, digest in self.hashes.items()
+            for i in range(proof.REPEAT)
+            for side, digest in (reversed(self.hashes.items()) if i % 2 else self.hashes.items())
         ]
 
     def blockers(self):
         return proof.screen(self.rows, [self.case], self.hashes, False)[0]["blockers"]
+
+    def test_stock_capture_schedule(self):
+        # The runner starts the next case with the opposite arm.
+        second = run.SMOKE[1]
+        frames = [f"{n:064x}" for n in range(second[-1])]
+        other = [dict(row, case=list(second), frames_sha256=frames) for row in self.rows]
+        for i in range(0, len(other), 2):
+            other[i:i + 2] = reversed(other[i:i + 2])
+        cases = proof.screen(self.rows + other, run.SMOKE[:2], self.hashes, False)
+        self.assertFalse(any(case["blockers"] for case in cases))
+
+        for fault, rows in {
+            "last pair reversed": self.rows[:-2] + self.rows[-2:][::-1],
+            "fixed order": sorted(self.rows, key=lambda row: (row["rep"], row["binary"])),
+            "wrong threads": [dict(row, threads=8) for row in self.rows],
+            "boolean repetition": [dict(self.rows[0], rep=False), *self.rows[1:]],
+        }.items():
+            with self.subTest(fault=fault):
+                result, = proof.screen(rows, [self.case], self.hashes, False)
+                self.assertIn("INVALID_SCHEDULE", result["blockers"])
+                self.assertFalse(result["medians_base_stock"])
 
     def test_wrong_frame_or_bytes(self):
         self.assertFalse(self.blockers())

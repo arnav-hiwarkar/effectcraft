@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REVIEWED = "90003cf56d82d0c96ac6cef0ac403e557e5002b7"
 RELEASE = "2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd"
 REPEAT = 5
+THREADS = 4
 PRODUCTION = ("crates/*/src/*.rs", "apps/*/src/*.rs", ":!*/tests/*", ":!*/tests.rs")
 
 # Original 26 trials, including the shared admission switch and three
@@ -107,12 +108,25 @@ def inventory_counts(rows):
 
 
 def screen(rows, cases, hashes, mac):
-    if any(row["binary"] not in hashes or row.get("sha256") != hashes[row["binary"]] for row in rows):
-        raise ValueError("unexpected binary")
+    # Keep capture order before summarize groups samples by arm and repetition.
+    captured = {}
+    for row in rows:
+        if row["binary"] not in hashes or row.get("sha256") != hashes[row["binary"]]:
+            raise ValueError("unexpected binary")
+        captured.setdefault(tuple(row["case"]), []).append(row)
     verdicts = compare.summarize(rows, cases, "base", "stock", REPEAT,
                                  mac_counters=mac, host_counters=not mac)
     results = []
-    for case, status, pairs in verdicts:
+    for index, (case, status, pairs) in enumerate(verdicts):
+        if pairs is not None:
+            # run.py reverses the starting arm every case and every pair.
+            for position, row in enumerate(captured[case]):
+                rep, arm = divmod(position, 2)
+                expected = ("base", "stock")[(index + rep + arm) % 2]
+                if (row["threads"] != THREADS or type(row["rep"]) is not int
+                        or row["rep"] != rep or row["binary"] != expected):
+                    status, pairs = "INVALID_SCHEDULE", None
+                    break
         reasons = [] if status == "FILE_MATCH" else [status]
         metrics = {}
         if pairs is not None:
@@ -163,12 +177,13 @@ def main():
         parser.error("identical arms")
     out.mkdir()
     report.update(host=platform.platform(), machine=platform.machine(), binaries=hashes,
-                  regime="fresh process CPU, four Rayon threads", pairs_per_case=REPEAT)
+                  regime=f"fresh process CPU, {THREADS} Rayon threads", pairs_per_case=REPEAT)
     (out / "manifest.json").write_text(json.dumps(report, indent=2))
     receipts = out / "jobs.jsonl"
     result = subprocess.run([sys.executable, "-B", run.__file__, "--cpu",
                              "--mac-counters" if mac else "--host-counters",
-                             "--repeat", str(REPEAT), receipts, build / "base", build / "stock"])
+                             "--threads", str(THREADS), "--repeat", str(REPEAT),
+                             receipts, build / "base", build / "stock"])
     rows = [json.loads(line) for line in receipts.read_text().splitlines()]
     cases = screen(rows, run.SMOKE, hashes, mac)
     if any(run.digest(build / side) != digest for side, digest in hashes.items()):
