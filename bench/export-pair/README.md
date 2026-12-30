@@ -468,6 +468,25 @@ fraction includes the cost of reading the old MP4. The residual includes
 startup and I/O, so it cannot isolate mux CPU. This fixed-contract screen
 measures iterative cuts only. It neither exercises the native exporter
 nor licenses reuse across settings, offsets or mutable user files.
+
+### Closed GOP scheduling
+
+Run `python3 gop_shards.py /path/to/export-pair fresh.jsonl` with a driver
+built from this revision. The moving HEVC quality case requests two Rayon
+threads for 60 + 13 frames. Add `--control` with another log for serial
+bitrate mode. The scene reverses direction before the GOP boundary.
+A frozen 13-frame tail fails even if all arms agree. Each run clears inherited
+EffectCraft variables and tests unset, zero and one for
+`EFFECTCRAFT_GOP_SHARDS` in both orders. Each export must report one
+fresh scheduler opening. Quality requires two lanes and shards only
+for flag value `1`. Bitrate requires one lane without shards in all three
+arms. Both require a zero-based 30 fps timeline with sync samples at
+frames 0 and 60 only.
+Compare process_s, wall_s and max_rss_kib only after all six rows pass
+stream, ordered decoded frame and file hash equality. The debug receipt
+confirms admission only. Timing includes logging and cannot establish
+simultaneous lane use or the UHD RAM budget.
+
 ### Cold one-frame startup screen
 
 Run `python3 startup.py /path/to/export-pair --pairs 5 > startup.jsonl`
