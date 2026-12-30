@@ -10,12 +10,16 @@ from compare import aggregate, delivery_metrics, delivery_screen, summarize
 from run import CPU_FIELDS, SWAP_FIELDS, SMOKE, add_suite_args, decode, host_snapshot, mac_usage, peak_kib, selected_cases
 
 
+def frames(labels):
+    return [label * 64 for label in labels]
+
+
 class Pairs(unittest.TestCase):
     def setUp(self):
         self.case = SMOKE[0]
         self.base = dict(case=self.case, rep=0, threads=4, wall_s=1.0, process_s=1.2, max_rss_kib=100, video={"pix_fmt": "rgb24"},
-                         frames_sha256=list("abcd"), file_sha256="abc", binary="base", sha256="x")
-        self.head = dict(self.base, binary="stock", sha256="y", wall_s=0.01)
+                         frames_sha256=frames("abcd"), file_sha256="c" * 64, binary="base", sha256="a" * 64)
+        self.head = dict(self.base, binary="stock", sha256="b" * 64, wall_s=0.01)
 
     def verdict(self, *rows):
         (result,) = summarize(rows, [self.case], "base", "stock", 1)
@@ -26,6 +30,15 @@ class Pairs(unittest.TestCase):
         with patch("run.subprocess.check_output", side_effect=[probe, "0, 0, 0, 1, 12, abc"]):
             with self.assertRaisesRegex(ValueError, "frame SHA-256"):
                 decode("render.mov", (2, 2), "raw", False)
+
+    def test_matching_malformed_digests_cannot_score(self):
+        for changes in (dict(file_sha256=None), dict(file_sha256="a" * 63),
+                        dict(frames_sha256="abcd"), dict(frames_sha256=frames("abcg"))):
+            with self.subTest(changes=changes):
+                rows = [dict(row, **changes) for row in (self.base, self.head)]
+                self.assertEqual(self.verdict(*rows), ("INVALID_DIGEST", None))
+        with self.assertRaisesRegex(ValueError, "binary SHA-256"):
+            self.verdict(dict(self.base, sha256=None), self.head)
 
     def test_mac_counters(self):
         usage = SimpleNamespace(ru_maxrss=101377, ru_utime=.25, ru_stime=.125,
@@ -43,7 +56,7 @@ class Pairs(unittest.TestCase):
         base = dict(self.base, mac_usage=counters, cpu_s=.375)
         head = dict(self.head, mac_usage=counters, cpu_s=.375)
         self.assertEqual(self.verdict(base, head)[0], "FILE_MATCH")
-        changed = dict(head, frames_sha256=list("abdc"))
+        changed = dict(head, frames_sha256=frames("abdc"))
         self.assertEqual(self.verdict(base, changed), ("DECODE_CHANGED", None))
         self.assertEqual(self.verdict(base, self.head)[0], "INVALID_MAC_COUNTERS")
         for key, value in (("minor_faults", False), ("major_faults", -1),
@@ -88,15 +101,15 @@ class Pairs(unittest.TestCase):
         self.assertEqual(self.verdict(base, dict(self.head, frames_sha256=[])), ("DECODE_CHANGED", None))
 
     def test_changed_container_is_distinct_from_changed_picture(self):
-        status, samples = self.verdict(self.base, dict(self.head, file_sha256="other"))
+        status, samples = self.verdict(self.base, dict(self.head, file_sha256="d" * 64))
         self.assertEqual(status, "PIXEL_MATCH")
         self.assertTrue(samples)
-        for diff in (dict(frames_sha256=list("abce")), dict(frames_sha256=list("abc")),
+        for diff in (dict(frames_sha256=frames("abce")), dict(frames_sha256=frames("abc")),
                      dict(video={"pix_fmt": "argb"})):
             self.assertEqual(self.verdict(self.base, dict(self.head, **diff)), ("DECODE_CHANGED", None))
 
     def test_disappearing_motion_cannot_win_even_if_both_binaries_agree(self):
-        rows = [dict(x, frames_sha256=["x"] * 4) for x in (self.base, self.head)]
+        rows = [dict(x, frames_sha256=frames("aaaa")) for x in (self.base, self.head)]
         self.assertEqual(self.verdict(*rows), ("STATIC_OUTPUT", None))
 
     def test_worst_case_and_equal_case_weight_survive_a_large_win(self):
@@ -162,7 +175,7 @@ class Pairs(unittest.TestCase):
     def test_require_distinct_complete_process_pairs(self):
         self.assertEqual(self.verdict(self.base), ("INCOMPLETE", None))
         self.assertEqual(self.verdict(self.base, dict(self.head, error="timeout")), ("INCOMPLETE", None))
-        for others in ([self.head, self.head], [dict(self.head, threads=2)], [dict(self.head, sha256="x")]):
+        for others in ([self.head, self.head], [dict(self.head, threads=2)], [dict(self.head, sha256="a" * 64)]):
             with self.assertRaises(ValueError):
                 self.verdict(self.base, *others)
 
