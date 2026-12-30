@@ -206,7 +206,7 @@ def main():
     for flag in ("renderer", "encoder", "ffmpeg", "ffprobe", "project", "output"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--sha256", required=True, help="operator's SVT executable pin")
-    parser.add_argument("--sdk-version", help="require exact SDK token in SVT log (e.g. v4.0.0)") 
+    parser.add_argument("--sdk-version", help="require exact SDK token in SVT log (e.g. v4.0.0)")
     parser.add_argument("--comp", required=True, type=int)
     parser.add_argument("--kbps", required=True, type=int)
     parser.add_argument("--regime", default="soft", choices=(
