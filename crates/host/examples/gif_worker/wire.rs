@@ -137,40 +137,40 @@ mod tests {
 }
 
 #[derive(Default)]
-pub struct CancelGate {
+struct PauseGate {
     parked: Option<u64>,
 }
 
-impl CancelGate {
-    pub fn next(&mut self, state: u8, done: u64, credited: bool) -> Result<u8, &'static str> {
+impl PauseGate {
+    fn stable(&mut self, state: u8, done: u64, credited: bool) -> Result<bool, &'static str> {
         if !credited || !(1..TOTAL).contains(&done) {
             return Err("missing foreground credit or incomplete frame range");
         }
         match (self.parked, state) {
-            (None, RUNNING) => Ok(POLL),
+            (None, RUNNING) => Ok(false),
             (None, PARKED) => {
                 self.parked = Some(done);
-                Ok(POLL)
+                Ok(false)
             }
-            (Some(at), PARKED) if at == done => Ok(STOP),
-            _ => Err("lost stable pause before cancellation"),
+            (Some(at), PARKED) if at == done => Ok(true),
+            _ => Err("lost stable pause"),
         }
     }
 }
 
 #[test]
-fn cancellation_requires_credit_and_consecutive_incomplete_parked_replies() {
+fn pause_requires_credit_and_consecutive_incomplete_parked_replies() {
     for invalid in [(RUNNING, 4), (PARKED, 5), (PARKED, TOTAL), (CLOSED, TOTAL), (STOPPED, 4)] {
-        let mut gate = CancelGate::default();
-        assert_eq!(gate.next(RUNNING, 3, true), Ok(POLL));
-        assert_eq!(gate.next(PARKED, 4, true), Ok(POLL));
-        assert!(gate.next(invalid.0, invalid.1, true).is_err());
+        let mut gate = PauseGate::default();
+        assert_eq!(gate.stable(RUNNING, 3, true), Ok(false));
+        assert_eq!(gate.stable(PARKED, 4, true), Ok(false));
+        assert!(gate.stable(invalid.0, invalid.1, true).is_err());
     }
-    let mut gate = CancelGate::default();
-    assert!(gate.next(PARKED, 4, false).is_err());
-    assert!(gate.next(PARKED, TOTAL, true).is_err());
-    assert_eq!(gate.next(PARKED, 4, true), Ok(POLL));
-    assert_eq!(gate.next(PARKED, 4, true), Ok(STOP));
+    let mut gate = PauseGate::default();
+    assert!(gate.stable(PARKED, 4, false).is_err());
+    assert!(gate.stable(PARKED, TOTAL, true).is_err());
+    assert_eq!(gate.stable(PARKED, 4, true), Ok(false));
+    assert_eq!(gate.stable(PARKED, 4, true), Ok(true));
 }
 
 use std::{sync::mpsc, thread, time::Duration};
@@ -213,16 +213,20 @@ pub fn drive(
     let mut done = 0;
     let mut requested = false;
     let mut resumed = false;
-    let mut parked_at = None;
     let mut parked_pixels = None;
     let mut evidence = PreviewEvidence::default();
     let mut pending = None;
     let mut completed = 0;
     let mut running_again = false;
-    let mut cancel_gate = CancelGate::default();
+    let mut pause_gate = PauseGate::default();
     for seq in 0u64.. {
         send(&mut output, seq, command, 0)?;
         let (state, count) = receive(&mut input, seq, false, done)?;
+        if resumed && !running_again && state == RUNNING {
+            // Require fresh post-render running confirmation after resume.
+            evidence = PreviewEvidence::default();
+            running_again = true;
+        }
         evidence.reply(state, count);
         let mut next = POLL;
         if !requested && let Some((first, second, confirmed)) = evidence.credit {
@@ -244,19 +248,12 @@ pub fn drive(
             eprintln!("resumed foreground confirmed at {:?}, closed at {count}/{TOTAL}", evidence.credit);
             return Ok(());
         }
-        if state == PARKED {
-            if !requested || count >= TOTAL || parked_at.is_some_and(|at| at != count) || running_again {
-                return Err("invalid pause or progress while parked".into());
-            }
-            parked_at = Some(count);
-        } else if parked_at.is_some() && !resumed {
-            return Err("worker left pause without resume".into());
+        if state == PARKED && (!requested || running_again) {
+            return Err("unexpected pause".into());
         }
-        if resumed && state == RUNNING {
-            running_again = true;
-        }
-        // Stop additionally requires consecutive parked replies with foreground credit.
-        let can_stop = stop && requested && cancel_gate.next(state, count, evidence.credit.is_some())? == STOP;
+        // Only consecutive parked replies can bracket a parked render.
+        // Keep checking delayed PARKED replies until RUNNING confirms resume.
+        let stable = requested && !running_again && pause_gate.stable(state, count, evidence.credit.is_some())?;
         done = count;
         command = next;
         if let Some((issued_state, issued_done)) = pending {
@@ -278,20 +275,13 @@ pub fn drive(
                 pending = None;
                 completed += 1;
                 eprintln!("GIF {count}/{TOTAL} issued={issued_done} state={issued_state} preview={completed}");
-                if issued_state == state && state == PARKED && !resumed {
+                if stable {
                     if let Some(first) = &parked_pixels {
                         if first == &pixels {
                             return Err("unchanged parked preview".into());
                         }
-                        if stop && !can_stop {
-                            return Err("stop without stable pause".into());
-                        }
                         command = if stop { STOP } else { RESUME };
-                        if !stop {
-                            // Require the same post-render running confirmation after resume.
-                            evidence = PreviewEvidence::default();
-                            resumed = true;
-                        }
+                        resumed = !stop;
                     } else {
                         parked_pixels = Some(pixels);
                     }
@@ -388,13 +378,17 @@ mod integration {
 
     #[test]
     fn require_continuous_pause_and_confirmed_resume() {
-        assert!(trial(true, Fault::Interrupted).unwrap_err().to_string().contains("left pause"));
+        for stop in [true, false] {
+            assert!(trial(stop, Fault::Interrupted).unwrap_err().to_string().contains("lost stable pause"));
+        }
         assert!(trial(false, Fault::EarlyClose).unwrap_err().to_string().contains("missing resumed"));
     }
 
     #[test]
     fn refuse_export_drift_or_frozen_preview_during_pause() {
-        assert!(trial(false, Fault::Drift).unwrap_err().to_string().contains("progress while parked"));
+        for stop in [true, false] {
+            assert!(trial(stop, Fault::Drift).unwrap_err().to_string().contains("lost stable pause"));
+        }
         assert!(trial(true, Fault::Frozen).unwrap_err().to_string().contains("unchanged parked"));
     }
 }
