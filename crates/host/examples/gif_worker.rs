@@ -4,6 +4,9 @@
 //! (keep its default process group so the worker is killed too).
 //! EFFECTCRAFT_GIF_WORKER_TRIAL=1 timeout --signal=KILL 90s target/debug/examples/gif_worker ./trial.gif
 //! The stderr gif_worker_progress receipt covers the supervisor loop only.
+//! covered_positions counts distinct completed-frame counts (1..TOTAL) at
+//! preview issue with a running reply before completion on return. Repeated
+//! pixels count, skipped positions do not. This does not measure UI latency.
 //! A successful loop still requires worker exit and, on resume, GIF parity checks.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "gif_worker/decode.rs"]
