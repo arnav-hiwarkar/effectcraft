@@ -254,6 +254,15 @@ impl Progress {
     }
 }
 
+// The worker exits after its one terminal reply. The process guard bounds
+// this EOF check even if the worker hangs instead of closing stdout.
+fn require_eof(mut input: impl Read) -> io::Result<()> {
+    if input.read(&mut [0])? != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing GIF worker data"));
+    }
+    Ok(())
+}
+
 // The supervisor owns the sole preview credit until it consumes the result.
 // A pending running frame cannot satisfy a parked or resumed request.
 pub fn drive(
@@ -289,6 +298,7 @@ pub fn drive(
         }
         if command == STOP || state == STOPPED {
             if command == STOP && state == STOPPED && count == progress.done {
+                require_eof(input)?;
                 eprintln!("stop acknowledged at {count}/{TOTAL}");
                 return Ok(());
             }
@@ -304,6 +314,7 @@ pub fn drive(
             if !running_again || evidence.credit.is_none() || stop {
                 return Err("missing resumed foreground frame".into());
             }
+            require_eof(input)?;
             eprintln!("resumed foreground confirmed at {:?}, closed at {count}/{TOTAL}", evidence.credit);
             return Ok(());
         }
@@ -373,6 +384,7 @@ mod integration {
         Frozen,
         Interrupted,
         EarlyClose,
+        Trailing,
     }
 
     fn trial(stop: bool, fault: Fault) -> Result<(), Box<dyn std::error::Error>> {
@@ -381,6 +393,18 @@ mod integration {
         worker.set_read_timeout(Some(Duration::from_secs(2)))?;
         thread::scope(|scope| {
             scope.spawn(move || {
+                let finish = |worker: &mut UnixStream, seq, state, count| {
+                    let mut bytes = Vec::new();
+                    send(&mut bytes, seq, state, count).unwrap();
+                    if fault == Fault::Trailing {
+                        if state == STOPPED {
+                            send(&mut bytes, seq + 1, CLOSED, TOTAL).unwrap();
+                        } else {
+                            bytes.push(0); // Even a partial next record violates finality.
+                        }
+                    }
+                    worker.write_all(&bytes).unwrap();
+                };
                 let mut parked = false;
                 let mut resumed = false;
                 let mut done = 0;
@@ -393,10 +417,10 @@ mod integration {
                             parked = true;
                         }
                         RESUME | STOP => {
-                            assert!(parked && polls >= 2 && matches!(fault, Fault::None | Fault::EarlyClose));
+                            assert!(parked && polls >= 2 && matches!(fault, Fault::None | Fault::EarlyClose | Fault::Trailing));
                             assert_eq!(command == STOP, stop);
                             if stop {
-                                send(&mut worker, seq, STOPPED, done).unwrap();
+                                finish(&mut worker, seq, STOPPED, done);
                                 return;
                             }
                             resumed = true;
@@ -409,7 +433,7 @@ mod integration {
                         polls += 1;
                     }
                     if resumed && (polls > 20 || (fault == Fault::EarlyClose && polls > 1)) {
-                        send(&mut worker, seq, CLOSED, TOTAL).unwrap();
+                        finish(&mut worker, seq, CLOSED, TOTAL);
                         return;
                     }
                     if parked && polls == 2 && fault == Fault::Interrupted {
@@ -529,6 +553,13 @@ mod integration {
     fn credit_returns_during_pause_for_resume_and_stop() {
         for stop in [true, false] {
             trial(stop, Fault::None).unwrap();
+        }
+    }
+
+    #[test]
+    fn terminal_reply_must_end_the_worker_stream() {
+        for stop in [true, false] {
+            assert!(trial(stop, Fault::Trailing).unwrap_err().to_string().contains("trailing"));
         }
     }
 
