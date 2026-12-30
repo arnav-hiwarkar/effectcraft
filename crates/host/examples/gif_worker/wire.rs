@@ -135,3 +135,220 @@ mod tests {
         Ok(())
     }
 }
+use std::{sync::mpsc, thread, time::Duration};
+type Pixels = Result<Vec<u8>, String>;
+type Lane = (mpsc::SyncSender<u64>, mpsc::Receiver<Pixels>);
+
+pub fn preview_lane<'a, F>(scope: &'a thread::Scope<'a, '_>, init: impl FnOnce() -> Result<F, String> + Send + 'a) -> Lane
+where
+    F: FnMut(u64) -> Pixels,
+{
+    let (requests, jobs) = mpsc::sync_channel(1);
+    let (results, replies) = mpsc::sync_channel(1);
+    scope.spawn(move || {
+        let mut render = match init() {
+            Ok(render) => render,
+            Err(error) => {
+                let _ = results.send(Err(error));
+                return;
+            }
+        };
+        for index in jobs {
+            if results.send(render(index)).is_err() {
+                break;
+            }
+        }
+    });
+    (requests, replies)
+}
+
+// The supervisor owns the sole preview credit until it consumes the result.
+// A pending running frame cannot satisfy a parked or resumed request.
+pub fn drive(
+    mut input: impl Read,
+    mut output: impl Write,
+    stop: bool,
+    requests: mpsc::SyncSender<u64>,
+    replies: mpsc::Receiver<Pixels>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut command = POLL;
+    let mut done = 0;
+    let mut requested = false;
+    let mut resumed = false;
+    let mut parked_at = None;
+    let mut parked_pixels = None;
+    let mut evidence = PreviewEvidence::default();
+    let mut pending = None;
+    let mut completed = 0;
+    let mut running_again = false;
+    for seq in 0u64.. {
+        send(&mut output, seq, command, 0)?;
+        let (state, count) = receive(&mut input, seq, false, done)?;
+        evidence.reply(state, count);
+        let mut next = POLL;
+        if !requested && let Some((first, second, confirmed)) = evidence.credit {
+            eprintln!("foreground RGBA changed at worker counts {first} and {second}, confirmed running at {confirmed}");
+            requested = true;
+            next = PAUSE;
+        }
+        if command == STOP || state == STOPPED {
+            if command == STOP && state == STOPPED && count == done {
+                return Ok(());
+            }
+            return Err("invalid stop acknowledgement".into());
+        }
+        if state == CLOSED {
+            if !running_again || evidence.credit.is_none() || stop {
+                return Err("missing resumed foreground frame".into());
+            }
+            return Ok(());
+        }
+        if state == PARKED {
+            if !requested || count >= TOTAL || parked_at.is_some_and(|at| at != count) || running_again {
+                return Err("invalid pause or progress while parked".into());
+            }
+            parked_at = Some(count);
+        } else if parked_at.is_some() && !resumed {
+            return Err("worker left pause without resume".into());
+        }
+        if resumed && state == RUNNING {
+            running_again = true;
+        }
+        done = count;
+        command = next;
+        if let Some((issued_state, issued_done)) = pending {
+            // Wait directly on credit return during pause, even with no export progress.
+            let reply = if state == PARKED {
+                Some(replies.recv()?)
+            } else {
+                match replies.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            if let Some(result) = reply {
+                let pixels = result?;
+                if pixels.is_empty() {
+                    return Err("empty preview".into());
+                }
+                pending = None;
+                completed += 1;
+                eprintln!("GIF {count}/{TOTAL} issued={issued_done} state={issued_state} preview={completed}");
+                if issued_state == state && state == PARKED && !resumed {
+                    if let Some(first) = &parked_pixels {
+                        if first == &pixels {
+                            return Err("unchanged parked preview".into());
+                        }
+                        command = if stop { STOP } else { RESUME };
+                        if !stop {
+                            // Require the same post-render running confirmation after resume.
+                            evidence = PreviewEvidence::default();
+                            resumed = true;
+                        }
+                    } else {
+                        parked_pixels = Some(pixels);
+                    }
+                } else if issued_state == state && state == RUNNING {
+                    evidence.observe(state, issued_done, pixels);
+                }
+            }
+        }
+        if pending.is_none() && evidence.candidate.is_none() && command == POLL && !(resumed && state == PARKED) {
+            requests.send(completed)?;
+            pending = Some((state, done));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    Err("sequence exhausted".into())
+}
+
+#[cfg(all(test, unix))]
+mod integration {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        Drift,
+        Frozen,
+        Interrupted,
+        EarlyClose,
+    }
+
+    fn trial(stop: bool, fault: Fault) -> Result<(), Box<dyn std::error::Error>> {
+        let (parent, mut worker) = UnixStream::pair()?;
+        parent.set_read_timeout(Some(Duration::from_secs(2)))?;
+        worker.set_read_timeout(Some(Duration::from_secs(2)))?;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut parked = false;
+                let mut resumed = false;
+                let mut done = 0;
+                let mut polls = 0;
+                for seq in 0..100 {
+                    let Ok((command, _)) = receive(&mut worker, seq, true, 0) else { return };
+                    match command {
+                        PAUSE => {
+                            assert!(!parked && !resumed);
+                            parked = true;
+                        }
+                        RESUME | STOP => {
+                            assert!(parked && polls >= 2 && matches!(fault, Fault::None | Fault::EarlyClose));
+                            assert_eq!(command == STOP, stop);
+                            if stop {
+                                send(&mut worker, seq, STOPPED, done).unwrap();
+                                return;
+                            }
+                            resumed = true;
+                            parked = false;
+                            polls = 0;
+                        }
+                        _ => {}
+                    }
+                    if parked || resumed {
+                        polls += 1;
+                    }
+                    if resumed && (polls > 20 || (fault == Fault::EarlyClose && polls > 1)) {
+                        send(&mut worker, seq, CLOSED, TOTAL).unwrap();
+                        return;
+                    }
+                    if parked && polls == 2 && fault == Fault::Interrupted {
+                        parked = false;
+                    }
+                    if !parked || fault == Fault::Drift {
+                        done += 1;
+                    }
+                    if send(&mut worker, seq, if parked { PARKED } else { RUNNING }, done).is_err() {
+                        return;
+                    }
+                }
+            });
+            let (requests, replies) =
+                preview_lane(scope, move || Ok(move |index: u64| Ok(vec![if fault == Fault::Frozen { index.min(1) as u8 } else { index as u8 }])));
+            let result = drive(&parent, &parent, stop, requests, replies);
+            drop(parent);
+            result
+        })
+    }
+
+    #[test]
+    fn credit_returns_during_pause_for_resume_and_stop() {
+        for stop in [true, false] {
+            trial(stop, Fault::None).unwrap();
+        }
+    }
+
+    #[test]
+    fn require_continuous_pause_and_confirmed_resume() {
+        assert!(trial(true, Fault::Interrupted).unwrap_err().to_string().contains("left pause"));
+        assert!(trial(false, Fault::EarlyClose).unwrap_err().to_string().contains("missing resumed"));
+    }
+
+    #[test]
+    fn refuse_export_drift_or_frozen_preview_during_pause() {
+        assert!(trial(false, Fault::Drift).unwrap_err().to_string().contains("progress while parked"));
+        assert!(trial(true, Fault::Frozen).unwrap_err().to_string().contains("unchanged parked"));
+    }
+}
