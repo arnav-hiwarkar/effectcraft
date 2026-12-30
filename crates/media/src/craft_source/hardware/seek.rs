@@ -336,7 +336,11 @@ impl Route {
         self.forward = false;
         self.descending = false;
         window.exchange(&mut self.first, &mut self.used, &mut self.frames);
-        self.parked.insert(0, window);
+        // A demand can fall back after parking the active window but before
+        // publishing its replacement. An empty slot must not evict a real run.
+        if !window.frames.is_empty() {
+            self.parked.insert(0, window);
+        }
         self.used |= 1 << i;
         Some((hit, false))
     }
@@ -1274,6 +1278,29 @@ mod tests {
         assert_eq!(limited.end, 3);
         track.samples[2].size = INPUT_LIMIT as u32;
         assert!(route.adjacent_idrs(format, track, 1, WINDOW_LIMIT, 16).is_none());
+    }
+
+    #[test]
+    fn parked_hit_after_unpublished_demand_keeps_all_four_offsets() {
+        let movie = generated_h264_movie(64, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        for target in [0, 16, 32, 48] {
+            assert!(route.lookup(target, true).is_none());
+            if target == 48 {
+                // A busy permit declines the first attempt before publication.
+                route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                check(track, 32, &route.lookup(32, true).unwrap().0);
+                assert!(route.lookup(target, true).is_none());
+            }
+            let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+            publish(&mut route, track, batch, target);
+        }
+        for target in [0, 16, 32, 48] {
+            check(track, target, &route.lookup(target, true).unwrap().0);
+        }
     }
 
     #[test]
