@@ -813,6 +813,7 @@ pub(crate) struct Cx<'a> {
     cpu_frames: Mutex<Option<Option<usize>>>,
     free: std::sync::OnceLock<Option<u64>>,
     pub(crate) gop_memory: std::sync::OnceLock<Option<u64>>,
+    pub(crate) gop_small_cpu_decline: std::sync::OnceLock<()>,
     pub(crate) gop_decoders: std::sync::OnceLock<Option<crate::gop::Decoders>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
@@ -1092,6 +1093,7 @@ impl<'a> Cx<'a> {
             cpu_frames: Mutex::new(None),
             free: Default::default(),
             gop_memory: Default::default(),
+            gop_small_cpu_decline: Default::default(),
             gop_decoders: Default::default(),
             gop_holds: Default::default(),
             gop_spans: Default::default(),
