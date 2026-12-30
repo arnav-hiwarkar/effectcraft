@@ -55,7 +55,7 @@ class DeferredEvidence(unittest.TestCase):
 
         args = Namespace(frames=30, codec="hevc", adapter="nvenc-probe")
         label = ("HEVC, profile Main, 100 kbps, external encoder (hardware execution unverified): NVENC "
-                 "(helper reported forced IDR, 3 checked packets, device #1), VBR request 100 kbps,")
+                 "(helper reported forced IDR, 3 checked packets, device #1), main 8-bit 640x360 at 30/1, VBR request 100 kbps,")
         row = dict(index=1, frames=30, renderer_identity="cpu", wall_us=1, encoder=label, encoder_report=label,
                    choice="LiveProbeAccepted", probe={"checked_packets": 3})
         verify_pair(row, "head", 1, args, "cpu", 100, None)
@@ -70,7 +70,8 @@ class DeferredEvidence(unittest.TestCase):
                            " driver controls unverified, bitrate request 100 kbps,"):
                 verify_pair(dict(row, encoder=live + suffix, encoder_report=live + suffix),
                             "head", 1, args, "cpu", 100, None)
-        for bad in (label.replace("request 100", "request 200"), label.replace("100", "101", 1),
+        for bad in (label.replace("main 8-bit", "main10 10-bit"), label.replace("main", "high"),
+                    label.replace("main 8-bit", "main 10-bit"), label.replace("request 100", "request 200"), label.replace("100", "101", 1),
                     label.replace("HEVC, profile Main", "H.264"), label.partition("VBR")[0],
                     label + " VBR request 200 kbps,", label + " CBR request 100 kbps,"):
             with self.subTest(report=bad), self.assertRaises(ValueError):
@@ -83,6 +84,27 @@ class DeferredEvidence(unittest.TestCase):
                        *(dict(probe={"checked_packets": n}) for n in (None, 0, 3.0, 4))):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify_pair(dict(row, **change), "head", 1, args, "cpu", 100, None)
+
+    def test_forced_vt_binds_prepared_settings_to_h264_job(self):
+        from argparse import Namespace
+        from hardware_rd import verify_pair
+
+        args = Namespace(frames=30, codec="h264", adapter="vt-probe")
+        plan = '{"codec":"h264","profile":"high","bit_depth":8,"bitrate_kbps":500}'
+
+        def check(payload):
+            label = ("H.264, 500 kbps, hardware encoder: VideoToolbox "
+                     f"(VT rate v1 plan requested, prepared {payload})")
+            row = dict(index=1, frames=30, renderer_identity="cpu", wall_us=1, encoder=label, encoder_report=label,
+                       choice="PreparedSettingsAccepted", probe={"checked_packets": None})
+            verify_pair(row, "head", 1, args, "cpu", 500, None)
+
+        check(plan)
+        for bad in ("{}", "null", plan[:-1], plan.replace("h264", "hevc"), plan.replace("high", "main"),
+                    plan.replace(":8", ":10"), plan.replace(":8", ":8.0"), plan.replace(":500", ":501"),
+                    plan.replace(":500", ':501,"bitrate_kbps":500')):
+            with self.subTest(plan=bad), self.assertRaises(ValueError):
+                check(bad)
 
     def test_ladder_cannot_collapse_at_engine_bitrate_limits(self):
         from argparse import Namespace
@@ -113,7 +135,8 @@ class DeferredEvidence(unittest.TestCase):
             Path(command[5]).write_bytes(command[1].encode())
             label = f"HEVC, profile Main, {command[-1]} kbps, " + (
                 "built-in software encoder (not a hardware encoder)" if control else
-                'hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared {})')
+                'hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared '
+                + json.dumps(dict(codec="hevc", profile="main", bit_depth=8, bitrate_kbps=int(command[-1]))) + ")")
             identity = label if control else label + ", VT helper reported auto depth cap 4"
             report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2, submit 123 ns, host slot waits 2 (18 ns)"
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=identity, encoder_report=report,
@@ -222,7 +245,7 @@ class WindowsComparison(unittest.TestCase):
             mode = env["EFFECTCRAFT_HW_RATE"].upper()
             Path(command[5]).write_bytes(api.encode())
             label = (f"HEVC, profile Main, {command[-1]} kbps, external encoder (hardware execution unverified): {api} "
-                     f"(helper reported forced IDR, 3 checked packets, device #1), {mode} request {command[-1]} kbps,")
+                     f"(helper reported forced IDR, 3 checked packets, device #1), main 8-bit 640x360 at 30/1, {mode} request {command[-1]} kbps,")
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=label, encoder_report=label,
                                    choice="LiveProbeAccepted", probe={"pair_key": 3, "checked_packets": 3}))
 

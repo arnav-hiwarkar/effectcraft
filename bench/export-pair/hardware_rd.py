@@ -263,8 +263,8 @@ def verify_software(row):
 # numeric pressure.rs counters (including the compact receipt forms).
 _WAITS = r", host slot waits [0-9]+ \([0-9]+ ns\)"
 _AMF_QSV = re.compile(
-    r"(, AMF/QSV helper reported [0-9]+ inputs), [0-9]+ reads ahead"
-    r"(?:, [0-9]+ writes ready, [0-9]+ dependent waits, [0-9]+ spare refusals)?"
+    r"(, AMF/QSV helper reported ([0-9]+) inputs), ([0-9]+) reads ahead"
+    r"(?:, ([0-9]+) writes ready, ([0-9]+) dependent waits, ([0-9]+) spare refusals)?"
     r", write waits [0-9]+ ns" + _WAITS
 )
 _VT = re.compile(
@@ -279,8 +279,8 @@ _VT = re.compile(
 )
 
 
-def encoder_identity(report, adapter):
-    if ", host slot waits " not in report:
+def encoder_identity(report, adapter, frames):
+    if ", host slot waits " not in report and ", AMF/QSV helper reported " not in report:
         return report
     patterns = {"amf-probe": _AMF_QSV, "qsv-probe": _AMF_QSV, "vt-probe": _VT}
     pattern = patterns.get(adapter)
@@ -293,7 +293,23 @@ def encoder_identity(report, adapter):
         if int(depth) > int(cap) or (mode == "fixed" and depth != cap):
             raise ValueError("invalid VT depth")
         identity = ", VT helper reported " + (f"auto depth cap {cap}" if mode == "auto" else policy)
+    else:
+        # Frame zero has no preceding write. Compact receipts omit the
+        # other outcomes, so only extended receipts can prove equality.
+        _, inputs, ahead, ready, dependent, refused = counters.groups()
+        transitions = max(0, frames - 1)
+        if int(inputs) != frames or int(ahead) > transitions:
+            raise ValueError("inconsistent AMF/QSV input or read count")
+        if ready is not None and sum(map(int, (ahead, ready, dependent, refused))) != transitions:
+            raise ValueError("inconsistent AMF/QSV transition counts")
     return report[:counters.start()] + identity
+
+
+def _unique_settings(pairs):
+    settings = dict(pairs)
+    if len(settings) != len(pairs):
+        raise ValueError("duplicate VT setting")
+    return settings
 
 
 def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
@@ -302,7 +318,7 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
     label, report = row.get("encoder"), row.get("encoder_report")
     if not isinstance(label, str) or not isinstance(report, str):
         raise ValueError("missing encoder report")
-    if label != encoder_identity(report, adapter) or "hardware encoding was not used" in report:
+    if label != encoder_identity(report, adapter, row["frames"]) or "hardware encoding was not used" in report:
         raise ValueError("conflicting encoder report")
     providers = report.count(", hardware encoder: ") + report.count(", external encoder (")
     if (not isinstance(probe, dict) or "checked_packets" not in probe
@@ -316,15 +332,24 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
     if automatic and _AUTO_SELECTION not in identity.split(", "):
         raise ValueError("missing installed calibration in encoder identity")
 
+    codec = reported_codec(row, target)
+    profile = "high" if codec == "h264" else "main"
     packets = probe["checked_packets"]
     if adapter == "vt-probe":
         # VT reports prepared settings, never a forced-IDR packet count.
         # encoder_identity can normalize adaptive queue depth in the suffix.
+        prefix = ", hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared "
+        payload, close, audit = identity.partition(prefix)[2].partition(")")
         if (row["choice"] != "PreparedSettingsAccepted" or packets is not None
-                or ", hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared " not in identity
-                or (automatic and (", VT rate and timing read back at open" not in identity
+                or not close
+                or (automatic and ("VT rate and timing read back at open" not in audit.split(", ")
                                    or ", no VT property audit" in identity))):
             raise ValueError("expected prepared VideoToolbox settings")
+        plan = json.loads(payload, object_pairs_hook=_unique_settings)
+        if (not isinstance(plan, dict) or plan.get("codec") != codec or plan.get("profile") != profile
+                or type(plan.get("bit_depth")) is not int or plan["bit_depth"] != 8
+                or type(plan.get("bitrate_kbps")) is not int or plan["bitrate_kbps"] != target):
+            raise ValueError("VT plan differs from scored encoder settings")
         return
 
     if adapter not in ("nvenc-probe", "amf-probe", "qsv-probe", "vaapi-probe", "mf-probe", "d3d12va-probe"):
@@ -343,6 +368,10 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
     if (report.count(" (helper reported forced IDR,") != 1
             or not label.partition(marker)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")):
         raise ValueError("wrong provider in hardware comparison")
+
+    live = label.partition(marker)[2].partition("), ")[2]
+    if not live.casefold().startswith(f"{profile} 8-bit "):
+        raise ValueError("live profile or depth differs from scored encoder settings")
 
     # The bridge reports the live mode first. Its summary can repeat the
     # request with a generic bitrate label for held sessions.
