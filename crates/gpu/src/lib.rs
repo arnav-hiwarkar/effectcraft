@@ -707,8 +707,11 @@ impl Accelerator for Gpu {
 
 impl effectcraft_effects::psim::ParticleSim for Gpu {
     fn simulate(&self, req: &effectcraft_effects::psim::SimRequest) -> Option<Vec<effectcraft_effects::psim::SimParticle>> {
-        self.ctx.check_health().ok()?;
-        particles::simulate(&self.ctx, req)
+        let result = self.ctx.check_health().ok().and_then(|()| particles::simulate(&self.ctx, req));
+        if result.is_none() {
+            self.ctx.placement.particle_decline();
+        }
+        result
     }
 }
 
