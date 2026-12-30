@@ -895,6 +895,7 @@ pub struct GpuContext {
     pub(crate) transfers: Transfers,
     pub(crate) placement: crate::placement::Placement,
     pub(crate) equalize_input: bool,
+    pub(crate) auto_grade_input: bool,
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
@@ -1236,6 +1237,7 @@ impl GpuContext {
             pictures: Default::default(),
             upload_staging: crate::upload::Staging::new(plan_limits),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
+            auto_grade_input: std::env::var_os("EFFECTCRAFT_GPU_AUTO_GRADE_INPUT").is_some_and(|v| v == "1"),
             equalize_input: std::env::var_os("EFFECTCRAFT_GPU_EQUALIZE_INPUT").is_some_and(|v| v == "1"),
             upload_full_warned: Default::default(),
             pool,
@@ -1859,6 +1861,7 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             placement: Default::default(),
+            auto_grade_input: self.auto_grade_input,
             equalize_input: self.equalize_input,
             ahead: Default::default(),
             damage: None,

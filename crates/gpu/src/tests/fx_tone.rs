@@ -462,6 +462,17 @@ fn manual_shadows_only_read_back_for_clipping() {
 
 #[test]
 fn resident_equalize_only_borrows_the_unmodified_layer_upload() {
+    check_histogram_upload("ec.color.equalize", &[("amount", n(75.0))]);
+}
+
+#[test]
+fn resident_auto_grades_only_borrow_the_unmodified_layer_upload() {
+    check_histogram_upload("ec.color.autolevels", &[("blackClip", n(2.0))]);
+    check_histogram_upload("ec.color.autocontrast", &[("whiteClip", n(3.0))]);
+    check_histogram_upload("ec.color.autocolor", &[("snapNeutralMidtones", on())]);
+}
+
+fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
     use effectcraft_render::{Backend, Renderer};
     let Some(g) = super::gpu() else { return };
     for isolated in [false, true] {
@@ -474,19 +485,27 @@ fn resident_equalize_only_borrows_the_unmodified_layer_upload() {
             if edited {
                 s.effect(&mut layer, "ec.channel.invert", &[]);
             }
-            s.effect(&mut layer, "ec.color.equalize", &[("amount", n(75.0))]);
+            s.effect(&mut layer, id, params);
             s.push(layer);
-            let render = |enabled| {
+            let render = |equalize, auto_grade| {
                 let mut ctx = g.ctx.without_kernel("grade_chain");
-                ctx.equalize_input = enabled;
+                ctx.equalize_input = equalize;
+                ctx.auto_grade_input = auto_grade;
                 ctx.placement = crate::placement::Placement::from_flags(Some(std::ffi::OsStr::new("1")), None);
                 let device = crate::Gpu::from_context(ctx);
                 let r = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
                 let image = device.render(&r, s.cid, Tick::ZERO).unwrap();
                 (image, device.ctx.transfer_stats(), device.ctx.placement_stats().unwrap())
             };
-            let (reference, before, baseline) = render(false);
-            let (observed, after, trial) = render(true);
+            let equalize = id == "ec.color.equalize";
+            let (reference, before, baseline) = render(false, false);
+            if !edited && !isolated {
+                let (control, transfers, placement) = render(!equalize, equalize);
+                assert_eq!(control, reference);
+                assert_eq!(transfers, before);
+                assert_eq!(placement, baseline);
+            }
+            let (observed, after, trial) = render(equalize, !equalize);
             assert_eq!(observed, reference);
             if edited {
                 assert_eq!(trial, baseline);
@@ -506,24 +525,32 @@ fn resident_equalize_only_borrows_the_unmodified_layer_upload() {
 }
 
 #[test]
-fn isolated_equalize_declines_after_coverage_grows() {
+fn isolated_histogram_declines_after_coverage_grows() {
+    for id in ["ec.color.equalize", "ec.color.autolevels"] {
+        check_coverage_growth(id);
+    }
+}
+
+fn check_coverage_growth(id: &str) {
     use effectcraft_render::{FxStep, FxTarget};
     let Some(g) = super::gpu() else { return };
     let input = std::sync::Arc::new(effectcraft_effects::Buf { img: super::pattern(7, 17, 9), offset: [0.0; 2], scale: 1.0 });
-    let mut enc = crate::context::Enc::new(&g.ctx);
-    let src = g.ctx.upload_buf(&input).unwrap();
+    let mut ctx = g.ctx.without_kernel("grade_chain");
+    ctx.equalize_input = true;
+    ctx.auto_grade_input = true;
+    let mut enc = crate::context::Enc::new(&ctx);
+    let src = ctx.upload_buf(&input).unwrap();
     let mut fx = crate::effects::GpuFx::new(&mut enc, src, input.offset, input.scale, None);
-    fx.equalize_input = Some(input);
+    fx.histogram_input = Some(input);
     fx.require_resident();
     let size = [33.0, 9.0];
     fx.cover(size);
-    let id = "ec.color.equalize";
     let params = super::particles::params(id, &[]);
     let step = FxStep {
         spec: effectcraft_effects::find(id).unwrap(),
         ctx: effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 0, adjustment: false, env: Default::default() },
     };
-    let before = g.ctx.transfer_stats();
+    let before = ctx.transfer_stats();
     assert_eq!(fx.gpu_prefix(&[step], false), 0);
-    assert_eq!(g.ctx.transfer_stats().readbacks, before.readbacks);
+    assert_eq!(ctx.transfer_stats().readbacks, before.readbacks);
 }
