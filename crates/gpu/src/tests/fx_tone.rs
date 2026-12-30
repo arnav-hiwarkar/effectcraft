@@ -527,7 +527,9 @@ fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
                     assert_eq!(trial.cpu_callbacks, baseline.cpu_callbacks);
                     assert!(after.readbacks <= before.readbacks);
                 } else {
-                    assert_eq!(baseline.readback_stacks + baseline.declined_stacks, 1);
+                    assert_eq!(baseline.declined_stacks, u64::from(isolated));
+                    assert_eq!(baseline.readback_stacks, u64::from(!isolated));
+                    assert_eq!(trial.declined_stacks, 0);
                     assert_eq!(trial.resident_stacks, 1);
                     assert_eq!(trial.stack_readback_bytes, 0);
                     assert!(after.readbacks < before.readbacks);
