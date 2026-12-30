@@ -136,6 +136,9 @@ def validate(args):
             or w % 2 or h % 2 or len(args.kbps) < 4 or args.codec not in ("h264", "hevc")
             or args.kbps != sorted(set(args.kbps)) or args.reference.stat().st_size != w*h*args.frames*3//2):
         raise ValueError("need even I420 geometry, complete reference and four or more increasing rates")
+    # Match render_queue's bitrate clamp before distinct ladder points collapse.
+    if args.kbps[0] < 50 or args.kbps[-1] > 500_000:
+        raise ValueError("export would clamp a target outside 50..500000 kbps")
 
 
 def child_cpu():
@@ -237,9 +240,17 @@ def verify_pair(row, arm, index, args, renderer, target, native):
     # hardware_export may trim trailing AMF/QSV wait counters for identity.
     marker = ", external encoder (hardware execution unverified): "
     if (not report.startswith(label) or report.count(" (helper reported forced IDR,") != 1
-            or not label.partition(marker)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")
-            or (native and f"{args.native_rate.upper()} request {target} kbps," not in label)):
-        raise ValueError("wrong provider or rate in hardware comparison")
+            or not label.partition(marker)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")):
+        raise ValueError("wrong provider in hardware comparison")
+
+    # The bridge reports the live mode first. Its summary can repeat the
+    # request with a generic bitrate label for held sessions.
+    requests = [field.strip() for field in report.partition(marker)[2].split(",") if " request " in field]
+    modes = (args.native_rate.upper(),) if native else ("VBR", "CBR")
+    if (not requests or requests[0] not in {f"{mode} request {target} kbps" for mode in modes}
+            or f", {requests[0]}," not in label
+            or any(field not in (requests[0], f"bitrate request {target} kbps") for field in requests[1:])):
+        raise ValueError("wrong rate in hardware comparison")
 
 
 def block_speedups(base, head, field="wall_us"):
