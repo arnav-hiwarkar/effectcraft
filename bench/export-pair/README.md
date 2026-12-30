@@ -29,6 +29,22 @@ python3 -B bench/export-pair/run.py "$OUT/results.jsonl" "$OUT/base" "$OUT/stock
 python3 -B bench/export-pair/compare.py "$OUT/results.jsonl" base stock
 ```
 
+For the H01 Linux noise screen, append `--host-counters` to **both** commands
+that use results.jsonl. The runner reads aggregate CPU ticks from /proc/stat
+and swap pages from /proc/vmstat immediately around each process, outside
+the measured interval and before decoding. Each successful row records
+`host_delta`. Guest ticks already count toward user and nice time.
+
+The comparator screens both binaries whenever any selected row has counters.
+The option also rejects wholly uninstrumented receipts. One launch above 3%
+steal, any swap in either direction, missing or negative counters, or zero
+total ticks withholds the case and the suite aggregate. Preserve the receipts
+and investigate pressure before repeating the full set. Host totals cannot
+distinguish external swap from candidate pressure or detect every short stall.
+This screen does not establish control drift, balanced blocks or a cold CLI
+speedup. Compare stock 0.27.1 (`2a24a6de4`) and stock fork separately from
+patched builds and record both source revisions alongside binary hashes.
+
 Use Python 3.11 or newer and FFmpeg with ffprobe. The default run alternates order across three repetitions, four Rayon threads, 21 cases. Add `--full` to both commands for 1920×1080 in the first twelve cases. Matte runs span 24 frames to include full coverage and then edge motion. The nine other scenes in this group run four frames by default and twelve with `--full`. Use `--codecs-only` on both for the compressed subset. Keep any patched codec binary separate and verify its actual craft-video compiler-artifact manifest path before including it. Keep the machine free of builds during timing.
 
 The comparison reports median paired job wall ratios and maximum RSS per side. It requires all repeats, stable binary identity, matching geometry and native pixel format, matching decoded hashes for every frame, and motion except in the covered control. Changed compressed outputs require separate quality analysis. The comparison withholds speedups for those cases. One repetition is a screening result only. File equality is stricter than decoded pixel equality. Neither establishes correct presentation timestamps or colour metadata.
