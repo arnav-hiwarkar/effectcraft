@@ -253,7 +253,18 @@ The default comparison requires the 0.27.1 revision
 `2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`. The workflow default
 `a7e813c8e87c8aa0e01f90034e86f9f78b7de3ec` is a different baseline.
 Explicitly select another SHA with `--base` for a non-release diagnostic.
-Use the five reports from one attempt with the full patch stack enabled.
+Use the five reports from one build attempt with the full patch stack enabled.
+Each contrast records its own invocation ID in gate.json. Each launch carries
+that ID, the scene, its zero-based slot within the scene and its arm. Keep
+the original JSON order. Missing, repeated, reordered or mixed launches
+invalidate the comparison. Older reports without launch IDs retain their
+historical diagnostic meaning only. Do not fill in IDs after measurement.
+
+The gate and offline reducer both require matching slider/keyed and matte
+pictures, visible motion blur, and identical adjustment variants that differ
+from the ungraded control. A HOLD keeps diagnostic costs where possible
+and suppresses the matrix aggregate, even if both builds agree on the same
+broken picture. The five alternating pairs remain a regression screen.
 
 The reducer checks manifest identities and replays the pinned scene
 validator. It compares plans, source projects, applicable media and

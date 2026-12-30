@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from statistics import geometric_mean, median
 
+import paired_launches
 from build_patched_cli import STACK
 
 RELEASE = "2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd"
@@ -39,9 +40,8 @@ def provenance(manifests, pairs, base, head, verify_codec):
     return stock["run"]
 
 
-def direct(rows):
-    require([tuple(pair) for pair in rows] == [("base", "plain"), ("plain", "base")] * 2
-            + [("base", "plain")], "need five alternating pairs")
+def direct(rows, attempt, scene):
+    paired_launches.validate(rows, attempt, scene, 5)
     times = [p["base"]["ns"] / p["plain"]["ns"] for p in rows]
     tenfold = all(p["base"]["ns"] >= 10 * p["plain"]["ns"] for p in rows)
     return dict(median=median(times), slowest=min(times), tenfold_all_pairs=tenfold,
@@ -53,6 +53,7 @@ def reconcile(root, gate, pairs, read, base, head):
     manifests = {k: read(p / "manifest.json") for k, p in paths.items()}
     run = provenance(manifests, pairs, base, head, gate.verify_codec)
     held, results, recorded = {}, {}, {}
+    attempts, decodes = {}, {}
     for name, path in paths.items():
         report = read(path / "gate.json")
         label = "base/head" if name == "stock" else " vs ".join(pairs[name])
@@ -61,6 +62,11 @@ def reconcile(root, gate, pairs, read, base, head):
         require(not report["errors"] and set(report["scenes"]) == set(gate.FRAMES), f"{name} incomplete gate")
         require(report["status"] == ("HOLD" if report["held"] else "PASS"), f"{name} inconsistent verdict")
         require(set(report["held"]) <= set(gate.FRAMES), "unknown held scene")
+        attempt = report.get("attempt")
+        require(isinstance(attempt, str) and re.fullmatch("[0-9a-f]{32}", attempt)
+                and attempt not in attempts.values(), f"{name} missing or repeated attempt")
+        attempts[name] = attempt
+        decodes[name] = {}
         recorded[name] = report["scenes"]
         for scene, issues in report["held"].items():
             held.setdefault(scene, {})[name] = issues
@@ -84,11 +90,19 @@ def reconcile(root, gate, pairs, read, base, head):
                 witness = current
             elif witness != current:
                 held.setdefault(scene, {})["cross_contrast"] = "changed plan, input or decoded output evidence"
-            contrasts[name] = direct(data["rows"])
+            decodes[name][scene] = {receipt["decoded"] for receipt in data["checks"].values()}
+            contrasts[name] = direct(data["rows"], attempts[name], scene)
         if contrasts["combined"]["median"] < 1 / 1.05:
             held.setdefault(scene, {})["combined_regression"] = "over 5% slower"
         if scene not in held:
             results[scene] = dict(regime=gate.REGIMES[scene], direct=contrasts)
+    # A forged PASS can agree with every timing score. Recompute picture
+    # relations separately for each contrast from the validated receipts.
+    for name in paths:
+        _, failures = gate.picture_costs(recorded[name], {}, decodes[name])
+        for scene, issues in failures.items():
+            held.setdefault(scene, {}).setdefault(name, issues)
+            results.pop(scene, None)
     result = dict(run=run, base=base, head=head, release_base=base == RELEASE,
                   status="HOLD" if held else "PASS", held=held, scenes=results)
     if not held:

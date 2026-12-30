@@ -6,22 +6,22 @@ from pathlib import Path
 import statistics
 import tempfile
 
+import paired_launches
+
 # Alpha remains a refusal / PNG control in the original matrix.
 SCENES = ("demo", "title", "cards", "moving", "grid", "footage", "fractal", "three",
           "mattes", "mblur", "moving4k", "cards4k", "deep", "odd", "zoom")
 SIDES = ("base", "head")
 
 
-def decision(results):
+def decision(results, attempt):
     if set(results) != set(SCENES):
         raise ValueError("incomplete HEVC corpus")
     holds = {}
     ratios = {}
     for scene, result in results.items():
         rows = result["rows"]
-        expected = [("base", "plain"), ("plain", "base")] * 5
-        if [tuple(pair) for pair in rows] != expected:
-            raise ValueError("expected five complete ABBA blocks")
+        paired_launches.validate(rows, attempt, scene, 10)
         issues = list(result["issues"])
         for pair in rows:
             for row in pair.values():
@@ -47,10 +47,10 @@ def decision(results):
                 worst_regression_pct=max(0, 100 * (1 / ratios[worst] - 1)))
 
 
-def measure(gate, scene, plan, sources, root):
+def measure(gate, scene, plan, sources, root, attempt):
     census = gate.census
     rows, checks = [], {}
-    export = gate.with_cpu_usage(census.export)
+    export = paired_launches.record(gate.with_cpu_usage(census.export), attempt, scene)
     for order in (census.SIDES, census.SIDES[::-1]) * 5:
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             work = Path(tmp)
@@ -92,7 +92,8 @@ def main():
     census.HEAD.symlink_to(patched)
     census.REPORT = Path("report") / root.name
     census.REPORT.mkdir(parents=True)
-    census.save("manifest", dict(run=run, arms=arms, revision=args.revision, scenes=SCENES,
+    attempt = paired_launches.new_attempt()
+    census.save("manifest", dict(run=run, attempt=attempt, arms=arms, revision=args.revision, scenes=SCENES,
                                  gate=Path("bench/gate.rev").read_text().strip(),
                                  generator=os.environ["GENERATOR"], census=os.environ["CENSUS"]))
     results = {}
@@ -101,12 +102,12 @@ def main():
         if plan["fmt"] != "hevc":
             plan.update(fmt="hevc", opts=plan["opts"] + ["--profile", "main10", "--rate-control",
                                                           "quality", "--video-quality", "70"])
-        data = measure(gate, scene, plan, census.inputs(), root)
+        data = measure(gate, scene, plan, census.inputs(), root, attempt)
         census.save(scene, data)
         results[scene] = data
     if inputs(dist, revisions, run) != arms:
         raise ValueError("matrix provenance changed")
-    verdict = decision(results)
+    verdict = decision(results, attempt)
     census.save("verdict", verdict)
     print(json.dumps(verdict, allow_nan=False))
     return int(verdict["status"] != "PASS")

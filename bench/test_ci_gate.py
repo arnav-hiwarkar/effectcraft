@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ci_gate
+import matrix_evidence
 import replay_probe as replay
 from ci_gate import census
 from corpus import FRAMES, expected_plan
@@ -18,6 +19,15 @@ import expression_scenes
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def clean_receipt(plan, path):
+    scene = plan["scene"]
+    kind = ("blur" if scene in expression_scenes.BLURRED else
+            "adjusted" if scene in expression_scenes.ADJUSTMENTS else "sharp")
+    return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
+                alpha_range=[0, 120], first_frame_luma_levels=512,
+                sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
 
 
 class GateTest(unittest.TestCase):
@@ -210,7 +220,7 @@ class GateTest(unittest.TestCase):
             self.assertEqual(row["switches"], ci_gate.hold_environment("base"))
             self.assertEqual(dict(os.environ), original)
 
-    def trial(self, change, *, plan_for=expected_plan, receipt_for=None, holds_profile=False):
+    def trial(self, change, *, plan_for=expected_plan, receipt_for=None, holds_profile=False, capture=None):
         # Use the pinned producer, substituting only the expensive subprocesses.
         sources = {name + ".ecproj": digest(name) for name in FRAMES}
         sources.update({"scene.mp4": digest("audio"), "photo.png": digest("photo")})
@@ -227,18 +237,72 @@ class GateTest(unittest.TestCase):
             change(scene, side, i, row)
             return row
 
-        receipt = dict(decoded=digest("decoded"), pcm_sha256=digest("audio"),
-                       alpha_range=[0, 120], first_frame_luma_levels=512,
-                       sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             stack.enter_context(patch.multiple(census, REPORT=Path(tmp), plan_for=plan_for,
                                                inputs=lambda: sources,
                                                export=ci_gate.with_switches(export, ci_gate.hold_environment) if holds_profile else export,
-                                               check_output=receipt_for or (lambda *_: receipt)))
+                                               check_output=receipt_for or clean_receipt))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             code = ci_gate.run(holds_profile)
+            if capture is not None:
+                capture.update({p.stem: read(p) for p in Path(tmp).glob("*.json")})
             return code, read(Path(tmp) / "gate.json")
+
+    def test_picture_verdict_blocks_shared_corruption_and_missing_evidence(self):
+        for damaged in ("rig", "rigmattemb", "rigunion", "collapsed", "missing"):
+            def receipt(plan, path):
+                row = clean_receipt(plan, path)
+                if damaged == "collapsed" or plan["scene"] == damaged:
+                    row["decoded"] = digest("wrong")
+                if damaged == "missing" and plan["scene"] == "rig":
+                    del row["decoded"]
+                return row
+
+            with self.subTest(damaged=damaged):
+                code, report = self.trial(lambda *_: None, receipt_for=receipt)
+                if damaged == "missing":
+                    self.assertEqual((code, report["status"]), (2, "INCOMPLETE"))
+                    self.assertIn("rig", report["errors"])
+                else:
+                    self.assertEqual((code, report["status"]), (1, "HOLD"))
+                    self.assertIn("rigsharp" if damaged == "collapsed" else damaged, report["held"])
+
+    def test_reconcile_rechecks_pictures_even_when_all_summaries_say_pass(self):
+        from copy import deepcopy
+        from codec_matrix import PAIRS
+
+        files = {}
+        code, report = self.trial(lambda *_: None, capture=files)
+        self.assertEqual((code, report["status"]), (0, "PASS"))
+
+        def load(path):
+            if path.stem == "manifest":
+                return {}
+            data = deepcopy(files[path.stem])
+            name = path.parent.name
+            if name:
+                attempt = digest(name)[:32]
+                if path.stem == "gate":
+                    data.update(attempt=attempt, comparison=" vs ".join(PAIRS[name]))
+                else:
+                    for pair in data["rows"]:
+                        for row in pair.values():
+                            row["launch"][0] = attempt
+            return data
+
+        def reconcile():
+            with patch.object(matrix_evidence, "provenance", return_value="1.1"):
+                return matrix_evidence.reconcile(Path("."), ci_gate, PAIRS, load, "base", "head")
+
+        self.assertEqual(reconcile()["status"], "PASS")
+        # Leave gate.json and all timing scores intact across all contrasts.
+        for receipt in files["rigunion"]["checks"].values():
+            receipt["decoded"] = digest("lost adjustment")
+        result = reconcile()
+        self.assertEqual(result["status"], "HOLD")
+        self.assertIn("rigunion", result["held"])
+        self.assertNotIn("combined_geomean", result)
 
     def test_rejected_adjustment_stops_before_timing_and_leaves_no_inputs(self):
         def reject(binary, *args):
@@ -472,13 +536,7 @@ class GateTest(unittest.TestCase):
             if scene == "rigmattemb":
                 row["ns"] *= 6 if side == "base" else 2
 
-        def receipt(plan, path):
-            kind = "blur" if plan["scene"] in ("rig", "rigkeys", "rigmattemb") else "sharp"
-            return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
-                        alpha_range=[0, 120], first_frame_luma_levels=512,
-                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
-
-        code, report = self.trial(seed, receipt_for=receipt)
+        code, report = self.trial(seed, receipt_for=clean_receipt)
         self.assertEqual(code, 0)
         self.assertTrue(report["matte_cost"]["base"]["over_fivefold"])
         self.assertFalse(report["matte_cost"]["head"]["over_fivefold"])
@@ -486,14 +544,14 @@ class GateTest(unittest.TestCase):
                            report["before_mattes_including_held"]["ns"]["geomean"])
 
         def wrong(plan, path):
-            result = receipt(plan, path)
+            result = clean_receipt(plan, path)
             if plan["scene"] == "rigmattemb":
                 result["decoded"] = digest("wrong matte")
             return result
 
         _, mismatch = self.trial(seed, receipt_for=wrong)
         self.assertIn("withheld", mismatch["matte_cost"])
-        _, frozen = self.trial(seed)
+        _, frozen = self.trial(seed, receipt_for=lambda p, f: clean_receipt(dict(scene="rigsharp"), f))
         self.assertIn("withheld", frozen["matte_cost"])
 
     def test_reused_matte_on_the_wrong_tile_is_rejected(self):
@@ -526,13 +584,7 @@ class GateTest(unittest.TestCase):
             if scene == "rigmasked":
                 row["ns"] *= 12 if side == "base" else 3
 
-        def receipt(plan, path):
-            kind = "inverted" if plan["scene"] in expression_scenes.ADJUSTMENTS else "plain"
-            return dict(decoded=digest(kind), pcm_sha256=digest("audio"),
-                        alpha_range=[0, 120], first_frame_luma_levels=512,
-                        sample_frames=list(expression_scenes.SAMPLES), sample_widths=[60, 90, 120, 60])
-
-        code, report = self.trial(costly, receipt_for=receipt)
+        code, report = self.trial(costly, receipt_for=clean_receipt)
         self.assertEqual(code, 0)
         self.assertTrue(report["adjustment_cost"]["base"]["tenfold_batching"])
         self.assertFalse(report["adjustment_cost"]["head"]["tenfold_batching"])
@@ -541,7 +593,7 @@ class GateTest(unittest.TestCase):
                            report["before_adjustments_including_held"]["ns"]["geomean"])
 
         def different(plan, path):
-            result = receipt(plan, path)
+            result = clean_receipt(plan, path)
             if plan["scene"] == "rigunion":
                 result["decoded"] = digest("lost a rectangle")
             return result
@@ -552,8 +604,8 @@ class GateTest(unittest.TestCase):
                 row["kib"] *= 2
 
         _, mismatch = self.trial(costly, receipt_for=different)
-        _, invisible = self.trial(costly)
-        code, held = self.trial(held_control, receipt_for=receipt)
+        _, invisible = self.trial(costly, receipt_for=lambda p, f: clean_receipt(dict(scene="rigsharp"), f))
+        code, held = self.trial(held_control, receipt_for=clean_receipt)
         self.assertEqual(code, 1)
         for invalid in (mismatch, invisible, held):
             self.assertIn("withheld", invalid["adjustment_cost"])
