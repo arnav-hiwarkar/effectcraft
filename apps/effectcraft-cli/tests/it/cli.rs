@@ -16,7 +16,11 @@ fn bin() -> Command {
 
 /// Run with `--json`; returns (exit code, parsed stdout).
 fn run_json(args: &[&str]) -> (i32, Value) {
-    let out = bin().args(args).arg("--json").output().unwrap();
+    run_json_with(bin(), args)
+}
+
+fn run_json_with(mut command: Command, args: &[&str]) -> (i32, Value) {
+    let out = command.args(args).arg("--json").output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let v =
         serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{args:?}: not JSON ({e}): {stdout}\nstderr: {}", String::from_utf8_lossy(&out.stderr)));
@@ -1988,6 +1992,10 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
     assert_eq!(reports[0]["module"], 1);
     assert_eq!(reports[1]["module"], 2);
     assert_ne!(reports[0]["format"], reports[1]["format"]);
+    assert_eq!(reports[0]["movie"]["choice"], "BuiltInDefault");
+    assert!(reports[0]["encoder"].as_str().unwrap().contains("H.264"));
+    assert!(reports[1]["encoder"].as_str().unwrap().starts_with("Animated GIF"));
+    assert_eq!(reports[1].get("movie"), Some(&Value::Null));
     assert_eq!(reports[1]["bytes"], second.metadata().unwrap().len());
 
     for mode in ["software", "auto", "hardware"] {
@@ -2002,7 +2010,13 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
             assert!(!out.exists());
             continue;
         }
-        let result = ok_json(&args);
+        // Pin Auto to a session without bundled hardware, even on calibrated hosts.
+        let mut command = bin();
+        if mode == "auto" {
+            command.env("EFFECTCRAFT_AUTO_HARDWARE", "0");
+        }
+        let (code, result) = run_json_with(command, &args);
+        assert_eq!(code, 0, "{result}");
         assert_eq!(result["requestedVideoEncoder"], mode);
         let item = &result["rendered"][0];
         let outputs = item["encoderOutputs"].as_array().unwrap();
@@ -2014,10 +2028,11 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
         assert_eq!(output["frames"], item["timing"]["frames"]);
         assert_eq!(output["encoder"], item["timing"]["encoder"]);
         assert_eq!(output["movie"], item["timing"]["movie"]);
-        if mode == "software" {
-            assert_eq!(output["movie"]["choice"], "BuiltInDefault");
-            assert!(output["movie"]["encoder_attempt"].is_null());
-        }
+        let encoder = output["encoder"].as_str().unwrap();
+        assert!(encoder.contains("H.264") && encoder.contains("built-in software"), "{encoder}");
+        assert_eq!(output["movie"]["choice"], "BuiltInDefault");
+        assert!(output["movie"]["encoder_attempt"].is_null());
+        assert!(output["movie"]["probe"].is_null());
         std::fs::remove_file(out).unwrap();
     }
     std::fs::remove_dir_all(root).unwrap();
