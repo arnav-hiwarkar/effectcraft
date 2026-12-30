@@ -78,6 +78,10 @@ keeps its existing ceiling.
 
 This snapshot cannot bound later cache growth or RSS. The one-frame
 progress exception still applies even when caches exceed the budget.
+When the governor samples caches, it logs one progress exception per
+reservation whose first frame exceeds the remaining shared room after
+other live windows. An exact fit and a later stage-credit decline do
+not count as this exception.
 Remux and single-frame requests skip the sample. With the process-wide
 `EFFECTCRAFT_VP9_SCREEN=1` switch enabled, every native multi-frame render
 declines cache headroom and logs the conflict when both flags are set.
