@@ -1,6 +1,8 @@
 //! Host memory for export batches. A GPU render cap alone doesn't limit the
 //! completed images waiting for conversion or the next batch beside the encoder.
 
+mod governor;
+
 use std::sync::{Mutex, PoisonError};
 
 use effectcraft_project::Comp;
@@ -240,8 +242,12 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     let free = if requested > 1 && !cost.remux { job.free_memory() } else { None };
     // Free RAM already excludes resident caches. Leave half for their growth
     // and unmeasured allocations. Respect a smaller session budget too.
-    let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
-    let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
+    let accountant = effectcraft_render::memory::Accountant::global();
+    let budget = accountant.budget() as u64;
+    let available = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2);
+    // Sample before locking RESERVED. A single frame must always progress.
+    let flag = (requested > 1 && !cost.remux).then(|| std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR")).flatten();
+    let limit = governor::limit(flag.as_deref(), available, budget, || accountant.total() as u64);
     #[cfg(target_os = "linux")]
     let limit = crate::peak::batch_budget(limit);
     // A remux needs one packet slot, but the audio mix and progress clock
