@@ -269,6 +269,9 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         let source = self.histogram_input.take().filter(|src| {
             let first = steps.first().map(|s| s.spec.id);
             let enabled = match first {
+                // Shadow/Highlight can still need the adjusted texture for clipping.
+                // Keep isolated draws on their existing early-decline path.
+                Some("ec.color.shadowhighlight") => self.e.g.auto_grade_input && !self.require_resident,
                 Some("ec.color.equalize") => self.e.g.equalize_input,
                 Some("ec.color.autolevels" | "ec.color.autocontrast" | "ec.color.autocolor") => self.e.g.auto_grade_input,
                 _ => false,
