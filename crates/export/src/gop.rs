@@ -84,18 +84,19 @@ pub(crate) fn lane_limit(job: &Cx, w: u32, h: u32, groups: u64, threads: usize) 
     let om = job.output;
     let alpha = om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Vp9 && om.channels == Channels::Rgba;
     let picture = memory::picture(w, h);
+    let budget = memory::budget(free.is_some(), free);
     let decoder = if groups > 1 && job.draws_movies() {
         let Some(movie) = free.and_then(|_| single_movie(job)) else {
             if free.is_some() {
                 log::debug!(target: "effectcraft_export", "GOP RAM trial: serial movie, no independent CPU movie route");
             }
-            return (1, usize::try_from(picture).unwrap_or(usize::MAX));
+            return memory::limit(budget, picture, alpha, 0, 1, threads);
         };
         memory::picture(movie.width, movie.height)
     } else {
         0
     };
-    memory::limit(memory::budget(free.is_some(), free), picture, alpha, decoder, groups, threads)
+    memory::limit(budget, picture, alpha, decoder, groups, threads)
 }
 
 fn open_lanes(job: &Cx, w: u32, h: u32, groups: u64, threads: usize, keyint: u64) -> usize {
@@ -488,6 +489,17 @@ mod tests {
             let _ = cx.frame(cx.comp().unwrap(), k);
         }
         assert_eq!(*cursor.1.lock().unwrap(), [0, 1, 0, 1, 0]);
+
+        // Refusing independent cursors must still charge both VP9 streams.
+        let mut alpha = OutputModule::for_format(OutputFormat::WebM);
+        alpha.webm_codec = WebmVideoCodec::Vp9;
+        alpha.channels = Channels::Rgba;
+        let serial = crate::Job { output: &alpha, options: crate::JobOptions { strict_footage: false, ..Default::default() }, ..job };
+        let cx = Cx::new(&serial);
+        cx.gop_memory.set(Some(8 << 30)).unwrap();
+        let one = lane_limit(&cx, 3840, 2160, 1, 8);
+        assert_eq!(one.0, 1);
+        assert_eq!(lane_limit(&cx, 3840, 2160, 8, 8), one);
     }
 
     pub(super) fn with_job(f: impl FnOnce(Cx<'_>)) {
