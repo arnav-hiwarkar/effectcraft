@@ -37,7 +37,7 @@ def audit_seal(prior, key):
 
 def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, identity_shadow=False,
            sealed_track_audit=False, same_path_edit=False, undo_redo=False, preserve_mtime=False,
-           switch_comp=None):
+           switch_comp=None, watch_media=()):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
     if switch_comp is not None:
@@ -50,7 +50,8 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
     elif revision is None:
         raise ValueError("provide a revision or --switch-comp")
     same_path_edit = same_path_edit or undo_redo or preserve_mtime
-    sealed_track_audit = sealed_track_audit or same_path_edit
+    watched = dict.fromkeys(watch_media)
+    sealed_track_audit = sealed_track_audit or same_path_edit or bool(watched)
     identity_shadow = identity_shadow or sealed_track_audit or copy_seed
     seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
     if switch_comp is not None:
@@ -65,6 +66,21 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
 
         baseline = None
         fixed_digest = digest(seed) if switch_comp is not None else None
+
+        def check_media(label):
+            # Pin each supplied path across the entire history, including fresh
+            # controls. Reopen it each time so a replaced symlink is observed.
+            for path, expected in watched.items():
+                try:
+                    if not path.is_file():
+                        raise ValueError(f"{label}: watched media unreadable: {path}")
+                    current = digest(path)
+                except OSError as error:
+                    raise ValueError(f"{label}: watched media unreadable: {path}") from error
+                if expected is None:
+                    watched[path] = current
+                elif current != expected:
+                    raise ValueError(f"{label}: watched media changed: {path}")
 
         def render(label, project, *, selected=comp, reference=None, repeat=False):
             nonlocal prior
@@ -91,6 +107,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                        "--audio", "off", "--out", movie]
             if reference is not None:
                 command.extend(["--disk-cache", root / "cache"])
+            check_media(label)
             receipt = json.loads(subprocess.check_output(command, env=env, timeout=900))
             item, = receipt["rendered"]
             timing = item["timing"]
@@ -115,6 +132,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                 if sealed_track_audit:
                     detail += f" sealed_track_audit={json.dumps(seals)}"
                 raise ValueError(detail) from error
+            check_media(label)
             if type(hits) is not int or hits != (frames if repeat else 0):
                 raise ValueError(f"{label}: unexpected reuse ({hits})")
             # An edit after the CLI reads its input can leave both movies
@@ -174,6 +192,8 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             render("undo", stage(seed), reference=original, repeat=True)
             render("redo", stage(revision), reference=fresh, repeat=True)
     report = dict(frames=frames, changed_frames=changed, rows=rows)
+    if watched:
+        report["watched_media"] = len(watched)
     if switch_comp is not None:
         report["compositions"] = [comp, switch_comp]
     if preserve_mtime:
@@ -198,6 +218,8 @@ if __name__ == "__main__":
     parser.add_argument("--comp", default="Main")
     parser.add_argument("--size", type=int, nargs=2, required=True, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--frames", type=int, required=True)
+    parser.add_argument("--watch-media", type=Path, action="append", default=[], metavar="FILE",
+                        help="include sealed track audit and require unchanged source bytes (repeatable)")
     parser.add_argument("--copy-seed", action="store_true",
                         help="audit identity and require full reuse after copying a self-contained seed to a new path")
     parser.add_argument("--identity-shadow", action="store_true",
@@ -213,7 +235,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
                             args.comp, tuple(args.size), args.frames, copy_seed=args.copy_seed,
-                            identity_shadow=args.identity_shadow,
+                            identity_shadow=args.identity_shadow, watch_media=args.watch_media,
                             sealed_track_audit=args.sealed_track_audit,
                             same_path_edit=args.same_path_edit, undo_redo=args.undo_redo,
                             preserve_mtime=args.preserve_mtime, switch_comp=args.switch_comp)))

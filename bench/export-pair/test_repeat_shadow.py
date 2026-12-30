@@ -9,7 +9,8 @@ from repeat_shadow import digest, shadow
 
 
 class RepeatShadow(unittest.TestCase):
-    def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
+    def run_history(self, *, watch_media=(), replace_media=None,
+                    arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
                     copy_seed=False, content_only=False, identity=False, same_key=False, audit=False, damage=None,
                     same_path=False, path_only=False, undo_redo=False,
                     preserve_mtime=False, metadata_only=False, edited_bytes=b"edited",
@@ -53,6 +54,8 @@ class RepeatShadow(unittest.TestCase):
                     pictures = replay
                 if hits is not None:
                     reused = hits
+            if movie.stem == arm and replace_media:
+                replace_media()
             decoded[movie] = pictures
             movie.write_bytes(encoder.encode() + pictures.encode() + (suffix if movie.stem == arm else b""))
             timing = dict(frames=3)
@@ -77,11 +80,30 @@ class RepeatShadow(unittest.TestCase):
             with (patch("repeat_shadow.subprocess.check_output", export),
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
                 report = shadow("cli", seed, None if switch_comp is not None else revision, "Main", (64, 48), 3,
+                                watch_media=watch_media,
                                 copy_seed=copy_seed, identity_shadow=identity, sealed_track_audit=audit,
                                 same_path_edit=same_path, switch_comp=switch_comp,
                                 undo_redo=undo_redo, preserve_mtime=preserve_mtime)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
+
+    def test_watched_media_drift_invalidates_even_matching_movies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "one", Path(tmp) / "two"
+            first.write_bytes(b"fixed")
+            second.write_bytes(b"before")
+            files = [first, second]
+            report = self.run_history(watch_media=files)
+            self.assertEqual(report["watched_media"], 2)
+            self.assertEqual(report["sealed_track_audit"]["eligible"], 2)
+            for arm in ("original", "seed", "repeat", "fresh", "edit", "repeat_edit"):
+                with self.subTest(arm=arm):
+                    second.write_bytes(b"before")
+                    with self.assertRaisesRegex(ValueError, f"{arm}: watched media changed"):
+                        self.run_history(watch_media=files, arm=arm,
+                                         replace_media=lambda: second.write_bytes(b"after!"))
+            with self.assertRaisesRegex(ValueError, "repeat_edit: watched media unreadable"):
+                self.run_history(watch_media=files, replace_media=second.unlink)
 
     def test_composition_switch_exposes_project_only_cache(self):
         self.run_history(same_path=True, omit_comp=True)

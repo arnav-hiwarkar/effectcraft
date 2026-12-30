@@ -96,6 +96,14 @@ Eligibility describes this file check only. It cannot authorize replay or
 attest the internal packet cache. Even a missing movie leaves the identity
 prediction and fresh control checks in force. No movie is supplied as input.
 
+Add `--watch-media FILE` once per external source that must stay fixed.
+This enables the sealed track audit and hashes each listed file before and
+after every render against its first SHA-256 (12 full reads per file in the
+six-render history). Unreadable or changed files fail the run. A successful
+report counts distinct supplied paths in `watched_media`. Supply paths as
+seen from the harness working directory. The check cannot discover project
+dependencies or detect changes reverted between reads.
+
 To test two compositions in one unchanged project, omit the revision path
 and supply `--switch-comp` with a distinct name. Both compositions must have
 the requested size and frame count and differ visibly. For example,
