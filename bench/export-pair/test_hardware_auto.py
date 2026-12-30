@@ -161,7 +161,7 @@ class AutoReplay(unittest.TestCase):
                 return json.dumps(dict(row, render_call_s=auto_seconds if auto else 2, installed_helper_sha256="bridge", installed_table_sha256=digest(table)))
 
             args = Namespace(root=root, scene="demo", sha256=digest(index), project=project,
-                             executable=exe, measure=False, kbps=500, receipt=root / "result")
+                             executable=exe, measure=False, calibration_receipt=False, kbps=500, receipt=root / "result")
 
             def run_audit():
                 with (patch("hardware_auto.read_capture", return_value=(job, records, [])),
@@ -173,6 +173,16 @@ class AutoReplay(unittest.TestCase):
             result = json.loads(args.receipt.read_text().splitlines()[-1])
             self.assertTrue(result["route_verified"])
             self.assertEqual(result["calibration_coverage"]["candidate_kbps_range"], [500, 500])
+
+            self.assertNotIn("calibration_receipt", result)
+            args.calibration_receipt = True
+            args.receipt = root / "verified"
+            run_audit()
+            proof = json.loads(args.receipt.read_text().splitlines()[-1])["calibration_receipt"]
+            self.assertEqual(proof["speed_screen"], "unmeasured")
+            self.assertEqual(proof["candidate_sha256"], digest(table))
+            self.assertEqual(proof["key"], self.key)
+            self.assertEqual(proof["routes"]["stale"]["movie_sha256"], digest(root / "base"))
 
             # A measured interior point can fail the quality screen. Replay
             # still verifies only the requested key at this one frame count.
@@ -201,6 +211,10 @@ class AutoReplay(unittest.TestCase):
             run_audit()
             result = json.loads(args.receipt.read_text().splitlines()[-1])
             self.assertFalse(result["hold"])
+            proof = result["calibration_receipt"]
+            self.assertEqual(proof["workload"], dict(workload, kbps=500))
+            self.assertEqual(proof["routes"]["auto"]["runs"], 10)
+            self.assertEqual(proof["speed_screen"], "pass")
             coverage = result["calibration_coverage"]
             self.assertEqual(coverage["frames"], job.frames)
             self.assertEqual(coverage["candidate_kbps_range"], [500, 1000])
@@ -219,6 +233,7 @@ class AutoReplay(unittest.TestCase):
             result = json.loads(args.receipt.read_text().splitlines()[-1])
             self.assertTrue(result["route_verified"])
             self.assertTrue(result["hold"])
+            self.assertEqual(result["calibration_receipt"]["speed_screen"], "hold")
 
             # A bad final control invalidates even twenty fast, correct jobs.
             args.receipt = root / "bad-stale"
@@ -229,4 +244,5 @@ class AutoReplay(unittest.TestCase):
             rows = [json.loads(line) for line in args.receipt.read_text().splitlines()]
             self.assertEqual(rows[-1]["arm"], "stale")
             self.assertFalse(any(row.get("route_verified") or row.get("complete") for row in rows))
+            self.assertFalse(any("calibration_receipt" in row for row in rows))
             self.assertFalse(any("calibration_coverage" in row for row in rows))
