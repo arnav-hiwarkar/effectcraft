@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -93,6 +94,8 @@ def decode(path, geometry, codec, alpha):
         "-fps_mode", "passthrough", "-threads", "1", "-pix_fmt", pix, "-f", "framehash", "-hash", "sha256", "-",
     ], text=True, timeout=180)
     hashes = [line.split(",")[-1].strip() for line in out.splitlines() if not line.startswith("#")]
+    if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in hashes):
+        raise ValueError("invalid decoded frame SHA-256")
     return info, hashes
 
 

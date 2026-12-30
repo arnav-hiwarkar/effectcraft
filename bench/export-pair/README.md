@@ -494,15 +494,32 @@ need not match the proxy. Neither path measures sustained movie throughput.
 
 ### Mac process counters
 
-With two prebuilt binaries named base and head, run from this directory on macOS
-using a fresh receipt path and a workspace-local TMPDIR.
+On the Mac, use Python 3.11+, ffmpeg and ffprobe on PATH. Build the same
+export-pair caller in both trees with the archive steps above. Use v0.27.1
+as BASE and the pinned fork revision as HEAD. From bench/export-pair with
+OUT still set to the absolute build directory, run on AC power with other
+workloads stopped. The build loop names the candidate stock.
 
 ```sh
-mkdir -p "$PWD/tmp"
-export TMPDIR="$PWD/tmp"
-python3 run.py --mac-counters --repeat 3 tmp/mac.jsonl ./base ./head
-python3 compare.py --mac-counters --repeat 3 tmp/mac.jsonl base head
+(
+set -e
+TMPDIR="$(mktemp -d "$PWD/mac.XXXXXXXX")"
+export TMPDIR
+test -d "$TMPDIR"
+echo "Keep receipts in $TMPDIR"
+sw_vers > "$TMPDIR/host.txt"
+sysctl hw.model hw.memsize >> "$TMPDIR/host.txt"
+shasum -a 256 "$OUT/base" "$OUT/stock" >> "$TMPDIR/host.txt"
+python3 run.py --mac-counters --cpu --repeat 5 "$TMPDIR/mac.jsonl" "$OUT/base" "$OUT/stock"
+python3 compare.py --mac-counters --repeat 5 "$TMPDIR/mac.jsonl" base stock > "$TMPDIR/comparison.txt"
+cat "$TMPDIR/comparison.txt"
+)
 ```
+
+Return the directory with both source SHAs and any build repairs. A failed
+command, changed frame or missing counter blocks a speed claim. Inspect
+PIXEL_MATCH separately for file differences. Report whole export wall time,
+process time, output bytes and peak memory together.
 
 The opt-in field mac_usage records wait4 CPU seconds, peak bytes, page faults
 and context switches for the export process. Zero event counts are allowed.
