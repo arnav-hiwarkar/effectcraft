@@ -79,9 +79,13 @@ composition name within this fixed build and recipe. Each of the four cache-enab
 counts once. Missing or changed prior keys decline. Equal keys must match
 the previous validated movie and the fresh control in both pixels and bytes.
 A wrong picture fails even on a decline and the error includes cumulative
-counts. Predictions never control cache use. This adds four project reads
-and retains one prior set of frame hashes. The key omits external media and
-is unsuitable for authorizing reuse.
+counts. Predictions never control cache use. The audit hashes the project
+before and after every render, including fresh controls (12 reads for the
+six-render history). A persistent edit during export or a different project
+digest from the corresponding fresh control fails the run even if the movie
+matches. The audit retains one prior set of frame hashes. It cannot detect
+an edit reverted between reads or attest external media, so it cannot
+authorize reuse.
 
 Add `--sealed-track-audit` to include the identity check and audit the last
 validated silent MP4 before each cache-enabled render. The first render has
@@ -101,7 +105,7 @@ python3 -B bench/export-pair/repeat_shadow.py "$CLI" seed.ecproj --comp Main --s
 ```
 
 This includes the sealed track audit and records both names in `compositions`.
-The project digest must stay fixed before each export. The `edit` row must
+The project digest must stay fixed before and after each export. The `edit` row must
 decline with `comp_changed` and reuse zero frames. Both unchanged repeats must
 hit fully. Project overwrite options cannot be combined with this check.
 

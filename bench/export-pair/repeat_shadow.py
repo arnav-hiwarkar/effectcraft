@@ -75,9 +75,11 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             # Only compare inside this fixed CLI/recipe history. Project bytes
             # cannot attest external media. Always render and check the oracle.
             audit = identity_shadow and reference is not None
-            fingerprint = digest(project) if fixed_digest is not None or audit else None
+            fingerprint = digest(project) if identity_shadow else None
             if fixed_digest is not None and fingerprint != fixed_digest:
                 raise ValueError(f"{label}: project changed during composition switch")
+            if audit and fingerprint != reference["project_digest"]:
+                raise ValueError(f"{label}: project changed since fresh export")
             key = (fingerprint, selected) if audit else None
             predicted = key is not None and prior is not None and prior[0] == key
             if sealed_track_audit and key is not None:
@@ -100,7 +102,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                 if info["pix_fmt"] != "yuv420p" or len(pictures) != frames:
                     raise ValueError(f"{label}: wrong pixel format or incomplete decode")
                 rows[label] = dict(sha256=digest(movie), reused_frames=hits)
-                result = dict(**rows[label], pictures=pictures)
+                result = dict(**rows[label], pictures=pictures, project_digest=fingerprint)
                 if reference is not None:
                     compare(label, reference, result)
                 if predicted:
@@ -115,6 +117,10 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                 raise ValueError(detail) from error
             if type(hits) is not int or hits != (frames if repeat else 0):
                 raise ValueError(f"{label}: unexpected reuse ({hits})")
+            # An edit after the CLI reads its input can leave both movies
+            # identical. Reject persistent drift before counting a match or seal.
+            if identity_shadow and digest(project) != fingerprint:
+                raise ValueError(f"{label}: project changed during export")
             if key is not None:
                 verdict = "match" if predicted else "decline"
                 rows[label]["identity"] = verdict
@@ -136,7 +142,6 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             return working
 
         first = stage(seed)
-        seed_digest = digest(first) if copy_seed else None
         if preserve_mtime:
             baseline = first.stat()
         other = switch_comp or comp
@@ -148,13 +153,13 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             # Check the new path independently before testing its warm export.
             copied = root / "copy.ecproj"
             shutil.copy2(first, copied)
-            if digest(copied) != seed_digest:
+            if digest(copied) != original["project_digest"]:
                 raise ValueError("seed copy differs from source")
             control = render("fresh_copy", copied)
+            if control["project_digest"] != original["project_digest"]:
+                raise ValueError("seed copy changed before fresh export")
             compare("fresh_copy", original, control)
             render("copy", copied, reference=control, repeat=True)
-            if digest(copied) != seed_digest:
-                raise ValueError("seed copy changed during export")
         second = stage(revision)
         fresh = render("fresh", second, selected=other)
         changed = sum(a != b for a, b in zip(original["pictures"], fresh["pictures"], strict=True))

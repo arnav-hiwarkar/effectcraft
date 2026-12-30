@@ -13,7 +13,7 @@ class RepeatShadow(unittest.TestCase):
                     copy_seed=False, content_only=False, identity=False, same_key=False, audit=False, damage=None,
                     same_path=False, path_only=False, undo_redo=False,
                     preserve_mtime=False, metadata_only=False, edited_bytes=b"edited",
-                    switch_comp=None, omit_comp=False):
+                    switch_comp=None, omit_comp=False, drift=None):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
@@ -43,7 +43,12 @@ class RepeatShadow(unittest.TestCase):
                     pictures = cache[key]
                     reused = len(pictures)
                 cache[key] = pictures
+            if drift == "revision" and movie.stem == "undo":
+                revision.write_bytes(b"edited again")
             if movie.stem == arm:
+                if drift == "project":
+                    # The CLI already read this version and returns correct old bytes.
+                    project.write_bytes(b"changed!")
                 if replay is not None:
                     pictures = replay
                 if hits is not None:
@@ -100,6 +105,18 @@ class RepeatShadow(unittest.TestCase):
             # Stop before launching the CLI if even the first control has drifted.
             with self.assertRaisesRegex(ValueError, "project changed during composition switch"):
                 shadow("cli", Path("seed"), None, "Main", (64, 48), 3, switch_comp="Alternate")
+
+    def test_project_edit_during_render_invalidates_shadow_evidence(self):
+        for arm, options in (("fresh", dict(identity=True)),
+                             ("repeat_edit", dict(switch_comp="Alternate")),
+                             ("redo", dict(undo_redo=True))):
+            with self.subTest(arm=arm), self.assertRaisesRegex(ValueError, f"{arm}: project changed"):
+                self.run_history(arm=arm, drift="project", **options)
+
+    def test_redo_requires_the_validated_revision_even_if_pictures_match(self):
+        # Edit the source during undo, before it is staged again for redo.
+        with self.assertRaisesRegex(ValueError, "redo: project changed since fresh export"):
+            self.run_history(undo_redo=True, arm="redo", drift="revision", hits=3)
 
     def test_same_path_edit_invalidates_then_reseals(self):
         control = self.run_history(audit=True)
