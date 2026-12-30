@@ -172,9 +172,7 @@ def replay(args):
     else:
         write(manifest, data)
     sha = digest(manifest)
-    rows = []
-    for name, case in cases.items():
-        rows.extend(prepare(args.root, identity["head"], sha, identity["api"], name, case))
+    rows = prepare(args.root, identity["head"], sha, identity["api"], cases)
     command = [args.builder.resolve(), "--hw-table", identity["api"], identity["generation"], identity["head"], sha]
     if identity["render_node"] is not None:
         command.append(str(identity["render_node"]))
