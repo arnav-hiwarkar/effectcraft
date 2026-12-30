@@ -236,7 +236,7 @@ pub(crate) struct GpuFx<'e, 'g> {
     b: Option<GBuf>,
     host: Option<Buf>,
     /// One-shot histogram source for the first step of a direct layer upload.
-    pub(crate) equalize_input: Option<std::sync::Arc<Buf>>,
+    pub(crate) histogram_input: Option<std::sync::Arc<Buf>>,
     // A shared lease on the pre-effect texture, taken after cover or alignment.
     original: Option<GBuf>,
     levels: Option<f32>,
@@ -246,7 +246,7 @@ pub(crate) struct GpuFx<'e, 'g> {
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
         e.stack = e.g.placement.begin();
-        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, equalize_input: None, original: None, levels, require_resident: false }
+        GpuFx { e, b: Some(GBuf { img, offset, scale }), host: None, histogram_input: None, original: None, levels, require_resident: false }
     }
 
     /// The caller can restart on its original CPU buffer if any step declines. Avoid
@@ -266,14 +266,18 @@ impl<'e, 'g> GpuFx<'e, 'g> {
         // Take even for a different first effect. Equal dimensions after a
         // grade don't prove pixel identity. Before step one only cover/align
         // can change the upload, and both grow the grid when they do.
-        let source = self.equalize_input.take().filter(|src| {
-            steps.first().is_some_and(|s| s.spec.id == "ec.color.equalize")
-                && (src.img.width, src.img.height) == (b.img.width, b.img.height)
-                && src.offset == b.offset
-                && src.scale == b.scale
+        let source = self.histogram_input.take().filter(|src| {
+            let first = steps.first().map(|s| s.spec.id);
+            let enabled = match first {
+                Some("ec.color.equalize") => self.e.g.equalize_input,
+                Some("ec.color.autolevels" | "ec.color.autocontrast" | "ec.color.autocolor") => self.e.g.auto_grade_input,
+                _ => false,
+            };
+            let same_grid = (src.img.width, src.img.height) == (b.img.width, b.img.height) && src.offset == b.offset && src.scale == b.scale;
+            log::trace!("GPU histogram upload: first={first:?} enabled={enabled} same_grid={same_grid}");
+            enabled && same_grid
         });
         if let Some(src) = source {
-            log::trace!("GPU Equalize has an unchanged layer upload for analysis");
             return advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref(), Some(src));
         }
         advance(self.e, steps, b, self.levels, self.require_resident, self.original.as_ref(), pending)
@@ -329,7 +333,7 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
-        self.equalize_input = None;
+        self.histogram_input = None;
         if self.require_resident {
             self.b = None;
             self.host = None;

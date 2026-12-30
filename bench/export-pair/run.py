@@ -80,7 +80,7 @@ def decode(path, geometry, codec, alpha):
         "-show_entries", "stream=width,height,pix_fmt,codec_name", path,
     ], timeout=90)
     info, = json.loads(probe)["streams"]
-    expected = {"main10": "hevc", "raw": "rawvideo"}.get(codec, codec)
+    expected = {"main10": "hevc", "hevc-cq": "hevc", "raw": "rawvideo"}.get(codec, codec)
     pix = info["pix_fmt"]
     if (info["width"], info["height"]) != geometry or info["codec_name"] != expected:
         raise ValueError(f"stream mismatch {info}")
@@ -189,6 +189,14 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
         info, hashes = decode(movie, (w, h), codec, scene == "alpha")
         if len(hashes) != n:
             raise ValueError(f"decoded {len(hashes)} of {n}")
+        if scene == "gop-motion":
+            from seek import probe
+
+            _, times, keys = probe(movie)
+            if len(times) != n or any(t * 30 != i for i, t in enumerate(times)):
+                raise ValueError("expected a zero-based 30 fps GOP timeline")
+            extra["sync_frames"] = keys
+            extra["gop_open"] = [line for line in report.splitlines() if line.startswith("gop_open ")]
         if inspect_raw is not None:
             if codec != "raw" or info["pix_fmt"] != "rgb24":
                 raise ValueError("transition check requires native RGB24")

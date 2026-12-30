@@ -55,6 +55,24 @@ Require matching output, at least two real scenes avoiding CPU fallback
 and at least 10% lower whole export time before promotion. Reject any
 undercount, memory regression or more than 2% slowdown on dense controls.
 
+## H57 · Automatic colour correction on direct uploads
+
+Set `EFFECTCRAFT_GPU_AUTO_GRADE_INPUT=1` before creating the device to let
+a leading Auto Levels, Auto Contrast or Auto Color use the exact CPU
+pixels just uploaded for the layer. This defaults off and is independent
+of the Equalize switch. Histogram analysis and temporal sampling still
+run on the CPU. The layer buffer can stay live through the first step.
+
+Use `RUST_LOG=effectcraft_gpu=trace` to inspect the first effect, switch
+and grid checks for direct upload candidates. Shared or unpacked footage
+and devices that cannot wait bypass the trial. An earlier operation or
+a changed grid keeps the existing download or isolated restart path.
+
+Compare placement and transfers after drain with each switch separately.
+Check Preserve Transparency, Invert first, expanded coverage and temporal
+smoothing against the CPU reference. Apply the Equalize promotion gates
+below to paired physical-device exports, including peak memory and size.
+
 ## H57 · Equalize layer input trial
 
 Set `EFFECTCRAFT_GPU_EQUALIZE_INPUT=1` before device creation to let a

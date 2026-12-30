@@ -391,3 +391,75 @@ fn dust_threshold_on_quantized_input() {
         }
     }
 }
+
+#[test]
+fn remove_grain_source_readback() {
+    use effectcraft_effects::{Buf, EffectCtx, EffectEnv, EffectHost, LayerPixels, Params};
+    use effectcraft_render::{Accelerator, FxStep};
+
+    struct History(Option<Buf>);
+    impl EffectHost for History {
+        fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
+            None
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn self_at(&self, time: f64, _: usize) -> Option<Buf> {
+            assert_eq!(time, 0.0);
+            self.0.clone()
+        }
+    }
+
+    let gpu = super::gpu();
+    let spec = effectcraft_effects::find("ec.noise.removegrain").unwrap();
+    let size = [70.0, 44.0];
+    let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), effectcraft_effects::default_value(p, size))).collect() };
+    params.values.insert("sampling/sourceFrame".into(), n(0.0));
+    params.values.insert("noiseReductionSettings/noiseReduction".into(), n(2.5));
+    let enabled = std::env::var_os("EFFECTCRAFT_GPU_GRAIN_SOURCE").is_some_and(|v| v == "1");
+    let input = Buf { img: super::pattern(7, 35, 22), offset: [2.0, -4.0], scale: 0.5 };
+    let mut flat = input.clone();
+    flat.img.data.fill([0.5, 0.5, 0.5, 1.0]);
+    let mut previous = None;
+    for host in [History(None), History(Some(flat))] {
+        let env = EffectEnv { host: Some(&host), frame_rate: 24.0, ..Default::default() };
+        let ctx = || EffectCtx { params: &params, time: 1.0, layer_size: size, seed: 11, adjustment: false, env };
+        let cpu = (spec.render)(&ctx(), input.clone());
+        if let Some(miss) = previous {
+            assert!(super::diff(&miss, &cpu.img, 1e-3).over > 0, "history must affect the frame");
+        }
+        let Some(g) = gpu else {
+            previous = Some(cpu.img);
+            continue;
+        };
+        let hit = host.0.is_some();
+        let before = g.ctx.transfer_stats();
+        let out = Accelerator::effects(g, &[FxStep { spec, ctx: ctx() }], &input, None).expect("GPU Remove Grain");
+        let after = g.ctx.transfer_stats();
+        let output = std::mem::size_of_val(out.img.data.as_slice()) as u64;
+        assert_eq!(after.float_payload - before.float_payload, if enabled && hit { output } else { 2 * output });
+        assert_eq!(after.grain_hits - before.grain_hits, u64::from(enabled && hit));
+        assert_eq!(after.grain_fallbacks - before.grain_fallbacks, u64::from(enabled && !hit));
+        assert_eq!(after.grain_declines, before.grain_declines);
+        assert_eq!(super::diff(&cpu.img, &out.img, 1e-3).over, 0);
+
+        // Exercise both policies on the same device without changing process-wide flags.
+        let mut enc = crate::context::Enc::lent(&g.ctx);
+        let b = crate::effects::GBuf { img: g.ctx.upload_image(&input.img).unwrap(), offset: input.offset, scale: input.scale };
+        let run = |enc: &mut crate::context::Enc, lazy| crate::fx_noise::remove_grain(enc, &ctx(), b.clone(), lazy);
+        let opposite = run(&mut enc, !enabled).unwrap();
+        let img = enc.download(&opposite.img).unwrap();
+        assert!(img.data.iter().zip(&out.img.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+        let before = g.ctx.transfer_stats();
+        let resident = enc.without_downloads(|enc| run(enc, true));
+        let after = g.ctx.transfer_stats();
+        assert_eq!(resident.is_some(), hit);
+        assert_eq!(after.grain_declines - before.grain_declines, u64::from(!hit));
+        assert_eq!(after.readbacks, before.readbacks);
+        if let Some(resident) = resident {
+            assert_eq!(enc.download(&resident.img).unwrap().data, out.img.data);
+        }
+        previous = Some(cpu.img);
+    }
+}
