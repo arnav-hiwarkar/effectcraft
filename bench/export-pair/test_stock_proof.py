@@ -38,6 +38,17 @@ class StockProof(unittest.TestCase):
         self.rows.pop()
         self.assertIn("INCOMPLETE", self.blockers())
 
+    def test_discrete_counters_and_identical_file_lengths(self):
+        self.rows[-1]["max_rss_kib"] = 99.5
+        self.assertIn("invalid max_rss_kib", self.blockers())
+        self.rows[-1]["max_rss_kib"] = 99
+        self.assertFalse(self.blockers())
+        self.rows[-1]["size"] = 499
+        self.assertIn("inconsistent file size", self.blockers())
+        for row in self.rows:
+            row["size"] = 499.5
+        self.assertIn("invalid size", self.blockers())
+
     def test_invalid_cpu_or_slower_export(self):
         self.rows[-1]["cpu_s"] = float("nan")
         for row in self.rows[1::2]:
