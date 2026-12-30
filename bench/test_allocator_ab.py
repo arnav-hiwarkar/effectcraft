@@ -38,6 +38,22 @@ class AllocatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verdict(rows)
 
+    @patch.dict("os.environ", EFFECTCRAFT_PNG_ARENA_HEADROOM="1", EFFECTCRAFT_PNG_RGB_ARENA="1")
+    def test_headroom_scope(self):
+        from allocator_ab import measure
+
+        with tempfile.TemporaryDirectory() as root:
+            for fmt, channels in (("png", "rgb"), ("png", "rgba"), ("h264", "rgb")):
+                for arm in ("stock", "mi", "arena"):
+                    dest = Path(root) / f"{fmt}-{channels}-{arm}"
+                    with patch("allocator_ab.subprocess.run", side_effect=InterruptedError) as run:
+                        with self.assertRaises(InterruptedError):
+                            measure("cli", arm, 123, "scene", fmt, channels, "cache", dest)
+                    env = run.call_args.kwargs["env"]
+                    enabled = (arm, fmt, channels) == ("arena", "png", "rgb")
+                    self.assertEqual(env.get("EFFECTCRAFT_PNG_ARENA_HEADROOM"), "1" if enabled else None)
+                    self.assertEqual(env.get("EFFECTCRAFT_PNG_RGB_ARENA"), "1" if arm == "arena" else None)
+
     def test_frozen_cold_and_repeat_with_matched_guard(self):
         calls = []
 

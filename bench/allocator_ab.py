@@ -71,6 +71,8 @@ def measure(binary, arm, baseline, project, fmt, channels, cache, dest):
     else:
         cmd.append("--peak-rss")
     if arm == "arena":
+        if (fmt, channels) == ("png", "rgb"):
+            env["EFFECTCRAFT_PNG_ARENA_HEADROOM"] = "1"
         env["EFFECTCRAFT_PNG_RGB_ARENA"] = "1"
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter_ns()
@@ -96,6 +98,7 @@ def measure(binary, arm, baseline, project, fmt, channels, cache, dest):
         raise ValueError("missing output")
     hits = sum(map(int, re.findall(rb"png_rgb_arena hits=(\d+)", child.stderr)))
     return dict(ns=ns, kib=mem["peak_kib"], hits=hits, files=files,
+                requested_png_headroom=env.get("EFFECTCRAFT_PNG_ARENA_HEADROOM") == "1",
                 frames=timing["frames"], reused=timing.get("reused_frames", 0),
                 minor_faults=after.ru_minflt - before.ru_minflt,
                 major_faults=after.ru_majflt - before.ru_majflt)
