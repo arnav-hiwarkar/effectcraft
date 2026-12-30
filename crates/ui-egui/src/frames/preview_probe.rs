@@ -1,11 +1,20 @@
 //! A cancelled probe must release its job. Treating it as a miss would start a render.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(super) struct Cancelled;
 
 pub(super) fn probe<T>(enabled: bool, cancel: &AtomicBool, read: impl FnOnce() -> Option<T>) -> Result<Option<T>, Cancelled> {
-    if enabled && cancel.load(Ordering::Relaxed) {
-        return Err(Cancelled);
+    if cancel.load(Ordering::Relaxed) {
+        // Count only cancellations seen before a local read. A later cancellation
+        // belongs to the post-miss render checkpoint, not this denominator.
+        static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+        static DISABLED: AtomicUsize = AtomicUsize::new(0);
+        let (decision, counter) = if enabled { ("skipped", &SKIPPED) } else { ("disabled", &DISABLED) };
+        let total = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        log::debug!("cancelled preview disk probe decision={decision} process_total={total}");
+        if enabled {
+            return Err(Cancelled);
+        }
     }
     Ok(read())
 }
