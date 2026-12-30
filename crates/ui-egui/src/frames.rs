@@ -937,6 +937,8 @@ pub struct Frames {
     disk_series: Arc<Mutex<HashMap<u64, Vec<(u32, u64)>>>>,
     /// Opt in until wide-view paint and concurrent writer latency are verified.
     batch_disk_probes: bool,
+    /// Skip starting a local render if the request was cancelled during cache lookup.
+    skip_cancelled_renders: bool,
 }
 
 /// An edit's kept frames, to find on disk under the comp's new content key: those of `comp` in
@@ -1099,6 +1101,7 @@ impl Frames {
             #[cfg(not(target_arch = "wasm32"))]
             disk_series: Arc::default(),
             batch_disk_probes: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TIMELINE_DISK_BATCH").is_some_and(|v| v == "1"),
+            skip_cancelled_renders: std::env::var("EFFECTCRAFT_SKIP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -2217,6 +2220,7 @@ impl Frames {
             last: self.last_ms.clone(),
             content_keys: self.content_keys.clone(),
             virtual_id: self.virtual_id.clone(),
+            skip_cancelled_renders: self.skip_cancelled_renders,
             gpu_retired: self.gpu_retired.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             closing: self.closing.clone(),
@@ -2376,6 +2380,7 @@ struct Worker {
     last: Arc<Mutex<f64>>,
     content_keys: ContentKeys,
     virtual_id: Option<Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync>>,
+    skip_cancelled_renders: bool,
     gpu_retired: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     closing: Arc<AtomicBool>,
@@ -2683,8 +2688,14 @@ impl Worker {
     }
 
     /// [`Worker::render_job`], again on the CPU if it panicked (the panic hook has logged it);
-    /// `None` if that panicked too. With the source files the frame was made of.
+    /// `None` if cancelled before starting or both attempts failed. Includes the files read.
     fn render_guarded(&self, job: &Job) -> Option<(FrameImage, ReadFiles)> {
+        // A disk hit can still satisfy a replacement. On a miss, avoid starting work
+        // that run_next would discard. Its post-render check covers later cancellations.
+        if self.skip_cancelled_renders && job.cancel.load(Ordering::Relaxed) {
+            log::debug!("skipped cancelled preview render for comp {} frame {}", job.key.comp, job.key.frame);
+            return None;
+        }
         let attempt = |gpu: bool| {
             let files = ReadLog::new();
             let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_job(job, gpu, &files))).ok()?;

@@ -1,10 +1,12 @@
-"""Paired Linux CPU export receipts. Each job runs in a new process."""
+"""Paired CPU export receipts. Each job runs in a new process."""
 import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -78,7 +80,7 @@ def decode(path, geometry, codec, alpha):
         "-show_entries", "stream=width,height,pix_fmt,codec_name", path,
     ], timeout=90)
     info, = json.loads(probe)["streams"]
-    expected = {"main10": "hevc", "raw": "rawvideo"}.get(codec, codec)
+    expected = {"main10": "hevc", "hevc-cq": "hevc", "raw": "rawvideo"}.get(codec, codec)
     pix = info["pix_fmt"]
     if (info["width"], info["height"]) != geometry or info["codec_name"] != expected:
         raise ValueError(f"stream mismatch {info}")
@@ -92,6 +94,8 @@ def decode(path, geometry, codec, alpha):
         "-fps_mode", "passthrough", "-threads", "1", "-pix_fmt", pix, "-f", "framehash", "-hash", "sha256", "-",
     ], text=True, timeout=180)
     hashes = [line.split(",")[-1].strip() for line in out.splitlines() if not line.startswith("#")]
+    if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in hashes):
+        raise ValueError("invalid decoded frame SHA-256")
     return info, hashes
 
 
@@ -129,8 +133,22 @@ def host_snapshot(proc=Path("/proc")):
     return counters
 
 
+def peak_kib(usage):
+    # Darwin reports bytes. Linux already reports KiB.
+    return (usage.ru_maxrss + 1023) // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+
+
+def mac_usage(usage):
+    if sys.platform != "darwin":
+        raise ValueError("Mac counters require Darwin")
+    return dict(max_rss_bytes=usage.ru_maxrss, user_s=usage.ru_utime,
+                system_s=usage.ru_stime, minor_faults=usage.ru_minflt,
+                major_faults=usage.ru_majflt, voluntary_switches=usage.ru_nvcsw,
+                involuntary_switches=usage.ru_nivcsw)
+
+
 def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overrides=None,
-            prefix=(), host_counters=False):
+            prefix=(), host_counters=False, mac_counters=False):
     scene, codec, w, h, n = case
     suffix = "mov" if codec in ("raw", "prores") else "mp4"
     env = job_env(threads, tessera=tessera)
@@ -166,9 +184,19 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
         rw, rh, frames, size, wall, render, encode = report.strip().splitlines()[-1].split()
         if (int(rw), int(rh), int(frames), int(size)) != (w, h, n, movie.stat().st_size):
             raise ValueError(f"unexpected report {report[-500:]}")
+        if mac_counters:
+            extra["mac_usage"] = mac_usage(usage)
         info, hashes = decode(movie, (w, h), codec, scene == "alpha")
         if len(hashes) != n:
             raise ValueError(f"decoded {len(hashes)} of {n}")
+        if scene == "gop-motion":
+            from seek import probe
+
+            _, times, keys = probe(movie)
+            if len(times) != n or any(t * 30 != i for i, t in enumerate(times)):
+                raise ValueError("expected a zero-based 30 fps GOP timeline")
+            extra["sync_frames"] = keys
+            extra["gop_open"] = [line for line in report.splitlines() if line.startswith("gop_open ")]
         if inspect_raw is not None:
             if codec != "raw" or info["pix_fmt"] != "rgb24":
                 raise ValueError("transition check requires native RGB24")
@@ -176,7 +204,7 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
         return dict(**extra, wall_s=float(wall), render_s=float(render),
                     encode_s=None if encode == "None" else float(encode[5:-1]),
                     process_s=elapsed, cpu_s=usage.ru_utime + usage.ru_stime,
-                    max_rss_kib=usage.ru_maxrss, size=int(size), file_sha256=digest(movie),
+                    max_rss_kib=peak_kib(usage), size=int(size), file_sha256=digest(movie),
                     video=info, frames_sha256=hashes)
 
 
@@ -187,10 +215,14 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--cpu", action="store_true", help="include process CPU milliseconds per frame and average core use")
+    parser.add_argument("--mac-counters", action="store_true",
+                        help="include Darwin wait4 process counters per export")
     parser.add_argument("--host-counters", action="store_true",
                         help="capture Linux CPU tick and swap page deltas around each process")
     add_suite_args(parser)
     args = parser.parse_args()
+    if args.mac_counters and (sys.platform != "darwin" or args.host_counters):
+        parser.error("--mac-counters requires Darwin without Linux --host-counters")
     bins = [(p.resolve(strict=True), digest(p)) for p in args.binaries]
     if args.repeat < 1 or args.threads < 1 or len({p.name for p, _ in bins}) != len(bins):
         parser.error("positive repeat and threads, unique binary names required")
@@ -203,7 +235,7 @@ def main():
                                threads=args.threads, load=os.getloadavg())
                     try:
                         row.update(measure(exe, case, args.results.parent, args.threads,
-                                           host_counters=args.host_counters))
+                                           host_counters=args.host_counters, mac_counters=args.mac_counters))
                         if args.cpu:
                             row.update(cpu_metrics(row))
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:

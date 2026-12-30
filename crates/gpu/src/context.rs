@@ -333,6 +333,9 @@ pub(crate) struct Transfers {
     float_payload: std::sync::atomic::AtomicU64,
     float_map_bytes: std::sync::atomic::AtomicU64,
     frame_payload: std::sync::atomic::AtomicU64,
+    pub(crate) grain_hits: std::sync::atomic::AtomicU64,
+    pub(crate) grain_fallbacks: std::sync::atomic::AtomicU64,
+    pub(crate) grain_declines: std::sync::atomic::AtomicU64,
 }
 
 /// A snapshot of [`GpuContext::transfer_stats`].
@@ -349,6 +352,12 @@ pub struct TransferStats {
     pub float_map_bytes: u64,
     /// Active subset returned by top-level synchronous Gpu::render calls.
     pub frame_payload: u64,
+    /// Opt-in Remove Grain samples resolved without downloading the current image.
+    pub grain_hits: u64,
+    /// Current image downloads used instead of history (including current-frame requests).
+    pub grain_fallbacks: u64,
+    /// No historical sample and the current image could not be downloaded.
+    pub grain_declines: u64,
 }
 
 /// `WGPU_ADAPTER_NAME` trimmed; empty or whitespace-only counts as unset (an empty
@@ -895,6 +904,7 @@ pub struct GpuContext {
     pub(crate) transfers: Transfers,
     pub(crate) placement: crate::placement::Placement,
     pub(crate) equalize_input: bool,
+    pub(crate) auto_grade_input: bool,
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
@@ -1236,6 +1246,7 @@ impl GpuContext {
             pictures: Default::default(),
             upload_staging: crate::upload::Staging::new(plan_limits),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
+            auto_grade_input: std::env::var_os("EFFECTCRAFT_GPU_AUTO_GRADE_INPUT").is_some_and(|v| v == "1"),
             equalize_input: std::env::var_os("EFFECTCRAFT_GPU_EQUALIZE_INPUT").is_some_and(|v| v == "1"),
             upload_full_warned: Default::default(),
             pool,
@@ -1490,8 +1501,11 @@ impl GpuContext {
             return;
         }
         map_for_read(buffer, ticket, move |b, mapping| {
-            let result =
-                b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| crate::readback::packed(&view, row, stride, height));
+            let result = b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| {
+                #[cfg(feature = "readback-counters")]
+                crate::readback_counters::record(view.len());
+                crate::readback::packed(&view, row, stride, height)
+            });
             mapping.unmap(|| b.unmap());
             result
         });
@@ -1554,7 +1568,10 @@ impl GpuContext {
     pub(crate) fn queued_view(&self, map: &QueuedMap) -> Result<wgpu::BufferView, String> {
         map.ticket.begin_wait();
         self.wait_mapped(&map.rx)??;
-        self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))
+        let view = self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))?;
+        #[cfg(feature = "readback-counters")]
+        crate::readback_counters::record(view.len());
+        Ok(view)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1853,6 +1870,7 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             placement: Default::default(),
+            auto_grade_input: self.auto_grade_input,
             equalize_input: self.equalize_input,
             ahead: Default::default(),
             damage: None,
@@ -1981,6 +1999,9 @@ impl GpuContext {
             float_payload: t.float_payload.load(Relaxed),
             float_map_bytes: t.float_map_bytes.load(Relaxed),
             frame_payload: t.frame_payload.load(Relaxed),
+            grain_hits: t.grain_hits.load(Relaxed),
+            grain_fallbacks: t.grain_fallbacks.load(Relaxed),
+            grain_declines: t.grain_declines.load(Relaxed),
         }
     }
 
