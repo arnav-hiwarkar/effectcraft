@@ -6,10 +6,24 @@ from pathlib import Path
 from statistics import geometric_mean, median
 import sys
 
-from run import add_suite_args, selected_cases
+from run import CPU_FIELDS, SWAP_FIELDS, add_suite_args, selected_cases
 
 
-def summarize(rows, cases, baseline, candidate, repeat):
+def host_failure(delta):
+    if not isinstance(delta, dict) or any(
+            type(delta.get(k)) is not int or delta[k] < 0 for k in CPU_FIELDS + SWAP_FIELDS):
+        return "INVALID_HOST_COUNTERS"
+    total = sum(delta[k] for k in CPU_FIELDS)
+    if not total:
+        return "NO_CPU_TICKS"
+    if any(delta[k] for k in SWAP_FIELDS):
+        return "SWAP"
+    if 100 * delta["steal"] > 3 * total:
+        return "STEAL"
+    return None
+
+
+def summarize(rows, cases, baseline, candidate, repeat, *, host_counters=False):
     grouped = {}
     identities = {}
     thread_counts = set()
@@ -25,6 +39,7 @@ def summarize(rows, cases, baseline, candidate, repeat):
             raise ValueError(f"binary changed for {side}")
         thread_counts.add(row["threads"])
         grouped[key] = row
+        host_counters |= "host_delta" in row
     if len(thread_counts) > 1 or any(type(n) is not int or n <= 0 for n in thread_counts):
         raise ValueError("unmatched or invalid thread counts")
     if baseline == candidate or (baseline in identities and identities[baseline] == identities.get(candidate)):
@@ -47,6 +62,12 @@ def summarize(rows, cases, baseline, candidate, repeat):
             if any(type(r.get(metric)) not in (int, float) or not math.isfinite(r[metric])
                    or r[metric] <= 0 for r in all_rows):
                 raise ValueError(f"invalid {metric}")
+        # Never discard a noisy repetition and score the survivors.
+        if host_counters:
+            failures = {host_failure(r.get("host_delta")) for r in all_rows} - {None}
+            if failures:
+                yield case, "+".join(sorted(failures)), None
+                continue
         same = len({r["file_sha256"] for r in all_rows}) == 1
         yield case, "FILE_MATCH" if same else "PIXEL_MATCH", pairs
 
@@ -112,6 +133,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--screen-10x", action="store_true",
                         help="check every raw and compressed process pair for speed, size and RSS")
+    parser.add_argument("--host-counters", action="store_true",
+                        help="require host counters even for receipts without any samples of them")
     add_suite_args(parser)
     args = parser.parse_args()
     if args.repeat < 1:
@@ -120,7 +143,8 @@ def main():
         parser.error("--screen-10x requires a delivery suite with raw controls and at least three pairs")
     cases = selected_cases(args)
     rows = [json.loads(line) for line in args.receipts.read_text().splitlines()]
-    verdicts = list(summarize(rows, cases, args.baseline, args.candidate, args.repeat))
+    verdicts = list(summarize(rows, cases, args.baseline, args.candidate, args.repeat,
+                              host_counters=args.host_counters))
     columns = "base_ms head_ms paired_speedup base_peak_MiB head_peak_MiB process_ratio rss_ratio"
     if args.delivery:
         columns += " base_process_ms head_process_ms process_ratio_min process_ratio_max max_head_over_base_bytes"
@@ -141,7 +165,7 @@ def main():
             print("10x", *case, "KILLED" if reasons else "RETEST", *reasons)
     summary = aggregate(verdicts)
     if not summary:
-        print("Aggregate withheld due to incomplete or changed output")
+        print("Aggregate withheld due to incomplete samples, changed output or host counter failures")
         return 1
     print("cases", len(cases), "repeats", args.repeat, "screen" if args.repeat < 5 else "paired")
     for metric, (mean, worst, ratio) in summary.items():

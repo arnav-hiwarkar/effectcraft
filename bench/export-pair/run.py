@@ -109,7 +109,28 @@ def cpu_metrics(row):
                 process_average_cores=row["cpu_s"] / row["process_s"])
 
 
-def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overrides=None, prefix=()):
+# Linux guest time is already charged to user/nice. Stop at steal.
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+SWAP_FIELDS = ("pswpin", "pswpout")
+
+
+def host_snapshot(proc=Path("/proc")):
+    with (proc / "stat").open() as f:
+        fields = f.readline().split()
+    if fields[:1] != ["cpu"]:
+        raise ValueError("missing aggregate CPU counters")
+    counters = dict(zip(CPU_FIELDS, map(int, fields[1:9]), strict=True))
+    with (proc / "vmstat").open() as f:
+        for key, value in map(str.split, f):
+            if key in SWAP_FIELDS:
+                counters[key] = int(value)
+    if not all(key in counters for key in SWAP_FIELDS) or min(counters.values()) < 0:
+        raise ValueError("invalid host counters")
+    return counters
+
+
+def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overrides=None,
+            prefix=(), host_counters=False):
     scene, codec, w, h, n = case
     suffix = "mov" if codec in ("raw", "prores") else "mp4"
     env = job_env(threads, tessera=tessera)
@@ -117,6 +138,8 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
     with tempfile.TemporaryDirectory(dir=root) as work:
         movie = Path(work) / f"render.{suffix}"
         with tempfile.TemporaryFile(dir=work) as log:
+            if host_counters:
+                before = host_snapshot()
             start = time.monotonic()
             with subprocess.Popen([*prefix, exe, *map(str, case), movie], stdout=log, stderr=log, env=env) as p:
                 try:
@@ -132,6 +155,10 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
                     if p.returncode is None:
                         p.kill()
             elapsed = time.monotonic() - start
+            extra = {}
+            if host_counters and not p.returncode:
+                after = host_snapshot()
+                extra["host_delta"] = {key: after[key] - value for key, value in before.items()}
             log.seek(0)
             report = log.read().decode(errors="replace")
         if p.returncode:
@@ -142,7 +169,6 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
         info, hashes = decode(movie, (w, h), codec, scene == "alpha")
         if len(hashes) != n:
             raise ValueError(f"decoded {len(hashes)} of {n}")
-        extra = {}
         if inspect_raw is not None:
             if codec != "raw" or info["pix_fmt"] != "rgb24":
                 raise ValueError("transition check requires native RGB24")
@@ -161,6 +187,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--cpu", action="store_true", help="include process CPU milliseconds per frame and average core use")
+    parser.add_argument("--host-counters", action="store_true",
+                        help="capture Linux CPU tick and swap page deltas around each process")
     add_suite_args(parser)
     args = parser.parse_args()
     bins = [(p.resolve(strict=True), digest(p)) for p in args.binaries]
@@ -174,7 +202,8 @@ def main():
                     row = dict(case=case, rep=rep, binary=exe.name, sha256=sha,
                                threads=args.threads, load=os.getloadavg())
                     try:
-                        row.update(measure(exe, case, args.results.parent, args.threads))
+                        row.update(measure(exe, case, args.results.parent, args.threads,
+                                           host_counters=args.host_counters))
                         if args.cpu:
                             row.update(cpu_metrics(row))
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:

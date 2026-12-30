@@ -1,9 +1,11 @@
 """Checks for false speedups caused by incomplete pairs or silent output changes."""
 import argparse
+from pathlib import Path
+import tempfile
 import unittest
 
 from compare import aggregate, delivery_metrics, delivery_screen, summarize
-from run import SMOKE, add_suite_args, selected_cases
+from run import CPU_FIELDS, SWAP_FIELDS, SMOKE, add_suite_args, host_snapshot, selected_cases
 
 
 class Pairs(unittest.TestCase):
@@ -16,6 +18,42 @@ class Pairs(unittest.TestCase):
     def verdict(self, *rows):
         (result,) = summarize(rows, [self.case], "base", "stock", 1)
         return result[1:]
+
+    def test_linux_counter_units_and_missing_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / "stat").write_text("cpu  20 1 2 70 1 1 2 3 10 1\ncpu0 1 2\n")
+            (proc / "vmstat").write_text("pgfault 9\npswpin 4\npswpout 5\n")
+            snapshot = host_snapshot(proc)
+            self.assertEqual(sum(snapshot[k] for k in CPU_FIELDS), 100)
+            self.assertEqual(snapshot["steal"], 3)
+            self.assertEqual(snapshot["pswpout"], 5)
+            (proc / "vmstat").write_text("pswpin 4\n")
+            with self.assertRaises(ValueError):
+                host_snapshot(proc)
+
+    def test_host_screen_requires_complete_clean_pairs(self):
+        clean = dict(dict.fromkeys(CPU_FIELDS + SWAP_FIELDS, 0), idle=97, steal=3)
+        base = dict(self.base, host_delta=clean)
+        head = dict(self.head, host_delta=clean)
+        self.assertEqual(self.verdict(base, head)[0], "FILE_MATCH")
+        self.assertEqual(self.verdict(base, self.head), ("INVALID_HOST_COUNTERS", None))
+        strict = list(summarize([self.base, self.head], [self.case], "base", "stock", 1,
+                                host_counters=True))
+        self.assertEqual(strict[0][1], "INVALID_HOST_COUNTERS")
+        for changes, reason in [
+            (dict(steal=4), "STEAL"), (dict(pswpin=1), "SWAP"), (dict(pswpout=1), "SWAP"),
+            (dict(iowait=-1), "INVALID_HOST_COUNTERS"), (dict(user=True), "INVALID_HOST_COUNTERS"),
+            (dict(idle=0, steal=0), "NO_CPU_TICKS"),
+        ]:
+            with self.subTest(changes=changes):
+                rows = [base, head, dict(base, rep=1),
+                        dict(head, rep=1, host_delta=dict(clean, **changes))]
+                verdicts = list(summarize(rows, [self.case], "base", "stock", 2))
+                self.assertEqual(verdicts, [(self.case, reason, None)])
+                self.assertFalse(aggregate(verdicts))
+        self.assertEqual(self.verdict(base, dict(self.head, error="timeout")), ("INCOMPLETE", None))
+        self.assertEqual(self.verdict(base, dict(self.head, frames_sha256=[])), ("DECODE_CHANGED", None))
 
     def test_changed_container_is_distinct_from_changed_picture(self):
         status, samples = self.verdict(self.base, dict(self.head, file_sha256="other"))
