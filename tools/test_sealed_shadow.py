@@ -34,9 +34,9 @@ class Shadow(unittest.TestCase):
                         *audio, "-c:v", "libx264", "-qp", "0", path], check=True)
         self.host[name]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def check(self, code, message):
+    def check(self, code, message, snapshot=None):
         receipt = self.root / "host.json"
-        receipt.write_text(json.dumps(self.host))
+        receipt.write_text(snapshot if snapshot is not None else json.dumps(self.host))
         result = subprocess.run([sys.executable, Path(__file__).with_name("sealed_shadow.py"),
                                  receipt, *self.paths], capture_output=True, text=True)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
@@ -58,6 +58,12 @@ class Shadow(unittest.TestCase):
                         output], check=True)
         self.host["donor"]["sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
         self.check(1, "donor packet mismatch")
+
+    def test_conflicting_bypass_evidence(self):
+        self.host["fresh_b"]["bypass"] = False
+        snapshot = json.dumps(self.host).replace(
+            '"bypass": false', '"bypass": false, "bypass": true')
+        self.check(1, "duplicate receipt field: bypass", snapshot)
 
     def test_donor_generation(self):
         donor = self.host["donor"]

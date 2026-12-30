@@ -12,6 +12,16 @@ import re
 import subprocess
 
 
+def receipt_object(pairs):
+    # Never let a later assertion overwrite conflicting admission evidence.
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate receipt field: {key}")
+        fields[key] = value
+    return fields
+
+
 def eligible(host):
     for key, value in (("idle", True), ("foreground", False), ("external_power", True)):
         if host.get(key) is not value:
@@ -121,7 +131,8 @@ def main():
     args = parser.parse_args()
     try:
         snapshot = args.receipt.read_bytes()
-        verdict = audit(json.loads(snapshot), (args.donor, args.fresh_a, args.fresh_b))
+        host = json.loads(snapshot, object_pairs_hook=receipt_object)
+        verdict = audit(host, (args.donor, args.fresh_a, args.fresh_b))
         if args.receipt.read_bytes() != snapshot:
             raise ValueError("host receipt changed during audit")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as error:
