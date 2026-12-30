@@ -135,6 +135,44 @@ mod tests {
         Ok(())
     }
 }
+
+#[derive(Default)]
+pub struct CancelGate {
+    parked: Option<u64>,
+}
+
+impl CancelGate {
+    pub fn next(&mut self, state: u8, done: u64, credited: bool) -> Result<u8, &'static str> {
+        if !credited || !(1..TOTAL).contains(&done) {
+            return Err("missing foreground credit or incomplete frame range");
+        }
+        match (self.parked, state) {
+            (None, RUNNING) => Ok(POLL),
+            (None, PARKED) => {
+                self.parked = Some(done);
+                Ok(POLL)
+            }
+            (Some(at), PARKED) if at == done => Ok(STOP),
+            _ => Err("lost stable pause before cancellation"),
+        }
+    }
+}
+
+#[test]
+fn cancellation_requires_credit_and_consecutive_incomplete_parked_replies() {
+    for invalid in [(RUNNING, 4), (PARKED, 5), (PARKED, TOTAL), (CLOSED, TOTAL), (STOPPED, 4)] {
+        let mut gate = CancelGate::default();
+        assert_eq!(gate.next(RUNNING, 3, true), Ok(POLL));
+        assert_eq!(gate.next(PARKED, 4, true), Ok(POLL));
+        assert!(gate.next(invalid.0, invalid.1, true).is_err());
+    }
+    let mut gate = CancelGate::default();
+    assert!(gate.next(PARKED, 4, false).is_err());
+    assert!(gate.next(PARKED, TOTAL, true).is_err());
+    assert_eq!(gate.next(PARKED, 4, true), Ok(POLL));
+    assert_eq!(gate.next(PARKED, 4, true), Ok(STOP));
+}
+
 use std::{sync::mpsc, thread, time::Duration};
 type Pixels = Result<Vec<u8>, String>;
 type Lane = (mpsc::SyncSender<u64>, mpsc::Receiver<Pixels>);
@@ -181,6 +219,7 @@ pub fn drive(
     let mut pending = None;
     let mut completed = 0;
     let mut running_again = false;
+    let mut cancel_gate = CancelGate::default();
     for seq in 0u64.. {
         send(&mut output, seq, command, 0)?;
         let (state, count) = receive(&mut input, seq, false, done)?;
@@ -193,6 +232,7 @@ pub fn drive(
         }
         if command == STOP || state == STOPPED {
             if command == STOP && state == STOPPED && count == done {
+                eprintln!("stop acknowledged at {count}/{TOTAL}");
                 return Ok(());
             }
             return Err("invalid stop acknowledgement".into());
@@ -201,6 +241,7 @@ pub fn drive(
             if !running_again || evidence.credit.is_none() || stop {
                 return Err("missing resumed foreground frame".into());
             }
+            eprintln!("resumed foreground confirmed at {:?}, closed at {count}/{TOTAL}", evidence.credit);
             return Ok(());
         }
         if state == PARKED {
@@ -214,6 +255,8 @@ pub fn drive(
         if resumed && state == RUNNING {
             running_again = true;
         }
+        // Stop additionally requires consecutive parked replies with foreground credit.
+        let can_stop = stop && requested && cancel_gate.next(state, count, evidence.credit.is_some())? == STOP;
         done = count;
         command = next;
         if let Some((issued_state, issued_done)) = pending {
@@ -239,6 +282,9 @@ pub fn drive(
                     if let Some(first) = &parked_pixels {
                         if first == &pixels {
                             return Err("unchanged parked preview".into());
+                        }
+                        if stop && !can_stop {
+                            return Err("stop without stable pause".into());
                         }
                         command = if stop { STOP } else { RESUME };
                         if !stop {

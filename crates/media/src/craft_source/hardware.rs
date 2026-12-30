@@ -434,6 +434,12 @@ impl Route {
             }
             return Ok(Some(hit));
         }
+        let fallback = |reason: &'static str| {
+            if install.pool {
+                log::debug!("media: hardware seek pool fallback=software target={target} room_bytes={room} slots={slots} reason={reason}");
+            }
+            Ok(None)
+        };
         let pending = self.pending.take().filter(|job| job.matches(target, room, slots));
         let transfer = if cfg!(target_os = "macos") {
             self.mac_transfer(target, install.pool)
@@ -455,15 +461,15 @@ impl Route {
             let transfer = if install.sequential_gop { self.forward_transfer(track, target, transfer) } else { transfer };
             let batch = self.demand(format, track, target, room, slots, transfer);
             let Some(batch) = batch.or_else(|| if install.native { self.native_long_seek(format, track, target, room, slots) } else { None }) else {
-                return Ok(None);
+                return fallback("no_batch");
             };
-            let Some(permit) = process::Permit::acquire() else { return Ok(None) };
+            let Some(permit) = process::Permit::acquire() else { return fallback("permit_busy") };
             let Some(input) = install.input(batch, file, source, index) else {
                 if cancelled() {
                     self.clear();
                     return Err(MediaError::Cancelled);
                 }
-                return Ok(None);
+                return fallback("input_unavailable");
             };
             (batch, install.decode(batch, input, permit, &AtomicBool::new(false)), false)
         };
@@ -476,6 +482,9 @@ impl Route {
             Ok(pictures) => {
                 stats::miss();
                 let hit = self.publish(batch, track, target, pictures);
+                if hit.is_none() {
+                    return fallback("publish_miss");
+                }
                 // A forward prediction entered one picture late has a hole
                 // in its used prefix. A hold must not earn more speculation.
                 if prefetched && target != batch.target {
@@ -493,11 +502,11 @@ impl Route {
             }
             // An earlier request may have been cancelled while this one
             // still wants its successor. Leave the route available.
-            Err(error) if prefetched && error.kind() == io::ErrorKind::Interrupted => Ok(None),
+            Err(error) if prefetched && error.kind() == io::ErrorKind::Interrupted => fallback("prefetch_interrupted"),
             Err(error) => {
                 log::warn!("media: hardware decode failed ({error}), using software for this source");
                 self.ready = None;
-                Ok(None)
+                fallback(if prefetched { "prefetch_failed" } else { "decode_failed" })
             }
         }
     }

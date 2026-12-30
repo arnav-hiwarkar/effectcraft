@@ -90,6 +90,8 @@ mod ops;
 mod particles;
 pub mod placement;
 mod readback;
+#[cfg(feature = "readback-counters")]
+pub mod readback_counters;
 mod upload;
 mod walk;
 mod yuv;

@@ -201,7 +201,7 @@ mod native {
             return Err("GIF parity failed".into());
         }
         // Byte parity alone could accept two identically truncated exports.
-        super::decode::verify(&bytes, TOTAL, endpoint)?;
+        super::decode::verify(&bytes, TOTAL)?;
         fs::hard_link(stage, dest)?;
         Ok(())
     }

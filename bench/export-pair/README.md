@@ -491,3 +491,40 @@ This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
 without the installed adapter's binary verification or packet admission.
 The native control has no external trial. Its output and codec settings
 need not match the proxy. Neither path measures sustained movie throughput.
+
+### Mac process counters
+
+On the Mac, use Python 3.11+, ffmpeg and ffprobe on PATH. Build the same
+export-pair caller in both trees with the archive steps above. Use v0.27.1
+as BASE and the pinned fork revision as HEAD. From bench/export-pair with
+OUT still set to the absolute build directory, run on AC power with other
+workloads stopped. The build loop names the candidate stock.
+
+```sh
+(
+set -e
+TMPDIR="$(mktemp -d "$PWD/mac.XXXXXXXX")"
+export TMPDIR
+test -d "$TMPDIR"
+echo "Keep receipts in $TMPDIR"
+sw_vers > "$TMPDIR/host.txt"
+sysctl hw.model hw.memsize >> "$TMPDIR/host.txt"
+shasum -a 256 "$OUT/base" "$OUT/stock" >> "$TMPDIR/host.txt"
+python3 run.py --mac-counters --cpu --repeat 5 "$TMPDIR/mac.jsonl" "$OUT/base" "$OUT/stock"
+python3 compare.py --mac-counters --repeat 5 "$TMPDIR/mac.jsonl" base stock > "$TMPDIR/comparison.txt"
+cat "$TMPDIR/comparison.txt"
+)
+```
+
+Return the directory with both source SHAs and any build repairs. A failed
+command, changed frame or missing counter blocks a speed claim. Inspect
+PIXEL_MATCH separately for file differences. Report whole export wall time,
+process time, output bytes and peak memory together.
+
+The opt-in field mac_usage records wait4 CPU seconds, peak bytes, page faults
+and context switches for the export process. Zero event counts are allowed.
+These counters cannot establish host idleness or hardware encoder use.
+Comparison requires consistent CPU and RSS totals across each receipt and
+withholds scores for incomplete pairs. Pass the flag during comparison to
+detect a completely absent counter set. Regenerate old Darwin receipts before
+comparison because earlier max_rss_kib values were in bytes on Darwin.
