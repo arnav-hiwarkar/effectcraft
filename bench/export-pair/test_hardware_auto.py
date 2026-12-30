@@ -187,17 +187,33 @@ class AutoReplay(unittest.TestCase):
 
             self.assertEqual(proof["declines"], {"auto": 0, "stale": 1})
 
-            # Replay a #304 footer (before decline counters) against fresh discovery.
             prior = json.loads(args.receipt.read_text().splitlines()[-1])
-            del prior["calibration_receipt"]["declines"]
+            routes = proof["routes"]
+            self.assertEqual((routes["hardware"]["requested"], routes["hardware"]["actual"],
+                              routes["hardware"]["source"]), ("hardware", "external", "capture"))
+            self.assertEqual(routes["hardware"]["movie_sha256"], routes["auto"]["movie_sha256"])
+            self.assertEqual((routes["auto"]["requested"], routes["auto"]["actual"]), ("auto", "external"))
+            self.assertEqual((routes["software"]["requested"], routes["software"]["actual"]), ("software", "software"))
+            self.assertEqual((routes["stale"]["requested"], routes["stale"]["actual"]), ("auto", "software"))
+            self.assertIn("no matching hardware quality calibration", routes["stale"]["fallback_reason"])
+
+            # Replay a #304 footer (before decline counters) against fresh discovery.
+            legacy = json.loads(json.dumps(prior))
+            old = legacy["calibration_receipt"]
+            old["version"] = 1
+            del old["declines"], old["routes"]["hardware"]
+            for route in old["routes"].values():
+                for field in ("requested", "actual", "source", "fallback_reason"):
+                    del route[field]
             args.replay_calibration = root / "prior"
-            args.replay_calibration.write_text(json.dumps(prior))
+            args.replay_calibration.write_text(json.dumps(legacy))
             args.receipt = root / "replayed"
             calls.clear()
             run_audit()
             self.assertEqual(calls, [("--control", False), ("--auto", False), ("--auto", True)])
             self.assertEqual(json.loads(args.receipt.read_text().splitlines()[-1])["calibration_receipt"], proof)
 
+            args.replay_calibration.write_text(json.dumps(prior))
             args.receipt = root / "changed-movie"
             auto_movie = "different"
             with self.assertRaisesRegex(ValueError, "bytes differ"):
@@ -217,6 +233,12 @@ class AutoReplay(unittest.TestCase):
             for path, value in [(("complete",), False), (("route_verified",), False),
                                 (("calibration_receipt", "workload", "kbps"), 501),
                                 (("calibration_receipt", "routes", "auto", "runs"), 0),
+                                (("calibration_receipt", "routes", "auto", "runs"), True),
+                                (("calibration_receipt", "routes", "hardware", "source"), "installed"),
+                                (("calibration_receipt", "routes", "software", "actual"), "external"),
+                                (("calibration_receipt", "routes", "stale", "fallback_reason"), "busy"),
+                                (("calibration_receipt", "declines"), dict(auto=1, stale=0)),
+                                (("calibration_receipt", "declines"), dict(auto=False, stale=True)),
                                 (("calibration_receipt", "generation"), "old"),
                                 (("calibration_receipt", "routes", "auto", "movie_sha256"), "wrong")]:
                 with self.subTest(path=path):
@@ -230,6 +252,13 @@ class AutoReplay(unittest.TestCase):
                         run_audit()
                     self.assertFalse(calls)
                     self.assertFalse(args.receipt.exists())
+            del prior["calibration_receipt"]["declines"]
+            old["declines"] = dict(auto=1, stale=1)
+            for invalid in (prior, legacy):
+                args.replay_calibration.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(ValueError, "decline counts"):
+                    run_audit()
+                self.assertFalse(calls)
             args.replay_calibration = None
 
             # A measured interior point can fail the quality screen. Replay

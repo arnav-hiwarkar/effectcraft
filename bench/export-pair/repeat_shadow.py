@@ -17,9 +17,26 @@ def compare(label, reference, candidate):
         raise ValueError(f"{label}: movie bytes changed with identical pictures")
 
 
-def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False):
+def audit_seal(prior, key):
+    """Recheck the validated silent movie on disk without ever replaying it."""
+    if prior is None:
+        return "no_prior"
+    prior_key, validated, movie = prior
+    if prior_key != key:
+        return "project_changed"
+    try:
+        current = digest(movie)
+    except OSError:
+        return "unreadable"
+    return "eligible" if current == validated["sha256"] else "bytes_changed"
+
+
+def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
+           sealed_track_audit=False):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
+    identity_shadow = identity_shadow or sealed_track_audit
+    seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
     rows = {}
     env = job_env(4)
     prior = None
@@ -34,6 +51,9 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False)
             # cannot attest external media. Always render and check the oracle.
             key = digest(project) if identity_shadow and reference is not None else None
             predicted = key is not None and prior is not None and prior[0] == key
+            if sealed_track_audit and key is not None:
+                reason = audit_seal(prior, key)
+                seals[reason] += 1
             movie = root / f"{label}.mp4"
             command = [binary, "render", "--json", "--project", project, "--comp", comp,
                        "--format", "h264", "--video-encoder", "software",
@@ -60,15 +80,20 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False)
                 if key is None:
                     raise
                 counts["mismatch"] += 1
-                raise ValueError(f"{error} identity_shadow={json.dumps(counts)}") from error
+                detail = f"{error} identity_shadow={json.dumps(counts)}"
+                if sealed_track_audit:
+                    detail += f" sealed_track_audit={json.dumps(seals)}"
+                raise ValueError(detail) from error
             if type(hits) is not int or hits != (frames if repeat else 0):
                 raise ValueError(f"{label}: unexpected reuse ({hits})")
             if key is not None:
                 verdict = "match" if predicted else "decline"
                 rows[label]["identity"] = verdict
                 counts[verdict] += 1
+                if sealed_track_audit:
+                    rows[label]["seal"] = reason
                 # Seal only after the independent picture, byte and reuse gates.
-                prior = (key, result)
+                prior = (key, result, movie)
             return result
 
         original = render("original", seed)
@@ -85,6 +110,8 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False)
     report = dict(frames=frames, changed_frames=changed, rows=rows)
     if identity_shadow:
         report["identity_shadow"] = counts
+    if sealed_track_audit:
+        report["sealed_track_audit"] = seals
     return report
 
 
@@ -98,6 +125,9 @@ if __name__ == "__main__":
     parser.add_argument("--frames", type=int, required=True)
     parser.add_argument("--identity-shadow", action="store_true",
                         help="audit project-byte predictions against fresh pictures and movie bytes")
+    parser.add_argument("--sealed-track-audit", action="store_true",
+                        help="include identity shadow and recheck prior silent movie bytes on disk")
     args = parser.parse_args()
     print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
-                            args.comp, tuple(args.size), args.frames, identity_shadow=args.identity_shadow)))
+                            args.comp, tuple(args.size), args.frames, identity_shadow=args.identity_shadow,
+                            sealed_track_audit=args.sealed_track_audit)))

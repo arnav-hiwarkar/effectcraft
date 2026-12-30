@@ -81,6 +81,13 @@ python3 hardware_auto.py trial "$COHORT_SHA256" /installed/hardware_export \
 Add `--calibration-receipt` to save the verified point and separate counts
 of ordinary and deliberately stale Auto declines. Each run records cumulative
 counts before validation, including an unexpected decline that ends the audit.
+Version 2 records the request, actual route, evidence source and fallback
+reason per arm. The hardware arm comes from the pinned forced probe capture.
+Only software and the two Auto arms run during installed replay. An external
+encoder receipt alone cannot establish physical hardware execution.
+Replay requires zero ordinary declines and one stale calibration decline.
+Version 1 receipts remain readable, including early ones without counters.
+
 To repeat the check, pass a new output path and both `--calibration-receipt`
 and `--replay-calibration auto-receipt.jsonl`. Only the prior final summary
 is used. Its identity, workload, route counts, choices and movie hashes must

@@ -1025,14 +1025,21 @@ impl MovieWorkers {
 
         let render = beside.render_pool().map_or(0, rayon::ThreadPool::current_num_threads);
         let format = job.output.format;
-        // As in gop::workers, allow for padding, references and search scratch.
+        // As in gop::lane_limit, allow for padding, references and search scratch.
         let picture = (w.max(128) as usize).saturating_mul(h.max(128) as usize).saturating_mul(40);
         let (work, requested, bytes) = if external {
             (EncoderWork::Hardware, 1, 0)
         } else if format == OutputFormat::H264 {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             let width = self.h264.unwrap_or(cores).min(h.div_ceil(64) as usize).max(1);
-            (EncoderWork::PrivatePool, width, picture)
+            let private = (EncoderWork::PrivatePool, width, picture);
+            if job.even_groups && even::takes(job.output, keyint) && !job.deferred() && crate::gop::free_for_lanes(job).is_some() {
+                let groups = job.cut_groups.as_ref().map_or_else(|| total.div_ceil(u64::from(keyint)), |cuts| cuts.groups() as u64);
+                let (lanes, bytes) = crate::gop::lane_limit(job, w, h, groups, rayon::current_num_threads());
+                if lanes > 1 { (EncoderWork::ClosedGroups, lanes, bytes) } else { private }
+            } else {
+                private
+            }
         } else if matches!(format, OutputFormat::ProRes | OutputFormat::Uncompressed) {
             let prores = (format == OutputFormat::ProRes).then_some(job.output.effective_prores_profile());
             let bytes = mov_worker_bytes(w, h, prores, job.output.channels == Channels::Rgba);
@@ -1041,15 +1048,16 @@ impl MovieWorkers {
             // Bound every fresh run, including restarts after replay. Don't
             // assume a transient per-job frame cap will still apply later.
             let independent = (job.even_groups && format == OutputFormat::Av1) || job.output.codec.rate_control == RateControlMode::Quality;
-            let groups =
-                if keyint > 0 && independent && !job.deferred() && !job.draws_movies() { total.div_ceil(u64::from(keyint)).min(16) as usize } else { 1 };
-            let width = groups.min((320 << 20) / picture).min(rayon::current_num_threads()).max(1);
-            (EncoderWork::ClosedGroups, width, picture)
+            let groups = if keyint > 0 && independent && !job.deferred() { total.div_ceil(u64::from(keyint)) } else { 1 };
+            let (width, bytes) = crate::gop::lane_limit(job, w, h, groups, rayon::current_num_threads());
+            (EncoderWork::ClosedGroups, width, bytes)
         };
         let (width, overlap, grant) = work.admit(render, requested, bytes, |workers, ram| crate::resources::try_acquire(workers, ram, 0));
         self.overlap = overlap;
         self.mov = self.mov.min(width);
-        self.h264 = Some(width);
+        // A short replay tail can take the serial path under a group
+        // reservation. Don't multiply the grant with a private slice pool.
+        self.h264 = Some(if matches!(work, EncoderWork::ClosedGroups) { 1 } else { width });
         self.gop_pool = if width > 1 && matches!(work, EncoderWork::ClosedGroups) { rayon::current_num_threads() } else { 0 };
         self.grant = grant;
         let held = self.grant.as_ref().map(|g| g.reserved());

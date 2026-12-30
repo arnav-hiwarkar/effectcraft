@@ -812,6 +812,9 @@ pub(crate) struct Cx<'a> {
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
     free: std::sync::OnceLock<Option<u64>>,
+    pub(crate) gop_memory: std::sync::OnceLock<Option<u64>>,
+    pub(crate) gop_small_cpu_decline: std::sync::OnceLock<()>,
+    pub(crate) gop_decoders: std::sync::OnceLock<Option<crate::gop::Decoders>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
     gop_spans: std::sync::OnceLock<Option<crate::cert::still::StillSpans<'a>>>,
@@ -1089,6 +1092,9 @@ impl<'a> Cx<'a> {
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             free: Default::default(),
+            gop_memory: Default::default(),
+            gop_small_cpu_decline: Default::default(),
+            gop_decoders: Default::default(),
             gop_holds: Default::default(),
             gop_spans: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
@@ -2665,6 +2671,9 @@ impl<'a> Cx<'a> {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.get().map(|k| k.log());
         let mut r = self.renderer_on(on);
+        if let Some(Some(decoders)) = self.gop_decoders.get() {
+            r.footage = decoders.source(i, self.job.footage);
+        }
         r.reads = log.as_ref();
         let region = self.clip_output(&mut r);
         let draw = |t| self.render_at(&r, t, region.is_some());
