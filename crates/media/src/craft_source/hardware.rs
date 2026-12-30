@@ -344,6 +344,17 @@ pub(super) struct Route {
 }
 
 impl Route {
+    fn decode_failure(&mut self, prefetched: bool, error: &io::Error) -> &'static str {
+        if prefetched && error.kind() == io::ErrorKind::Interrupted {
+            return "prefetch_interrupted";
+        }
+        log::warn!("media: hardware decode failed ({error}), using software for this source");
+        self.ready = None;
+        self.unavailable = Some("disabled_after_error");
+        self.clear();
+        "decode"
+    }
+
     pub(super) fn clear(&mut self) {
         self.sync_scan = None;
         self.scrub = scrub::Scrub::default();
@@ -506,14 +517,7 @@ impl Route {
             }
             // An earlier request may have been cancelled while this one
             // still wants its successor. Leave the route available.
-            Err(error) if prefetched && error.kind() == io::ErrorKind::Interrupted => fallback("prefetch_interrupted"),
-            Err(error) => {
-                log::warn!("media: hardware decode failed ({error}), using software for this source");
-                self.ready = None;
-                self.unavailable = Some("disabled_after_error");
-                self.clear();
-                fallback("decode")
-            }
+            Err(error) => fallback(self.decode_failure(prefetched, &error)),
         }
     }
 }

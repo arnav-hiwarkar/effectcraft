@@ -1384,6 +1384,46 @@ mod tests {
     }
 
     #[test]
+    fn interior_revisit_needs_the_entire_dense_span() {
+        let movie = generated_h264_movie(96, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        for free in [3, 4] {
+            let mut route = Route::default();
+            let batch = route.demand(format, track, 0, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+            publish(&mut route, track, batch, 3);
+            for target in [3, 6, 3] {
+                route.lookup(target, true).unwrap();
+            }
+            let anchor = Arc::downgrade(&route.frames[3]);
+            let incoming = route.demand(format, track, 32, WINDOW_LIMIT, 16 + free, Transfer::PooledSurface).unwrap();
+            assert_eq!(incoming.retained().len(), 16);
+            publish(&mut route, track, incoming, 32);
+            if free == 3 {
+                assert!(anchor.upgrade().is_none());
+                assert!(route.parked.is_empty());
+                continue;
+            }
+            let window = &route.parked[0];
+            assert_eq!((window.first, window.used, window.frames.len()), (3, 0b1001, 4));
+            assert!(Arc::ptr_eq(&window.frames[0], &anchor.upgrade().unwrap()));
+            for (i, frame) in window.frames.iter().enumerate() {
+                check(track, 3 + i, frame);
+            }
+
+            let active = Arc::downgrade(&route.frames[0]);
+            let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
+            assert_eq!(route.decode_failure(true, &interrupted), "prefetch_interrupted");
+            assert_eq!(route.unavailable, None);
+            assert!(active.upgrade().is_some() && anchor.upgrade().is_some());
+            assert_eq!(route.decode_failure(false, &interrupted), "decode");
+            assert_eq!(route.unavailable, Some("disabled_after_error"));
+            assert!(active.upgrade().is_none() && anchor.upgrade().is_none());
+        }
+    }
+
+    #[test]
     fn tight_pool_keeps_only_the_revisited_span() {
         let movie = generated_h264_movie(96, 16, 0);
         let file = isobmff::open(movie.bytes.as_ref()).unwrap();
