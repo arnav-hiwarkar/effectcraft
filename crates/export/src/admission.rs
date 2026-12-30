@@ -271,11 +271,15 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
         log::info!(target: "effectcraft_export", "{}: memory governor declined for unlimited session budget", job.options.label);
         limit
     } else {
-        governor::limit(flag.as_deref(), limit, budget, || accountant.total() as u64)
+        let shared = governor::limit(flag.as_deref(), limit, budget, || accountant.total() as u64);
+        if shared < limit {
+            log::info!(target: "effectcraft_export", "{}: memory governor reduced shared bytes from {limit} to {shared}", job.options.label);
+        } else if enabled {
+            // Count successful samples even when another ceiling already binds.
+            log::info!(target: "effectcraft_export", "{}: memory governor sampled caches, shared bytes unchanged at {limit}", job.options.label);
+        }
+        shared
     };
-    if shared < limit {
-        log::info!(target: "effectcraft_export", "{}: memory governor reduced shared bytes from {limit} to {shared}", job.options.label);
-    }
     // A remux needs one packet slot, but the audio mix and progress clock
     // must still use the original group even under memory pressure.
     let window =
