@@ -15,6 +15,14 @@ from hardware_table import pinned
 from run import digest
 
 
+# AVC and HEVC settings from export::pipeline::describe_encoder.
+# Accept short codec labels too, but never an additional route or provider.
+_SOFTWARE_PREFIX = re.compile(
+    r"H\.264(?:, [0-9]+ kbps)?"
+    r"|HEVC(?: \(H\.265\))?(?:, profile Main(?: 10)?, (?:[0-9]+ kbps|constant quality [0-9]+))?"
+)
+
+
 # hardware_export rejects reused frames and emits the entire software label.
 # Keep these counters in export::pipeline order. Unknown suffixes need review.
 _SOFTWARE_COUNTERS = re.compile(
@@ -40,7 +48,8 @@ def stale_refusal(row, api):
     if api.casefold() == "videotoolbox":
         cause = f"VT rate v1 probe or prepared settings unconfirmed ({cause})"
     refusal = f"{api} {cause})"
-    return (bool(prefix) and detail[:len(refusal)].casefold() == refusal.casefold()
+    return (_SOFTWARE_PREFIX.fullmatch(prefix) is not None
+            and detail[:len(refusal)].casefold() == refusal.casefold()
             and _SOFTWARE_COUNTERS.fullmatch(detail[len(refusal):]) is not None)
 
 

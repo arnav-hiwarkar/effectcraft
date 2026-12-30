@@ -32,6 +32,22 @@ class AutoReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             confirm("stale", self.stale, expected, self.key, "different", "nvenc")
 
+    def test_stale_prefix_must_describe_only_software_settings(self):
+        expected = dict(self.cpu, movie_sha256="sw")
+        suffix = self.stale["encoder"].removeprefix("HEVC")
+        for prefix in ("H.264, 8000 kbps", "HEVC (H.265), profile Main, 5000 kbps",
+                       "HEVC (H.265), profile Main 10, constant quality 75"):
+            label = prefix + suffix + ", 30 direct CPU row packs"
+            confirm("stale", dict(self.stale, encoder=label, encoder_report=label),
+                    expected, self.key, "sw", "nvenc")
+        for prefix in ("HEVC, external encoder (hardware execution unverified): QSV "
+                       "(helper reported forced IDR, 3 checked packets)",
+                       "HEVC, QSV", "H.264, 8000 kbps, built-in software encoder"):
+            label = prefix + suffix
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                confirm("stale", dict(self.stale, encoder=label, encoder_report=label),
+                        expected, self.key, "sw", "nvenc")
+
     def test_stale_requires_one_complete_provider_refusal(self):
         expected = dict(self.cpu, movie_sha256="sw")
         cause = "no matching hardware quality calibration"
