@@ -23,6 +23,17 @@ class Regions(unittest.TestCase):
         self.assertEqual(events["canvas_grade_pixels"], 4096)
         self.assertEqual(events["canvas_lookups"], 1)
 
+    def test_sparse_repair_above_threshold_with_restart(self):
+        # One miss every fifth pixel stays below the bailout density.
+        misses = len(range(0, 4096, 5))
+        _, events = parse_trace([
+            f"cpu_grade sparse_repair={misses}",
+            "cpu_grade fallback=512 retry=2048",
+        ], 64, 64, 2)
+        self.assertEqual(events["grade_repair_pixels"], 820)
+        self.assertEqual(events["grade_restarts"], 1)
+        self.assertEqual(events["grade_fallback_pixels"], 512)
+
     def test_dense_fallback_is_not_a_restart(self):
         _, events = parse_trace(["cpu_grade fallback=32768 retry=0"], 256, 128, 2)
         self.assertEqual(events["grade_restarts"], 0)
@@ -30,7 +41,7 @@ class Regions(unittest.TestCase):
 
     def test_impossible_pointwise_events_fail(self):
         for fields in ("fallback=0 retry=512", "fallback=513 retry=512", "fallback=512 retry=1",
-                       "fallback=512 retry=-1", "sparse_repair=257", "sparse_repair=0"):
+                       "fallback=512 retry=-1", "sparse_repair=-1", "sparse_repair=0"):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 parse_trace(["cpu_grade " + fields], 64, 64, 2)
 

@@ -73,7 +73,7 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=(), reveal_tick=None):
                 continue
             if data.keys() == {"sparse_repair"}:
                 repaired = int(data["sparse_repair"])
-                if not 1 <= repaired <= 256:
+                if repaired <= 0:
                     raise ValueError("invalid pointwise repair")
                 culls["grade_repair_pixels"] += repaired
                 continue
