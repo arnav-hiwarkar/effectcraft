@@ -11,7 +11,8 @@ from repeat_shadow import digest, shadow
 class RepeatShadow(unittest.TestCase):
     def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
                     identity=False, same_key=False, audit=False, damage=None,
-                    same_path=False, path_only=False, undo_redo=False):
+                    same_path=False, path_only=False, undo_redo=False,
+                    preserve_mtime=False, metadata_only=False, edited_bytes=b"edited"):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
@@ -27,6 +28,9 @@ class RepeatShadow(unittest.TestCase):
             encoder = cmd[cmd.index("--video-encoder") + 1] if "--video-encoder" in cmd else "hardware"
             if encoder == "software" and "--disk-cache" in cmd:
                 key = (cmd[cmd.index("--disk-cache") + 1], project if path_only else (project, digest(project)))
+                if metadata_only:
+                    stat = project.stat()
+                    key = (project, stat.st_size, stat.st_mtime_ns)
                 if key in cache:
                     pictures = cache[key]
                     reused = len(pictures)
@@ -56,12 +60,12 @@ class RepeatShadow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             seed, revision = Path(tmp) / "seed", Path(tmp) / "revision"
             seed.write_bytes(b"original")
-            revision.write_bytes(b"original" if same_key else b"edited")
+            revision.write_bytes(b"original" if same_key else edited_bytes)
             with (patch("repeat_shadow.subprocess.check_output", export),
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
                 report = shadow("cli", seed, revision, "Main", (64, 48), 3,
                                 identity_shadow=identity, sealed_track_audit=audit,
-                                same_path_edit=same_path, undo_redo=undo_redo)
+                                same_path_edit=same_path, undo_redo=undo_redo, preserve_mtime=preserve_mtime)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
 
@@ -71,6 +75,29 @@ class RepeatShadow(unittest.TestCase):
         report = self.run_history(same_path=True)
         self.assertTrue(report.pop("same_path_edit"))
         self.assertEqual(report, control)
+
+    def test_equal_size_and_mtime_expose_stale_metadata_hit(self):
+        options = dict(preserve_mtime=True, edited_bytes=b"modified")
+        report = self.run_history(**options, undo_redo=True)
+        self.assertTrue(report.pop("preserve_mtime"))
+        self.assertEqual(report, self.run_history(undo_redo=True))
+        with self.assertRaisesRegex(ValueError, 'edit: first mismatch at frame 1.*"project_changed": 1'):
+            self.run_history(**options, metadata_only=True)
+
+    def test_metadata_probe_rejects_unequal_sizes(self):
+        with self.assertRaisesRegex(ValueError, "fresh: project size or mtime differs"):
+            self.run_history(preserve_mtime=True)
+
+    def test_metadata_probe_rejects_timestamp_drift(self):
+        import os
+        utime = os.utime
+
+        def drift(path, *, ns):
+            utime(path, ns=(ns[0], ns[1] - 2_000_000_000))
+
+        with patch("repeat_shadow.os.utime", drift), self.assertRaisesRegex(
+                ValueError, "fresh: project size or mtime differs"):
+            self.run_history(preserve_mtime=True, edited_bytes=b"modified")
 
     def test_restored_versions_hit_despite_prior_key_declines(self):
         report = self.run_history(undo_redo=True)

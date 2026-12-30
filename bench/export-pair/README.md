@@ -99,6 +99,13 @@ The inputs remain untouched. Relative media paths may break in the temporary
 directory. The report includes `same_path_edit: true` and the same four seal
 decisions. The edit must miss and its repeat must hit.
 
+Use `--preserve-mtime` with equal-length self-contained projects to challenge
+a cache keyed by path, size and modification time. This includes
+`--same-path-edit` and also works with `--undo-redo`. Each overwrite restores
+the temporary seed's modification time. The probe fails if size or mtime
+differs before any render. A successful report adds `preserve_mtime: true`.
+This tests project overwrites only. Change time (ctime) can still differ.
+
 Use `--undo-redo` to include `--same-path-edit` and then restore the seed
 and the edit in turn at that same path. Both versions must still fit in the
 cache. Each restoration must reuse every frame and match its own fresh
