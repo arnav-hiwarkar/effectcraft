@@ -13,13 +13,13 @@ import compare
 import run
 
 ROOT = Path(__file__).resolve().parents[2]
-REVIEWED = "6fd858fa817cb06a397929b641fe8708e8f29fab"
+REVIEWED = "90003cf56d82d0c96ac6cef0ac403e557e5002b7"
 RELEASE = "2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd"
 REPEAT = 5
 PRODUCTION = ("crates/*/src/*.rs", "apps/*/src/*.rs", ":!*/tests/*", ":!*/tests.rs")
 
 # Original 26 trials, including the shared admission switch and three
-# non-environment controls, followed by newer preview and GPU trials.
+# non-environment controls, followed by newer preview, GPU and GOP trials.
 TRIALS = {
     222: "EARLY_MATTE", 223: "CLASSIC_SHADOW_PREFIX", 235: "POINTWISE_RETRY",
     238: "NOISE_ROWS", 246: "STYLED_SHUTTER", 257: "ANIMATED_PANEL_COVER",
@@ -32,7 +32,7 @@ TRIALS = {
     259: "GPU_DIRECT_BLUR_MAP", 265: "GPU_EQUALIZE_INPUT", 237: "sealed-track",
     258: "ENCODER_SESSION_POOL", 261: "AUTO_REQUIRE_WORKLOAD",
     253: "SKIP_CANCELLED_PREVIEW_RENDERS", 303: "CANCEL_PREVIEW_PROBE",
-    277: "GPU_AUTO_GRADE_INPUT", 288: "GPU_GRAIN_SOURCE",
+    277: "GPU_AUTO_GRADE_INPUT", 288: "GPU_GRAIN_SOURCE", 268: "GOP_RAM",
 }
 
 
@@ -100,6 +100,12 @@ def inventory(head):
     return rows
 
 
+def inventory_counts(rows):
+    controls = {row["control"] for row in rows}
+    return dict(trials=len(rows), distinct_controls=len(controls),
+                environment_switches=sum(name.startswith("EFFECTCRAFT_") for name in controls))
+
+
 def screen(rows, cases, hashes, mac):
     if any(row["binary"] not in hashes or row.get("sha256") != hashes[row["binary"]] for row in rows):
         raise ValueError("unexpected binary")
@@ -122,7 +128,9 @@ def screen(rows, cases, hashes, mac):
                     reasons.append(f"increased {key}")
                 if key in ("wall_s", "process_s") and median(b / a for a, b in zip(base, stock)) > 1:
                     reasons.append(f"slower {key}")
-        results.append(dict(case=case, status=status, blockers=reasons, medians_base_stock=metrics))
+        evidence = "measured CPU pairs" if metrics else "no reportable pairs"
+        results.append(dict(case=case, status=status, blockers=reasons, evidence=evidence,
+                            medians_base_stock=metrics))
     return results
 
 
@@ -132,8 +140,10 @@ def main():
                         help="use archived base and stock binaries from the README build loop")
     args = parser.parse_args()
     head = git("rev-parse", "HEAD")
+    controls = inventory(head)
     report = dict(expected_sources={"base": RELEASE, "stock": head}, reviewed=REVIEWED,
-                  controls=inventory(head))
+                  controls=controls, inventory_counts=inventory_counts(controls),
+                  evidence="static guard review")
     if not args.run:
         print(json.dumps(report, indent=2))
         return 0
