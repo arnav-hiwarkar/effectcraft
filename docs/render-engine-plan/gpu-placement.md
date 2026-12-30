@@ -71,3 +71,140 @@ Preserve Transparency. Put Invert first as a control. Require exact frames
 and planes, no memory regression and at least 10% lower whole export time
 on two real scenes before promotion. Reject any pixel change or more than
 2% slowdown on controls.
+
+## Physical qualification cards
+
+**HOLD at 4775587132.** These are proposed experiments for X2/X6. Keep
+each trial off. A sparse export may win while still using CPU analysis.
+Report that result as mixed. Track cropped preview latency separately.
+
+### G0 · H57 · Account for a delivered frame first
+
+Proof and GPU owners should capture one exclusive job with placement on
+and `RUST_LOG=effectcraft_gpu=trace,effectcraft_damage=trace`. Also capture
+the same job with diagnostics off. In [placement.rs](../../crates/gpu/src/placement.rs)
+the sum of resident, empty, readback and declined stacks counts finished
+attempts. Compare that sum with starts after drain. Keep failed attempts
+and retries in cost totals. A short run can contribute both GPU steps and
+CPU callbacks. Never infer downloads by counting either.
+
+For the next diagnostic slice, join events by job, output frame, sample
+tick, parent request, attempt and submission. Carry the parent across
+auxiliary encoders. For each required picture operation record the actual
+producer (GPU, CPU, mixed or unknown), inputs, completion and disposition
+(delivered, reused, discarded or failed). Trace reused pixels to their
+producer. Match against the evaluated dependency list, including masks,
+analysis, temporal samples, colour, composite and pack. Missing provenance
+stays unknown. Exercise a declined isolated stack followed by CPU restart
+and two overlapping stacks with only one analysis read. Require complete
+attribution without changing dispatch or adding more than 2% wall time.
+
+Full GPU rendering requires a nonempty delivered graph, all picture work
+on device, zero CPU picture work including retries and zero unknowns.
+Leading Equalize still computes a host histogram. Record decoder output,
+each upload, final surface or plane delivery and encoder import separately.
+A packed host delivery rules out zero-copy. Leave encoder policy with the
+encode owner. A forced Hardware refusal remains a refusal.
+
+### G1 · H11 · Bound the destination without changing sampling
+
+GPU preview owner, start with [roi_size](../../crates/gpu/src/walk.rs)
+and the two `native_2d_roi_` tests. Compare the GPU region to CPU region
+and the identical crop of a fresh full CPU frame. Sweep one-pixel borders,
+odd extents, half scale with independent rounding, rotated blurred footage
+and a moving source just outside the crop. Preserve source coordinates,
+cache identity and the complete filter footprint. A source outside the
+crop can still contribute. Unknown reach requires the full source.
+
+Check refusal and CPU recovery for out-of-bounds and nonfinite requests,
+3D, adjustment, matte, styles, active motion blur and unsupported blends.
+Keep display and YUV whole-frame. Measure last edit to exact display,
+including fallback, and report affected area and dispatches. Stop on any
+seam, stale edge or changed pixel versus the same backend's full crop.
+Require at least 10% lower wait on eligible edits and ≤2% full-view cost.
+
+### G2 · H11/H19 · Prove coverage before dropping work
+
+GPU damage owner, run a separate full-frame cached export. An explicit ROI
+or active renderer profiler bypasses [damage::draw](../../crates/gpu/src/damage.rs).
+Record eligible prefix length, exact holds, dirty tiles, packed groups,
+bounding rectangle and actual submitted layer-tile draws. The existing
+clear/solid/cover/drawn census classifies dirty tiles. A cover count alone
+cannot show that any lower draw disappeared.
+
+First shadow only the lower draws beneath a complete opaque top tile in
+the admitted prefix. Require exact integer translation, supported sampling,
+unit opacity and verified prepared alpha throughout the footprint. Keep
+the top draw and original order. Never drop source evaluation on this
+proof. Stop at the first unsupported layer. Reject partial coverage,
+fractional edges, alpha holes, nonfinite samples, backdrop dependencies,
+mattes and adjustments. Keep old and new footprints for move and erase.
+On slot return compare with that slot's submitted history. Missing proof
+means full replay. A cancelled attempt cannot advance history.
+
+Run moving cards over a background, then punch a one-pixel hole, reorder,
+erase, cancel, resume and return slots out of order. Diff every frame
+against dense replay. Any missed change kills the trial. Keep cheap checks
+only if fewer than two real scenes benefit or less than 10% of layer draws
+can be removed. Require sparse geometric speedup ≥1.10× and bookkeeping
+≤10% of gross saved time in addition to the whole-job gate below.
+
+### G3 · H28 · Locate repeated reads before widening the queue
+
+GPU and worker owners, label every transfer by direction, frame, resource
+version, region, representation and consumer. Separate analysis, CPU
+fallback, auxiliary work and final delivery. Record attempts, actual
+copies, logical bytes, padded staging, map wait and completion. Reconcile
+against context deltas and [packed delivery](../../crates/gpu/src/yuv.rs)
+without summing overlapping counters. A refused read can cost a restart
+with zero copied bytes. Count repeated synchronous reads of unchanged
+pixels per frame and the worst burst, including failed submissions.
+
+Use leading Equalize versus Invert then Equalize, adjacent CPU callbacks,
+a resident chain and a slow movie sink. Require zero redundant reads on
+the targeted case and no increase in other crossings or peak memory.
+Hold one slot through cancellation and a late callback. Charge staging
+and output until final release, bound outstanding bytes, preserve ordered
+delivery and retire lost devices. Fail on double release, leaked credit,
+stale planes or silent recovery. Stop H28 packing below 12% exposed
+conversion time. Require ≤16 logical transfer bytes per output pixel
+for the conversion path and exact planes. Report padding separately.
+
+### Physical run and decision
+
+1. Arnav and Eve coordinate a physical Mac, Fred the AnayPC. Record device
+   ID, backend, driver, OS, power state, binary and input hashes, flags,
+   cache state, budgets and output intent per run. Require physical adapter
+   identity and a capture showing the expected dispatch and completion.
+   Software adapters, unknown devices, zero matching tests and skips leave
+   the row open. `EFFECTCRAFT_REQUIRE_GPU=1` alone checks initialization.
+2. On each machine run the following from the repository with workspace
+   TMPDIR and the serialized Cargo wrapper. Inspect each result and skip
+   message. Repeat with one trial at a time in a fresh process.
+
+   ```sh
+   export EFFECTCRAFT_REQUIRE_GPU=1
+   for filter in placement::tests native_2d_roi_ damage::tests yuv420_ring_reuses; do
+     cargo test --locked -j1 -p effectcraft-gpu --lib "$filter" -- --nocapture --test-threads=1 || exit 1
+   done
+   ```
+
+3. Keep fresh CPU, baseline GPU and candidate GPU outputs. Use the
+   [GPU suite](../../crates/gpu/src/tests.rs) depth tolerance for CPU
+   comparisons (8 bpc 1/255 + 1e-6, otherwise 1e-3). Reject nonfinite
+   results and any excess. Require exact deterministic off/on pixels and
+   packed planes, including alpha, odd edges, range and depth. Run the
+   #267 checker and verify frame order, timestamps, audio and seeks.
+   Inject loss and cancellation through drain. Require a counted fallback
+   or clean failure, previous output intact on failure and correct retry.
+4. Cross CPU/GPU rendering with Software and verified Hardware encoding.
+   Run shipped Auto separately. Pair the same encoder, audio and settings
+   on unique AVC High and HEVC Main 8-bit sequences of 30, 300 and 1,800
+   frames. Include dense controls. Use ≥5 balanced ABBA/BAAB blocks per
+   scene, fresh processes and empty application stores through publication
+   and exit. Time without tracing. Retain declines and failed runs.
+5. Report summed candidate/control wall ratio and project-clustered 95%
+   interval, worst scene, route counts, output size, process-tree and
+   device peaks. Require upper bounds ≤0.90 targeted and ≤1.02 dense,
+   with no quality, size or memory regression. Hold missing rows. Revert
+   the individual trial on wrong output, crash or unreproduced benefit.
