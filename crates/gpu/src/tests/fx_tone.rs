@@ -475,50 +475,53 @@ fn resident_auto_grades_only_borrow_the_unmodified_layer_upload() {
 fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
     use effectcraft_render::{Backend, Renderer};
     let Some(g) = super::gpu() else { return };
-    for isolated in [false, true] {
-        for edited in [false, true] {
-            let mut s = Scene::new(BitDepth::Bpc16);
-            let bg = s.solid([0.2, 0.4, 0.6], 97, 61);
-            s.push(bg);
-            let mut layer = s.footage(71, 45);
-            layer.preserve_transparency = isolated;
-            if edited {
-                s.effect(&mut layer, "ec.channel.invert", &[]);
-            }
-            s.effect(&mut layer, id, params);
-            s.push(layer);
-            let render = |equalize, auto_grade| {
-                let mut ctx = g.ctx.without_kernel("grade_chain");
-                ctx.equalize_input = equalize;
-                ctx.auto_grade_input = auto_grade;
-                ctx.placement = crate::placement::Placement::from_flags(Some(std::ffi::OsStr::new("1")), None);
-                let device = crate::Gpu::from_context(ctx);
-                let r = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
-                let image = device.render(&r, s.cid, Tick::ZERO).unwrap();
-                (image, device.ctx.transfer_stats(), device.ctx.placement_stats().unwrap())
-            };
-            let equalize = id == "ec.color.equalize";
-            let (reference, before, baseline) = render(false, false);
-            if !edited && !isolated {
-                let (control, transfers, placement) = render(!equalize, equalize);
-                assert_eq!(control, reference);
-                assert_eq!(transfers, before);
-                assert_eq!(placement, baseline);
-            }
-            let (observed, after, trial) = render(equalize, !equalize);
-            assert_eq!(observed, reference);
-            if edited {
-                assert_eq!(trial, baseline);
-                assert_eq!(after, before);
-            } else if !g.ctx.has_kernel("fxt_point") {
-                assert_eq!(trial.declined_stacks, baseline.declined_stacks);
-                assert_eq!(trial.cpu_callbacks, baseline.cpu_callbacks);
-                assert!(after.readbacks <= before.readbacks);
-            } else {
-                assert_eq!(baseline.readback_stacks + baseline.declined_stacks, 1);
-                assert_eq!(trial.resident_stacks, 1);
-                assert_eq!(trial.stack_readback_bytes, 0);
-                assert!(after.readbacks < before.readbacks);
+    for (depth, solid) in [(BitDepth::Bpc8, false), (BitDepth::Bpc16, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
+        for isolated in [false, true] {
+            for edited in [false, true] {
+                let mut s = Scene::new(depth);
+                let bg = s.solid([0.2, 0.4, 0.6], 97, 61);
+                s.push(bg);
+                let mut layer = if solid { s.solid([0.7, 0.3, 0.1], 71, 45) } else { s.footage(71, 45) };
+                layer.preserve_transparency = isolated;
+                if edited {
+                    s.effect(&mut layer, "ec.channel.invert", &[]);
+                }
+                s.effect(&mut layer, id, params);
+                s.push(layer);
+                let render = |equalize, auto_grade| {
+                    let mut ctx = g.ctx.without_kernel("grade_chain");
+                    ctx.equalize_input = equalize;
+                    ctx.auto_grade_input = auto_grade;
+                    ctx.placement = crate::placement::Placement::from_flags(Some(std::ffi::OsStr::new("1")), None);
+                    let device = crate::Gpu::from_context(ctx);
+                    let r = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
+                    let image = device.render(&r, s.cid, Tick::ZERO).unwrap();
+                    (image, device.ctx.transfer_stats(), device.ctx.placement_stats().unwrap())
+                };
+                let equalize = id == "ec.color.equalize";
+                let (reference, before, baseline) = render(false, false);
+                if !edited && !isolated {
+                    let (control, transfers, placement) = render(!equalize, equalize);
+                    assert_eq!(control, reference);
+                    assert_eq!(transfers, before);
+                    assert_eq!(placement, baseline);
+                }
+                let (observed, after, trial) = render(equalize, !equalize);
+                assert_eq!(observed, reference);
+                // Unquantized footage uses the shared picture path, bypassing upload_buf.
+                if edited || (depth == BitDepth::Bpc32 && !solid) {
+                    assert_eq!(trial, baseline);
+                    assert_eq!(after, before);
+                } else if !g.ctx.has_kernel("fxt_point") {
+                    assert_eq!(trial.declined_stacks, baseline.declined_stacks);
+                    assert_eq!(trial.cpu_callbacks, baseline.cpu_callbacks);
+                    assert!(after.readbacks <= before.readbacks);
+                } else {
+                    assert_eq!(baseline.readback_stacks + baseline.declined_stacks, 1);
+                    assert_eq!(trial.resident_stacks, 1);
+                    assert_eq!(trial.stack_readback_bytes, 0);
+                    assert!(after.readbacks < before.readbacks);
+                }
             }
         }
     }
