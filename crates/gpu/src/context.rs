@@ -333,6 +333,7 @@ pub(crate) struct Transfers {
     float_payload: std::sync::atomic::AtomicU64,
     float_map_bytes: std::sync::atomic::AtomicU64,
     frame_payload: std::sync::atomic::AtomicU64,
+    pub(crate) grain_inputs: std::sync::atomic::AtomicU64,
     pub(crate) grain_hits: std::sync::atomic::AtomicU64,
     pub(crate) grain_fallbacks: std::sync::atomic::AtomicU64,
     pub(crate) grain_declines: std::sync::atomic::AtomicU64,
@@ -352,11 +353,13 @@ pub struct TransferStats {
     pub float_map_bytes: u64,
     /// Active subset returned by top-level synchronous Gpu::render calls.
     pub frame_payload: u64,
-    /// Opt-in Remove Grain samples resolved without downloading the current image.
+    /// Remove Grain analyses supplied with exact upload pixels (history still takes precedence).
+    pub grain_inputs: u64,
+    /// Historical samples resolved by the lazy path without an upload buffer.
     pub grain_hits: u64,
-    /// Current image downloads used instead of history (including current-frame requests).
+    /// Current image downloads on opt-in paths without an applicable upload or history hit.
     pub grain_fallbacks: u64,
-    /// No historical sample and the current image could not be downloaded.
+    /// Opt-in samples that needed a current image but could not download it.
     pub grain_declines: u64,
 }
 
@@ -904,6 +907,7 @@ pub struct GpuContext {
     pub(crate) transfers: Transfers,
     pub(crate) placement: crate::placement::Placement,
     pub(crate) equalize_input: bool,
+    pub(crate) grain_input: bool,
     pub(crate) auto_grade_input: bool,
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
@@ -1246,6 +1250,7 @@ impl GpuContext {
             pictures: Default::default(),
             upload_staging: crate::upload::Staging::new(plan_limits),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
+            grain_input: std::env::var_os("EFFECTCRAFT_GPU_GRAIN_INPUT").is_some_and(|v| v == "1"),
             auto_grade_input: std::env::var_os("EFFECTCRAFT_GPU_AUTO_GRADE_INPUT").is_some_and(|v| v == "1"),
             equalize_input: std::env::var_os("EFFECTCRAFT_GPU_EQUALIZE_INPUT").is_some_and(|v| v == "1"),
             upload_full_warned: Default::default(),
@@ -1870,6 +1875,7 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             placement: Default::default(),
+            grain_input: self.grain_input,
             auto_grade_input: self.auto_grade_input,
             equalize_input: self.equalize_input,
             ahead: Default::default(),
@@ -1999,6 +2005,7 @@ impl GpuContext {
             float_payload: t.float_payload.load(Relaxed),
             float_map_bytes: t.float_map_bytes.load(Relaxed),
             frame_payload: t.frame_payload.load(Relaxed),
+            grain_inputs: t.grain_inputs.load(Relaxed),
             grain_hits: t.grain_hits.load(Relaxed),
             grain_fallbacks: t.grain_fallbacks.load(Relaxed),
             grain_declines: t.grain_declines.load(Relaxed),

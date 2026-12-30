@@ -397,6 +397,8 @@ fn remove_grain_source_readback() {
     use effectcraft_effects::{Buf, EffectCtx, EffectEnv, EffectHost, LayerPixels, Params};
     use effectcraft_render::{Accelerator, FxStep};
 
+    use crate::fx_noise::GrainSample;
+
     struct History(Option<Buf>);
     impl EffectHost for History {
         fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
@@ -417,7 +419,9 @@ fn remove_grain_source_readback() {
     let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), effectcraft_effects::default_value(p, size))).collect() };
     params.values.insert("sampling/sourceFrame".into(), n(0.0));
     params.values.insert("noiseReductionSettings/noiseReduction".into(), n(2.5));
-    let enabled = std::env::var_os("EFFECTCRAFT_GPU_GRAIN_SOURCE").is_some_and(|v| v == "1");
+    let source_first = std::env::var_os("EFFECTCRAFT_GPU_GRAIN_SOURCE").is_some_and(|v| v == "1");
+    let uploaded = std::env::var_os("EFFECTCRAFT_GPU_GRAIN_INPUT").is_some_and(|v| v == "1");
+    let lazy = source_first && !uploaded;
     let input = Buf { img: super::pattern(7, 35, 22), offset: [2.0, -4.0], scale: 0.5 };
     let mut flat = input.clone();
     flat.img.data.fill([0.5, 0.5, 0.5, 1.0]);
@@ -438,22 +442,49 @@ fn remove_grain_source_readback() {
         let out = Accelerator::effects(g, &[FxStep { spec, ctx: ctx() }], &input, None).expect("GPU Remove Grain");
         let after = g.ctx.transfer_stats();
         let output = std::mem::size_of_val(out.img.data.as_slice()) as u64;
-        assert_eq!(after.float_payload - before.float_payload, if enabled && hit { output } else { 2 * output });
-        assert_eq!(after.grain_hits - before.grain_hits, u64::from(enabled && hit));
-        assert_eq!(after.grain_fallbacks - before.grain_fallbacks, u64::from(enabled && !hit));
+        let downloads = if uploaded || (source_first && hit) { 1 } else { 2 };
+        assert_eq!(after.readbacks - before.readbacks, downloads);
+        assert_eq!(after.float_payload - before.float_payload, downloads * output);
+        assert_eq!(after.grain_inputs - before.grain_inputs, u64::from(uploaded));
+        assert_eq!(after.grain_hits - before.grain_hits, u64::from(lazy && hit));
+        assert_eq!(after.grain_fallbacks - before.grain_fallbacks, u64::from(lazy && !hit));
         assert_eq!(after.grain_declines, before.grain_declines);
         assert_eq!(super::diff(&cpu.img, &out.img, 1e-3).over, 0);
 
-        // Exercise both policies on the same device without changing process-wide flags.
+        if !hit {
+            // A second pass must measure the first pass's output, even on an identical grid.
+            let twice = |reuse| {
+                let mut device = g.ctx.without_kernel("grade_chain");
+                device.grain_input = reuse;
+                let device = crate::Gpu::from_context(device);
+                let steps = [FxStep { spec, ctx: ctx() }, FxStep { spec, ctx: ctx() }];
+                let result = Accelerator::effects(&device, &steps, &input, None).unwrap();
+                (result, device.ctx.transfer_stats())
+            };
+            let (eager, control) = twice(false);
+            let (trial, counts) = twice(true);
+            assert_eq!(counts.grain_inputs, 1);
+            assert_eq!(counts.grain_fallbacks, 1);
+            assert_eq!(counts.grain_declines, 0);
+            assert_eq!(counts.readbacks, 2); // edited intermediate and final result
+            assert_eq!(control.readbacks, counts.readbacks + 1);
+            assert_eq!(control.float_payload, counts.float_payload + output);
+            assert_eq!(trial.img.data, eager.img.data);
+        }
+
+        // Exercise all policies on the same device without changing process-wide flags.
         let mut enc = crate::context::Enc::lent(&g.ctx);
         let b = crate::effects::GBuf { img: g.ctx.upload_image(&input.img).unwrap(), offset: input.offset, scale: input.scale };
-        let run = |enc: &mut crate::context::Enc, lazy| crate::fx_noise::remove_grain(enc, &ctx(), b.clone(), lazy);
-        let opposite = run(&mut enc, !enabled).unwrap();
+        let run = |enc: &mut crate::context::Enc, sample| crate::fx_noise::remove_grain(enc, &ctx(), b.clone(), sample);
+        let opposite = run(&mut enc, if lazy || uploaded { GrainSample::Eager } else { GrainSample::HistoryFirst }).unwrap();
         let img = enc.download(&opposite.img).unwrap();
         assert!(img.data.iter().zip(&out.img.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
         let before = g.ctx.transfer_stats();
-        let resident = enc.without_downloads(|enc| run(enc, true));
+        let reuse = enc.without_downloads(|enc| run(enc, GrainSample::Upload(&input))).unwrap();
+        let resident = enc.without_downloads(|enc| run(enc, GrainSample::HistoryFirst));
         let after = g.ctx.transfer_stats();
+        assert_eq!(after.grain_inputs - before.grain_inputs, 1);
+        assert_eq!(enc.download(&reuse.img).unwrap().data, out.img.data);
         assert_eq!(resident.is_some(), hit);
         assert_eq!(after.grain_declines - before.grain_declines, u64::from(!hit));
         assert_eq!(after.readbacks, before.readbacks);

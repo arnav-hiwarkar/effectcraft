@@ -625,9 +625,9 @@ impl Accelerator for Gpu {
                 "synchronous float downloads so far, {} active bytes ({} top-level), {} mapped, {} logical copy bytes",
                 t.float_payload, t.frame_payload, t.float_map_bytes, 4 * u128::from(t.float_payload)
             );
-            if t.grain_hits | t.grain_fallbacks | t.grain_declines != 0 {
-                log::debug!(target: "effectcraft_gpu", "Remove Grain samples so far, {} history hits, {} current fallbacks, {} declines",
-                    t.grain_hits, t.grain_fallbacks, t.grain_declines);
+            if t.grain_inputs | t.grain_hits | t.grain_fallbacks | t.grain_declines != 0 {
+                log::debug!(target: "effectcraft_gpu", "Remove Grain samples so far, {} upload inputs, {} history hits, {} current fallbacks, {} declines",
+                    t.grain_inputs, t.grain_hits, t.grain_fallbacks, t.grain_declines);
             }
             if let Some(stats) = self.ctx.placement_stats() {
                 log::debug!(target: "effectcraft_gpu", "GPU placement so far {stats:?}");
