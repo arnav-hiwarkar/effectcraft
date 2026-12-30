@@ -78,6 +78,15 @@ python3 hardware_auto.py trial "$COHORT_SHA256" /installed/hardware_export \
   demo.ec demo 8000 auto-receipt.jsonl
 ```
 
+Add `--calibration-receipt` to save the verified point and separate counts
+of ordinary and deliberately stale Auto declines. Each run records cumulative
+counts before validation, including an unexpected decline that ends the audit.
+To repeat the check, pass a new output path and both `--calibration-receipt`
+and `--replay-calibration auto-receipt.jsonl`. Only the prior final summary
+is used. Its identity, workload, route counts, choices and movie hashes must
+match the pinned evidence and replay protocol before launching. A previous
+speed verdict never qualifies a new run. Use `--measure` for fresh timings.
+
 The three fresh processes run forced software, ordinary headless Auto and
 Auto with a deliberately conflicting driver generation. The two Auto
 processes use the application's installed helper discovery. The negative
