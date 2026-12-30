@@ -7,6 +7,9 @@
 //! covered_positions counts distinct completed-frame counts (1..TOTAL) at
 //! preview issue with a running reply before completion on return. Repeated
 //! pixels count, skipped positions do not. This does not measure UI latency.
+//! reached_positions counts all interior positions through the last accepted
+//! worker count, including skipped polls. possible_positions covers the full
+//! trial even on stop. Zero reached means no coverage fraction is available.
 //! A successful loop still requires worker exit and, on resume, GIF parity checks.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "gif_worker/decode.rs"]

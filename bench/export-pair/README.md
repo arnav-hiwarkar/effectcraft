@@ -99,6 +99,14 @@ The inputs remain untouched. Relative media paths may break in the temporary
 directory. The report includes `same_path_edit: true` and the same four seal
 decisions. The edit must miss and its repeat must hit.
 
+Use `--undo-redo` to include `--same-path-edit` and then restore the seed
+and the edit in turn at that same path. Both versions must still fit in the
+cache. Each restoration must reuse every frame and match its own fresh
+control in pictures and bytes. The single-prior shadow declines both times
+because the preceding version differs. Expect six audit decisions in total,
+including three `project_changed` declines. The two extra movies and project
+copies are temporary. The report includes `undo_redo: true`.
+
 ## Diagnosing a changed Main10 sample
 
 Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.

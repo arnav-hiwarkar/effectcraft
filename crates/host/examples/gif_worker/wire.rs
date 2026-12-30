@@ -205,6 +205,7 @@ where
 // declined. PreviewEvidence separately decides whether progress is proven.
 #[derive(Default)]
 pub struct Progress {
+    done: u64,
     issued: u64,
     running: u64,
     parked: u64,
@@ -229,13 +230,17 @@ impl Progress {
         }
     }
 
+    fn reached_positions(&self) -> u64 {
+        self.done.min(TOTAL - 1)
+    }
+
     fn declined(&self) -> u64 {
         self.issued - self.running - self.parked - self.resumed
     }
 
     pub fn report(&self, failed: bool) {
         eprintln!(
-            "gif_worker_progress issued={} running={} parked={} resumed={} declined={} drive_failed={} covered_positions={} possible_positions={}",
+            "gif_worker_progress issued={} running={} parked={} resumed={} declined={} drive_failed={} covered_positions={} possible_positions={} reached_positions={}",
             self.issued,
             self.running,
             self.parked,
@@ -243,7 +248,8 @@ impl Progress {
             self.declined(),
             u8::from(failed),
             self.covered_positions,
-            TOTAL - 1
+            TOTAL - 1,
+            self.reached_positions()
         );
     }
 }
@@ -259,7 +265,6 @@ pub fn drive(
     progress: &mut Progress,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut command = POLL;
-    let mut done = 0;
     let mut requested = false;
     let mut resumed = false;
     let mut parked_pixels = None;
@@ -269,7 +274,7 @@ pub fn drive(
     let mut pause_gate = PauseGate::default();
     for seq in 0u64.. {
         send(&mut output, seq, command, 0)?;
-        let (state, count) = receive(&mut input, seq, false, done)?;
+        let (state, count) = receive(&mut input, seq, false, progress.done)?;
         if resumed && !running_again && state == RUNNING {
             // Require fresh post-render running confirmation after resume.
             evidence = PreviewEvidence::default();
@@ -283,13 +288,14 @@ pub fn drive(
             next = PAUSE;
         }
         if command == STOP || state == STOPPED {
-            if command == STOP && state == STOPPED && count == done {
+            if command == STOP && state == STOPPED && count == progress.done {
                 eprintln!("stop acknowledged at {count}/{TOTAL}");
                 return Ok(());
             }
             return Err("invalid stop acknowledgement".into());
         }
         if state == CLOSED {
+            progress.done = count;
             if !running_again || evidence.credit.is_none() || stop {
                 return Err("missing resumed foreground frame".into());
             }
@@ -302,7 +308,7 @@ pub fn drive(
         // Only consecutive parked replies can bracket a parked render.
         // Keep checking delayed PARKED replies until RUNNING confirms resume.
         let stable = requested && !running_again && pause_gate.stable(state, count, evidence.credit.is_some())?;
-        done = count;
+        progress.done = count;
         command = next;
         if let Some((issued_state, issued_done)) = pending {
             // Wait directly on credit return during pause, even with no export progress.
@@ -343,7 +349,7 @@ pub fn drive(
         if pending.is_none() && evidence.candidate.is_none() && command == POLL && !(resumed && state == PARKED) {
             requests.send(progress.issued)?;
             progress.issued += 1;
-            pending = Some((state, done));
+            pending = Some((state, count));
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -430,11 +436,39 @@ mod integration {
                     assert_eq!(progress.resumed, 0);
                 } else {
                     assert!(progress.resumed >= 2);
+                    assert_eq!(progress.reached_positions(), TOTAL - 1);
                 }
             }
             drop(parent);
             result
         })
+    }
+
+    #[test]
+    fn cancellation_keeps_the_parked_denominator_even_if_stop_drifts() -> io::Result<()> {
+        let parked = 12;
+        for ack in [parked, parked + 1] {
+            let mut input = Vec::new();
+            let states = [(RUNNING, 1), (RUNNING, 2), (RUNNING, 3), (RUNNING, 4), (PARKED, parked), (PARKED, parked), (PARKED, parked), (STOPPED, ack)];
+            for (seq, (state, count)) in states.into_iter().enumerate() {
+                send(&mut input, seq as u64, state, count)?;
+            }
+            let (requests, _jobs) = mpsc::sync_channel(4);
+            let (results, replies) = mpsc::sync_channel(4);
+            for pixel in 0..4 {
+                results.send(Ok(vec![pixel])).unwrap();
+            }
+            let mut progress = Progress::default();
+            let result = drive(&input[..], io::sink(), true, requests, replies, &mut progress);
+            if ack == parked {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("invalid stop acknowledgement"));
+            }
+            assert_eq!(progress.reached_positions(), parked);
+            assert_eq!(progress.covered_positions, 2);
+        }
+        Ok(())
     }
 
     #[test]

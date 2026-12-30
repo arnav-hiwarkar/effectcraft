@@ -58,10 +58,14 @@ undercount, memory regression or more than 2% slowdown on dense controls.
 ## H57 · Automatic colour correction on direct uploads
 
 Set `EFFECTCRAFT_GPU_AUTO_GRADE_INPUT=1` before creating the device to let
-a leading Auto Levels, Auto Contrast or Auto Color use the exact CPU
-pixels just uploaded for the layer. This defaults off and is independent
-of the Equalize switch. Histogram analysis and temporal sampling still
-run on the CPU. The layer buffer can stay live through the first step.
+a leading Auto Levels, Auto Contrast, Auto Color or Shadow/Highlight use
+the exact CPU pixels just uploaded for the layer. Shadow/Highlight only
+participates on ordinary draws. Clipping still reads the adjusted texture
+once, while automatic amounts alone need no intermediate download.
+Isolated Shadow/Highlight keeps its existing path. The switch defaults
+off and is independent of Equalize. Histogram analysis and temporal
+sampling still run on the CPU. The layer buffer can stay live through
+the first step.
 
 Use `RUST_LOG=effectcraft_gpu=trace` to inspect the first effect, switch
 and grid checks for direct upload candidates. Shared or unpacked footage

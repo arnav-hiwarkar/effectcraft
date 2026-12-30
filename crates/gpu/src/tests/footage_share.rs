@@ -347,13 +347,26 @@ fn byte_movie_layers_share_one_upload_through_effects_and_export() {
     assert_eq!(image, reference.unwrap());
 
     for codes in [Codes420::Eight, Codes420::Ten] {
+        // Each packed plane row ends on a word boundary, including the odd chroma edge.
+        let sample = if codes == Codes420::Ten { 2 } else { 1 };
+        let plane = |w: u32, h: u32| u64::from((w * sample).next_multiple_of(4)) * u64::from(h);
+        let packed = plane(image.width, image.height) + 2 * plane(image.width.div_ceil(2), image.height.div_ceil(2));
         let pack = || g.comp_frame_yuv420(&r, s.cid, Tick::ZERO, [0.1; 3], Yuv420 { codes, dither: false }).and_then(|p| p.finish());
         let before = g.ctx.transfer_stats();
         let movie = pack().unwrap();
-        assert_eq!(g.ctx.transfer_stats().upload_bytes - before.upload_bytes, bytes);
+        let shared = g.ctx.transfer_stats();
         SHARED_PICTURES.store(false, Ordering::Relaxed);
         let reference = pack();
         SHARED_PICTURES.store(true, Ordering::Relaxed);
+        let copied = g.ctx.transfer_stats();
         assert_eq!(movie, reference.unwrap());
+
+        // Disabling sharing changes the source uploads, never what comes back from the GPU.
+        assert_eq!((shared.uploads - before.uploads, shared.upload_bytes - before.upload_bytes), (1, bytes), "{codes:?}");
+        assert_eq!((copied.uploads - shared.uploads, copied.upload_bytes - shared.upload_bytes), (3, bytes * 4 * 3), "{codes:?}");
+        for (route, start, end) in [("shared", before, shared), ("copied", shared, copied)] {
+            assert_eq!((end.readbacks - start.readbacks, end.readback_bytes - start.readback_bytes), (1, packed), "{codes:?} {route}");
+            assert_eq!(end.float_payload, start.float_payload, "{codes:?} {route}");
+        }
     }
 }

@@ -33,9 +33,10 @@ def audit_seal(prior, key):
 
 
 def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
-           sealed_track_audit=False, same_path_edit=False):
+           sealed_track_audit=False, same_path_edit=False, undo_redo=False):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
+    same_path_edit = same_path_edit or undo_redo
     sealed_track_audit = sealed_track_audit or same_path_edit
     identity_shadow = identity_shadow or sealed_track_audit
     seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
@@ -98,29 +99,36 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
                 prior = (key, result, movie)
             return result
 
-        if same_path_edit:
-            # Only overwrite a private copy. Keep the path stable across both
-            # fresh controls and all cache probes to expose path-only keys.
+        def stage(project):
+            if not same_path_edit:
+                return project
+            # Keep one private path across edits, including restored revisions.
             working = root / "working.ecproj"
-            shutil.copyfile(seed, working)
-            seed = working
-        original = render("original", seed)
-        render("seed", seed, reference=original)
-        render("repeat", seed, reference=original, repeat=True)
-        if same_path_edit:
-            shutil.copyfile(revision, working)
-            revision = working
-        fresh = render("fresh", revision)
+            shutil.copyfile(project, working)
+            return working
+
+        first = stage(seed)
+        original = render("original", first)
+        render("seed", first, reference=original)
+        render("repeat", first, reference=original, repeat=True)
+        second = stage(revision)
+        fresh = render("fresh", second)
         changed = sum(a != b for a, b in zip(original["pictures"], fresh["pictures"], strict=True))
         if not changed:
             raise ValueError("no visible picture edit in fresh exports")
         # Continuous bitrate AVC may replay only a complete history. The edit
         # must miss even when most inputs match. Its own repeat must hit.
-        render("edit", revision, reference=fresh)
-        render("repeat_edit", revision, reference=fresh, repeat=True)
+        render("edit", second, reference=fresh)
+        render("repeat_edit", second, reference=fresh, repeat=True)
+        if undo_redo:
+            # Both versions are warm even though the immediately prior key differs.
+            render("undo", stage(seed), reference=original, repeat=True)
+            render("redo", stage(revision), reference=fresh, repeat=True)
     report = dict(frames=frames, changed_frames=changed, rows=rows)
     if same_path_edit:
         report["same_path_edit"] = True
+    if undo_redo:
+        report["undo_redo"] = True
     if identity_shadow:
         report["identity_shadow"] = counts
     if sealed_track_audit:
@@ -142,8 +150,10 @@ if __name__ == "__main__":
                         help="include identity shadow and recheck prior silent movie bytes on disk")
     parser.add_argument("--same-path-edit", action="store_true",
                         help="overwrite a temporary self-contained project and include sealed track audit")
+    parser.add_argument("--undo-redo", action="store_true",
+                        help="include same-path edit and require full hits on restoring both versions")
     args = parser.parse_args()
     print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
                             args.comp, tuple(args.size), args.frames, identity_shadow=args.identity_shadow,
                             sealed_track_audit=args.sealed_track_audit,
-                            same_path_edit=args.same_path_edit)))
+                            same_path_edit=args.same_path_edit, undo_redo=args.undo_redo)))

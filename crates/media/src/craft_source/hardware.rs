@@ -1,5 +1,6 @@
 //! Optional hardware reads. One private, seek-independent video fragment per
 //! batch. A failed batch has no effect on the software decoder or its cache.
+mod fallback;
 mod native;
 mod output;
 mod prefetch;
@@ -331,6 +332,7 @@ impl Batch {
 
 #[derive(Default)]
 pub(super) struct Route {
+    pub(super) fallback: Option<Arc<fallback::Outcomes>>,
     tried: bool,
     // Lifetime count of opt-in declines, independent of software decode success.
     software_requests: u64,
@@ -428,6 +430,7 @@ impl Route {
                         None
                     }
                 });
+                self.fallback = Some(Arc::default());
             }
         }
         let fallback = |route: &mut Self, reason: &'static str| {
