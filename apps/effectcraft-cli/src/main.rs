@@ -1461,12 +1461,13 @@ fn render_receipt(
     // A measured render admits exactly one output. Hold its success message
     // until cache flush and the final RSS sample have both completed.
     let measured = memory::guarded() || args.flag("--peak-rss");
+    let include_encoders = args.flag("--video-encoder") || args.flag("--video-helper");
     let mut pending = None;
     for it in s.project.render_queue.iter().filter(|i| attempted.contains(&i.id)) {
         let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
         match &it.status {
             RenderStatus::Done => {
-                results.push(rendered_item(&name, it, args.flag("--video-encoder") || args.flag("--video-helper")));
+                results.push(rendered_item(&name, it, include_encoders));
                 if measured {
                     pending = Some((name, it));
                 } else {

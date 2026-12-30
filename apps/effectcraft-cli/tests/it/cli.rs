@@ -1967,7 +1967,7 @@ fn deadline_reports_a_usable_proxy_on_failure_and_reserves_success_for_delivery(
 #[test]
 fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishes() {
     let root = tmp("video-routes");
-    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
     let project = root.join("q.ecproj");
     let p = project.to_str().unwrap();
     let first = root.join("first.mp4");
@@ -1991,12 +1991,23 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
     assert_eq!(reports.len(), 2);
     assert_eq!(reports[0]["module"], 1);
     assert_eq!(reports[1]["module"], 2);
-    assert_ne!(reports[0]["format"], reports[1]["format"]);
+    assert_eq!(reports[0]["format"], "H264");
+    assert_eq!(reports[1]["format"], "Gif");
     assert_eq!(reports[0]["movie"]["choice"], "BuiltInDefault");
     assert!(reports[0]["encoder"].as_str().unwrap().contains("H.264"));
     assert!(reports[1]["encoder"].as_str().unwrap().starts_with("Animated GIF"));
     assert_eq!(reports[1].get("movie"), Some(&Value::Null));
     assert_eq!(reports[1]["bytes"], second.metadata().unwrap().len());
+
+    // Isolate helper discovery from the developer's install. Without calibration
+    // Auto must explain its software fallback and never launch the empty file.
+    let cli = root.join(format!("effectcraft-cli{}", std::env::consts::EXE_SUFFIX));
+    if std::fs::hard_link(crate::binary(), &cli).is_err() {
+        std::fs::copy(crate::binary(), &cli).unwrap();
+    }
+    let helpers = root.join("helpers");
+    std::fs::create_dir(&helpers).unwrap();
+    std::fs::File::create(helpers.join(format!("effectcraft-helper-video{}", std::env::consts::EXE_SUFFIX))).unwrap();
 
     // An optional missing helper permits software delivery. The same helper
     // must fail without publication when hardware is required below.
@@ -2009,18 +2020,21 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
             "helper" => args.extend(["--video-helper", helper.as_str()]),
             _ => args.extend(["--video-encoder", mode]),
         }
+        let mut command = Command::new(&cli);
+        command
+            .env("CRAFT_FLAGS", "-AI-MCP")
+            .env("EFFECTCRAFT_AUTO_HARDWARE", "1")
+            .env("EFFECTCRAFT_ENCODER_TRACE", "1")
+            .env("EFFECTCRAFT_FALLBACK_HISTORY", "1")
+            .env_remove("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE")
+            .env_remove("EFFECTCRAFT_TESSERA_EVEN_GROUPS");
         if mode == "hardware" {
             args.extend(["--video-helper", &helper]);
-            let (code, error) = run_json(&args);
+            let (code, error) = run_json_with(command, &args);
             assert_eq!(code, 1, "{error}");
             assert!(error["error"].as_str().unwrap().contains("hardware encoding required"), "{error}");
             assert!(!out.exists());
             continue;
-        }
-        // Pin Auto to a session without bundled hardware, even on calibrated hosts.
-        let mut command = bin();
-        if matches!(mode, "auto" | "implicit") {
-            command.env("EFFECTCRAFT_AUTO_HARDWARE", "0");
         }
         let (code, result) = run_json_with(command, &args);
         assert_eq!(code, 0, "{result}");
@@ -2044,8 +2058,11 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
         assert_eq!(output["movie"], item["timing"]["movie"]);
         let encoder = output["encoder"].as_str().unwrap();
         assert!(encoder.contains("H.264") && encoder.contains("built-in software"), "{encoder}");
+        assert_eq!(encoder.contains("no valid bundled quality calibration"), mode == "auto", "{mode}: {encoder}");
         if mode == "helper" {
             assert_eq!(output["movie"]["choice"], "OpenDeclined");
+            assert_eq!(output["movie"]["encoder_attempt"]["evidence"], "Declined");
+            assert!(output["movie"]["probe"].is_null());
             continue;
         }
         assert_eq!(output["movie"]["choice"], "BuiltInDefault");
