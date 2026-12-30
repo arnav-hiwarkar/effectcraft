@@ -118,6 +118,34 @@ def calibration_coverage(job, records, quality):
                 candidate_kbps=rates, excluded_kbps=sorted(set(sweep.keys) - set(rates)))
 
 
+def check_prior(path, point, controls):
+    # A prior footer is an expectation, never authority to select a helper,
+    # install a table or carry a speed verdict into a fresh run.
+    with path.open() as prior:
+        last = ""
+        for line in prior:
+            last = line
+    footer = json.loads(last)
+    previous = footer.get("calibration_receipt") if isinstance(footer, dict) else None
+    if (not isinstance(previous, dict) or footer.get("complete") is not True or footer.get("route_verified") is not True
+            or any(previous.get(k) != v for k, v in point.items())):
+        raise ValueError("missing or mismatched installed calibration receipt")
+    screen = previous.get("speed_screen")
+    if screen not in ("unmeasured", "pass", "hold"):
+        raise ValueError("unknown calibration speed screen")
+    runs = 1 if screen == "unmeasured" else ORDER.count("head")
+    routes = previous.get("routes")
+    if not isinstance(routes, dict) or set(routes) != {"software", "auto", "stale"}:
+        raise ValueError("missing calibration routes")
+    for arm, route in routes.items():
+        control = controls["head" if arm == "auto" else "base"]
+        choice = "OpenDeclined" if arm == "stale" else control["choice"]
+        if (not isinstance(route, dict) or route.get("choice") != choice
+                or route.get("runs") != (1 if arm == "stale" else runs)
+                or route.get("movie_sha256") != control["movie_sha256"]):
+            raise ValueError(f"{arm}: prior route differs from scored evidence")
+
+
 def audit(args):
     root = args.root.resolve()
     index = root / "cohort.json"
@@ -147,6 +175,13 @@ def audit(args):
     coverage = calibration_coverage(job, records, table["quality"])
     if args.kbps not in coverage["candidate_kbps"]:
         raise ValueError("operating point absent from this device's candidate")
+    point = dict(version=1, cohort_sha256=args.sha256, candidate_sha256=candidate_hash,
+                 helper_sha256=identity["binaries"]["helper"], api=identity["api"],
+                 generation=identity["generation"], key=key, scene=args.scene,
+                 workload=dict(codec=job.codec, bit_depth=8, width=job.size[0], height=job.size[1],
+                               frames=job.frames, kbps=args.kbps))
+    if args.replay_calibration:
+        check_prior(args.replay_calibration, point, controls)
     exe, project = args.executable.resolve(), args.project.resolve()
     env = os.environ.copy()
     for name in ("EFFECTCRAFT_HW_PAIR_V1", "EFFECTCRAFT_HW_PAIR_GENERATION", "EFFECTCRAFT_AUTO_HARDWARE"):
@@ -162,6 +197,7 @@ def audit(args):
         arms = {"base": "software", "head": "auto"}
         order = [arms[a] for a in ORDER] if args.measure else ["software", "auto"]
         replay = {"software": [], "auto": [], "stale": []}
+        declines = {"auto": 0, "stale": 0}
         for arm in [*order, "stale"]:
             pinned(exe, job.sha256["hardware"])
             pinned(project, job.sha256["project"])
@@ -175,7 +211,13 @@ def audit(args):
                 env=child, timeout=3600))
             actual = digest(movie)
             movie.unlink()
-            emit(arm=arm, run=row, movie_sha256=actual)
+            counters = {}
+            if args.calibration_receipt:
+                if arm in declines and row["choice"] in ("OpenDeclined", "DeclinedBeforeDispatch"):
+                    declines[arm] += 1
+                # Persist before confirmation so unexpected declines survive a failed audit.
+                counters["declines"] = declines
+            emit(arm=arm, run=row, movie_sha256=actual, **counters)
             if arm != "software" and (row.get("installed_helper_sha256") != identity["binaries"]["helper"]
                                       or row.get("installed_table_sha256") != candidate_hash):
                 raise ValueError("installed helper or calibration differs from the measured candidate")
@@ -192,11 +234,7 @@ def audit(args):
                 control = controls["head" if arm == "auto" else "base"]
                 routes[arm] = dict(choice=runs[0]["choice"], runs=len(runs), movie_sha256=control["movie_sha256"])
             result["calibration_receipt"] = dict(
-                version=1, cohort_sha256=args.sha256, candidate_sha256=candidate_hash,
-                helper_sha256=identity["binaries"]["helper"], api=identity["api"],
-                generation=identity["generation"], key=key, scene=args.scene, routes=routes,
-                workload=dict(codec=job.codec, bit_depth=8, width=job.size[0], height=job.size[1],
-                              frames=job.frames, kbps=args.kbps),
+                **point, routes=routes, declines=declines,
                 speed_screen=("hold" if result["hold"] else "pass") if args.measure else "unmeasured",
             )
         emit(complete=True, route_verified=True, calibration_coverage=coverage, **result)
@@ -211,7 +249,12 @@ def main():
     parser.add_argument("--measure", action="store_true", help="run five software/Auto ABBA blocks before stale fallback")
     parser.add_argument("--calibration-receipt", action="store_true",
                         help="include verified calibration, exact workload and routes in the final JSONL row")
-    audit(parser.parse_args())
+    parser.add_argument("--replay-calibration", type=Path, metavar="JSONL",
+                        help="require a matching previous --calibration-receipt before fresh installed replay")
+    args = parser.parse_args()
+    if args.replay_calibration and not args.calibration_receipt:
+        parser.error("--replay-calibration requires --calibration-receipt")
+    audit(args)
 
 
 if __name__ == "__main__":

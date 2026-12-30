@@ -18,6 +18,8 @@ struct Idle {
     slots: Vec<Slot>,
     bytes: usize,
     hits: usize,
+    window_checks: usize,
+    window_declines: usize,
 }
 
 #[derive(Default)]
@@ -51,10 +53,19 @@ impl Arena {
         // Only idle scratch is cached. Admission failure simply frees the
         // finished writer's buffer. Serialize the aggregate check and insert.
         let limit = self.1.unwrap_or(crate::CACHE_BUDGET).min(IDLE_BYTES);
-        if bytes >= 64 << 10
-            && bytes <= limit
-            && let Some(reservation) = Reservation::admit_with_reserved(bytes, self.1, accountant, reserved)
-            && let Ok(mut idle) = self.0.lock()
+        if bytes < 64 << 10 || bytes > limit {
+            return;
+        }
+        // Count only finite-budget checks reached with a live reservation.
+        // Keep the accountant census outside the arena lock.
+        let mut window_fit = None;
+        let reservation = Reservation::admit_with_reserved(bytes, self.1, accountant, reserved, |fits| window_fit = Some(fits));
+        let Ok(mut idle) = self.0.lock() else { return };
+        if let Some(fits) = window_fit {
+            idle.window_checks += 1;
+            idle.window_declines += usize::from(!fits);
+        }
+        if let Some(reservation) = reservation
             && bytes <= limit.saturating_sub(idle.bytes)
         {
             idle.bytes += bytes;
@@ -83,7 +94,14 @@ impl Drop for Arena {
     fn drop(&mut self) {
         if let Ok(idle) = self.0.get_mut() {
             use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "png_rgb_arena hits={} idle_bytes={}", idle.hits, idle.bytes);
+            let _ = writeln!(
+                std::io::stderr(),
+                "png_rgb_arena hits={} idle_bytes={} window_checks={} window_declines={}",
+                idle.hits,
+                idle.bytes,
+                idle.window_checks,
+                idle.window_declines
+            );
         }
     }
 }
@@ -99,12 +117,18 @@ mod tests {
         let count = pixels.capacity();
         let bytes = count * 3;
         let accountant = Accountant::new(3 * bytes);
-        let other = Reservation::admit_with_reserved(bytes, None, &accountant, 0).unwrap();
+        let other = Reservation::admit_with_reserved(bytes, None, &accountant, 0, |_| {}).unwrap();
+        let counts = || {
+            let idle = arena.0.lock().unwrap();
+            (idle.window_checks, idle.window_declines)
+        };
         let window = bytes as u128;
         arena.put_with_reserved(pixels, &accountant, window + 1);
+        assert_eq!(counts(), (1, 1));
         assert_eq!(accountant.total(), other.bytes());
         assert_eq!(arena.take(count).capacity(), 0);
         arena.put_with_reserved(Vec::with_capacity(count), &accountant, window);
+        assert_eq!(counts(), (2, 1));
         assert_eq!(accountant.total(), other.bytes() + bytes);
         let scratch = arena.take(count);
         assert_eq!(scratch.capacity(), count);
@@ -113,9 +137,11 @@ mod tests {
         arena.put_with_reserved(Vec::with_capacity(count), &accountant, 0);
         assert_eq!(arena.take(count).capacity(), count);
         assert_eq!(accountant.total(), other.bytes());
+        assert_eq!(counts(), (3, 2));
         accountant.set_budget(usize::MAX);
         arena.put_with_reserved(Vec::with_capacity(count), &accountant, u128::MAX);
         assert_eq!(arena.take(count).capacity(), count);
+        assert_eq!(counts(), (3, 2));
     }
 
     #[test]

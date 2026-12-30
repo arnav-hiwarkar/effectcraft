@@ -41,10 +41,16 @@ impl Reservation {
     }
 
     pub(crate) fn admit(bytes: usize, budget: Option<usize>) -> Option<Arc<dyn MemoryHolder>> {
-        Self::admit_with_reserved(bytes, budget, Accountant::global(), 0)
+        Self::admit_with_reserved(bytes, budget, Accountant::global(), 0, |_| {})
     }
 
-    pub(super) fn admit_with_reserved(bytes: usize, budget: Option<usize>, accountant: &Accountant, reserved: u128) -> Option<Arc<dyn MemoryHolder>> {
+    pub(super) fn admit_with_reserved(
+        bytes: usize,
+        budget: Option<usize>,
+        accountant: &Accountant,
+        reserved: u128,
+        record_window_check: impl FnOnce(bool),
+    ) -> Option<Arc<dyn MemoryHolder>> {
         if budget.is_some_and(|limit| bytes > limit) {
             return None;
         }
@@ -60,9 +66,13 @@ impl Reservation {
         }
         // The new holder is already in cached. Window estimates are separate
         // from cache holders. Stage credits overlap both and keep their own cap.
-        if limit != usize::MAX && reserved > (limit - cached) as u128 {
-            log::info!(target: "effectcraft_export", "declined {bytes} reuse bytes ({cached} including request + {reserved} window bytes exceeds {limit})");
-            return None;
+        if limit != usize::MAX && reserved != 0 {
+            let fits = reserved <= (limit - cached) as u128;
+            record_window_check(fits);
+            if !fits {
+                log::info!(target: "effectcraft_export", "declined {bytes} reuse bytes ({cached} including request + {reserved} window bytes exceeds {limit})");
+                return None;
+            }
         }
         Some(reservation)
     }

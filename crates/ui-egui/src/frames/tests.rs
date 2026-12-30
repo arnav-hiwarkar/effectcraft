@@ -516,6 +516,67 @@ fn a_newer_viewer_frame_calls_off_the_one_rendering() {
     assert_eq!(f.inflight(), 0, "released");
 }
 
+/// Block key lookup after the worker claims A. A scrub to B and back must
+/// replace the skipped job, while a completed disk hit satisfies both requests.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_preview_before_disk_lookup_requeues_only_a_skipped_hit() {
+    use effectcraft_engine::render::reads::{FileStamp, ReadFile};
+    use std::sync::atomic::AtomicUsize;
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", serde_json::json!({"width": 16, "height": 16, "duration": 1})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let opts = RenderOpts::default();
+    let a = FrameKey { comp: cid.0, ..key(1, 0, opts_hash(&opts)) };
+    let b = FrameKey { frame: 1, ..a };
+    let next = s.project.comp(cid).unwrap().frame_rate.tick_of(b.frame);
+    let red = [255, 0, 0, 255].repeat(256);
+    for enabled in [false, true] {
+        let mut frames = Frames { cancel_preview_probe: enabled, ..Default::default() };
+        frames.set_remote(Some(Arc::new(Idle))); // Control when the replacement starts.
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let dk = frame_disk_key(&frames.content_keys, &s.project, &a, a.opts);
+        let files = [ReadFile::new("/virtual", FileStamp::Virtual)].into_iter().collect();
+        assert!(disk.put_frame(dk, 16, 16, &red, &files, Some(&|_| Some((1, 1))), 0));
+        disk.flush();
+        let src = RenderSource { project: s.project.clone(), disk: Some(disk), ..idle_source() };
+        let mut worker = frames.worker();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        worker.virtual_id = Some(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Some((1, 1))
+        }));
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        let keys = frames.content_keys.lock().unwrap();
+        let first = worker.clone();
+        let task = std::thread::spawn(move || first.run_next(None));
+        let start = std::time::Instant::now();
+        while !frames.queue.lock().unwrap().running.contains(&a) {
+            assert!(!task.is_finished() && start.elapsed().as_secs() < 10, "worker did not claim A");
+            std::thread::yield_now();
+        }
+        frames.request_urgent(&src, b, cid, next, opts);
+        assert_eq!(frames.request_urgent(&src, a, cid, Tick::ZERO, opts), Admission::Joined);
+        drop(keys);
+        assert!(task.join().unwrap());
+        assert_eq!(reads.load(Ordering::Relaxed), usize::from(!enabled));
+        assert_eq!(frames.is_cached(&a), !enabled);
+        assert_eq!(worker.run_next(None), enabled);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let Some(FrameImage::Cpu(image)) = frames.get(&a) else { panic!("missing settled preview") };
+        assert_eq!(image.as_raw(), red.as_slice());
+        assert!(!frames.is_cached(&b));
+        assert_eq!(frames.inflight(), 0);
+        assert!(!frames.urgent_pending());
+        let q = frames.queue.lock().unwrap();
+        assert!(q.jobs.is_empty() && q.requeue.is_empty() && q.claimed.is_empty());
+        assert!(q.running.is_empty() && q.running_cancels.is_empty());
+    }
+}
+
 /// Scrub away and back while a worker validates a disk entry. Only a miss needs
 /// a fresh render, and only the replacement should do that work with the opt-in.
 #[cfg(not(target_arch = "wasm32"))]

@@ -2,7 +2,10 @@
 //! Build with cargo build -p effectcraft-host --example gif_worker.
 //! Bound foreground rendering, worker and control export together with GNU timeout
 //! (keep its default process group so the worker is killed too).
-//! timeout --signal=KILL 90s target/debug/examples/gif_worker ./trial.gif
+//! EFFECTCRAFT_GIF_WORKER_TRIAL=1 timeout --signal=KILL 90s target/debug/examples/gif_worker ./trial.gif
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "gif_worker/decode.rs"]
+mod decode;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "gif_worker/wire.rs"]
 mod wire;
@@ -121,67 +124,24 @@ mod native {
         if &hello != HELLO {
             return Err("worker version mismatch".into());
         }
-        let foreground = scene(endpoint)?;
-        let comp = foreground.active_comp_id().ok_or("missing composition")?;
-        output.write_all(&endpoint.to_le_bytes())?;
-        let mut command = POLL;
-        let mut done = 0;
-        let mut requested = false;
-        let mut resumed = false;
-        let mut parked_at = None;
-        let mut cancel_gate = CancelGate::default();
-        let mut evidence = PreviewEvidence::default();
-        let mut previews = 0;
-        for seq in 0u64.. {
-            send(&mut output, seq, command, 0)?;
-            let (state, count) = receive(&mut input, seq, false, done)?;
-            evidence.reply(state, count);
-            if command == STOP || state == STOPPED {
-                if command == STOP && state == STOPPED && count == done && evidence.credit.is_some() {
-                    return Ok(());
-                }
-                return Err("invalid stop acknowledgement".into());
-            }
-            if count != done || state == PARKED {
-                eprintln!("GIF {count}/{TOTAL}, paused={}, foreground={previews}", state == PARKED);
-            }
-            done = count;
-            if state == CLOSED {
-                if !resumed || evidence.credit.is_none() || stop {
-                    return Err("insufficient foreground or pause evidence".into());
-                }
-                return Ok(());
-            }
-            let (_, _, pixels) = foreground.render_rgba8(comp, Tick::from_seconds_f64((previews % 10) as f64), 160)?;
-            evidence.observe(state, done, pixels);
-            previews += 1;
-            command = POLL;
-            if stop && requested {
-                command = cancel_gate.next(state, done, evidence.credit.is_some())?;
-            } else if state == PARKED && !resumed {
-                if !requested {
-                    return Err("unexpected pause".into());
-                }
-                if let Some(at) = parked_at {
-                    if done != at {
-                        return Err("progress advanced while paused".into());
-                    }
-                    command = RESUME;
-                    resumed = true;
-                } else {
-                    parked_at = Some(done);
-                }
-            } else if !requested && let Some((first, second, confirmed)) = evidence.credit {
-                eprintln!("foreground RGBA changed at worker counts {first} and {second}, confirmed running at {confirmed}");
-                requested = true;
-                command = PAUSE;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        Err("sequence exhausted".into())
+        // Construct the session on its owning thread. Only pixels cross the boundary.
+        thread::scope(|scope| {
+            let (requests, replies) = preview_lane(scope, || {
+                let foreground = scene(endpoint).map_err(|e| e.to_string())?;
+                let comp = foreground.active_comp_id().ok_or("missing composition")?;
+                Ok(move |index: u64| {
+                    foreground.render_rgba8(comp, Tick::from_seconds_f64((index % 10) as f64), 160).map(|(_, _, pixels)| pixels).map_err(|e| e.to_string())
+                })
+            });
+            output.write_all(&endpoint.to_le_bytes())?;
+            drive(input, output, stop, requests, replies)
+        })
     }
 
     pub fn run() -> Result<()> {
+        if env::var("EFFECTCRAFT_GIF_WORKER_TRIAL").as_deref() != Ok("1") {
+            return Err("set EFFECTCRAFT_GIF_WORKER_TRIAL=1 to run the generated-only trial".into());
+        }
         let mut args = env::args_os().skip(1);
         let path = PathBuf::from(args.next().ok_or("expected unused output.gif")?);
         if path == Path::new("--internal-gif-worker") {
@@ -240,6 +200,8 @@ mod native {
         if !bytes.starts_with(b"GIF") || bytes.last() != Some(&0x3b) || bytes != fs::read(control)? {
             return Err("GIF parity failed".into());
         }
+        // Byte parity alone could accept two identically truncated exports.
+        super::decode::verify(&bytes, TOTAL)?;
         fs::hard_link(stage, dest)?;
         Ok(())
     }

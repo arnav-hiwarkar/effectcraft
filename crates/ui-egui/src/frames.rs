@@ -147,6 +147,7 @@ const GPU_LANE_STEP: std::time::Duration = std::time::Duration::from_millis(500)
 const GPU_LANE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
 mod f16;
+mod preview_probe;
 pub use f16::{F16_PIXEL_BYTES, F16Frame};
 
 /// A rendered viewer frame: 8-bit CPU pixels, half-float CPU pixels (32 bpc) or a GPU texture.
@@ -863,6 +864,7 @@ pub enum Admission {
 pub struct Frames {
     /// Opt in to charging prefetch slots by admission while testing fill and first-frame latency.
     pub(crate) prefetch_admissions: bool,
+    cancel_preview_probe: bool,
     /// Opt in to withdrawing unstarted side-pane renders when the layout hides them.
     prune_hidden_panes: bool,
     cache: Arc<Mutex<Cache>>,
@@ -1052,6 +1054,7 @@ impl Frames {
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
             prefetch_admissions: std::env::var("EFFECTCRAFT_PREFETCH_ADMISSIONS").is_ok_and(|v| v == "1"),
+            cancel_preview_probe: std::env::var("EFFECTCRAFT_CANCEL_PREVIEW_PROBE").is_ok_and(|v| v == "1"),
             prune_hidden_panes: std::env::var("EFFECTCRAFT_PRUNE_HIDDEN_PANES").is_ok_and(|v| v == "1"),
             cache,
             _memory: memory,
@@ -2209,6 +2212,7 @@ impl Frames {
     /// A render worker sharing this cache's queue, cache and in-flight set.
     fn worker(&self) -> Worker {
         Worker {
+            cancel_preview_probe: self.cancel_preview_probe,
             queue: self.queue.clone(),
             cache: self.cache.clone(),
             inflight: self.inflight.clone(),
@@ -2368,6 +2372,7 @@ impl Frames {
 /// Renders queued jobs (on a pool thread, or the UI thread on wasm32).
 #[derive(Clone)]
 struct Worker {
+    cancel_preview_probe: bool,
     queue: Arc<Mutex<Queue>>,
     cache: Arc<Mutex<Cache>>,
     inflight: Arc<Mutex<HashSet<FrameKey>>>,
@@ -2511,7 +2516,16 @@ impl Worker {
         // makes what it read from a reloaded file stale)
         let disk =
             job.src.disk.as_ref().map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts)), dc.drop_generation()));
-        let from_disk = disk.as_ref().and_then(|(dc, k, _)| self.disk_frame(dc, *k, &job));
+        let from_disk = match &disk {
+            Some((dc, k, _)) => match preview_probe::probe(self.cancel_preview_probe, &job.cancel, || self.disk_frame(dc, *k, &job)) {
+                Ok(frame) => frame,
+                Err(preview_probe::Cancelled) => {
+                    self.release(job.key, job.urgent, false);
+                    return true;
+                }
+            },
+            None => None,
+        };
         let disk_hit = from_disk.is_some();
         if disk_hit {
             // Nothing for the GPU to do: another lane may composite meanwhile.
