@@ -151,7 +151,7 @@ class AutoReplay(unittest.TestCase):
                         dict(row, movie_sha256="same"), self.key, "same", "qsv", 500)
 
         vt = ("HEVC, profile Main, 500 kbps, hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared "
-              '{"codec":"hevc","profile":"main","bit_depth":8,"bitrate_kbps":500}), '
+              '{"codec":"hevc","profile":"main","bit_depth":8,"bitrate_kbps":500,"width":640,"height":360,"rate":[30,1]}), '
               "VT rate and timing read back at open") + marker
         row = dict(self.hw, choice="PreparedSettingsAccepted", probe=dict(pair_key=16, checked_packets=None),
                    encoder=vt + ", VT helper reported auto depth cap 4",
@@ -173,7 +173,8 @@ class AutoReplay(unittest.TestCase):
                 confirm("auto", dict(row, encoder_report=bad), dict(row, movie_sha256="same"),
                         self.key, "same", "VideoToolbox", 500)
 
-        for bad in (vt.replace(":500", ":501"), vt.replace('"hevc"', '"h264"'),
+        for bad in (vt.replace(":640", ":1280"), vt.replace(":360", ":720"), vt.replace("[30,1]", "[60,1]"),
+                    vt.replace(":500", ":501"), vt.replace('"hevc"', '"h264"'),
                     vt.replace('"main"', '"main10"'), vt.replace(":8", ":10")):
             with self.subTest(plan=bad), self.assertRaises(ValueError):
                 confirm("auto", dict(row, encoder=bad, encoder_report=bad),
@@ -328,14 +329,20 @@ class AutoReplay(unittest.TestCase):
             self.assertEqual(json.loads(args.receipt.read_text().splitlines()[-1])["calibration_receipt"], proof)
 
             args.replay_calibration.write_text(json.dumps(prior))
-            args.receipt = root / "wrong-provider"
             original = automatic
-            automatic = original.replace("NVENC", "QSV")
-            with self.assertRaisesRegex(ValueError, "wrong provider"):
-                run_audit()
-            failure = json.loads(args.receipt.read_text().splitlines()[-1])
-            self.assertEqual(failure["run"]["encoder_report"], automatic)
-            self.assertNotIn("complete", failure)
+            for before, after, error in (("NVENC", "QSV", "wrong provider"), ("VBR", "CBR", "settings"),
+                                         ("640x360", "1280x720", "settings"), ("30/1", "60/1", "timing")):
+                with self.subTest(change=after):
+                    args.receipt = root / ("wrong-" + after.replace("/", "-"))
+                    automatic = original.replace(before, after)
+                    with self.assertRaisesRegex(ValueError, error):
+                        run_audit()
+                    rows = [json.loads(line) for line in args.receipt.read_text().splitlines()]
+                    self.assertEqual(rows[-1]["run"]["encoder_report"], automatic)
+                    for entry in rows:
+                        self.assertNotIn("complete", entry)
+                        self.assertNotIn("route_verified", entry)
+                        self.assertNotIn("calibration_receipt", entry)
             automatic = original
 
             args.receipt = root / "changed-movie"

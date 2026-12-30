@@ -203,7 +203,9 @@ def verify_pair(row, arm, index, args, renderer, target, native):
         verify_software(row)
         return
     adapter = f"{native}-probe" if arm == "base" else args.adapter
-    verify_encoder(row, adapter, target, native_rate=args.native_rate if native else None)
+    size, _ = verify_encoder(row, adapter, target, native_rate=args.native_rate if native else None)
+    if size != tuple(args.size):
+        raise ValueError("encoder dimensions differ from capture settings")
 
 
 _AUTO_SELECTION = "automatic selection with installed BD-rate calibration"
@@ -312,6 +314,36 @@ def _unique_settings(pairs):
     return settings
 
 
+_VT_PREFIX = ", hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared "
+_BRIDGE = ", external encoder (hardware execution unverified): "
+
+
+def picture_settings(row, adapter, target):
+    """Compare stable settings only. The scored corpus always runs at 30 fps."""
+    codec = reported_codec(row, target)
+    profile = "high" if codec == "h264" else "main"
+    label = row["encoder"]
+    if adapter == "vt-probe":
+        payload = label.partition(_VT_PREFIX)[2].partition(")")[0]
+        plan = json.loads(payload, object_pairs_hook=_unique_settings)
+        if (not isinstance(plan, dict) or plan.get("codec") != codec or plan.get("profile") != profile
+                or any(type(plan.get(k)) is not int for k in ("bit_depth", "bitrate_kbps", "width", "height"))
+                or plan["bit_depth"] != 8 or plan["bitrate_kbps"] != target
+                or plan.get("rate") != [30, 1] or any(type(v) is not int for v in plan["rate"])):
+            raise ValueError("VT plan differs from scored encoder settings")
+        return (plan["width"], plan["height"]), None
+
+    live = label.partition(_BRIDGE)[2].partition("), ")[2]
+    picture, _, request = live.partition(", ")
+    match = re.fullmatch(rf"{profile} 8-bit ([1-9][0-9]*)x([1-9][0-9]*) at 30/1", picture.casefold())
+    if not match:
+        raise ValueError("live picture settings or timing differ from scored encoder")
+    mode = request.partition(" ")[0]
+    if mode not in ("VBR", "CBR") or not request.startswith(f"{mode} request {target} kbps,"):
+        raise ValueError("wrong rate in hardware comparison")
+    return (int(match[1]), int(match[2])), mode
+
+
 def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
     """Check route evidence even when every run agrees on identical movie bytes."""
     probe = row["probe"]
@@ -332,25 +364,17 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
     if automatic and _AUTO_SELECTION not in identity.split(", "):
         raise ValueError("missing installed calibration in encoder identity")
 
-    codec = reported_codec(row, target)
-    profile = "high" if codec == "h264" else "main"
     packets = probe["checked_packets"]
     if adapter == "vt-probe":
         # VT reports prepared settings, never a forced-IDR packet count.
         # encoder_identity can normalize adaptive queue depth in the suffix.
-        prefix = ", hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared "
-        payload, close, audit = identity.partition(prefix)[2].partition(")")
+        _, close, audit = identity.partition(_VT_PREFIX)[2].partition(")")
         if (row["choice"] != "PreparedSettingsAccepted" or packets is not None
                 or not close
                 or (automatic and ("VT rate and timing read back at open" not in audit.split(", ")
                                    or ", no VT property audit" in identity))):
             raise ValueError("expected prepared VideoToolbox settings")
-        plan = json.loads(payload, object_pairs_hook=_unique_settings)
-        if (not isinstance(plan, dict) or plan.get("codec") != codec or plan.get("profile") != profile
-                or type(plan.get("bit_depth")) is not int or plan["bit_depth"] != 8
-                or type(plan.get("bitrate_kbps")) is not int or plan["bitrate_kbps"] != target):
-            raise ValueError("VT plan differs from scored encoder settings")
-        return
+        return picture_settings(row, adapter, target)
 
     if adapter not in ("nvenc-probe", "amf-probe", "qsv-probe", "vaapi-probe", "mf-probe", "d3d12va-probe"):
         raise ValueError("unknown forced probe adapter")
@@ -364,23 +388,18 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
         raise ValueError("missing live forced-IDR evidence in hardware comparison")
 
     # hardware_export may trim trailing AMF/QSV wait counters for identity.
-    marker = ", external encoder (hardware execution unverified): "
     if (report.count(" (helper reported forced IDR,") != 1
-            or not label.partition(marker)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")):
+            or not label.partition(_BRIDGE)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")):
         raise ValueError("wrong provider in hardware comparison")
 
-    live = label.partition(marker)[2].partition("), ")[2]
-    if not live.casefold().startswith(f"{profile} 8-bit "):
-        raise ValueError("live profile or depth differs from scored encoder settings")
-
-    # The bridge reports the live mode first. Its summary can repeat the
-    # request with a generic bitrate label for held sessions.
-    requests = [field.strip() for field in report.partition(marker)[2].split(",") if " request " in field]
-    modes = (native_rate.upper(),) if native_rate else ("VBR", "CBR")
-    if (not requests or requests[0] not in {f"{mode} request {target} kbps" for mode in modes}
-            or f", {requests[0]}," not in label
+    size, mode = picture_settings(row, adapter, target)
+    # Held sessions may repeat the request with a generic bitrate label.
+    requests = [field.strip() for field in report.partition(_BRIDGE)[2].split(",") if " request " in field]
+    if ((native_rate and mode != native_rate.upper())
+            or not requests or requests[0] != f"{mode} request {target} kbps"
             or any(field not in (requests[0], f"bitrate request {target} kbps") for field in requests[1:])):
         raise ValueError("wrong rate in hardware comparison")
+    return size, mode
 
 
 def block_speedups(base, head, field="wall_us"):

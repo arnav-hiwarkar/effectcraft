@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from hardware_corpus import ADAPTERS, Cohort, admitted_rates, scenes
-from hardware_rd import ORDER, block_speedups, read_capture, reported_codec, software_detail, verify_encoder, verify_software
+from hardware_rd import ORDER, block_speedups, picture_settings, read_capture, reported_codec, software_detail, verify_encoder, verify_software
 from hardware_table import pinned
 from run import digest
 
@@ -36,7 +36,9 @@ def confirm(arm, row, expected, key, movie_hash, api, target):
         if (row["choice"] != expected["choice"] or row["probe"] != expected["probe"]
                 or row["calibration_key"] != key or row["probe"]["pair_key"] != int(key, 16)):
             raise ValueError("Auto did not open the calibrated device and settings")
-        verify_encoder(row, ADAPTERS[api], target, automatic=True)
+        adapter = ADAPTERS[api]
+        if verify_encoder(row, adapter, target, automatic=True) != picture_settings(expected, adapter, target):
+            raise ValueError("Auto picture settings differ from scored hardware")
     elif arm == "software":
         verify_software(row)
     elif (arm != "stale" or row["choice"] != "OpenDeclined" or row["probe"] is not None
