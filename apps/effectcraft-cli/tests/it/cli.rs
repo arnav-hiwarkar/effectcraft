@@ -1998,10 +1998,17 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
     assert_eq!(reports[1].get("movie"), Some(&Value::Null));
     assert_eq!(reports[1]["bytes"], second.metadata().unwrap().len());
 
-    for mode in ["software", "auto", "hardware"] {
+    // An optional missing helper permits software delivery. The same helper
+    // must fail without publication when hardware is required below.
+    let helper = format!("vt-probe={}", root.join("absent-vt-helper").display());
+    for mode in ["implicit", "helper", "software", "auto", "hardware"] {
         let out = root.join(format!("{mode}.mp4"));
-        let helper = format!("vt-probe={}", root.join("absent-vt-helper").display());
-        let mut args = vec!["render", "--project", p, "--format", "h264", "--audio", "off", "--out", out.to_str().unwrap(), "--video-encoder", mode];
+        let mut args = vec!["render", "--project", p, "--format", "h264", "--audio", "off", "--out", out.to_str().unwrap()];
+        match mode {
+            "implicit" => {}
+            "helper" => args.extend(["--video-helper", helper.as_str()]),
+            _ => args.extend(["--video-encoder", mode]),
+        }
         if mode == "hardware" {
             args.extend(["--video-helper", &helper]);
             let (code, error) = run_json(&args);
@@ -2012,13 +2019,20 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
         }
         // Pin Auto to a session without bundled hardware, even on calibrated hosts.
         let mut command = bin();
-        if mode == "auto" {
+        if matches!(mode, "auto" | "implicit") {
             command.env("EFFECTCRAFT_AUTO_HARDWARE", "0");
         }
         let (code, result) = run_json_with(command, &args);
         assert_eq!(code, 0, "{result}");
-        assert_eq!(result["requestedVideoEncoder"], mode);
         let item = &result["rendered"][0];
+        if mode == "implicit" {
+            assert!(item.is_object() && item.get("encoderOutputs").is_none());
+            assert!(out.metadata().unwrap().len() > 0);
+            continue;
+        }
+        if mode != "helper" {
+            assert_eq!(result["requestedVideoEncoder"], mode);
+        }
         let outputs = item["encoderOutputs"].as_array().unwrap();
         assert_eq!(outputs.len(), 1);
         let output = &outputs[0];
@@ -2030,6 +2044,10 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
         assert_eq!(output["movie"], item["timing"]["movie"]);
         let encoder = output["encoder"].as_str().unwrap();
         assert!(encoder.contains("H.264") && encoder.contains("built-in software"), "{encoder}");
+        if mode == "helper" {
+            assert_eq!(output["movie"]["choice"], "OpenDeclined");
+            continue;
+        }
         assert_eq!(output["movie"]["choice"], "BuiltInDefault");
         assert!(output["movie"]["encoder_attempt"].is_null());
         assert!(output["movie"]["probe"].is_null());
