@@ -11,7 +11,7 @@ from repeat_shadow import digest, shadow
 class RepeatShadow(unittest.TestCase):
     def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
                     identity=False, same_key=False, audit=False, damage=None,
-                    same_path=False, path_only=False):
+                    same_path=False, path_only=False, undo_redo=False):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
@@ -61,7 +61,7 @@ class RepeatShadow(unittest.TestCase):
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
                 report = shadow("cli", seed, revision, "Main", (64, 48), 3,
                                 identity_shadow=identity, sealed_track_audit=audit,
-                                same_path_edit=same_path)
+                                same_path_edit=same_path, undo_redo=undo_redo)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
 
@@ -71,6 +71,25 @@ class RepeatShadow(unittest.TestCase):
         report = self.run_history(same_path=True)
         self.assertTrue(report.pop("same_path_edit"))
         self.assertEqual(report, control)
+
+    def test_restored_versions_hit_despite_prior_key_declines(self):
+        report = self.run_history(undo_redo=True)
+        self.assertTrue(report["same_path_edit"])
+        self.assertEqual(report["sealed_track_audit"]["project_changed"], 3)
+        self.assertEqual(report["identity_shadow"], dict(match=2, decline=4, mismatch=0))
+        rows = report["rows"]
+        for arm, control in [("undo", "original"), ("redo", "fresh")]:
+            self.assertEqual(rows[arm]["sha256"], rows[control]["sha256"])
+            self.assertEqual(rows[arm]["reused_frames"], report["frames"])
+
+    def test_restoration_rejects_previous_version_byte_drift_and_misses(self):
+        for arm, stale in [("undo", "axc"), ("redo", "abc")]:
+            for change, failure in [(dict(replay=stale), "first mismatch at frame 1"),
+                                    (dict(suffix=b"changed"), "movie bytes changed"),
+                                    (dict(hits=0), "unexpected reuse")]:
+                with self.subTest(arm=arm, change=change), self.assertRaisesRegex(
+                        ValueError, f"^{arm}: {failure}"):
+                    self.run_history(undo_redo=True, arm=arm, **change)
 
     def test_path_only_cache_passes_split_paths_but_fails_after_overwrite(self):
         self.run_history(audit=True, path_only=True)
