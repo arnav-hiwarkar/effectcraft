@@ -4,6 +4,9 @@
 //! (keep its default process group so the worker is killed too).
 //! EFFECTCRAFT_GIF_WORKER_TRIAL=1 timeout --signal=KILL 90s target/debug/examples/gif_worker /tmp/trial.gif
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "gif_worker/decode.rs"]
+mod decode;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "gif_worker/wire.rs"]
 mod wire;
 #[cfg(target_arch = "wasm32")]
@@ -198,24 +201,7 @@ mod native {
             return Err("GIF parity failed".into());
         }
         // Byte parity alone could accept two identically truncated exports.
-        let mut options = gif::DecodeOptions::new();
-        options.set_color_output(gif::ColorOutput::RGBA);
-        let mut decoder = options.read_info(bytes.as_slice())?;
-        if (decoder.width(), decoder.height()) != (640, 360) {
-            return Err("wrong GIF dimensions".into());
-        }
-        let mut elapsed = 0;
-        for index in 1..=TOTAL {
-            let frame = decoder.read_next_frame()?.ok_or("missing GIF frame")?;
-            elapsed += u64::from(frame.delay);
-            if elapsed != (100 * index + 6) / 12 {
-                return Err("incorrect GIF timing".into());
-            }
-        }
-        if decoder.read_next_frame()?.is_some() {
-            return Err("extra GIF frame".into());
-        }
-        eprintln!("decoded={TOTAL} duration_cs={elapsed} bytes={} parity=exact", bytes.len());
+        super::decode::verify(&bytes, TOTAL)?;
         fs::hard_link(stage, dest)?;
         Ok(())
     }
