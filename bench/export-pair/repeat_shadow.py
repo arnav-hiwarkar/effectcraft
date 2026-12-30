@@ -1,6 +1,7 @@
 """Compare one private H.264 cache history to fresh exports of both picture revisions."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -33,10 +34,10 @@ def audit_seal(prior, key):
 
 
 def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
-           sealed_track_audit=False, same_path_edit=False, undo_redo=False):
+           sealed_track_audit=False, same_path_edit=False, undo_redo=False, preserve_mtime=False):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
-    same_path_edit = same_path_edit or undo_redo
+    same_path_edit = same_path_edit or undo_redo or preserve_mtime
     sealed_track_audit = sealed_track_audit or same_path_edit
     identity_shadow = identity_shadow or sealed_track_audit
     seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
@@ -48,8 +49,14 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
 
+        baseline = None
+
         def render(label, project, *, reference=None, repeat=False):
             nonlocal prior
+            if preserve_mtime:
+                current = project.stat()
+                if (current.st_size, current.st_mtime_ns) != (baseline.st_size, baseline.st_mtime_ns):
+                    raise ValueError(f"{label}: project size or mtime differs from seed")
             # Only compare inside this fixed CLI/recipe history. Project bytes
             # cannot attest external media. Always render and check the oracle.
             key = digest(project) if identity_shadow and reference is not None else None
@@ -105,9 +112,13 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
             # Keep one private path across edits, including restored revisions.
             working = root / "working.ecproj"
             shutil.copyfile(project, working)
+            if preserve_mtime and baseline is not None:
+                os.utime(working, ns=(baseline.st_atime_ns, baseline.st_mtime_ns))
             return working
 
         first = stage(seed)
+        if preserve_mtime:
+            baseline = first.stat()
         original = render("original", first)
         render("seed", first, reference=original)
         render("repeat", first, reference=original, repeat=True)
@@ -125,6 +136,8 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
             render("undo", stage(seed), reference=original, repeat=True)
             render("redo", stage(revision), reference=fresh, repeat=True)
     report = dict(frames=frames, changed_frames=changed, rows=rows)
+    if preserve_mtime:
+        report["preserve_mtime"] = True
     if same_path_edit:
         report["same_path_edit"] = True
     if undo_redo:
@@ -152,8 +165,11 @@ if __name__ == "__main__":
                         help="overwrite a temporary self-contained project and include sealed track audit")
     parser.add_argument("--undo-redo", action="store_true",
                         help="include same-path edit and require full hits on restoring both versions")
+    parser.add_argument("--preserve-mtime", action="store_true",
+                        help="require equal-length revisions and keep the same temporary path and mtime")
     args = parser.parse_args()
     print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
                             args.comp, tuple(args.size), args.frames, identity_shadow=args.identity_shadow,
                             sealed_track_audit=args.sealed_track_audit,
-                            same_path_edit=args.same_path_edit, undo_redo=args.undo_redo)))
+                            same_path_edit=args.same_path_edit, undo_redo=args.undo_redo,
+                            preserve_mtime=args.preserve_mtime)))
