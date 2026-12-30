@@ -666,6 +666,13 @@ pub fn remove_grain_level(ctx: &EffectCtx, b: &Buf) -> f32 {
     grain_level(img, &sampling_boxes(ctx, img, b.scale, b.offset))
 }
 
+/// Resolve the same spatial sample as `remove_grain_level` without requiring host pixels
+/// for the current input. A missing historical frame falls back exactly once.
+pub fn remove_grain_level_lazy(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale: f64, current: impl FnOnce() -> Option<Image>) -> Option<f32> {
+    let img = crate::grain_shared::own_sample_on_grid(ctx, size, offset, scale).or_else(current)?;
+    Some(grain_level(&img, &sampling_boxes(ctx, &img, scale, offset)))
+}
+
 /// Remove Grain's Channel Noise Reduction multipliers (1 for projects saved before them).
 const CHANNEL_NOISE_REDUCTION: [&str; 3] = [
     "noiseReductionSettings/channelNoiseReduction/redNoiseReduction",

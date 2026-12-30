@@ -333,6 +333,9 @@ pub(crate) struct Transfers {
     float_payload: std::sync::atomic::AtomicU64,
     float_map_bytes: std::sync::atomic::AtomicU64,
     frame_payload: std::sync::atomic::AtomicU64,
+    pub(crate) grain_hits: std::sync::atomic::AtomicU64,
+    pub(crate) grain_fallbacks: std::sync::atomic::AtomicU64,
+    pub(crate) grain_declines: std::sync::atomic::AtomicU64,
 }
 
 /// A snapshot of [`GpuContext::transfer_stats`].
@@ -349,6 +352,12 @@ pub struct TransferStats {
     pub float_map_bytes: u64,
     /// Active subset returned by top-level synchronous Gpu::render calls.
     pub frame_payload: u64,
+    /// Opt-in Remove Grain samples resolved without downloading the current image.
+    pub grain_hits: u64,
+    /// Current image downloads used instead of history (including current-frame requests).
+    pub grain_fallbacks: u64,
+    /// No historical sample and the current image could not be downloaded.
+    pub grain_declines: u64,
 }
 
 /// `WGPU_ADAPTER_NAME` trimmed; empty or whitespace-only counts as unset (an empty
@@ -1990,6 +1999,9 @@ impl GpuContext {
             float_payload: t.float_payload.load(Relaxed),
             float_map_bytes: t.float_map_bytes.load(Relaxed),
             frame_payload: t.frame_payload.load(Relaxed),
+            grain_hits: t.grain_hits.load(Relaxed),
+            grain_fallbacks: t.grain_fallbacks.load(Relaxed),
+            grain_declines: t.grain_declines.load(Relaxed),
         }
     }
 
