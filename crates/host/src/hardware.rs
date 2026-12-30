@@ -255,6 +255,7 @@ impl VideoAdapter {
             VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
             VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
             VideoError::CachedTimeout => "recent probe timed out with the same settings, retry in Settings".into(),
+            VideoError::ProbeDenied => "video probe denied by operator policy".into(),
             VideoError::Helper(_) => "blocked, stopped or invalid reply".into(),
             VideoError::Request(_) => "could not start or reserve exchange space".into(),
         };
