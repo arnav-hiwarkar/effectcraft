@@ -1,0 +1,57 @@
+"""A clean median must never hide a single altered picture or resource spike."""
+import unittest
+from unittest.mock import patch
+
+import run
+import stock_proof as proof
+
+
+class StockProof(unittest.TestCase):
+    def setUp(self):
+        self.case = run.SMOKE[0]
+        self.hashes = {"base": "a" * 64, "stock": "b" * 64}
+        counters = dict.fromkeys(run.CPU_FIELDS + run.SWAP_FIELDS, 0)
+        counters["idle"] = 100
+        self.rows = [
+            dict(binary=side, sha256=digest, case=self.case, rep=i, threads=4,
+                 host_delta=counters, wall_s=1, process_s=2, cpu_s=3, max_rss_kib=100,
+                 size=500, file_sha256="c" * 64, video={"pix_fmt": "rgb24"},
+                 frames_sha256=[f"{n:064x}" for n in range(self.case[-1])])
+            for i in range(proof.REPEAT) for side, digest in self.hashes.items()
+        ]
+
+    def blockers(self):
+        return proof.screen(self.rows, [self.case], self.hashes, False)[0]["blockers"]
+
+    def test_wrong_frame_or_bytes(self):
+        self.assertFalse(self.blockers())
+        self.rows[-1]["file_sha256"] = "d" * 64
+        self.assertIn("PIXEL_MATCH", self.blockers())
+        self.rows[-1]["frames_sha256"].reverse()
+        self.assertIn("DECODE_CHANGED", self.blockers())
+
+    def test_bad_pair(self):
+        self.rows[-1].update(max_rss_kib=101, size=501)
+        self.assertCountEqual(self.blockers(), ["increased max_rss_kib", "increased size"])
+        self.rows[-1].pop("host_delta")
+        self.assertIn("INVALID_HOST_COUNTERS", self.blockers())
+        self.rows.pop()
+        self.assertIn("INCOMPLETE", self.blockers())
+
+    def test_invalid_cpu_or_slower_export(self):
+        self.rows[-1]["cpu_s"] = float("nan")
+        for row in self.rows[1::2]:
+            row["wall_s"] *= 2
+        self.assertCountEqual(self.blockers(), ["invalid cpu_s", "slower wall_s"])
+
+    def test_swapped_binary(self):
+        self.rows[-1]["sha256"] = self.hashes["base"]
+        with self.assertRaisesRegex(ValueError, "binary"):
+            self.blockers()
+
+    def test_changed_guard_requires_review(self):
+        old = {"EARLY_MATTE": ("compose.rs", 10, 'v == "1"')}
+        new = {"EARLY_MATTE": ("compose.rs", 11, 'v != "1"')}
+        with patch.object(proof, "guards", side_effect=[old, new]):
+            with self.assertRaisesRegex(ValueError, "EARLY_MATTE"):
+                proof.inventory("HEAD")

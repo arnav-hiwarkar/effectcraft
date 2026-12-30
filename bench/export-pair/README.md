@@ -556,3 +556,34 @@ Comparison requires consistent CPU and RSS totals across each receipt and
 withholds scores for incomplete pairs. Pass the flag during comparison to
 detect a completely absent counter set. Regenerate old Darwin receipts before
 comparison because earlier max_rss_kib values were in bytes on Darwin.
+
+### Stock default audit and device screen
+
+From a clean fork checkout with Git history through `6fd858fa81`, run
+`python3 -B bench/export-pair/stock_proof.py`. The JSON lists the 26
+reviewed trials and four later GPU and preview trials. #224 and #236
+share a switch. The check compares production guard lines at HEAD to
+the reviewed commit and checks the overlap parser, derived host defaults
+and Cargo feature separately. A changed guard needs review. This static
+check cannot detect every downstream bypass or establish runtime use.
+
+For a Mac or Linux AnayPC run, use the archive build loop above with
+`BASE` extracted from v0.27.1 (`2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`)
+and `HEAD` from the current fork commit. Keep build logs, any repairs and
+host details with the results. The manifest records expected revisions
+and hashes the supplied binaries. Only the build records establish which
+sources produced them. On a quiet machine run once in a new directory.
+
+```sh
+python3 -B bench/export-pair/stock_proof.py --run "$OUT" "$OUT/proof"
+```
+
+Keep manifest.json, jobs.jsonl and screen.json together. Five alternating
+pairs per smoke case include fresh process and whole export clocks,
+CPU, peak RSS, size and platform counters. Any missing pair, invalid
+counter, changed frame or file, single paired size or RSS increase, or
+median paired export or process time ratio above 1 (stock/base) blocks
+the screen. Linux swap or over 3% steal also blocks it. Investigate noise
+before attributing regressions. A clean SCREEN_ONLY permits further
+measurement. It cannot qualify default routing, GPU, hardware codecs or
+a speed claim. Native Windows lacks the runner's wait4 counters.
