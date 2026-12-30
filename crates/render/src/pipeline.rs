@@ -959,6 +959,9 @@ impl<'a> Renderer<'a> {
             }
             return Ok(img);
         }
+        if self.depth == 0 && self.opts.backend != Backend::Cpu && self.accel.is_none() {
+            log::trace!(target: "effectcraft_cover", "cpu_frame backend={:?} outcome=no_accelerator", self.opts.backend);
+        }
         Ok(cpu.comp_frame_cpu(comp_id, t))
     }
 
@@ -1564,6 +1567,7 @@ impl<'a> Renderer<'a> {
             // Expression controls pass pixels through. Only the first needs to round off-grid inputs.
             let control = step.spec.id.starts_with("ec.control.");
             target.cpu(&mut |buf| {
+                log::trace!(target: "effectcraft_cover", "cpu_effect id={}", step.spec.id);
                 let mut buf = if compact_paint && step.spec.id == "ec.generate.gradientramp" {
                     effectcraft_effects::gradient_ramp_window(&step.ctx, buf)
                 } else {
