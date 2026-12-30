@@ -1417,7 +1417,7 @@ mod tests {
             assert_eq!(route.decode_failure(true, &interrupted), "prefetch_interrupted");
             assert_eq!(route.unavailable, None);
             assert!(active.upgrade().is_some() && anchor.upgrade().is_some());
-            assert_eq!(route.decode_failure(false, &interrupted), "decode");
+            assert_eq!(route.decode_failure(false, &interrupted), "decode_failed");
             assert_eq!(route.unavailable, Some("disabled_after_error"));
             assert!(active.upgrade().is_none() && anchor.upgrade().is_none());
         }

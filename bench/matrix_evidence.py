@@ -48,7 +48,10 @@ def direct(rows, attempt, scene):
                 base_first=median(times[::2]), head_first=median(times[1::2]))
 
 
-def reconcile(root, gate, pairs, read, base, head):
+def reconcile(root, gate, pairs, read, base, head, *, cpu_guard=False):
+    if cpu_guard:
+        require(base == RELEASE, "CPU guard requires v0.27.1")
+        cpu = {}
     paths = {"stock": root, **{k: root / k for k in pairs}}
     manifests = {k: read(p / "manifest.json") for k, p in paths.items()}
     run = provenance(manifests, pairs, base, head, gate.verify_codec)
@@ -75,6 +78,10 @@ def reconcile(root, gate, pairs, read, base, head):
         witness = None
         for name, path in paths.items():
             data = read(path / f"{scene}.json")
+            if cpu_guard:
+                require(all(type(r.get("child_cpu_ns")) is int and r["child_cpu_ns"] > 0
+                            for pair in data["rows"] for r in pair.values()),
+                        f"{name}/{scene} missing or invalid child_cpu_ns")
             score, issues = gate.evaluate(scene, data)
             require(score == recorded[name][scene], f"{name}/{scene} score differs from gate report")
             if issues:
@@ -92,6 +99,13 @@ def reconcile(root, gate, pairs, read, base, head):
                 held.setdefault(scene, {})["cross_contrast"] = "changed plan, input or decoded output evidence"
             decodes[name][scene] = {receipt["decoded"] for receipt in data["checks"].values()}
             contrasts[name] = direct(data["rows"], attempts[name], scene)
+            if cpu_guard:
+                rows = data["rows"]
+                samples = [[p["base"]["child_cpu_ns"], p["plain"]["child_cpu_ns"]] for p in rows]
+                cpu.setdefault(scene, {})[name] = samples
+                # Three of five paired ratios determine the median. Keep the boundary exact.
+                if name == "combined" and sum(100 * b > 105 * a for a, b in samples) >= 3:
+                    held.setdefault(scene, {})["combined_cpu"] = "median CPU overhead exceeds 5%"
         if contrasts["combined"]["median"] < 1 / 1.05:
             held.setdefault(scene, {})["combined_regression"] = "over 5% slower"
         if scene not in held:
@@ -105,6 +119,8 @@ def reconcile(root, gate, pairs, read, base, head):
             results.pop(scene, None)
     result = dict(run=run, base=base, head=head, release_base=base == RELEASE,
                   status="HOLD" if held else "PASS", held=held, scenes=results)
+    if cpu_guard:
+        result["paired_base_candidate_cpu_ns"] = cpu
     if not held:
         combined = {scene: row["direct"]["combined"] for scene, row in results.items()}
         result.update(combined_geomean=geometric_mean(row["median"] for row in combined.values()),
@@ -118,6 +134,7 @@ def main():
     parser.add_argument("report", type=Path)
     parser.add_argument("head")
     parser.add_argument("--base", default=RELEASE)
+    parser.add_argument("--cpu-guard", action="store_true", help="require v0.27.1 and CPU counters on every arm, hold combined median CPU regressions over 5%%")
     args = parser.parse_args()
     # Same pinned census and generator imports as codec_matrix.py.
     os.environ.setdefault("BENCH", str(Path("dist").resolve()))
@@ -125,7 +142,7 @@ def main():
     from codec_matrix import PAIRS
     from corpus_report import read
 
-    result = reconcile(args.report, ci_gate, PAIRS, read, args.base, args.head)
+    result = reconcile(args.report, ci_gate, PAIRS, read, args.base, args.head, cpu_guard=args.cpu_guard)
     print(json.dumps(result, allow_nan=False))
     return int(result["status"] != "PASS")
 

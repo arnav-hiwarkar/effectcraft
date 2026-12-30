@@ -95,6 +95,8 @@ pub enum VideoError {
     CachedUnsupported,
     /// A recent open on this device exhausted a comparable or larger budget.
     CachedTimeout,
+    /// Operator probe policy refused this adapter or plan.
+    ProbeDenied,
     /// The helper crashed, hung or broke the protocol and has been stopped.
     Helper(String),
     Request(String),
@@ -112,6 +114,7 @@ impl std::fmt::Display for VideoError {
             VideoError::DeviceBlocked => f.write_str("video device blocked after repeated helper failures, retry in Settings"),
             VideoError::CachedUnsupported => f.write_str("video probe recently refused these settings as unsupported"),
             VideoError::CachedTimeout => f.write_str("video probe recently timed out with these settings"),
+            VideoError::ProbeDenied => f.write_str("video probe denied by operator policy"),
             VideoError::Stopped => f.write_str("stopped"),
         }
     }

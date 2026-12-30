@@ -1490,8 +1490,11 @@ impl GpuContext {
             return;
         }
         map_for_read(buffer, ticket, move |b, mapping| {
-            let result =
-                b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| crate::readback::packed(&view, row, stride, height));
+            let result = b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| {
+                #[cfg(feature = "readback-counters")]
+                crate::readback_counters::record(view.len());
+                crate::readback::packed(&view, row, stride, height)
+            });
             mapping.unmap(|| b.unmap());
             result
         });
@@ -1554,7 +1557,10 @@ impl GpuContext {
     pub(crate) fn queued_view(&self, map: &QueuedMap) -> Result<wgpu::BufferView, String> {
         map.ticket.begin_wait();
         self.wait_mapped(&map.rx)??;
-        self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))
+        let view = self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))?;
+        #[cfg(feature = "readback-counters")]
+        crate::readback_counters::record(view.len());
+        Ok(view)
     }
 
     #[cfg(target_arch = "wasm32")]

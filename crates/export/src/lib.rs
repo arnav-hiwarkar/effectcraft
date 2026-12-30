@@ -568,7 +568,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
     let mut st = State { t0, total, done: 0, progress, vector_failure: &cx.vector_failure, movie };
     st.advance(0)?;
     let (w, h) = plan.coded_size();
-    hardware::note_format(cx);
+    hardware::check_format(cx)?;
     let mut report = match plan.writer() {
         Writer::IsoMovie => {
             let copied = if let Some(link) = &cx.source_link {

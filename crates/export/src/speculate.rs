@@ -100,12 +100,36 @@ impl Plan {
     }
 }
 
+/// Forecast for one idle request. Estimates are advisory and grant no reuse rights.
+#[derive(Clone, Copy, Debug)]
+pub struct IdleForecast {
+    pub hit_per_mille: u16,
+    pub saved_ms_on_hit: u64,
+    pub wasted_ms_on_miss: u64,
+}
+
+impl IdleForecast {
+    /// Expected net benefit in microseconds. Missing costs or invalid probability fail closed.
+    pub fn score_us(self) -> Option<i128> {
+        let hit = i128::from(self.hit_per_mille);
+        if hit > 1000 || self.saved_ms_on_hit == 0 || self.wasted_ms_on_miss == 0 {
+            return None;
+        }
+        Some(hit * i128::from(self.saved_ms_on_hit) - (1000 - hit) * i128::from(self.wasted_ms_on_miss))
+    }
+}
+
 /// Work including unsuccessful attempts. Times are wall durations
 /// on the idle worker. Progress counts exclude any work the codec never reported.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Receipt {
     /// Distinct groups sealed for handoff. A repeated action counts once.
     pub prepared: u64,
+    /// Forecast refusals before sampling idle conditions or replacing a ticket.
+    pub score_refusals: u64,
+    /// Sealed predictions explicitly discarded or replaced before export.
+    pub abandoned_tickets: u64,
+    pub abandoned_groups: u64,
     pub interrupted: u64,
     pub hits: u64,
     pub misses: u64,
@@ -308,12 +332,19 @@ impl Prepared {
 #[derive(Default)]
 pub struct Speculator {
     ready: Option<Prepared>,
+    next_forecast: Option<IdleForecast>,
     receipt: Receipt,
     waste_guard: bool,
     payload_guard: bool,
 }
 
 impl Speculator {
+    /// Opt in for the next prepare or prepare_ahead call only. A nonpositive
+    /// or invalid score returns false and preserves any existing prediction.
+    pub fn score_next(&mut self, forecast: IdleForecast) {
+        self.next_forecast = Some(forecast);
+    }
+
     /// Opt in per worker. After more than 30% unused sealed frames, try
     /// only the first group until another ticket settles. Off by default.
     pub fn set_waste_guard(&mut self, enabled: bool) {
@@ -333,6 +364,8 @@ impl Speculator {
     /// Charge an unused prediction, including replacement by a newer guess.
     pub fn discard(&mut self) {
         if let Some(old) = self.ready.take() {
+            self.receipt.abandoned_tickets += 1;
+            self.receipt.abandoned_groups += old.session.groups.len() as u64;
             old.settle(&mut self.receipt, false);
         }
     }
@@ -347,7 +380,7 @@ impl Speculator {
     /// larger than the single-call allowance use one-frame render batches.
     /// Returns true if any verified work is ready, even if the next group
     /// was preempted. A revision change, stop or error retires the whole
-    /// prediction. Every call replaces the previous prediction.
+    /// prediction. Every admitted call replaces the previous prediction.
     pub fn prepare_ahead(
         &mut self,
         job: &Job<'_>,
@@ -382,6 +415,12 @@ impl Speculator {
         pool: &'static Pool,
         mut granted: impl FnMut(bool) -> bool,
     ) -> Result<bool> {
+        if let Some(forecast) = self.next_forecast.take()
+            && forecast.score_us().is_none_or(|score| score <= 0)
+        {
+            self.receipt.score_refusals += 1;
+            return Ok(false);
+        }
         let plan = self.admit(plan);
         let started = Instant::now();
         let current = || !job.options.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) && revision.current() && started.elapsed() <= MAX_AGE;

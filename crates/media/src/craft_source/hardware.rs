@@ -6,6 +6,8 @@ mod prefetch;
 mod process;
 mod scrub;
 mod seek;
+#[cfg(test)]
+mod surface;
 
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -330,6 +332,8 @@ impl Batch {
 #[derive(Default)]
 pub(super) struct Route {
     tried: bool,
+    // Lifetime count of opt-in declines, independent of software decode success.
+    software_requests: u64,
     unavailable: Option<&'static str>,
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
@@ -352,7 +356,7 @@ impl Route {
         self.ready = None;
         self.unavailable = Some("disabled_after_error");
         self.clear();
-        "decode"
+        if prefetched { "prefetch_failed" } else { "decode_failed" }
     }
 
     pub(super) fn clear(&mut self) {
@@ -426,12 +430,16 @@ impl Route {
                 });
             }
         }
-        let fallback = |reason: &'static str| {
-            log::debug!("media: hw_decode route=software_requested track={index} ordinal={target} reason={reason} room_bytes={room} slots={slots}");
+        let fallback = |route: &mut Self, reason: &'static str| {
+            route.software_requests = route.software_requests.saturating_add(1);
+            log::debug!(
+                "media: hw_decode route=software_requested track={index} ordinal={target} reason={reason} room_bytes={room} slots={slots} route_total={}",
+                route.software_requests
+            );
             Ok(None)
         };
         let Some((format, install)) = self.ready.clone() else {
-            return self.unavailable.map_or(Ok(None), fallback);
+            return self.unavailable.map_or(Ok(None), |reason| fallback(self, reason));
         };
         if cancelled() {
             self.clear();
@@ -482,15 +490,15 @@ impl Route {
             let transfer = if install.sequential_gop { self.forward_transfer(track, target, transfer) } else { transfer };
             let batch = self.demand(format, track, target, room, slots, transfer);
             let Some(batch) = batch.or_else(|| if install.native { self.native_long_seek(format, track, target, room, slots) } else { None }) else {
-                return fallback("plan");
+                return fallback(self, "no_batch");
             };
-            let Some(permit) = process::Permit::acquire() else { return fallback("permit") };
+            let Some(permit) = process::Permit::acquire() else { return fallback(self, "permit_busy") };
             let Some(input) = install.input(batch, file, source, index) else {
                 if cancelled() {
                     self.clear();
                     return Err(MediaError::Cancelled);
                 }
-                return fallback("input");
+                return fallback(self, "input_unavailable");
             };
             (batch, install.decode(batch, input, permit, &AtomicBool::new(false)), false)
         };
@@ -503,27 +511,32 @@ impl Route {
             Ok(pictures) => {
                 stats::miss();
                 let hit = self.publish(batch, track, target, pictures);
+                if hit.is_none() {
+                    return fallback(self, "publish_miss");
+                }
                 // A forward prediction entered one picture late has a hole
                 // in its used prefix. A hold must not earn more speculation.
                 if prefetched && target != batch.target {
                     self.forward = false;
                 }
                 log::debug!(
-                    "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
+                    "media: hw_decode route=batch_published track={index} ordinal={target} requested_api={} pool={} input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
+                    install.api,
+                    install.pool,
                     batch.end - batch.start,
                     batch.download - batch.start,
                     batch.downloads().len() * batch.format.bytes(),
                     self.frames.len(),
                     started.elapsed().as_micros()
                 );
-                if hit.is_none() {
-                    return fallback("publish");
-                }
                 Ok(hit)
             }
             // An earlier request may have been cancelled while this one
             // still wants its successor. Leave the route available.
-            Err(error) => fallback(self.decode_failure(prefetched, &error)),
+            Err(error) => {
+                let reason = self.decode_failure(prefetched, &error);
+                fallback(self, reason)
+            }
         }
     }
 }

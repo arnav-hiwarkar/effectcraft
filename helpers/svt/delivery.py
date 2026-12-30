@@ -71,12 +71,14 @@ def svt_args(exe, p, kbps):
             "--superres-denom", str(d), "--superres-kf-denom", str(d)]
 
 
-def svt_config(log, kbps):
+def svt_config(log, kbps, expected_sdk=None):
     # An executable pin alone does not identify the dynamically linked SDK.
     version = re.findall(r"SVT-AV1 Encoder Lib\s+(\S+)", log)
     presets = re.findall(r"preset / tune / pred struct\s*:\s*(\d+) / ([^/\n]+) / ([^\n]+)", log)
     rates = re.findall(r"BRC mode / target bitrate \(kbps\)\s*:\s*(\w+) / (\d+)", log)
     require(len(version) == len(presets) == 1, "missing or ambiguous SVT configuration")
+    if expected_sdk is not None:
+        require(version[0] == expected_sdk, f"expected SVT SDK {expected_sdk}, observed {version[0]}")
     preset, tune, structure = presets[0]
     require(preset == "8" and structure.strip() == "random access", "unexpected SVT preset or prediction structure")
     require(rates == [("VBR", str(kbps))], "SVT did not report the requested VBR target")
@@ -182,7 +184,7 @@ def trial(args, sdk, d, cwd):
     subprocess.run([args.ffmpeg, "-nostdin", "-v", "error", "-xerror", "-f", "ivf", "-i", "video.ivf",
                     "-map", "0:v:0", "-c:v", "copy", "delivery.mp4"], cwd=cwd, timeout=args.timeout, check=True)
     mux_ns = time.monotonic_ns() - start
-    config = svt_config((cwd / "svt.log").read_text(errors="replace"), args.kbps)
+    config = svt_config((cwd / "svt.log").read_text(errors="replace"), args.kbps, args.sdk_version)
     coded, payload = verify_movie(args, plan, cwd)
     score = quality(args, plan, cwd)
     return dict(plan, config=config, render_encode_mux_ns=mux_ns, video_bytes=payload, coded_frames=coded, vmaf=score)
@@ -204,6 +206,7 @@ def main():
     for flag in ("renderer", "encoder", "ffmpeg", "ffprobe", "project", "output"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--sha256", required=True, help="operator's SVT executable pin")
+    parser.add_argument("--sdk-version", help="require exact SDK token in SVT log (e.g. v4.0.0)")
     parser.add_argument("--comp", required=True, type=int)
     parser.add_argument("--kbps", required=True, type=int)
     parser.add_argument("--regime", default="soft", choices=(
@@ -226,6 +229,8 @@ def main():
         model = file_hash(args.model) if args.model else None
         args.output.mkdir(mode=0o700)
         identity = dict(project=source, encoder=args.sha256, model=model, kbps=args.kbps, comp=args.comp, regime=args.regime)
+        if args.sdk_version is not None:
+            identity["expected_sdk"] = args.sdk_version
         for d in [8, *([args.denom] if args.denom else range(10, 17))]:
             with tempfile.TemporaryDirectory(dir=args.output) as work:
                 cwd = Path(work)

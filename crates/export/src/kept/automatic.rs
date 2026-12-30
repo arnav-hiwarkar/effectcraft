@@ -7,14 +7,56 @@ use effectcraft_project::{Comp, ItemKind, Project};
 use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
 use effectcraft_time::FrameRate;
 
-use crate::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, Job, JobOptions};
+use crate::{HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, Job, JobOptions};
+
+struct Software;
+
+impl HardwareVideo for Software {
+    fn requires_hardware_api(&self) -> bool {
+        true
+    }
+
+    fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        Ok(Box::new(Software))
+    }
+}
+
+impl HardwareJob for Software {
+    fn on_hardware(&self) -> bool {
+        false
+    }
+    fn description(&self) -> String {
+        "software".into()
+    }
+    fn codec_config(&self) -> &[u8] {
+        panic!("strict admission must precede codec setup")
+    }
+    fn reorder(&self) -> u32 {
+        0
+    }
+    fn submit(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> crate::Result<()> {
+        unreachable!()
+    }
+    fn take_packets(&mut self) -> crate::Result<Vec<HardwarePacket>> {
+        unreachable!()
+    }
+    fn finish(&mut self) -> crate::Result<Vec<HardwarePacket>> {
+        unreachable!()
+    }
+    fn reject(&mut self, _: &str) {}
+}
 
 struct Probe {
     automatic: bool,
+    required: bool,
     opens: AtomicUsize,
 }
 
 impl HardwareVideo for Probe {
+    fn requires_hardware_api(&self) -> bool {
+        self.required
+    }
+
     fn fallback_history(&self) -> bool {
         true
     }
@@ -44,7 +86,7 @@ fn only_an_exact_complete_history_bypasses_automatic_provider_startup() {
         output.codec.rate_control = RateControlMode::Bitrate;
         output.keyframe_interval = 4;
         output.audio = AudioOutput::Off;
-        let run = |project: &Project, hardware: Option<&dyn HardwareVideo>, budget| {
+        let attempt = |project: &Project, hardware: Option<&dyn HardwareVideo>, budget| {
             let job = Job {
                 project,
                 footage: &NoFootage,
@@ -58,12 +100,13 @@ fn only_an_exact_complete_history_bypasses_automatic_provider_startup() {
                 nested_switches: true,
                 options: JobOptions { strict_footage: true, kept: Some(&cache), hardware, cache_budget: budget, ..Default::default() },
             };
-            let report = block_on(crate::export_continuous_spill_async(&job, &mut |_| true)).unwrap();
+            let result = block_on(crate::export_continuous_spill_async(&job, &mut |_| true));
             cache.flush();
-            report.timing
+            result.map(|report| report.timing)
         };
-        let auto = Probe { automatic: true, opens: AtomicUsize::new(0) };
-        let explicit = Probe { automatic: false, opens: AtomicUsize::new(0) };
+        let run = |project: &Project, hardware: Option<&dyn HardwareVideo>, budget| attempt(project, hardware, budget).unwrap();
+        let auto = Probe { automatic: true, required: false, opens: AtomicUsize::new(0) };
+        let explicit = Probe { automatic: false, required: false, opens: AtomicUsize::new(0) };
         assert_eq!(run(&project, None, None).reused_frames, 0);
         let reference = std::fs::read(&path).unwrap();
         for budget in [None, Some(1)] {
@@ -73,6 +116,16 @@ fn only_an_exact_complete_history_bypasses_automatic_provider_startup() {
             assert_eq!(auto.opens.load(Ordering::Relaxed), 0);
             assert!(std::fs::read(&path).unwrap() == reference);
         }
+        // A strict request wins even if a wrapper also advertises automatic history.
+        let required = Probe { automatic: true, required: true, opens: AtomicUsize::new(0) };
+        std::fs::write(&path, b"previous delivery").unwrap();
+        let error = attempt(&project, Some(&required), None).unwrap_err();
+        assert!(error.to_string().contains("test provider"), "{error}");
+        assert_eq!(required.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous delivery");
+        let error = attempt(&project, Some(&Software), None).unwrap_err();
+        assert!(error.to_string().contains("provider did not confirm a hardware API"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous delivery");
         run(&project, Some(&explicit), None);
         assert_eq!(explicit.opens.load(Ordering::Relaxed), 1);
         let mut edited = project.clone();
