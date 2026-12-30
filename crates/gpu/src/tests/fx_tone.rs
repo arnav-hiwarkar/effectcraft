@@ -488,10 +488,12 @@ fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
                 }
                 s.effect(&mut layer, id, params);
                 s.push(layer);
-                let render = |equalize, auto_grade| {
+                let render = |flags| {
                     let mut ctx = g.ctx.without_kernel("grade_chain");
-                    ctx.equalize_input = equalize;
-                    ctx.auto_grade_input = auto_grade;
+                    if let Some((equalize, auto_grade)) = flags {
+                        ctx.equalize_input = equalize;
+                        ctx.auto_grade_input = auto_grade;
+                    }
                     ctx.placement = crate::placement::Placement::from_flags(Some(std::ffi::OsStr::new("1")), None);
                     let device = crate::Gpu::from_context(ctx);
                     let r = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
@@ -499,15 +501,23 @@ fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
                     (image, device.ctx.transfer_stats(), device.ctx.placement_stats().unwrap())
                 };
                 let equalize = id == "ec.color.equalize";
-                let (reference, before, baseline) = render(false, false);
+                let (reference, before, baseline) = render(Some((false, false)));
                 if !edited && !isolated {
-                    let (control, transfers, placement) = render(!equalize, equalize);
+                    let (control, transfers, placement) = render(Some((!equalize, equalize)));
                     assert_eq!(control, reference);
                     assert_eq!(transfers, before);
                     assert_eq!(placement, baseline);
                 }
-                let (observed, after, trial) = render(equalize, !equalize);
+                let (observed, after, trial) = render(Some((equalize, !equalize)));
                 assert_eq!(observed, reference);
+                // Exercise device creation and context cloning without overriding either switch.
+                if !edited && depth == BitDepth::Bpc16 {
+                    let key = if equalize { "EFFECTCRAFT_GPU_EQUALIZE_INPUT" } else { "EFFECTCRAFT_GPU_AUTO_GRADE_INPUT" };
+                    let enabled = std::env::var_os(key).is_some_and(|v| v == "1");
+                    let (actual, transfers, placement) = render(None);
+                    assert_eq!(actual, reference);
+                    assert_eq!((&transfers, &placement), if enabled { (&after, &trial) } else { (&before, &baseline) });
+                }
                 // Unquantized footage uses the shared picture path, bypassing upload_buf.
                 if edited || (depth == BitDepth::Bpc32 && !solid) {
                     assert_eq!(trial, baseline);
