@@ -616,7 +616,9 @@ labels the guard review as static. The screen reports measured CPU samples
 only. The 5× cold target, full GPU and best hardware scenarios remain
 modelled pending separate physical validation. Five alternating
 pairs per smoke case include fresh process and whole export clocks,
-CPU, peak RSS, size and platform counters. Any missing pair, invalid
+CPU, peak RSS, size and platform counters. Peak KiB and file bytes must
+be positive integers. A file match requires one byte count across all
+repetitions of both arms, even if stock is smaller. Any missing pair, invalid
 counter, changed frame or file, single paired size or RSS increase, or
 median paired export or process time ratio above 1 (stock/base) blocks
 the screen. Linux swap or over 3% steal also blocks it. Investigate noise
