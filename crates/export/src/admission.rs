@@ -258,15 +258,17 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     let limit = crate::peak::batch_budget(limit);
     // Retained caches may already own stage credits. Debit only RESERVED,
     // sampling before its lock, and keep the original stage ceiling.
-    let flag = (!cfg!(target_arch = "wasm32") && requested > 1 && !cost.remux && budget < usize::MAX as u64)
-        .then(|| std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR"))
-        .flatten();
+    let flag = (!cfg!(target_arch = "wasm32") && requested > 1 && !cost.remux).then(|| std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR")).flatten();
     // Even a smaller PNG reservation can enable display packets in a
     // concurrent VP9 export by freeing space in RESERVED.
     let enabled = flag.as_deref() == Some(std::ffi::OsStr::new("1"));
     let screen = enabled && vp9_screen_enabled();
+    let unlimited = budget == usize::MAX as u64;
     let shared = if screen {
         log::info!(target: "effectcraft_export", "{}: memory governor declined for VP9 screen mode", job.options.label);
+        limit
+    } else if enabled && unlimited {
+        log::info!(target: "effectcraft_export", "{}: memory governor declined for unlimited session budget", job.options.label);
         limit
     } else {
         governor::limit(flag.as_deref(), limit, budget, || accountant.total() as u64)
@@ -278,7 +280,7 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     // must still use the original group even under memory pressure.
     let window =
         if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, shared, frame, requested, job.output.format.is_movie()) };
-    if enabled && !screen && window.progress_exception {
+    if enabled && !screen && !unlimited && window.progress_exception {
         log::info!(target: "effectcraft_export", "{}: memory governor used one-frame progress exception ({frame} estimated bytes exceed remaining shared room)", job.options.label);
     }
     #[cfg(not(target_arch = "wasm32"))]
