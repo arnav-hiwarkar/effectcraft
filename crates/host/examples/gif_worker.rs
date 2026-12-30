@@ -89,13 +89,15 @@ mod native {
         for seq in 0u64.. {
             let (command, _) = receive(&mut input, seq, true, 0)?;
             if command == STOP {
-                let at = s.render_progress().ok_or("missing pause")?.done;
                 if !s.stop_render() {
                     return Err("stop refused".into());
                 }
                 while s.is_rendering() {
                     thread::sleep(Duration::from_millis(1));
                 }
+                // Cancellation can advance to another checkpoint. Read the final
+                // count before poll_render removes the job so STOPPED exposes drift.
+                let at = s.render_progress().ok_or("missing final render progress")?.done;
                 s.poll_render();
                 if !matches!(s.project.render_queue.last().map(|item| &item.status), Some(RenderStatus::UserStopped)) {
                     return Err("stop failed".into());
