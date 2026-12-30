@@ -64,6 +64,32 @@ Shared frame reuse reservations take retain credits once per owner, so
 sharing a seed or replacing a slot keeps the charge until the last reference
 drops. Cache accounting and existing per-feature caps still apply.
 
+### Cache headroom at dispatch
+
+Native exports can set `EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR=1` independently
+of stage credits. It defaults off. Before reserving a multi-frame render
+window with a finite session budget, sample the registered cache bytes.
+Limit shared render reservations to the smaller of the existing ceiling
+and the session budget left after that sample. Log any reduction. For
+example, with 384 MiB cached under a 512 MiB budget, 128 MiB remains for
+all render windows. A lower free-memory ceiling already reflects those
+caches. Retained buffers can also hold stage credits, so the stage pool
+keeps its existing ceiling.
+
+This snapshot cannot bound later cache growth or RSS. The one-frame
+progress exception still applies even when caches exceed the budget.
+Remux and single-frame requests skip the sample. With the process-wide
+`EFFECTCRAFT_VP9_SCREEN=1` switch enabled, every native multi-frame render
+declines cache headroom and logs the conflict when both flags are set.
+Even a smaller PNG reservation can free enough shared capacity to enable
+VP9 display packets for repeated colour or lossless alpha frames in a
+concurrent export. The existing memory and scratch limits still apply.
+
+With screen mode off, a narrower window may reduce overlap for the whole
+export even if the caches empty soon after.
+
+### Stage estimates
+
 The window splits the float estimate between source and composition,
 prices conversion, encoder input and pending output at four channels
 rounded up to whole bytes per sample, and allows one extra delayed input
