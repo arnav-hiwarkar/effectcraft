@@ -36,6 +36,9 @@ _SOFTWARE_COUNTERS = re.compile(
 )
 
 
+_CALIBRATION_MISS = "no matching hardware quality calibration"
+
+
 def stale_refusal(row, api):
     marker = ", built-in software encoder (hardware encoding was not used: "
     label = row.get("encoder")
@@ -43,7 +46,7 @@ def stale_refusal(row, api):
             or label.count(marker) != 1):
         return False
     prefix, _, detail = label.partition(marker)
-    cause = "no matching hardware quality calibration"
+    cause = _CALIBRATION_MISS
     # VT wraps the common refusal inside its prepared-settings diagnostic.
     if api.casefold() == "videotoolbox":
         cause = f"VT rate v1 probe or prepared settings unconfirmed ({cause})"
@@ -118,7 +121,27 @@ def calibration_coverage(job, records, quality):
                 candidate_kbps=rates, excluded_kbps=sorted(set(sweep.keys) - set(rates)))
 
 
-def check_prior(path, point, controls):
+def verified_routes(controls, runs, captured_runs, version):
+    # Called only for pinned evidence and confirmed replay. The forced probe
+    # belongs to the original capture, never to installed Auto discovery.
+    def route(arm, count):
+        control = controls["head" if arm in ("hardware", "auto") else "base"]
+        choice = "OpenDeclined" if arm == "stale" else control["choice"]
+        result = dict(choice=choice, runs=count, movie_sha256=control["movie_sha256"])
+        if version == 2:
+            result.update(requested="auto" if arm == "stale" else arm,
+                          actual="external" if control["probe"] is not None else "software",
+                          source="capture" if arm == "hardware" else "installed",
+                          fallback_reason=_CALIBRATION_MISS if arm == "stale" else None)
+        return result
+
+    routes = dict(software=route("software", runs), auto=route("auto", runs), stale=route("stale", 1))
+    if version == 2:
+        routes["hardware"] = route("hardware", captured_runs)
+    return routes
+
+
+def check_prior(path, point, controls, captured_runs):
     # A prior footer is an expectation, never authority to select a helper,
     # install a table or carry a speed verdict into a fresh run.
     with path.open() as prior:
@@ -134,16 +157,21 @@ def check_prior(path, point, controls):
     if screen not in ("unmeasured", "pass", "hold"):
         raise ValueError("unknown calibration speed screen")
     runs = 1 if screen == "unmeasured" else ORDER.count("head")
-    routes = previous.get("routes")
-    if not isinstance(routes, dict) or set(routes) != {"software", "auto", "stale"}:
-        raise ValueError("missing calibration routes")
-    for arm, route in routes.items():
-        control = controls["head" if arm == "auto" else "base"]
-        choice = "OpenDeclined" if arm == "stale" else control["choice"]
-        if (not isinstance(route, dict) or route.get("choice") != choice
-                or route.get("runs") != (1 if arm == "stale" else runs)
-                or route.get("movie_sha256") != control["movie_sha256"]):
-            raise ValueError(f"{arm}: prior route differs from scored evidence")
+    version = previous.get("version")
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("unknown calibration receipt version")
+    expected = verified_routes(controls, runs, captured_runs, version)
+    # JSON booleans compare equal to integer counts in Python.
+    def matches(field, value):
+        return json.dumps(previous.get(field), sort_keys=True) == json.dumps(value, sort_keys=True)
+
+    if not matches("routes", expected):
+        raise ValueError("prior routes differ from scored evidence")
+    # Early v1 receipts predate decline counters. Any supplied counts must
+    # agree with a completed replay, including exactly one negative control.
+    if version == 2 or "declines" in previous:
+        if not matches("declines", dict(auto=0, stale=1)):
+            raise ValueError("missing or conflicting calibration decline counts")
 
 
 def audit(args):
@@ -175,13 +203,13 @@ def audit(args):
     coverage = calibration_coverage(job, records, table["quality"])
     if args.kbps not in coverage["candidate_kbps"]:
         raise ValueError("operating point absent from this device's candidate")
-    point = dict(version=1, cohort_sha256=args.sha256, candidate_sha256=candidate_hash,
+    point = dict(cohort_sha256=args.sha256, candidate_sha256=candidate_hash,
                  helper_sha256=identity["binaries"]["helper"], api=identity["api"],
                  generation=identity["generation"], key=key, scene=args.scene,
                  workload=dict(codec=job.codec, bit_depth=8, width=job.size[0], height=job.size[1],
                                frames=job.frames, kbps=args.kbps))
     if args.replay_calibration:
-        check_prior(args.replay_calibration, point, controls)
+        check_prior(args.replay_calibration, point, controls, len(captured["head"]))
     exe, project = args.executable.resolve(), args.project.resolve()
     env = os.environ.copy()
     for name in ("EFFECTCRAFT_HW_PAIR_V1", "EFFECTCRAFT_HW_PAIR_GENERATION", "EFFECTCRAFT_AUTO_HARDWARE"):
@@ -229,12 +257,9 @@ def audit(args):
         pinned(index, args.sha256)
         result = decision_table(captured, replay) if args.measure else {}
         if args.calibration_receipt:
-            routes = {}
-            for arm, runs in replay.items():
-                control = controls["head" if arm == "auto" else "base"]
-                routes[arm] = dict(choice=runs[0]["choice"], runs=len(runs), movie_sha256=control["movie_sha256"])
+            routes = verified_routes(controls, len(replay["auto"]), len(captured["head"]), version=2)
             result["calibration_receipt"] = dict(
-                **point, routes=routes, declines=declines,
+                version=2, **point, routes=routes, declines=declines,
                 speed_screen=("hold" if result["hold"] else "pass") if args.measure else "unmeasured",
             )
         emit(complete=True, route_verified=True, calibration_coverage=coverage, **result)
