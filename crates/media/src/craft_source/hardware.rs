@@ -6,6 +6,8 @@ mod prefetch;
 mod process;
 mod scrub;
 mod seek;
+#[cfg(test)]
+mod surface;
 
 use std::io::{self, Cursor};
 use std::sync::Arc;
