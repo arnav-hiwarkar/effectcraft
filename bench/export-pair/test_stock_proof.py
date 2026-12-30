@@ -34,6 +34,16 @@ class StockProof(unittest.TestCase):
         cases = proof.screen(self.rows + other, run.SMOKE[:2], self.hashes, False)
         self.assertFalse(any(case["blockers"] for case in cases))
 
+        # Both mutations preserve every case's internal arm and pair order.
+        for fault, rows in {
+            "reversed blocks": other + self.rows,
+            "split first pair": self.rows[:1] + other + self.rows[1:],
+        }.items():
+            with self.subTest(fault=fault):
+                for result in proof.screen(rows, run.SMOKE[:2], self.hashes, False):
+                    self.assertIn("INVALID_SCHEDULE", result["blockers"])
+                    self.assertFalse(result["medians_base_stock"])
+
         for fault, rows in {
             "last pair reversed": self.rows[:-2] + self.rows[-2:][::-1],
             "fixed order": sorted(self.rows, key=lambda row: (row["rep"], row["binary"])),
