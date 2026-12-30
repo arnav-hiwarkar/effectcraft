@@ -1,0 +1,76 @@
+"""Compare one private H.264 cache history to fresh exports of both picture revisions."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+from run import decode, digest, job_env
+
+
+def compare(label, reference, candidate):
+    expected, actual = reference["pictures"], candidate["pictures"]
+    different = [i for i, (a, b) in enumerate(zip(expected, actual, strict=True)) if a != b]
+    if different:
+        raise ValueError(f"{label}: first mismatch at frame {different[0]} ({len(different)} total)")
+    if reference["sha256"] != candidate["sha256"]:
+        raise ValueError(f"{label}: movie bytes changed with identical pictures")
+
+
+def shadow(binary, seed, revision, comp, size, frames):
+    if frames <= 0:
+        raise ValueError("expected a positive frame count")
+    rows = {}
+    env = job_env(4)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def render(label, project, *, reference=None, repeat=False):
+            movie = root / f"{label}.mp4"
+            command = [binary, "render", "--json", "--project", project, "--comp", comp,
+                       "--format", "h264", "--video-encoder", "software",
+                       "--audio", "off", "--out", movie]
+            if reference is not None:
+                command.extend(["--disk-cache", root / "cache"])
+            receipt = json.loads(subprocess.check_output(command, env=env, timeout=900))
+            item, = receipt["rendered"]
+            timing = item["timing"]
+            hits = timing.get("reused_frames", 0)
+            if item["comp"] != comp or type(timing["frames"]) is not int or timing["frames"] != frames:
+                raise ValueError(f"{label}: unexpected composition or frame count")
+            info, pictures = decode(movie, size, "h264", False)
+            if info["pix_fmt"] != "yuv420p" or len(pictures) != frames:
+                raise ValueError(f"{label}: wrong pixel format or incomplete decode")
+            rows[label] = dict(sha256=digest(movie), reused_frames=hits)
+            result = dict(**rows[label], pictures=pictures)
+            if reference is not None:
+                compare(label, reference, result)
+            if type(hits) is not int or hits != (frames if repeat else 0):
+                raise ValueError(f"{label}: unexpected reuse ({hits})")
+            return result
+
+        original = render("original", seed)
+        render("seed", seed, reference=original)
+        render("repeat", seed, reference=original, repeat=True)
+        fresh = render("fresh", revision)
+        changed = sum(a != b for a, b in zip(original["pictures"], fresh["pictures"], strict=True))
+        if not changed:
+            raise ValueError("no visible picture edit in fresh exports")
+        # Continuous bitrate AVC may replay only a complete history. The edit
+        # must miss even when most inputs match. Its own repeat must hit.
+        render("edit", revision, reference=fresh)
+        render("repeat_edit", revision, reference=fresh, repeat=True)
+    return dict(frames=frames, changed_frames=changed, rows=rows)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("seed", type=Path)
+    parser.add_argument("revision", type=Path)
+    parser.add_argument("--comp", default="Main")
+    parser.add_argument("--size", type=int, nargs=2, required=True, metavar=("WIDTH", "HEIGHT"))
+    parser.add_argument("--frames", type=int, required=True)
+    args = parser.parse_args()
+    print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
+                            args.comp, tuple(args.size), args.frames)))
