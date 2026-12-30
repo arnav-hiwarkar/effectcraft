@@ -74,6 +74,10 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def valid_sha256(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
 def decode(path, geometry, codec, alpha):
     probe = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
@@ -94,7 +98,7 @@ def decode(path, geometry, codec, alpha):
         "-fps_mode", "passthrough", "-threads", "1", "-pix_fmt", pix, "-f", "framehash", "-hash", "sha256", "-",
     ], text=True, timeout=180)
     hashes = [line.split(",")[-1].strip() for line in out.splitlines() if not line.startswith("#")]
-    if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in hashes):
+    if not all(map(valid_sha256, hashes)):
         raise ValueError("invalid decoded frame SHA-256")
     return info, hashes
 

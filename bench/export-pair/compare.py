@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import geometric_mean, median
 import sys
 
-from run import CPU_FIELDS, SWAP_FIELDS, add_suite_args, selected_cases
+from run import CPU_FIELDS, SWAP_FIELDS, add_suite_args, selected_cases, valid_sha256
 
 
 def host_failure(delta):
@@ -50,6 +50,8 @@ def summarize(rows, cases, baseline, candidate, repeat, *, host_counters=False, 
         key = (side, case, row["rep"])
         if key in grouped or not 0 <= row["rep"] < repeat or case not in cases:
             raise ValueError(f"duplicate or unexpected sample {key}")
+        if not valid_sha256(row.get("sha256")):
+            raise ValueError(f"invalid binary SHA-256 for {side}")
         if identities.setdefault(side, row["sha256"]) != row["sha256"]:
             raise ValueError(f"binary changed for {side}")
         thread_counts.add(row["threads"])
@@ -65,6 +67,12 @@ def summarize(rows, cases, baseline, candidate, repeat, *, host_counters=False, 
         all_rows = pairs[0] + pairs[1]
         if any(r is None or "error" in r for r in all_rows):
             yield case, "INCOMPLETE", None
+            continue
+        # Matching placeholders in replayed receipts are not evidence of identity.
+        if any(not valid_sha256(r.get("file_sha256"))
+               or not isinstance(r.get("frames_sha256"), list)
+               or not all(map(valid_sha256, r["frames_sha256"])) for r in all_rows):
+            yield case, "INVALID_DIGEST", None
             continue
         ref = all_rows[0]
         if any(r["video"] != ref["video"] or r["frames_sha256"] != ref["frames_sha256"]
