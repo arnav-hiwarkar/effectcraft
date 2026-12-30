@@ -71,6 +71,16 @@ class StockProof(unittest.TestCase):
             row["size"] = 499.5
         self.assertIn("invalid size", self.blockers())
 
+    def test_one_export_outlasting_its_process_blocks_the_case(self):
+        # Parallel CPU time can exceed process elapsed time on a valid run.
+        self.assertFalse(self.blockers())
+        for row in self.rows[-2:]:
+            with self.subTest(arm=row["binary"]):
+                with patch.dict(row, wall_s=row["process_s"] + 0.01):
+                    result, = proof.screen(self.rows, [self.case], self.hashes, False)
+                    self.assertIn("INVALID_TIMING", result["blockers"])
+                    self.assertFalse(result["medians_base_stock"])
+
     def test_invalid_cpu_or_slower_export(self):
         self.rows[-1]["cpu_s"] = float("nan")
         for row in self.rows[1::2]:

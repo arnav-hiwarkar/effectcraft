@@ -127,6 +127,10 @@ def screen(rows, cases, hashes, mac):
                         or row["rep"] != rep or row["binary"] != expected):
                     status, pairs = "INVALID_SCHEDULE", None
                     break
+        # run.measure brackets the entire child lifetime, including the
+        # export clock. Check each job before medians can hide a bad sample.
+        if pairs is not None and any(row["wall_s"] > row["process_s"] for row in captured[case]):
+            status, pairs = "INVALID_TIMING", None
         reasons = [] if status == "FILE_MATCH" else [status]
         metrics = {}
         if pairs is not None:
