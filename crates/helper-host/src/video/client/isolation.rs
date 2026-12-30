@@ -12,6 +12,8 @@ use crate::blocklist;
 #[cfg(target_os = "linux")]
 mod drm;
 
+mod policy;
+
 pub(super) fn setting(cmd: &Command, name: &str) -> Option<OsString> {
     match cmd.get_envs().find(|(key, _)| *key == name) {
         Some((_, value)) => value.map(OsString::from),
@@ -101,15 +103,25 @@ impl Adapter {
         };
         #[cfg(not(target_os = "linux"))]
         let (identified, physical) = (true, None);
-        let block_id = format!("{BLOCK_ID}-device-{:016x}", key.finish());
+        let device_key = key.finish();
+        let block_id = format!("{BLOCK_ID}-device-{device_key:016x}");
+        let policy = std::env::var_os("EFFECTCRAFT_HW_PROBE_POLICY");
         if blocklist::video_blocked(&block_id) {
+            if policy.is_some() {
+                policy::receipt(device_key, None, "device_blocked");
+            }
             return Err(VideoError::DeviceBlocked);
         }
         // Include advertised capabilities and the entire wire plan, including
         // layout, colour and optional controls. Only the job number is transient.
         self.settings.hash(&mut key);
         serde_json::to_vec(&(device, open)).map_err(|e| VideoError::Request(e.to_string()))?.hash(&mut key);
-        let plan = probe_ticket(&device.api, physical, key.finish(), budget)?;
+        let plan_key = key.finish();
+        let ticket = || probe_ticket(&device.api, physical, plan_key, budget);
+        let plan = match policy {
+            None => ticket(),
+            Some(value) => policy::check(&value, device_key, plan_key, ticket),
+        }?;
         Ok(Probe { block_id, plan, physical, settings: identified.then_some(key.finish()) })
     }
 }
