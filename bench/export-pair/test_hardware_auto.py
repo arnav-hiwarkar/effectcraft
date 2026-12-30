@@ -14,12 +14,17 @@ class AutoReplay(unittest.TestCase):
     def setUp(self):
         self.key = "0000000000000010"
         self.cpu = dict(choice="BuiltInDefault", frames=30, renderer_identity="cpu",
-                        probe=None, calibration_key=None)
-        self.hw = dict(self.cpu, choice="LiveProbeAccepted", calibration_key=self.key,
+                        probe=None, calibration_key=None,
+                        encoder="HEVC, profile Main, 500 kbps, built-in software encoder (not a hardware encoder)")
+        self.hw = dict(self.cpu, encoder=("HEVC, profile Main, 500 kbps, external encoder (hardware execution unverified): "
+                                         "NVENC (helper reported forced IDR, 3 checked packets, device #1), "
+                                         "VBR request 500 kbps, verified"),
+                       choice="LiveProbeAccepted", calibration_key=self.key,
                        probe=dict(pair_key=16, checked_packets=3))
         self.stale = dict(self.cpu, choice="OpenDeclined", encoder=(
-            "HEVC, built-in software encoder (hardware encoding was not used: "
+            "HEVC, profile Main, 500 kbps, built-in software encoder (hardware encoding was not used: "
             "NVENC no matching hardware quality calibration)"))
+        self.stale["encoder_report"] = self.stale["encoder"]
 
     def test_decline_must_have_the_expected_cause_and_software_output(self):
         expected = dict(self.cpu, movie_sha256="sw")
@@ -34,13 +39,14 @@ class AutoReplay(unittest.TestCase):
 
     def test_stale_prefix_must_describe_only_software_settings(self):
         expected = dict(self.cpu, movie_sha256="sw")
-        suffix = self.stale["encoder"].removeprefix("HEVC")
-        for prefix in ("H.264, 8000 kbps", "HEVC (H.265), profile Main, 5000 kbps",
-                       "HEVC (H.265), profile Main 10, constant quality 75"):
+        suffix = self.stale["encoder"].removeprefix("HEVC, profile Main, 500 kbps")
+        for prefix, rate in (("H.264, 8000 kbps", 8000), ("HEVC (H.265), profile Main, 5000 kbps", 5000)):
             label = prefix + suffix + ", 30 direct CPU row packs"
             confirm("stale", dict(self.stale, encoder=label, encoder_report=label),
-                    expected, self.key, "sw", "nvenc", 500)
-        for prefix in ("HEVC, external encoder (hardware execution unverified): QSV "
+                    dict(expected, encoder=prefix + ", built-in software encoder (not a hardware encoder)"),
+                    self.key, "sw", "nvenc", rate)
+        for prefix in ("HEVC (H.265), profile Main 10, constant quality 75",
+                       "HEVC, profile Main, 500 kbps, external encoder (hardware execution unverified): QSV "
                        "(helper reported forced IDR, 3 checked packets)",
                        "HEVC, QSV", "H.264, 8000 kbps, built-in software encoder"):
             label = prefix + suffix
@@ -58,17 +64,18 @@ class AutoReplay(unittest.TestCase):
                 label = label.replace(cause, nested)
             with self.subTest(api=api):
                 for suffix in ("", ", 30 direct CPU row packs", ", 4 exact CPU preview lookup hits, 26 direct CPU row packs"):
-                    confirm("stale", dict(self.stale, encoder=label + suffix), expected, self.key, "sw", api, 500)
+                    confirm("stale", dict(self.stale, encoder=label + suffix, encoder_report=label + suffix), expected, self.key, "sw", api, 500)
                 for bad in (label[:-1], label + ")", label + ", QSV busy)", label + label,
                             label.replace(cause, "busy"), label + ", 30 direct CPU row packs, AMF busy",
                             label.replace(cause, cause + ", QSV busy")):
                     with self.assertRaises(ValueError, msg=bad):
-                        confirm("stale", dict(self.stale, encoder=bad), expected, self.key, "sw", api, 500)
+                        confirm("stale", dict(self.stale, encoder=bad, encoder_report=bad), expected, self.key, "sw", api, 500)
                 with self.assertRaises(ValueError):
                     confirm("stale", dict(self.stale, encoder=label, encoder_report=label + ", QSV busy"),
                             expected, self.key, "sw", api, 500)
         with self.assertRaises(ValueError):
-            confirm("stale", dict(self.stale, encoder=self.stale["encoder"].replace(cause, nested)),
+            confirm("stale", dict(self.stale, encoder=self.stale["encoder"].replace(cause, nested),
+                                  encoder_report=self.stale["encoder"].replace(cause, nested)),
                     expected, self.key, "sw", "nvenc", 500)
 
     def test_provider_drift_cannot_reuse_a_good_movie(self):
@@ -80,17 +87,16 @@ class AutoReplay(unittest.TestCase):
 
     def test_installed_reports_must_agree_even_with_identical_keys_and_bytes(self):
         marker = ", automatic selection with installed BD-rate calibration"
-        bridge = ("HEVC, external encoder (hardware execution unverified): NVENC "
-                  "(helper reported forced IDR, 3 checked packets, device #1), VBR request 500 kbps, verified")
+        bridge = self.hw["encoder"]
         for arm, control in (("software", self.cpu), ("auto", self.hw)):
             expected = dict(control, movie_sha256="same")
             for label in (None, self.stale["encoder"], bridge.replace("NVENC", "QSV") + marker,
-                          bridge, bridge + marker * 2, bridge.replace("500", "501") + marker):
+                          bridge, bridge + marker * 2, bridge.replace("request 500", "request 501") + marker):
                 with self.subTest(arm=arm, label=label), self.assertRaises(ValueError):
                     confirm(arm, dict(control, encoder=label, encoder_report=label),
                             expected, self.key, "same", "nvenc", 500)
 
-        software = "HEVC, profile Main, 500 kbps, built-in software encoder (not a hardware encoder)"
+        software = self.cpu["encoder"]
         for arm, control, label in (("software", self.cpu, software), ("auto", self.hw, bridge + marker)):
             expected = dict(control, movie_sha256="same")
             for report in (None, label + " rejected", label.replace("500", "501")):
@@ -106,20 +112,57 @@ class AutoReplay(unittest.TestCase):
                 confirm("software", dict(self.cpu, encoder=bad, encoder_report=bad),
                         dict(self.cpu, movie_sha256="same"), self.key, "same", "nvenc", 500)
 
+    def test_replay_binds_settings_and_raw_report_to_scored_run(self):
+        marker = ", automatic selection with installed BD-rate calibration"
+        for arm, control, label in (("software", self.cpu, self.cpu["encoder"]),
+                                    ("stale", self.cpu, self.stale["encoder"]),
+                                    ("auto", self.hw, self.hw["encoder"] + marker)):
+            expected = dict(control, movie_sha256="same")
+            row = self.stale if arm == "stale" else control
+            for bad in (label.replace("500 kbps", "501 kbps", 1), label.replace("HEVC, profile Main", "H.264"),
+                        label.replace(", profile Main, 500 kbps", "")):
+                with self.subTest(arm=arm, bad=bad), self.assertRaises(ValueError):
+                    confirm(arm, dict(row, encoder=bad, encoder_report=bad), expected, self.key, "same", "nvenc", 500)
+            refusal = ", hardware encoding was not used: NVENC busy"
+            with self.subTest(arm=arm), self.assertRaises(ValueError):
+                confirm(arm, dict(row, encoder=label, encoder_report=label + refusal),
+                        expected, self.key, "same", "nvenc", 500)
+
     def test_auto_accepts_normalized_counters_but_requires_live_vt_readback(self):
         marker = ", automatic selection with installed BD-rate calibration"
-        qsv = ("HEVC, external encoder (hardware execution unverified): QSV "
+        qsv = ("HEVC, profile Main, 500 kbps, external encoder (hardware execution unverified): QSV "
                "(helper reported forced IDR, 3 checked packets, device #1), CBR request 500 kbps"
                + marker + ", AMF/QSV helper reported 30 inputs")
         row = dict(self.hw, encoder=qsv, encoder_report=qsv + ", 3 reads ahead, write waits 12 ns, host slot waits 2 (18 ns)")
         confirm("auto", row, dict(row, movie_sha256="same"), self.key, "same", "qsv", 500)
 
-        vt = ("HEVC, hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared {}), "
+        full = row["encoder_report"].replace(", write waits", ", 2 writes ready, 1 dependent waits, 0 spare refusals, write waits")
+        confirm("auto", dict(row, encoder_report=full), dict(row, movie_sha256="same"), self.key, "same", "qsv", 500)
+        with self.assertRaises(ValueError):
+            confirm("auto", dict(row, encoder_report=row["encoder_report"] + ", QSV busy"),
+                    dict(row, movie_sha256="same"), self.key, "same", "qsv", 500)
+
+        vt = ("HEVC, profile Main, 500 kbps, hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared {}), "
               "VT rate and timing read back at open") + marker
         row = dict(self.hw, choice="PreparedSettingsAccepted", probe=dict(pair_key=16, checked_packets=None),
                    encoder=vt + ", VT helper reported auto depth cap 4",
-                   encoder_report=vt + ", VT helper reported auto depth 2/4 (trial), peak pending 2")
+                   encoder_report=vt + ", VT helper reported auto depth 2/4 (trial), peak pending 2, submit 123 ns, host slot waits 2 (18 ns)")
         confirm("auto", row, dict(row, movie_sha256="same"), self.key, "same", "VideoToolbox", 500)
+
+        full = row["encoder_report"].replace(
+            ", host slot waits", ", forced 0 (0 ns), pool prefix 0 full 0 (0 ns), tail 1 (12 ns),"
+            " 2 windows, last depth 2 at 30.000 fps, baseline 29.000 fps, host slot waits")
+        full += (", VT helper reported 30 fresh inputs (30 planar), 0 repeats, 60 B read from slots,"
+                 " 0 B copied to scratch, 0 B repacked, fill 5 ns")
+        confirm("auto", dict(row, encoder_report=full), dict(row, movie_sha256="same"),
+                self.key, "same", "VideoToolbox", 500)
+        fixed = dict(row, encoder=vt + ", VT helper reported fixed depth 4/4",
+                     encoder_report=row["encoder_report"].replace("auto depth 2/4 (trial)", "fixed depth 4/4"))
+        confirm("auto", fixed, dict(row, movie_sha256="same"), self.key, "same", "VideoToolbox", 500)
+        for bad in (row["encoder_report"].replace("2/4", "2/8"), row["encoder_report"] + ", VT busy"):
+            with self.assertRaises(ValueError):
+                confirm("auto", dict(row, encoder_report=bad), dict(row, movie_sha256="same"),
+                        self.key, "same", "VideoToolbox", 500)
 
         unverified = vt.replace("VT rate and timing read back at open", "no VT property audit")
         with self.assertRaises(ValueError):
@@ -199,8 +242,8 @@ class AutoReplay(unittest.TestCase):
             auto_seconds = 1
             auto_movie = "head"
 
-            software = "HEVC, built-in software encoder (not a hardware encoder)"
-            automatic = ("HEVC, external encoder (hardware execution unverified): NVENC "
+            software = self.cpu["encoder"]
+            automatic = ("HEVC, profile Main, 500 kbps, external encoder (hardware execution unverified): NVENC "
                          "(helper reported forced IDR, 3 checked packets, device #1), VBR request 500 kbps,"
                          " automatic selection with installed BD-rate calibration")
 

@@ -53,8 +53,8 @@ class DeferredEvidence(unittest.TestCase):
         from argparse import Namespace
         from hardware_rd import verify_pair
 
-        args = Namespace(frames=30, adapter="nvenc-probe")
-        label = ("HEVC, external encoder (hardware execution unverified): NVENC "
+        args = Namespace(frames=30, codec="hevc", adapter="nvenc-probe")
+        label = ("HEVC, profile Main, 100 kbps, external encoder (hardware execution unverified): NVENC "
                  "(helper reported forced IDR, 3 checked packets, device #1), VBR request 100 kbps,")
         row = dict(index=1, frames=30, renderer_identity="cpu", wall_us=1, encoder=label, encoder_report=label,
                    choice="LiveProbeAccepted", probe={"checked_packets": 3})
@@ -62,7 +62,7 @@ class DeferredEvidence(unittest.TestCase):
         for api, count in (("QSV", 4), ("NVENC", 7), ("VAAPI", 3), ("MF", 3), ("AMF", 3), ("D3D12VA", 3)):
             actual = label.replace("NVENC", api).replace("3 checked", f"{count} checked")
             run = dict(row, encoder=actual, encoder_report=actual, probe={"checked_packets": count})
-            verify_pair(run, "head", 1, Namespace(frames=30, adapter=f"{api.lower()}-probe"), "cpu", 100, None)
+            verify_pair(run, "head", 1, Namespace(frames=30, codec="hevc", adapter=f"{api.lower()}-probe"), "cpu", 100, None)
         # Host reports the live probe and may repeat the request in its summary.
         for mode in ("VBR", "CBR"):
             live = label.replace("VBR", mode)
@@ -70,7 +70,8 @@ class DeferredEvidence(unittest.TestCase):
                            " driver controls unverified, bitrate request 100 kbps,"):
                 verify_pair(dict(row, encoder=live + suffix, encoder_report=live + suffix),
                             "head", 1, args, "cpu", 100, None)
-        for bad in (label.replace("100 kbps", "200 kbps"), label.partition("VBR")[0],
+        for bad in (label.replace("request 100", "request 200"), label.replace("100", "101", 1),
+                    label.replace("HEVC, profile Main", "H.264"), label.partition("VBR")[0],
                     label + " VBR request 200 kbps,", label + " CBR request 100 kbps,"):
             with self.subTest(report=bad), self.assertRaises(ValueError):
                 verify_pair(dict(row, encoder=bad, encoder_report=bad), "head", 1, args, "cpu", 100, None)
@@ -110,10 +111,11 @@ class DeferredEvidence(unittest.TestCase):
         def fake_export(command, timeout, env=None):
             control = command[1] == "--control"
             Path(command[5]).write_bytes(command[1].encode())
-            label = ("HEVC, built-in software encoder (not a hardware encoder)" if control else
-                     'HEVC, hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared {})')
+            label = f"HEVC, profile Main, {command[-1]} kbps, " + (
+                "built-in software encoder (not a hardware encoder)" if control else
+                'hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared {})')
             identity = label if control else label + ", VT helper reported auto depth cap 4"
-            report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2"
+            report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2, submit 123 ns, host slot waits 2 (18 ns)"
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=identity, encoder_report=report,
                                    choice="BuiltInDefault" if control else "PreparedSettingsAccepted",
                                    probe=None if control else {"pair_key": 3, "checked_packets": None},
@@ -219,7 +221,7 @@ class WindowsComparison(unittest.TestCase):
             api = command[2].split("-")[0].upper()
             mode = env["EFFECTCRAFT_HW_RATE"].upper()
             Path(command[5]).write_bytes(api.encode())
-            label = (f"HEVC, external encoder (hardware execution unverified): {api} "
+            label = (f"HEVC, profile Main, {command[-1]} kbps, external encoder (hardware execution unverified): {api} "
                      f"(helper reported forced IDR, 3 checked packets, device #1), {mode} request {command[-1]} kbps,")
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=label, encoder_report=label,
                                    choice="LiveProbeAccepted", probe={"pair_key": 3, "checked_packets": 3}))

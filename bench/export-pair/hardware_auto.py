@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from hardware_corpus import ADAPTERS, Cohort, admitted_rates, scenes
-from hardware_rd import ORDER, block_speedups, read_capture, software_detail, verify_encoder, verify_software
+from hardware_rd import ORDER, block_speedups, read_capture, reported_codec, software_detail, verify_encoder, verify_software
 from hardware_table import pinned
 from run import digest
 
@@ -19,7 +19,7 @@ _CALIBRATION_MISS = "no matching hardware quality calibration"
 
 def stale_refusal(row, api):
     label = row.get("encoder")
-    if row.get("encoder_report", label) != label:
+    if row.get("encoder_report") != label:
         return False
     detail = software_detail(label)
     cause = _CALIBRATION_MISS
@@ -42,6 +42,8 @@ def confirm(arm, row, expected, key, movie_hash, api, target):
     elif (arm != "stale" or row["choice"] != "OpenDeclined" or row["probe"] is not None
           or row["calibration_key"] is not None or not stale_refusal(row, api)):
         raise ValueError(f"software fallback did not establish a {api} calibration rejection")
+    if reported_codec(row, target) != reported_codec(expected, target):
+        raise ValueError(f"{arm}: encoder codec differs from scored evidence")
     if movie_hash != expected["movie_sha256"]:
         raise ValueError(f"{arm}: bytes differ from scored evidence, require independent review")
 

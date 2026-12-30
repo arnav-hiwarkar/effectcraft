@@ -197,6 +197,8 @@ def verify_pair(row, arm, index, args, renderer, target, native):
     if renderer == "none was needed":
         raise ValueError("unexpected passthrough")
 
+    if reported_codec(row, target) != args.codec:
+        raise ValueError("encoder settings differ from capture codec")
     if arm == "base" and native is None:
         verify_software(row)
         return
@@ -207,17 +209,25 @@ def verify_pair(row, arm, index, args, renderer, target, native):
 _AUTO_SELECTION = "automatic selection with installed BD-rate calibration"
 
 
-# AVC and HEVC settings from export::pipeline::describe_encoder.
-# Accept short codec labels too, but never an additional route or provider.
-_SOFTWARE_PREFIX = re.compile(
-    r"H\.264(?:, [0-9]+ kbps)?"
-    r"|HEVC(?: \(H\.265\))?(?:, profile Main(?: 10)?, (?:[0-9]+ kbps|constant quality [0-9]+))?"
+# hardware_export scores 8-bit bitrate runs. Require describe_encoder's
+# settings immediately before the route, independently of bridge requests.
+_SETTINGS = re.compile(
+    r"(?:(H\.264)|HEVC(?: \(H\.265\))?, profile Main), ([0-9]+) kbps, "
+    r"(?=built-in software encoder \(|hardware encoder: |external encoder \()"
 )
+
+
+def reported_codec(row, target):
+    label = row.get("encoder")
+    settings = isinstance(label, str) and _SETTINGS.match(label)
+    if not settings or settings[2] != str(target):
+        raise ValueError("missing or wrong encoder settings for target bitrate")
+    return "h264" if settings[1] else "hevc"
 
 
 # hardware_export rejects reused frames and emits the entire software label.
 # Keep these counters in export::pipeline order. Unknown suffixes need review.
-_SOFTWARE_COUNTERS = re.compile(
+_PIPELINE_COUNTERS = re.compile(
     r"(?:, [0-9]+ exact CPU preview lookup hits)?"
     r"(?:, [0-9]+ cached inputs re-encoded)?"
     r"(?:, [0-9]+ direct CPU row packs)?"
@@ -232,9 +242,12 @@ def software_detail(label):
     """Extract only the route inside the software label, excluding settings and counters."""
     if not isinstance(label, str):
         return None
-    prefix, _, rest = label.partition(", built-in software encoder (")
+    settings = _SETTINGS.match(label)
+    if not settings:
+        return None
+    before, _, rest = label[settings.end():].partition("built-in software encoder (")
     detail, close, counters = rest.rpartition(")")
-    if close and _SOFTWARE_PREFIX.fullmatch(prefix) and _SOFTWARE_COUNTERS.fullmatch(counters):
+    if not before and close and _PIPELINE_COUNTERS.fullmatch(counters):
         return detail
     return None
 
@@ -246,12 +259,51 @@ def verify_software(row):
         raise ValueError("expected forced software without a probe")
 
 
+# Mirror hardware_export/pair.rs::encoder_identity, allowing only the
+# numeric pressure.rs counters (including the compact receipt forms).
+_WAITS = r", host slot waits [0-9]+ \([0-9]+ ns\)"
+_AMF_QSV = re.compile(
+    r"(, AMF/QSV helper reported [0-9]+ inputs), [0-9]+ reads ahead"
+    r"(?:, [0-9]+ writes ready, [0-9]+ dependent waits, [0-9]+ spare refusals)?"
+    r", write waits [0-9]+ ns" + _WAITS
+)
+_VT = re.compile(
+    r", VT helper reported ((auto|fixed) depth ([1-8])/([1-8])(?: \(trial\))?)"
+    r", peak pending [0-9]+, submit [0-9]+ ns"
+    r"(?:, forced [0-9]+ \([0-9]+ ns\), pool prefix [0-9]+ full [0-9]+ \([0-9]+ ns\)"
+    r", tail [0-9]+ \([0-9]+ ns\))?"
+    r"(?:, [0-9]+ windows, last depth [0-9]+ at [0-9]+\.[0-9]{3} fps"
+    r"(?:, baseline [0-9]+\.[0-9]{3} fps)?)?" + _WAITS +
+    r"(?:, VT helper reported [0-9]+ fresh inputs \([0-9]+ planar\), [0-9]+ repeats"
+    r", [0-9]+ B read from slots, [0-9]+ B copied to scratch, [0-9]+ B repacked, fill [0-9]+ ns)?"
+)
+
+
+def encoder_identity(report, adapter):
+    if ", host slot waits " not in report:
+        return report
+    patterns = {"amf-probe": _AMF_QSV, "qsv-probe": _AMF_QSV, "vt-probe": _VT}
+    pattern = patterns.get(adapter)
+    counters = pattern.search(report) if pattern else None
+    if not counters or not _PIPELINE_COUNTERS.fullmatch(report[counters.end():]):
+        raise ValueError("unexpected hardware counter report")
+    identity = counters[1]
+    if adapter == "vt-probe":
+        policy, mode, depth, cap = counters.groups()
+        if int(depth) > int(cap) or (mode == "fixed" and depth != cap):
+            raise ValueError("invalid VT depth")
+        identity = ", VT helper reported " + (f"auto depth cap {cap}" if mode == "auto" else policy)
+    return report[:counters.start()] + identity
+
+
 def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
     """Check route evidence even when every run agrees on identical movie bytes."""
     probe = row["probe"]
     label, report = row.get("encoder"), row.get("encoder_report")
     if not isinstance(label, str) or not isinstance(report, str):
         raise ValueError("missing encoder report")
+    if label != encoder_identity(report, adapter) or "hardware encoding was not used" in report:
+        raise ValueError("conflicting encoder report")
     providers = report.count(", hardware encoder: ") + report.count(", external encoder (")
     if (not isinstance(probe, dict) or "checked_packets" not in probe
             or "built-in software encoder" in report or providers != 1
@@ -271,8 +323,7 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
         if (row["choice"] != "PreparedSettingsAccepted" or packets is not None
                 or ", hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared " not in identity
                 or (automatic and (", VT rate and timing read back at open" not in identity
-                                   or ", no VT property audit" in identity))
-                or identity != report.partition(", VT helper reported ")[0]):
+                                   or ", no VT property audit" in identity))):
             raise ValueError("expected prepared VideoToolbox settings")
         return
 
@@ -289,7 +340,7 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
 
     # hardware_export may trim trailing AMF/QSV wait counters for identity.
     marker = ", external encoder (hardware execution unverified): "
-    if (not report.startswith(label) or report.count(" (helper reported forced IDR,") != 1
+    if (report.count(" (helper reported forced IDR,") != 1
             or not label.partition(marker)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")):
         raise ValueError("wrong provider in hardware comparison")
 
