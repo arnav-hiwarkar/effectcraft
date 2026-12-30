@@ -19,6 +19,13 @@ def collect(exe, path, control=False):
                 row = run.measure(exe, case, path.parent, 2, overrides=overrides)
                 row.update(case=case, rep=rep, shards=flag, threads=2, sha256=sha)
                 print(json.dumps(row), file=log, flush=True)
+                lanes = 1 if control else 2
+                shards = "true" if not control and flag == "1" else "false"
+                expected = f"gop_open lanes={lanes} shards={shards} fresh=true"
+                if row["gop_open"] != [expected]:
+                    raise ValueError(f"rep={rep} shards={flag} expected {expected}, got {row['gop_open']}")
+                if row["sync_frames"] != [0, 60]:
+                    raise ValueError(f"rep={rep} shards={flag} unexpected sync frames {row['sync_frames']}")
                 if len(set(row["frames_sha256"][60:])) < 2:
                     raise ValueError(f"rep={rep} shards={flag} frozen GOP tail")
                 if reference is None:

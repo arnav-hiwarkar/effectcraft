@@ -169,6 +169,14 @@ def measure(exe, case, root, threads, *, tessera=False, inspect_raw=None, overri
         info, hashes = decode(movie, (w, h), codec, scene == "alpha")
         if len(hashes) != n:
             raise ValueError(f"decoded {len(hashes)} of {n}")
+        if scene == "gop-motion":
+            from seek import probe
+
+            _, times, keys = probe(movie)
+            if len(times) != n or any(t * 30 != i for i, t in enumerate(times)):
+                raise ValueError("expected a zero-based 30 fps GOP timeline")
+            extra["sync_frames"] = keys
+            extra["gop_open"] = [line for line in report.splitlines() if line.startswith("gop_open ")]
         if inspect_raw is not None:
             if codec != "raw" or info["pix_fmt"] != "rgb24":
                 raise ValueError("transition check requires native RGB24")

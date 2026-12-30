@@ -247,8 +247,8 @@ fn scene(name: &str, size: (u32, u32)) -> (Project, ItemId) {
     (p, id)
 }
 
-// Keep instrumentation out of timed runs. Only the renderer census and
-// confirmed culls go to stderr, separately from the timing receipt.
+// Only the split census and GOP screen install a logger. The latter records
+// scheduler admission on stderr to distinguish a declined request.
 struct Census;
 
 impl log::Log for Census {
@@ -260,7 +260,7 @@ impl log::Log for Census {
         use std::io::Write;
         if self.enabled(record.metadata()) {
             let message = record.args().to_string();
-            if message.starts_with("split_census ") || message.starts_with("cpu_") {
+            if message.starts_with("gop_open ") || message.starts_with("split_census ") || message.starts_with("cpu_") {
                 let _ = writeln!(std::io::stderr().lock(), "{message}");
             }
         }
@@ -270,11 +270,12 @@ impl log::Log for Census {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1") {
-        log::set_logger(&Census).map_err(|_| "census logger already in use")?;
-        log::set_max_level(log::LevelFilter::Trace);
-    }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let gop = args.first().is_some_and(|scene| scene == "gop-motion");
+    if gop || std::env::var_os("EFFECTCRAFT_SPLIT_CENSUS").is_some_and(|v| v == "1") {
+        log::set_logger(&Census).map_err(|_| "census logger already in use")?;
+        log::set_max_level(if gop { log::LevelFilter::Debug } else { log::LevelFilter::Trace });
+    }
     let [name, codec, width, height, count, path] = args.as_slice() else { return Err("scene codec width height frames path".into()) };
     let (mut project, comp) = scene(name, (width.parse()?, height.parse()?));
     if codec == "reference16" {
