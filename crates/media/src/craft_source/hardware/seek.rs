@@ -227,7 +227,17 @@ impl Route {
     pub(super) fn prediction(&self, format: Format, track: &Track, room: usize, slots: usize) -> Option<Batch> {
         if !self.descending {
             let batch = Batch::ahead(format, track, self.first, self.frames.len(), room, slots)?;
-            return (!self.parked.iter().any(|window| window.contains(batch.target))).then_some(batch);
+            if self.parked.iter().any(|window| window.contains(batch.target)) {
+                return None;
+            }
+            // Starting a prediction clears every parked window. Protect recent
+            // returns until the normal demand planner can weigh them against
+            // the next request and its actual budget.
+            if self.protect_revisits && self.parked.iter().any(|window| self.scrub.reuse_distance(window.first, window.used).is_some()) {
+                log::debug!("media: hardware lookahead skipped for a repeated seek, target={}", batch.target);
+                return None;
+            }
+            return Some(batch);
         }
         // Predict the same run a completed reverse window would earn. Never
         // split it to fit speculation or evict another layer's seek history.
@@ -1365,6 +1375,42 @@ mod tests {
         drop(route);
         assert!(released.upgrade().is_none());
         check(track, 0, &first);
+    }
+
+    #[test]
+    fn forward_prediction_resumes_when_a_parked_revisit_ages_out() {
+        let movie = generated_h264_movie(96, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let read = |route: &mut Route, target| {
+            assert!(route.lookup(target, true).is_none());
+            let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+            publish(route, track, batch, target)
+        };
+        let mut route = Route::default();
+        read(&mut route, 0);
+        let anchor = route.lookup(3, true).unwrap().0;
+        read(&mut route, 16);
+        assert!(Arc::ptr_eq(&anchor, &route.lookup(3, true).unwrap().0));
+        for first in [32, 48] {
+            read(&mut route, first);
+            let mut triggered = false;
+            for target in first + 1..first + 16 {
+                let (hit, predict) = route.lookup(target, true).unwrap();
+                check(track, target, &hit);
+                if predict {
+                    triggered = true;
+                    route.protect_revisits = false;
+                    assert!(route.prediction(format, track, WINDOW_LIMIT, 64).is_some());
+                    route.protect_revisits = true;
+                    // Only the first scan still has the return in its history.
+                    assert_eq!(route.prediction(format, track, WINDOW_LIMIT, 64).is_some(), first == 48);
+                }
+            }
+            assert!(triggered);
+        }
+        assert!(Arc::ptr_eq(&anchor, &route.lookup(3, true).unwrap().0));
     }
 
     #[test]

@@ -330,6 +330,7 @@ impl Batch {
 #[derive(Default)]
 pub(super) struct Route {
     tried: bool,
+    protect_revisits: bool,
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
     parked: Vec<seek::Window>,
@@ -401,7 +402,10 @@ impl Route {
             self.tried = true;
             if std::env::var_os("EFFECTCRAFT_HW_DECODE").is_some() {
                 self.ready = Format::admit(file, track).and_then(|f| match process::Install::load() {
-                    Ok(install) => Some((f, Arc::new(install))),
+                    Ok(install) => {
+                        self.protect_revisits = install.prefetch() && std::env::var("EFFECTCRAFT_HW_KEEP_REVISITS").as_deref() == Ok("1");
+                        Some((f, Arc::new(install)))
+                    }
                     Err(error) => {
                         log::warn!("media: hardware decode unavailable ({error}), using software");
                         None
