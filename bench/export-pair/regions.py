@@ -61,6 +61,22 @@ def parse_trace(lines, w, h, n, *, bands=False, cuts=(), reveal_tick=None):
         elif kind == "cpu_hold":
             culls["cover_keys"] += 1
         elif kind == "cpu_grade":
+            # Worker traces interleave. A retry length is a remaining suffix,
+            # possibly including later bailouts, never a count of table hits.
+            if data.keys() == {"fallback", "retry"}:
+                skip, suffix = int(data["fallback"]), int(data["retry"])
+                if skip <= 0 or suffix < 0 or (suffix and (skip % 512 or suffix < 512)):
+                    raise ValueError("invalid pointwise bailout")
+                culls["grade_bailouts"] += 1
+                culls["grade_restarts"] += int(suffix > 0)
+                culls["grade_fallback_pixels"] += skip
+                continue
+            if data.keys() == {"sparse_repair"}:
+                repaired = int(data["sparse_repair"])
+                if not 1 <= repaired <= 256:
+                    raise ValueError("invalid pointwise repair")
+                culls["grade_repair_pixels"] += repaired
+                continue
             scope = "window" if data["window"] == "true" else "canvas"
             culls[scope + "_lookups"] += 1
             culls[scope + "_grade_pixels"] += int(data["pixels"])
@@ -184,6 +200,8 @@ def main():
     parser.add_argument("--bands", action="store_true")
     parser.add_argument("--covered-holds", action="store_true")
     parser.add_argument("--window-grades", action="store_true")
+    parser.add_argument("--pointwise-retry", action="store_true",
+                        help="enable CPU table retries on the candidate and require a restart")
     args = parser.parse_args()
     w, h, n = args.width, args.height, args.frames
     if min(w, h) <= 0 or (w | h) & 1 or n < 2 or args.scene == "alpha":
@@ -205,6 +223,8 @@ def main():
                         EFFECTCRAFT_TESSERA_DAMAGE_BANDS=str(int(args.bands)),
                         EFFECTCRAFT_TESSERA_COVERED_HOLDS=str(int(args.covered_holds)),
                         EFFECTCRAFT_TESSERA_WINDOW_GRADES=str(int(args.window_grades)))
+        if args.pointwise_retry:
+            settings["EFFECTCRAFT_POINTWISE_RETRY"] = "1"
         trace = export(args.candidate, head, settings)
         probe = subprocess.check_output([
             "ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
@@ -216,6 +236,8 @@ def main():
         # export start. The marker changes every frame, even under cover.
         reveal = 254_016_000_000 // 2 if args.scene == "pre-reveal" else None
         rows, culls = parse_trace(trace.splitlines(), w, h, n, bands=args.bands, cuts=args.cuts, reveal_tick=reveal)
+        if args.pointwise_retry and not culls["grade_restarts"]:
+            raise ValueError("no pointwise table restart observed")
         shots = inspect(decoded(head, hashes, w, h), rows, args.cuts)
         if identities != [digest(exe) for exe in (args.base, args.candidate)]:
             raise ValueError("binary changed during census")
@@ -235,7 +257,7 @@ def main():
             raise ValueError("window grade fusion did not run")
         print(json.dumps(dict(scene=args.scene, size=[w, h], frames=n, binary_sha256=identities,
                               bands=args.bands, covered_holds=args.covered_holds, window_grades=args.window_grades, unique_rgb=len(set(hashes)),
-                              shots=shots, cpu_events=culls, matched_frames=len(hashes))))
+                              pointwise_retry=args.pointwise_retry, shots=shots, cpu_events=culls, matched_frames=len(hashes))))
 
 
 if __name__ == "__main__":

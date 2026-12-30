@@ -7,6 +7,33 @@ from visibility import screen
 
 
 class Regions(unittest.TestCase):
+    def test_pointwise_suffixes_are_not_hits_or_extra_grades(self):
+        _, events = parse_trace([
+            "cpu_grade fallback=512 retry=2048",
+            "cpu_grade layers=2 pixels=4096 window=false burn_dodge=false",
+            "cpu_grade sparse_repair=256",
+            "cpu_grade fallback=1024 retry=512",
+            "cpu_grade sparse_repair=1",
+            "cpu_grade fallback=33 retry=0",
+        ], 64, 64, 2)
+        self.assertEqual(events["grade_bailouts"], 3)
+        self.assertEqual(events["grade_restarts"], 2)
+        self.assertEqual(events["grade_fallback_pixels"], 1569)
+        self.assertEqual(events["grade_repair_pixels"], 257)
+        self.assertEqual(events["canvas_grade_pixels"], 4096)
+        self.assertEqual(events["canvas_lookups"], 1)
+
+    def test_dense_fallback_is_not_a_restart(self):
+        _, events = parse_trace(["cpu_grade fallback=32768 retry=0"], 256, 128, 2)
+        self.assertEqual(events["grade_restarts"], 0)
+        self.assertEqual(events["grade_bailouts"], 1)
+
+    def test_impossible_pointwise_events_fail(self):
+        for fields in ("fallback=0 retry=512", "fallback=513 retry=512", "fallback=512 retry=1",
+                       "fallback=512 retry=-1", "sparse_repair=257", "sparse_repair=0"):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                parse_trace(["cpu_grade " + fields], 64, 64, 2)
+
     def test_unordered_overlap_and_confirmed_culls(self):
         prefix = "split_census job=3 frame="
         rows, counts = parse_trace([
