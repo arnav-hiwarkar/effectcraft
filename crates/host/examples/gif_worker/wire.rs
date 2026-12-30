@@ -295,6 +295,11 @@ pub fn drive(
             return Err("invalid stop acknowledgement".into());
         }
         if state == CLOSED {
+            // A parked worker cannot finish until we send RESUME. Preserve
+            // the last accepted count just as for a drifting stop reply.
+            if pause_gate.parked.is_some() && !resumed {
+                return Err("lost stable pause".into());
+            }
             progress.done = count;
             if !running_again || evidence.credit.is_none() || stop {
                 return Err("missing resumed foreground frame".into());
@@ -445,11 +450,16 @@ mod integration {
     }
 
     #[test]
-    fn cancellation_keeps_the_parked_denominator_even_if_stop_drifts() -> io::Result<()> {
+    fn parked_receipt_survives_stop_drift_or_close_during_preview() -> io::Result<()> {
         let parked = 12;
-        for ack in [parked, parked + 1] {
+        for (stop, terminal) in [(true, (STOPPED, parked)), (true, (STOPPED, parked + 1)), (true, (CLOSED, TOTAL)), (false, (CLOSED, TOTAL))] {
             let mut input = Vec::new();
-            let states = [(RUNNING, 1), (RUNNING, 2), (RUNNING, 3), (RUNNING, 4), (PARKED, parked), (PARKED, parked), (PARKED, parked), (STOPPED, ack)];
+            let mut states = vec![(RUNNING, 1), (RUNNING, 2), (RUNNING, 3), (RUNNING, 4), (PARKED, parked), (PARKED, parked)];
+            // Only a second parked preview permits the supervisor to send STOP.
+            if terminal.0 == STOPPED {
+                states.push((PARKED, parked));
+            }
+            states.push(terminal);
             for (seq, (state, count)) in states.into_iter().enumerate() {
                 send(&mut input, seq as u64, state, count)?;
             }
@@ -459,8 +469,12 @@ mod integration {
                 results.send(Ok(vec![pixel])).unwrap();
             }
             let mut progress = Progress::default();
-            let result = drive(&input[..], io::sink(), true, requests, replies, &mut progress);
-            if ack == parked {
+            let result = drive(&input[..], io::sink(), stop, requests, replies, &mut progress);
+            if terminal.0 == CLOSED {
+                assert!(result.unwrap_err().to_string().contains("lost stable pause"));
+                assert_eq!(progress.parked, 1);
+                assert_eq!(progress.declined(), 1);
+            } else if terminal.1 == parked {
                 result.unwrap();
             } else {
                 assert!(result.unwrap_err().to_string().contains("invalid stop acknowledgement"));
