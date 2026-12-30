@@ -5,8 +5,9 @@
 //! EFFECTCRAFT_GIF_WORKER_TRIAL=1 timeout --signal=KILL 90s target/debug/examples/gif_worker ./trial.gif
 //! The stderr gif_worker_progress receipt covers the supervisor loop only.
 //! covered_positions counts distinct completed-frame counts (1..TOTAL) at
-//! preview issue with a running reply before completion on return. Repeated
-//! pixels count, skipped positions do not. This does not measure UI latency.
+//! preview issue confirmed by an incomplete running poll sent after the
+//! supervisor received the pixels. Repeated pixels count, skipped positions
+//! do not. This does not measure UI latency.
 //! reached_positions counts all interior positions through the last accepted
 //! worker count, including skipped polls. possible_positions covers the full
 //! trial even on stop. Zero reached means no coverage fraction is available.
