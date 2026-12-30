@@ -83,9 +83,11 @@ counts. Predictions never control cache use. The audit hashes the project
 before and after every render, including fresh controls (12 reads for the
 six-render history). A persistent edit during export or a different project
 digest from the corresponding fresh control fails the run even if the movie
-matches. The audit retains one prior set of frame hashes. It cannot detect
-an edit reverted between reads or attest external media, so it cannot
-authorize reuse.
+matches. It also hashes each MP4 before and after decoding to reject a
+persistent replacement between picture and byte checks. This adds one full
+movie read per export. The audit retains one prior set of frame hashes.
+It cannot detect an edit reverted between reads or attest external media,
+so it cannot authorize reuse.
 
 Add `--sealed-track-audit` to include the identity check and audit the last
 validated silent MP4 before each cache-enabled render. The first render has

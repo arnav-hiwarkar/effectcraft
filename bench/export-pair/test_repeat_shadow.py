@@ -17,6 +17,7 @@ class RepeatShadow(unittest.TestCase):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
+        replacements = {}
 
         def export(cmd, **kwargs):
             movie = Path(cmd[cmd.index("--out") + 1])
@@ -55,18 +56,25 @@ class RepeatShadow(unittest.TestCase):
                     reused = hits
             decoded[movie] = pictures
             movie.write_bytes(encoder.encode() + pictures.encode() + (suffix if movie.stem == arm else b""))
+            if drift == "movie" and movie.stem == arm:
+                # Different container bytes, same decoded pictures.
+                replacements[movie] = movie.read_bytes()
+                movie.write_bytes(b"X" + replacements[movie][1:])
             timing = dict(frames=3)
             if reused:
                 timing["reused_frames"] = reused
             return json.dumps(dict(rendered=[dict(comp=selected, timing=timing)]))
 
         def decode(movie, *_):
-            return {"pix_fmt": "yuv420p"}, decoded[movie]
+            pictures = decoded.pop(movie)
+            if movie in replacements:
+                movie.write_bytes(replacements[movie])
+            return {"pix_fmt": "yuv420p"}, pictures
 
         def read_digest(path):
             value = digest(path)
             # Simulate loss or replacement immediately after recording the seal.
-            if damage and path.name == "seed.mp4":
+            if damage and path not in decoded and path.name == "seed.mp4":
                 damage(path)
             return value
 
@@ -182,6 +190,12 @@ class RepeatShadow(unittest.TestCase):
                                  ("no_prior", "eligible", "project_changed", "eligible"), strict=True):
             self.assertEqual(audit["rows"][label].pop("seal"), reason)
         self.assertEqual(audit, control)
+
+    def test_movie_replaced_during_decode_cannot_pass_as_byte_identical(self):
+        for arm in ("original", "seed", "repeat", "fresh", "edit", "repeat_edit"):
+            with self.subTest(arm=arm):
+                with self.assertRaisesRegex(ValueError, f"{arm}: movie changed during decode"):
+                    self.run_history(audit=True, arm=arm, drift="movie")
 
     def test_damaged_prior_declines_despite_matching_project(self):
         for reason, damage in [("unreadable", Path.unlink),

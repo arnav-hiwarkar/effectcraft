@@ -98,10 +98,16 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             if item["comp"] != selected or type(timing["frames"]) is not int or timing["frames"] != frames:
                 raise ValueError(f"{label}: unexpected composition or frame count")
             try:
+                # Bind the decoded pictures and the recorded bytes to one
+                # stable movie, including on fresh controls.
+                before = digest(movie) if identity_shadow else None
                 info, pictures = decode(movie, size, "h264", False)
                 if info["pix_fmt"] != "yuv420p" or len(pictures) != frames:
                     raise ValueError(f"{label}: wrong pixel format or incomplete decode")
-                rows[label] = dict(sha256=digest(movie), reused_frames=hits)
+                movie_digest = digest(movie)
+                if before is not None and movie_digest != before:
+                    raise ValueError(f"{label}: movie changed during decode")
+                rows[label] = dict(sha256=movie_digest, reused_frames=hits)
                 result = dict(**rows[label], pictures=pictures, project_digest=fingerprint)
                 if reference is not None:
                     compare(label, reference, result)
