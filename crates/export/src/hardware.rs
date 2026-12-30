@@ -2,8 +2,8 @@
 //! software encoder), through a hook the host implements: this crate builds for the
 //! web and starts no processes.
 //!
-//! Each candidate is asked for the whole request before the first frame. One encoder takes all of
-//! it or the built-in encoder runs instead and the render log says why. After the first frame there
+//! Each candidate is asked for the whole request before the first frame. Only optional requests
+//! can fall back to the built-in encoder, with a reason in the log. After the first frame there
 //! is no way back: a failure ends the export, so one movie never holds packets of both. Nothing the
 //! hardware side returns is trusted: its configuration must show the picture that was asked for, and
 //! each sample is checked before it is written ([`Samples`]).
@@ -252,14 +252,15 @@ pub struct HardwarePacket {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HardwareRefusal {
-    /// The built-in encoder runs instead, and the render log says why.
+    /// Optional requests may fall back with this reason. Strict requests fail.
     Declined(String),
     /// The user stopped the export meanwhile.
     Stopped,
 }
 
 pub trait HardwareVideo: Send + Sync {
-    /// A strict operator request must never open the built-in encoder.
+    /// A strict operator request excludes built-in writers and cached software
+    /// movies, even when the provider also advertises history preferences.
     fn requires_hardware_api(&self) -> bool {
         false
     }
@@ -523,12 +524,19 @@ fn other_format(format: OutputFormat) -> String {
     format!("external encoding is for H.264, HEVC and AV1 movies, not {}", format.label())
 }
 
-/// Say in the log why a format that has no hardware encoder runs its own.
-pub(crate) fn note_format(cx: &Cx) {
+/// Formats with their own writer never reach the provider's open check.
+pub(crate) fn check_format(cx: &Cx) -> Result<()> {
     let format = cx.output.format;
-    if cx.job.options.hardware.is_some() && !takes(format) {
-        cx.note_hardware(Err(other_format(format)));
+    if let Some(hook) = cx.job.options.hardware
+        && !takes(format)
+    {
+        let why = other_format(format);
+        if hook.requires_hardware_api() {
+            return Err(ExportError::Encode(format!("hardware encoding required: {why}")));
+        }
+        cx.note_hardware(Err(why));
     }
+    Ok(())
 }
 
 /// What the export needs that a hardware request cannot say, or the request.
