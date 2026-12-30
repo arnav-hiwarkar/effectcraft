@@ -12,7 +12,8 @@ class RepeatShadow(unittest.TestCase):
     def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
                     identity=False, same_key=False, audit=False, damage=None,
                     same_path=False, path_only=False, undo_redo=False,
-                    preserve_mtime=False, metadata_only=False, edited_bytes=b"edited"):
+                    preserve_mtime=False, metadata_only=False, edited_bytes=b"edited",
+                    switch_comp=None, omit_comp=False):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
@@ -21,6 +22,9 @@ class RepeatShadow(unittest.TestCase):
             movie = Path(cmd[cmd.index("--out") + 1])
             project = cmd[cmd.index("--project") + 1]
             original = project == seed if same_key else project.read_bytes() == b"original"
+            selected = cmd[cmd.index("--comp") + 1]
+            if switch_comp is not None:
+                original = selected == "Main"
             pictures = "abc" if original else edit
             reused = 0
             # A calibrated session can default to hardware with different bytes
@@ -31,6 +35,8 @@ class RepeatShadow(unittest.TestCase):
                 if metadata_only:
                     stat = project.stat()
                     key = (project, stat.st_size, stat.st_mtime_ns)
+                if not omit_comp:
+                    key = (key, selected)
                 if key in cache:
                     pictures = cache[key]
                     reused = len(pictures)
@@ -45,7 +51,7 @@ class RepeatShadow(unittest.TestCase):
             timing = dict(frames=3)
             if reused:
                 timing["reused_frames"] = reused
-            return json.dumps(dict(rendered=[dict(comp="Main", timing=timing)]))
+            return json.dumps(dict(rendered=[dict(comp=selected, timing=timing)]))
 
         def decode(movie, *_):
             return {"pix_fmt": "yuv420p"}, decoded[movie]
@@ -63,11 +69,35 @@ class RepeatShadow(unittest.TestCase):
             revision.write_bytes(b"original" if same_key else edited_bytes)
             with (patch("repeat_shadow.subprocess.check_output", export),
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
-                report = shadow("cli", seed, revision, "Main", (64, 48), 3,
+                report = shadow("cli", seed, None if switch_comp is not None else revision, "Main", (64, 48), 3,
                                 identity_shadow=identity, sealed_track_audit=audit,
-                                same_path_edit=same_path, undo_redo=undo_redo, preserve_mtime=preserve_mtime)
+                                same_path_edit=same_path, switch_comp=switch_comp,
+                                undo_redo=undo_redo, preserve_mtime=preserve_mtime)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
+
+    def test_composition_switch_exposes_project_only_cache(self):
+        self.run_history(same_path=True, omit_comp=True)
+        report = self.run_history(switch_comp="Alternate")
+        self.assertEqual(report["rows"]["edit"]["seal"], "comp_changed")
+        self.assertEqual(report["sealed_track_audit"]["comp_changed"], 1)
+        self.assertEqual(report["identity_shadow"], dict(match=2, decline=2, mismatch=0))
+        with self.assertRaisesRegex(ValueError, 'edit: first mismatch at frame 1.*"comp_changed": 1'):
+            self.run_history(switch_comp="Alternate", omit_comp=True)
+
+    def test_switch_requires_distinct_visible_compositions_without_project_edits(self):
+        with self.assertRaisesRegex(ValueError, "different composition"):
+            self.run_history(switch_comp="Main")
+        with self.assertRaisesRegex(ValueError, "no visible"):
+            self.run_history(switch_comp="Alternate", edit="abc")
+        with self.assertRaisesRegex(ValueError, "without overwrite"):
+            self.run_history(switch_comp="Alternate", undo_redo=True)
+
+    def test_switch_rejects_project_drift(self):
+        with patch("repeat_shadow.digest", side_effect=[b"before", b"after"]):
+            # Stop before launching the CLI if even the first control has drifted.
+            with self.assertRaisesRegex(ValueError, "project changed during composition switch"):
+                shadow("cli", Path("seed"), None, "Main", (64, 48), 3, switch_comp="Alternate")
 
     def test_same_path_edit_invalidates_then_reseals(self):
         control = self.run_history(audit=True)

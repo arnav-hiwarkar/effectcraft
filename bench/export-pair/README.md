@@ -74,8 +74,8 @@ encoded frames reused on the first export of each version and full reuse on both
 repeats. A mismatch reports the first zero-based frame index when pictures differ.
 This checks one cache history and makes no speed or audio claim.
 
-Add `--identity-shadow` to audit a project-file SHA-256 prediction within this
-fixed build, composition and recipe. Each of the four cache-enabled renders
+Add `--identity-shadow` to audit predictions keyed by project SHA-256 and
+composition name within this fixed build and recipe. Each of the four cache-enabled renders
 counts once. Missing or changed prior keys decline. Equal keys must match
 the previous validated movie and the fresh control in both pixels and bytes.
 A wrong picture fails even on a decline and the error includes cumulative
@@ -91,6 +91,19 @@ or `eligible` against its recorded SHA-256. Each row records one reason.
 Eligibility describes this file check only. It cannot authorize replay or
 attest the internal packet cache. Even a missing movie leaves the identity
 prediction and fresh control checks in force. No movie is supplied as input.
+
+To test two compositions in one unchanged project, omit the revision path
+and supply `--switch-comp` with a distinct name. Both compositions must have
+the requested size and frame count and differ visibly. For example,
+
+```sh
+python3 -B bench/export-pair/repeat_shadow.py "$CLI" seed.ecproj --comp Main --switch-comp Alternate --size 1920 1080 --frames 60
+```
+
+This includes the sealed track audit and records both names in `compositions`.
+The project digest must stay fixed before each export. The `edit` row must
+decline with `comp_changed` and reuse zero frames. Both unchanged repeats must
+hit fully. Project overwrite options cannot be combined with this check.
 
 Use `--same-path-edit` for self-contained projects. It includes the sealed
 track audit and copies both revisions in turn to one temporary project path.
