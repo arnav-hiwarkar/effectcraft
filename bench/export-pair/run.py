@@ -78,7 +78,7 @@ def decode(path, geometry, codec, alpha):
         "-show_entries", "stream=width,height,pix_fmt,codec_name", path,
     ], timeout=90)
     info, = json.loads(probe)["streams"]
-    expected = {"main10": "hevc", "raw": "rawvideo"}.get(codec, codec)
+    expected = {"main10": "hevc", "hevc-cq": "hevc", "raw": "rawvideo"}.get(codec, codec)
     pix = info["pix_fmt"]
     if (info["width"], info["height"]) != geometry or info["codec_name"] != expected:
         raise ValueError(f"stream mismatch {info}")

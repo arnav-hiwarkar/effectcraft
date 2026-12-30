@@ -280,7 +280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let format = match codec.as_str() {
         "raw" => OutputFormat::Uncompressed,
         "h264" => OutputFormat::H264,
-        "hevc" | "main10" => OutputFormat::Hevc,
+        "hevc" | "hevc-cq" | "main10" => OutputFormat::Hevc,
         "av1" => OutputFormat::Av1,
         "prores" => OutputFormat::ProRes,
         _ => return Err("unknown codec".into()),
@@ -288,6 +288,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = OutputModule::for_format(format);
     output.audio = AudioOutput::Off;
     output.bitrate_kbps = 4500;
+    if codec == "hevc-cq" {
+        output.codec.rate_control = effectcraft_project::render_queue::RateControlMode::Quality;
+    }
     if codec == "main10" {
         project.settings.bit_depth = BitDepth::Bpc16;
         output.codec.profile = CodecProfile::Main10;

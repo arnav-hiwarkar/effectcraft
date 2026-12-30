@@ -491,3 +491,14 @@ This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
 without the installed adapter's binary verification or packet admission.
 The native control has no external trial. Its output and codec settings
 need not match the proxy. Neither path measures sustained movie throughput.
+
+### Closed GOP scheduling
+
+Run `python3 gop_shards.py /path/to/export-pair fresh.jsonl` with a driver
+built from this revision. The moving HEVC quality case requests two Rayon
+threads for 60 + 13 frames. Add `--control` with another log for serial
+bitrate mode. Each run starts with a clean Effectcraft environment and
+tests unset, zero and one for EFFECTCRAFT_GOP_SHARDS in both orders.
+Compare process_s, wall_s and max_rss_kib only after all six rows pass
+stream, ordered decoded frame and file hash equality. The driver does
+not report actual lane admission. Treat timings as a screen only.
