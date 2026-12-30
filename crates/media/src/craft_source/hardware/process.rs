@@ -404,8 +404,28 @@ mod tests {
             }
             assert!(!route.forward && route.pending.is_none());
         }
+        assert_eq!(route.software_requests, 0);
+        // A cancelled prediction requests software once. A subsequent hit
+        // must still reuse the verified picture without another fallback.
+        let next = Batch { target: 7, download: 7, end: 8, ..batch };
+        route.pending = Some(Pending::start(next, false, |_| Err(std::io::ErrorKind::Interrupted.into())).unwrap());
+        assert!(route.frame(&file, &source, 0, 7, 4 * format.bytes(), 4).unwrap().is_none());
+        assert_eq!(route.software_requests, 1);
+        let hit = route.frame(&file, &source, 0, 4, 4 * format.bytes(), 4).unwrap().unwrap();
+        let PixelData::Yuv8 { planes, .. } = &hit.data else { panic!("expected NV12") };
+        assert!(Arc::ptr_eq(&planes[0], &first.upgrade().unwrap()));
+        drop(hit);
+        assert_eq!(route.software_requests, 1);
         route.clear();
         assert!(first.upgrade().is_none());
+
+        route.pending = Some(Pending::start(next, false, |_| Err(std::io::Error::other("failed prediction"))).unwrap());
+        assert!(route.frame(&file, &source, 0, 7, format.bytes(), 1).unwrap().is_none());
+        assert!(route.ready.is_none());
+        assert_eq!(route.unavailable, Some("disabled_after_error"));
+        assert_eq!(route.software_requests, 2);
+        assert!(route.frame(&file, &source, 0, 4, format.bytes(), 1).unwrap().is_none());
+        assert_eq!(route.software_requests, 3);
     }
 
     #[test]

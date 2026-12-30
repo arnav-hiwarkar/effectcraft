@@ -108,7 +108,7 @@ impl Adapter {
         let policy = std::env::var_os("EFFECTCRAFT_HW_PROBE_POLICY");
         if blocklist::video_blocked(&block_id) {
             if policy.is_some() {
-                policy::receipt(device_key, None, "device_blocked");
+                policy::receipt(device_key, None, "device_blocked", None);
             }
             return Err(VideoError::DeviceBlocked);
         }
