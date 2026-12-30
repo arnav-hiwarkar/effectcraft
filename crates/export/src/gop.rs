@@ -1,11 +1,12 @@
 //! Closed GOPs have no cross-keyframe references. Encode one frame of each at a
 //! time, retaining compressed packets instead of whole GOPs of rendered frames.
 //! Frames are then asked for a GOP apart, so a comp that draws movie footage keeps
-//! one stream: a movie's one decoder would restart at a keyframe on each jump.
+//! one stream unless each lane can keep a separate movie decoder.
 
 mod budget;
 #[cfg(not(target_arch = "wasm32"))]
 mod dispatch;
+mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod shards;
 
@@ -18,36 +19,117 @@ use rayon::prelude::*;
 use crate::pipeline::{Stage, catch_encode};
 use crate::{Cx, Result};
 
-fn workers(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: usize) -> usize {
+fn independent(om: &OutputModule) -> bool {
     // Bitrate controllers carry debt across keyframes, even for a closed GOP.
     // (an encoder for each group has none to carry: [`Cx::even_groups`])
-    let quality = match om.format {
+    match om.format {
         OutputFormat::WebM => match om.webm_codec {
             WebmVideoCodec::Vp9 => !om.webm_bitrate,
             WebmVideoCodec::Av1 => om.codec.rate_control == RateControlMode::Quality,
         },
         OutputFormat::Hevc | OutputFormat::Av1 => om.codec.rate_control == RateControlMode::Quality,
         _ => false,
-    };
-    if quality { lanes(om, w, h, keyint, total, threads) } else { 1 }
-}
-
-/// How many of a stream's independent groups to encode at once.
-fn lanes(om: &OutputModule, w: u32, h: u32, keyint: u64, total: u64, threads: usize) -> usize {
-    if keyint == 0 || total <= keyint {
-        return 1;
     }
-    lane_limit(om, w, h, total.div_ceil(keyint), threads)
 }
 
-fn lane_limit(om: &OutputModule, w: u32, h: u32, groups: u64, threads: usize) -> usize {
-    // Estimate the encoder working sets (RGBA, planes, references and motion
-    // search scratch). Allow for padding on thin frames and the second VP9
-    // encoder for alpha. `threads` comes already held to the CPU frame cap.
+pub(crate) struct Decoders {
+    keyint: u64,
+    extra: Vec<Box<dyn effectcraft_render::FootageSource>>,
+}
+
+impl Decoders {
+    // Lane zero uses the caller's decoder. A replay prefix can rotate the
+    // lane numbers, but adjacent groups must never share a cursor.
+    pub(crate) fn source<'a>(&'a self, frame: u64, original: &'a dyn effectcraft_render::FootageSource) -> &'a dyn effectcraft_render::FootageSource {
+        let lane = (frame / self.keyint % (self.extra.len() as u64 + 1)) as usize;
+        if lane == 0 { original } else { self.extra[lane - 1].as_ref() }
+    }
+}
+
+fn single_movie<'a>(job: &'a Cx<'_>) -> Option<&'a effectcraft_project::Footage> {
+    use effectcraft_project::{FootageKind, ItemKind};
+    // Only the ordinary CPU frame path binds a lane to its renderer.
+    if !job.options.strict_footage || job.accel.is_some() || job.cut_groups.is_some() || std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    let mut movie = None;
+    for item in job.project.items.values() {
+        if item.proxy.is_some() {
+            return None;
+        }
+        if let ItemKind::Footage(f) = &item.kind {
+            if movie.is_some() || f.kind != FootageKind::Video || f.width == 0 || f.height == 0 {
+                return None;
+            }
+            movie = Some(f);
+        }
+    }
+    movie
+}
+
+/// Freeze the RAM sample across resource admission, initial open and replay.
+pub(crate) fn free_for_lanes(job: &Cx) -> Option<u64> {
+    *job.gop_memory.get_or_init(|| {
+        if cfg!(target_arch = "wasm32") || !std::env::var("EFFECTCRAFT_GOP_RAM").is_ok_and(|v| v == "1") {
+            return None;
+        }
+        let free = job.free_memory();
+        log::debug!(target: "effectcraft_export", "GOP RAM trial: free bytes {free:?}, working set budget {}", memory::budget(true, free));
+        free
+    })
+}
+
+pub(crate) fn lane_limit(job: &Cx, w: u32, h: u32, groups: u64, threads: usize) -> (usize, usize) {
+    let free = free_for_lanes(job);
+    let om = job.output;
     let alpha = om.format == OutputFormat::WebM && om.webm_codec == WebmVideoCodec::Vp9 && om.channels == Channels::Rgba;
-    let pixels = u64::from(w.max(128)) * u64::from(h.max(128));
-    let fit = (320 << 20) / if alpha { 80 } else { 40 } / pixels;
-    (threads as u64).min(16).min(fit).min(groups).max(1) as usize
+    let picture = memory::picture(w, h);
+    let budget = memory::budget(free.is_some(), free);
+    let decoder = if groups > 1 && job.draws_movies() {
+        let Some(movie) = free.and_then(|_| single_movie(job)) else {
+            if free.is_some() {
+                log::debug!(target: "effectcraft_export", "GOP RAM trial: serial movie, no independent CPU movie route");
+            }
+            return memory::limit(budget, picture, alpha, 0, 1, threads);
+        };
+        memory::picture(movie.width, movie.height)
+    } else {
+        0
+    };
+    let limit = memory::limit(budget, picture, alpha, decoder, groups, threads);
+    // At 320×180, two and three workers submitted 62–64 and 89 packets
+    // for 32 frames. Keep one cursor even when RAM permits more.
+    if decoder != 0 && limit.0 > 1 && u64::from(w) * u64::from(h) <= 320 * 180 {
+        // Admission, opening and replay may all ask. Count the job once.
+        job.gop_small_cpu_decline.get_or_init(|| {
+            log::debug!(target: "effectcraft_export", "GOP RAM trial: serial movie, small_cpu_declines=1 ({w}x{h}, {threads} workers, overlapping decode risk)");
+        });
+        return memory::limit(budget, picture, alpha, 0, 1, threads);
+    }
+    limit
+}
+
+fn open_lanes(job: &Cx, w: u32, h: u32, groups: u64, threads: usize, keyint: u64) -> usize {
+    let (n, _) = lane_limit(job, w, h, groups, threads);
+    let trial = free_for_lanes(job).is_some();
+    if trial {
+        log::debug!(target: "effectcraft_export", "GOP RAM trial: {n} lanes fit {groups} groups at {w}x{h}");
+    }
+    if n == 1 || !trial || !job.draws_movies() {
+        return n;
+    }
+    let decoders = job.gop_decoders.get_or_init(|| {
+        let movie = single_movie(job)?;
+        let extra = (1..n).map(|_| job.footage.movie_lane(movie)).collect::<Option<Vec<_>>>()?;
+        Some(Decoders { keyint, extra })
+    });
+    match decoders {
+        Some(d) if d.keyint == keyint => n.min(d.extra.len() + 1),
+        _ => {
+            log::debug!(target: "effectcraft_export", "GOP RAM trial: serial movie, independent decoder unavailable or interval changed");
+            1
+        }
+    }
 }
 
 pub(crate) struct Gops<E, P> {
@@ -110,13 +192,13 @@ impl<E: Send> Opening<E> {
         // Each lane holds a frame while it encodes, so the CPU frames-in-flight cap (#1615)
         // bounds the lanes too.
         let threads = rayon::current_num_threads().min(job.cpu_cap().unwrap_or(usize::MAX));
-        let n = if job.deferred() || job.draws_movies() || keyint == 0 || !frames.start.is_multiple_of(keyint) {
+        let eligible = independent_avc || (job.even_groups && job.output.format == OutputFormat::Av1) || independent(job.output);
+        let n = if !eligible || job.deferred() || keyint == 0 || !frames.start.is_multiple_of(keyint) {
             1
-        } else if independent_avc && let Some(cuts) = &job.cut_groups {
-            lane_limit(job.output, w, h, cuts.groups() as u64, threads)
         } else {
-            let count = if independent_avc || (job.even_groups && job.output.format == OutputFormat::Av1) { lanes } else { workers };
-            count(job.output, w, h, keyint, frames.end.saturating_sub(frames.start), threads)
+            let groups = frames.end.saturating_sub(frames.start).div_ceil(keyint);
+            let groups = job.cut_groups.as_ref().filter(|_| independent_avc).map_or(groups, |cuts| cuts.groups() as u64);
+            open_lanes(job, w, h, groups, threads, keyint)
         };
         let mut encoders = Vec::with_capacity(n);
         encoders.push(make(n > 1)?);
@@ -326,26 +408,114 @@ mod tests {
     #[test]
     fn only_independent_gops_that_fit_can_run_together() {
         let mut om = OutputModule::for_format(OutputFormat::Hevc);
-        let count = |om: &OutputModule| workers(om, 1920, 1080, 60, 180, 4);
         om.codec.rate_control = RateControlMode::Quality;
-        assert!(count(&om) > 1);
-        assert_eq!(workers(&om, u32::MAX, u32::MAX, 1, u64::MAX, usize::MAX), 1);
-        assert_eq!(workers(&om, 32, 32, u32::MAX.into(), 180, 4), 1);
+        assert!(independent(&om));
         om.format = OutputFormat::H264;
-        assert_eq!(count(&om), 1);
+        assert!(!independent(&om));
         om.format = OutputFormat::WebM;
         om.webm_codec = WebmVideoCodec::Vp9;
         om.webm_bitrate = true;
-        assert_eq!(count(&om), 1);
+        assert!(!independent(&om));
         om.webm_bitrate = false;
         om.codec.rate_control = RateControlMode::Bitrate;
-        assert!(count(&om) > 1);
+        assert!(independent(&om));
         om.webm_codec = WebmVideoCodec::Av1;
-        assert_eq!(count(&om), 1);
+        assert!(!independent(&om));
         for format in [OutputFormat::Hevc, OutputFormat::Av1] {
             om.format = format;
-            assert_eq!(count(&om), 1);
+            assert!(!independent(&om));
         }
+    }
+
+    #[test]
+    fn opening_respects_alignment_duration_and_uhd_memory() {
+        with_job(|cx| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+            cx.gop_memory.set(Some(8 << 30)).unwrap();
+            let lanes = |interval, frames| pool.install(|| Opening::new(&cx, interval, 3840, 2160, frames, || Ok(())).unwrap().lanes());
+            assert_eq!(lanes(0, 0..16), 1);
+            assert_eq!(lanes(4, 1..16), 1);
+            assert_eq!(lanes(4, 4..8), 1);
+            assert_eq!(lanes(4, 4..13), 3);
+        });
+    }
+
+    #[test]
+    fn movie_gops_require_independent_cursors_and_keep_them_across_passes() {
+        use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, build, render_queue::RenderSettings};
+        use effectcraft_render::FootageSource;
+        use effectcraft_time::{FrameRate, Tick};
+        use std::sync::{Arc, Mutex};
+
+        struct Cursor(usize, Arc<Mutex<Vec<usize>>>);
+        impl FootageSource for Cursor {
+            fn movie_lane(&self, _: &Footage) -> Option<Box<dyn FootageSource>> {
+                Some(Box::new(Cursor(1, self.1.clone())))
+            }
+            fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<effectcraft_raster::Image>> {
+                self.1.lock().unwrap().push(self.0);
+                Some(Arc::new(effectcraft_raster::Image::new(16, 16)))
+            }
+        }
+        let mut p = Project::default();
+        let mut comp = Comp::new(16, 16, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let video = Footage {
+            path: "clip".into(),
+            kind: FootageKind::Video,
+            width: 16,
+            height: 16,
+            frame_rate: FrameRate::FPS_25,
+            duration: comp.duration,
+            has_video: true,
+            ..Default::default()
+        };
+        let item = p.add_item("clip", effectcraft_color::Label::Red, None, ItemKind::Footage(video));
+        let layer = build::layer(&mut p, &comp, "clip", LayerSource::Footage { item }, (16, 16), None);
+        comp.layers.push(layer);
+        let id = p.add_item("comp", effectcraft_color::Label::Red, None, ItemKind::Comp(comp.into()));
+        let mut output = OutputModule::for_format(OutputFormat::Hevc);
+        output.codec.rate_control = RateControlMode::Quality;
+        let cursor = Cursor(0, Arc::default());
+        let job = crate::Job {
+            project: &p,
+            footage: &cursor,
+            expr: None,
+            accel: None,
+            comp: id,
+            settings: &RenderSettings::default(),
+            output: &output,
+            path: "movie.mp4",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { strict_footage: true, ..Default::default() },
+        };
+        let cx = Cx::new(&job);
+        cx.gop_memory.set(None).unwrap();
+        assert_eq!(open_lanes(&cx, 16, 16, 2, 2, 4), 1);
+        let cx = Cx::new(&job);
+        cx.gop_memory.set(Some(8 << 30)).unwrap();
+        let serial = lane_limit(&cx, 320, 180, 1, 2);
+        assert_eq!(lane_limit(&cx, 320, 180, 8, 2), serial);
+        assert_eq!(open_lanes(&cx, 320, 180, 8, 2, 4), 1);
+        assert!(cx.gop_small_cpu_decline.get().is_some());
+        assert!(cx.gop_decoders.get().is_none());
+        assert_eq!(lane_limit(&cx, 320, 180, 8, 3), serial);
+        assert_eq!(open_lanes(&cx, 1920, 1080, 2, 2, 4), 2);
+        for k in [0, 4, 1, 5, 8] {
+            let _ = cx.frame(cx.comp().unwrap(), k);
+        }
+        assert_eq!(*cursor.1.lock().unwrap(), [0, 1, 0, 1, 0]);
+
+        // Refusing independent cursors must still charge both VP9 streams.
+        let mut alpha = OutputModule::for_format(OutputFormat::WebM);
+        alpha.webm_codec = WebmVideoCodec::Vp9;
+        alpha.channels = Channels::Rgba;
+        let serial = crate::Job { output: &alpha, options: crate::JobOptions { strict_footage: false, ..Default::default() }, ..job };
+        let cx = Cx::new(&serial);
+        cx.gop_memory.set(Some(8 << 30)).unwrap();
+        let one = lane_limit(&cx, 3840, 2160, 1, 8);
+        assert_eq!(one.0, 1);
+        assert_eq!(lane_limit(&cx, 3840, 2160, 8, 8), one);
     }
 
     pub(super) fn with_job(f: impl FnOnce(Cx<'_>)) {

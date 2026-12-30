@@ -2184,7 +2184,11 @@ impl VideoState {
 
 impl PacketVideoState {
     fn fresh(decoder: TrackDecoder, role: CursorRole) -> Box<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Process-local trace identity follows the decoder across cursor swaps.
+        static NEXT_CURSOR: AtomicUsize = AtomicUsize::new(0);
         Box::new(Self {
+            trace_id: NEXT_CURSOR.fetch_add(1, Ordering::Relaxed),
             decoder,
             role,
             parked: None,
@@ -2219,6 +2223,7 @@ struct ParkedCursor {
 }
 
 struct PacketVideoState {
+    trace_id: usize,
     decoder: TrackDecoder,
     role: CursorRole,
     // At most one other live H.264 reference chain. The parked cursor never
@@ -2564,6 +2569,7 @@ impl CraftMediaSource {
         let frames = decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(video_decode_error)?;
         stats::add_decode_time(started);
         stats::decoded(1);
+        log::trace!(target: "effectcraft_media::packet_decode", "cursor={} track={video_idx} packet={idx} pts={pts} target_pts={target_pts}", state.trace_id);
         state.next_decode_idx = idx + 1;
         push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)
     }

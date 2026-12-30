@@ -3,6 +3,8 @@
 //! Bound foreground rendering, worker and control export together with GNU timeout
 //! (keep its default process group so the worker is killed too).
 //! EFFECTCRAFT_GIF_WORKER_TRIAL=1 timeout --signal=KILL 90s target/debug/examples/gif_worker ./trial.gif
+//! The stderr gif_worker_progress receipt covers the supervisor loop only.
+//! A successful loop still requires worker exit and, on resume, GIF parity checks.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "gif_worker/decode.rs"]
 mod decode;
@@ -134,7 +136,10 @@ mod native {
                 })
             });
             output.write_all(&endpoint.to_le_bytes())?;
-            drive(input, output, stop, requests, replies)
+            let mut progress = Progress::default();
+            let result = drive(input, output, stop, requests, replies, &mut progress);
+            progress.report(result.is_err());
+            result
         })
     }
 
