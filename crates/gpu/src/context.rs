@@ -1087,7 +1087,7 @@ impl GpuContext {
         Ok(ctx)
     }
 
-    fn compositor(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
+    pub(crate) fn compositor(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
         let info = adapter.get_info();
         let median_kernel = crate::fx_noise::MedianKernel::for_adapter(info.backend, info.device_type);
         #[cfg(test)]
