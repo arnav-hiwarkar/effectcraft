@@ -528,9 +528,10 @@ fn cancelled_preview_during_disk_lookup_preserves_the_replacement() {
 
     struct Probe(AtomicBool);
     impl ExprHost for Probe {
-        fn eval(&self, _: &EvalCtx, _: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
+        fn eval(&self, ctx: &EvalCtx, _: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
             self.0.store(true, Ordering::Relaxed);
-            Ok(value.clone())
+            // B is transparent so rendering its time under A’s key fails the pixel check.
+            Ok(if ctx.time == Tick::ZERO { value.clone() } else { Value::Scalar(0.0) })
         }
     }
 
