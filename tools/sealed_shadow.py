@@ -88,12 +88,14 @@ def audit(host, paths):
     if len(set(attempts)) != 3 or not all(isinstance(a, str) and a.strip() for a in attempts):
         raise ValueError("need distinct attempts")
     for capture in captures:
+        generation = capture.get("generation")
+        if type(generation) is not int or generation != host["generation"]:
+            raise ValueError("unbound capture generation")
         for key in ("picture", "recipe", "provider_id", "sha256"):
             if not re.fullmatch("[0-9a-f]{64}", capture[key]):
                 raise ValueError(f"invalid {key}")
     for control in captures[1:]:
-        if (control["bypass"] is not True or type(control["generation"]) is not int
-                or control["generation"] != host["generation"]):
+        if control["bypass"] is not True:
             raise ValueError("unbound fresh control")
     for key in ("picture", "recipe", "provider_id"):
         if captures[1][key] != captures[2][key]:

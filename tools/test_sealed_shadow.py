@@ -59,6 +59,15 @@ class Shadow(unittest.TestCase):
         self.host["donor"]["sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
         self.check(1, "donor packet mismatch")
 
+    def test_donor_generation(self):
+        donor = self.host["donor"]
+        for value in (1, 3, 2.0):
+            with self.subTest(generation=value):
+                donor["generation"] = value
+                self.check(1, "unbound capture generation")
+        del donor["generation"]
+        self.check(1, "unbound capture generation")
+
     def test_refusals(self):
         for key, value in dict(idle=False, foreground=True, current=3, external_power=False,
                                spare_memory=0, spare_disk=0, frames=True).items():
