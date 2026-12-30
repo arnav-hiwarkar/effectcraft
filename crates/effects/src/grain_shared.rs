@@ -187,9 +187,13 @@ pub(crate) fn source_frame_time(ctx: &EffectCtx) -> Option<f64> {
 /// The effect's own input at the Source Frame, in `b`'s pixel grid (`None` when that is the
 /// current frame or the host can't render it: then the current input is sampled).
 pub(crate) fn own_sample_frame(ctx: &EffectCtx, b: &Buf) -> Option<Image> {
+    own_sample_on_grid(ctx, [b.img.width, b.img.height], b.offset, b.scale)
+}
+
+pub(crate) fn own_sample_on_grid(ctx: &EffectCtx, [w, h]: [u32; 2], offset: [f64; 2], scale: f64) -> Option<Image> {
     let t = source_frame_time(ctx)?;
     let other = ctx.env.host?.self_at(t, ctx.env.effect_index)?;
-    Some(fit_buffer(&other, b.img.width, b.img.height, b.offset, b.scale))
+    Some(fit_buffer(&other, w, h, offset, scale))
 }
 
 /// Layer parameter `id` (with its source companion) at the Source Frame, fitted to `b`
@@ -908,16 +912,35 @@ mod tests {
         assert!(max_diff(&same, &flat) < 1e-6);
         // Remove Grain measures the grain level of its own input at the Source Frame.
         let h = Host { layer: flat.clone(), own: Some(grainy), other: None };
-        let level = |sf: f64| {
+        let level = |sf: f64, h: &Host, hit: bool| {
             let s = find("ec.noise.removegrain").unwrap();
             let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [48.0, 48.0]))).collect() };
             params.values.insert("sampling/sourceFrame".into(), num(sf));
-            let env = EffectEnv { host: Some(&h), frame_rate: 24.0, ..Default::default() };
+            let env = EffectEnv { host: Some(h), frame_rate: 24.0, ..Default::default() };
             let ctx = EffectCtx { params: &params, time: 1.0, layer_size: [48.0, 48.0], seed: 0, adjustment: false, env };
-            crate::noise::remove_grain_level(&ctx, &Buf { img: flat.clone(), offset: [0.0; 2], scale: 1.0 })
+            let input = Buf { img: flat.clone(), offset: [0.0; 2], scale: 1.0 };
+            let expected = crate::noise::remove_grain_level(&ctx, &input);
+            let mut reads = 0;
+            let actual = crate::noise::remove_grain_level_lazy(&ctx, [48; 2], input.offset, input.scale, || {
+                reads += 1;
+                Some(flat.clone())
+            });
+            assert_eq!(actual, Some(expected));
+            assert_eq!(reads, usize::from(!hit));
+            let resident = crate::noise::remove_grain_level_lazy(&ctx, [48; 2], input.offset, input.scale, || {
+                reads += 1;
+                None
+            });
+            assert_eq!(reads, 2 * usize::from(!hit));
+            assert_eq!(resident, hit.then_some(expected));
+            expected
         };
-        assert!(level(0.0) > level(-1.0), "{} vs {}", level(0.0), level(-1.0));
-        assert_eq!(level(24.0), level(-1.0), "frame 24 at 1 s is the current frame");
+        let current = level(-1.0, &h, false);
+        assert!(level(0.0, &h, true) > current);
+        assert_eq!(level(24.0, &h, false), current, "frame 24 at 1 s is the current frame");
+        // Request the same historical frame, but let self_at return None.
+        let missing = host(flat.clone());
+        assert_eq!(level(0.0, &missing, false), current);
     }
 
     /// Layer 7's Source is grainy at every time. Its masks hide all of it except at frame 0

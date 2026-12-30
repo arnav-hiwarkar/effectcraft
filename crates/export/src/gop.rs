@@ -167,6 +167,7 @@ impl<E: Send> Opening<E> {
     /// gets a new scheduler for the actual fresh range.
     pub fn finish<P: Send>(self, fresh: bool, mut make: impl FnMut() -> Result<E>) -> Result<Gops<E, P>> {
         if !fresh || !self.parallel() {
+            log::debug!(target: "effectcraft_export", "gop_open lanes={} shards=false fresh={fresh}", self.encoders.len());
             return Ok(Gops::serial(self.encoders));
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -175,7 +176,7 @@ impl<E: Send> Opening<E> {
         while encoders.len() < n {
             encoders.push(make()?);
         }
-        Ok(Gops {
+        let groups = Gops {
             ready: encoders.iter().map(|_| VecDeque::new()).collect(),
             encoders,
             keyint,
@@ -187,7 +188,10 @@ impl<E: Send> Opening<E> {
             // Only the lease scheduler can dispatch unequal shot lengths.
             shards: (cuts.is_some() || std::env::var("EFFECTCRAFT_GOP_SHARDS").is_ok_and(|v| v == "1"))
                 .then(|| shards::Shards::new(frames, keyint, n, w, h, cuts)),
-        })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        log::debug!(target: "effectcraft_export", "gop_open lanes={n} shards={} fresh={fresh}", groups.shards.is_some());
+        Ok(groups)
     }
 }
 

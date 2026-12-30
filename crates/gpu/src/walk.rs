@@ -514,7 +514,7 @@ pub(crate) fn resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Laye
     }
     // Share the footage picture with all layers that use the same frame and colour conversion.
     // For other inputs use the cached layer buffer.
-    let mut equalize_input = None;
+    let mut histogram_input = None;
     let (src, offset, scale) = if let Some((src, scale)) = byte_picture(e, r, ctx, layer) {
         let origin = ctx.effect_bounds(layer).1;
         (src, origin.map(|v| v * scale), scale)
@@ -533,15 +533,15 @@ pub(crate) fn resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Laye
         let grid = (src, input.offset, input.scale);
         // Only upload_buf preserves the exact host pixels. Shared footage can
         // undergo a colour conversion or unpacking on its way to the texture.
-        if e.g.equalize_input && e.g.can_wait() {
-            equalize_input = Some(input);
+        if (e.g.equalize_input || e.g.auto_grade_input) && e.g.can_wait() {
+            histogram_input = Some(input);
         }
         grid
     };
     let pipe = r.pipe();
     // `layer_input` is in effect space: run the stack there, then back to layer space.
     let mut fx = crate::effects::GpuFx::new(e, src, offset, scale, pipe.levels);
-    fx.equalize_input = equalize_input;
+    fx.histogram_input = histogram_input;
     if isolated {
         fx.require_resident();
     }
