@@ -556,3 +556,12 @@ Comparison requires consistent CPU and RSS totals across each receipt and
 withholds scores for incomplete pairs. Pass the flag during comparison to
 detect a completely absent counter set. Regenerate old Darwin receipts before
 comparison because earlier max_rss_kib values were in bytes on Darwin.
+
+Add `--sealed-track-audit` to include the identity check and audit the last
+validated silent MP4 before each cache-enabled render. The first render has
+`no_prior`. A different project declines as `project_changed`. For equal keys
+the audit rereads the prior movie and counts `unreadable`, `bytes_changed`
+or `eligible` against its recorded SHA-256. Each row records one reason.
+Eligibility describes this file check only. It cannot authorize replay or
+attest the internal packet cache. Even a missing movie leaves the identity
+prediction and fresh control checks in force. No movie is supplied as input.
