@@ -217,6 +217,10 @@ fn frame_cost<'a>(comp: &Comp, settings: &RenderSettings, output: &'a OutputModu
     }
 }
 
+pub(crate) fn vp9_screen_enabled() -> bool {
+    !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_VP9_SCREEN").is_some_and(|v| v == "1")
+}
+
 pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
     admit_cost(job, comp, total, false)
 }
@@ -245,15 +249,29 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     let accountant = effectcraft_render::memory::Accountant::global();
     let budget = accountant.budget() as u64;
     let available = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2);
-    // Sample before locking RESERVED. A single frame must always progress.
-    let flag = (requested > 1 && !cost.remux).then(|| std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR")).flatten();
-    let limit = governor::limit(flag.as_deref(), available, budget, || accountant.total() as u64);
+    let limit = available.min(budget);
     #[cfg(target_os = "linux")]
     let limit = crate::peak::batch_budget(limit);
+    // Retained caches may already own stage credits. Debit only RESERVED,
+    // sampling before its lock, and keep the original stage ceiling.
+    let flag = (!cfg!(target_arch = "wasm32") && requested > 1 && !cost.remux && budget < usize::MAX as u64)
+        .then(|| std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR"))
+        .flatten();
+    // Even a smaller PNG reservation can enable display packets in a
+    // concurrent VP9 export by freeing space in RESERVED.
+    let shared = if flag.as_deref() == Some(std::ffi::OsStr::new("1")) && vp9_screen_enabled() {
+        log::info!(target: "effectcraft_export", "{}: memory governor declined for VP9 screen mode", job.options.label);
+        limit
+    } else {
+        governor::limit(flag.as_deref(), limit, budget, || accountant.total() as u64)
+    };
+    if shared < limit {
+        log::info!(target: "effectcraft_export", "{}: memory governor reduced shared bytes from {limit} to {shared}", job.options.label);
+    }
     // A remux needs one packet slot, but the audio mix and progress clock
     // must still use the original group even under memory pressure.
     let window =
-        if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie()) };
+        if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, shared, frame, requested, job.output.format.is_movie()) };
     #[cfg(not(target_arch = "wasm32"))]
     let window = if credits::enabled() {
         let window = window.with_credits(&credits::SHARED, &cost, limit as usize);
@@ -265,7 +283,7 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
         window
     };
     if !cost.remux && window.limited() {
-        log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {limit} shared bytes)", job.options.label, window.frames);
+        log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {shared} shared bytes)", job.options.label, window.frames);
     }
     window
 }
