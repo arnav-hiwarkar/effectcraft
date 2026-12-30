@@ -97,9 +97,9 @@ pub(crate) fn lane_limit(job: &Cx, w: u32, h: u32, groups: u64, threads: usize) 
         0
     };
     let limit = memory::limit(budget, picture, alpha, decoder, groups, threads);
-    // At 320×180 with two workers, alternating short output groups nearly
-    // doubled source submissions. Keep one cursor even when RAM permits two.
-    if decoder != 0 && limit.0 > 1 && threads == 2 && u64::from(w) * u64::from(h) <= 320 * 180 {
+    // At 320×180, two and three workers submitted 62–64 and 89 packets
+    // for 32 frames. Keep one cursor even when RAM permits more.
+    if decoder != 0 && limit.0 > 1 && u64::from(w) * u64::from(h) <= 320 * 180 {
         // Admission, opening and replay may all ask. Count the job once.
         job.gop_small_cpu_decline.get_or_init(|| {
             log::debug!(target: "effectcraft_export", "GOP RAM trial: serial movie, small_cpu_declines=1 ({w}x{h}, {threads} workers, overlapping decode risk)");
@@ -499,8 +499,8 @@ mod tests {
         assert_eq!(open_lanes(&cx, 320, 180, 8, 2, 4), 1);
         assert!(cx.gop_small_cpu_decline.get().is_some());
         assert!(cx.gop_decoders.get().is_none());
-        assert!(lane_limit(&cx, 1920, 1080, 8, 2).0 > 1);
-        assert_eq!(open_lanes(&cx, 16, 16, 2, 3, 4), 2);
+        assert_eq!(lane_limit(&cx, 320, 180, 8, 3), serial);
+        assert_eq!(open_lanes(&cx, 1920, 1080, 2, 2, 4), 2);
         for k in [0, 4, 1, 5, 8] {
             let _ = cx.frame(cx.comp().unwrap(), k);
         }
