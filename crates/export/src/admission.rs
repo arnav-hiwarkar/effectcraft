@@ -26,7 +26,7 @@ pub(super) fn reserved_bytes() -> u128 {
 pub(crate) struct Window<'a> {
     reserved: &'a Mutex<u128>,
     bytes: u128,
-    progress_exception: bool,
+    progress_overrun_bytes: u64,
     pub frames: u64,
     group: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -111,9 +111,9 @@ fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64, movie
     Window {
         reserved,
         bytes,
-        // Only the one-frame progress exception can exceed the room at
-        // admission. Later reservations or releases must not change this fact.
-        progress_exception: bytes > room,
+        // Count only this admission's shortfall, excluding any prior overrun.
+        // Only one forced frame can exceed room, so the difference fits u64.
+        progress_overrun_bytes: bytes.saturating_sub(room) as u64,
         frames,
         group: requested,
         #[cfg(not(target_arch = "wasm32"))]
@@ -284,8 +284,13 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     // must still use the original group even under memory pressure.
     let window =
         if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, shared, frame, requested, job.output.format.is_movie()) };
-    if enabled && !screen && !unlimited && window.progress_exception {
-        log::info!(target: "effectcraft_export", "{}: memory governor used one-frame progress exception ({frame} estimated bytes exceed remaining shared room)", job.options.label);
+    if enabled && !screen && !unlimited && window.progress_overrun_bytes > 0 {
+        log::info!(
+            target: "effectcraft_export",
+            "{}: memory governor used one-frame progress exception ({frame} estimated bytes exceed remaining shared room by {} bytes)",
+            job.options.label,
+            window.progress_overrun_bytes
+        );
     }
     #[cfg(not(target_arch = "wasm32"))]
     let window = if credits::enabled() {
@@ -418,13 +423,15 @@ mod tests {
         let other = reserve(&used, 80, 30, 2, false);
         let exact = reserve(&used, 80, 20, 4, true);
         assert_eq!(exact.frames, 1);
-        assert!(!exact.progress_exception);
+        assert_eq!(exact.progress_overrun_bytes, 0);
         drop(exact);
 
         let forced = reserve(&used, 80, 21, 4, true);
+        let beyond = reserve(&used, 80, u64::MAX, 4, false);
         drop(other);
         assert_eq!(forced.frames, 1);
-        assert!(forced.progress_exception);
+        assert_eq!(forced.progress_overrun_bytes, 1);
+        assert_eq!(u128::from(beyond.progress_overrun_bytes), beyond.bytes);
     }
 
     #[test]
