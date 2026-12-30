@@ -164,7 +164,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            (HEVC) run an installed SvtAv1EncApp, aomenc or kvazaar at the --bitrate,
                                            8-bit. Add @sha256:HEX to the name to pin
                                            the program. Their speed and quality are unmeasured. Software fallback
-                                           is possible only before input. Check timing.encoder for the actual choice.
+                                           is possible only before input. See timing.encoder and per-output encoderOutputs in JSON.
                                            Linux ffmpeg-aom-rt8@sha256:HEX=/absolute/path/to/ffmpeg uses libaom AV1.
                                            Linux ffmpeg-shm-rt8@sha256:HEX=/absolute/path/to/effectcraft-ffmpeg
                                            uses the separate shared-memory encoder. ffmpeg-shm-rt8-hold@sha256:HEX
@@ -1466,7 +1466,7 @@ fn render_receipt(
         let name = s.project.item(it.comp).map(|i| i.name.clone()).unwrap_or_else(|| "?".into());
         match &it.status {
             RenderStatus::Done => {
-                results.push(rendered_item(&name, it));
+                results.push(rendered_item(&name, it, args.flag("--video-encoder") || args.flag("--video-helper")));
                 if measured {
                     pending = Some((name, it));
                 } else {
@@ -1508,11 +1508,31 @@ fn report_done(name: &str, item: &effectcraft_engine::project::render_queue::Ren
     }
 }
 
-fn rendered_item(name: &str, item: &effectcraft_engine::project::render_queue::RenderQueueItem) -> Value {
+fn rendered_item(name: &str, item: &effectcraft_engine::project::render_queue::RenderQueueItem, include_encoders: bool) -> Value {
     let mut row = json!({
         "comp": name, "output": item.last_output, "seconds": item.render_time,
         "timing": item.last_timing, "timingSummary": item.last_timing.as_ref().map(|t| t.summary()),
     });
+    if include_encoders {
+        // Keep the final choice separate from the first open. A rejected
+        // dispatch or cache hit can supersede even a live session.
+        row["encoderOutputs"] = Value::Array(
+            item.last_outputs
+                .iter()
+                .map(|output| {
+                    let receipt = output.receipt.as_deref();
+                    let timing = receipt.and_then(|r| r.timing.as_ref());
+                    json!({
+                        "module": output.module, "segment": output.segment,
+                        "format": receipt.map(|r| &r.format),
+                        "frames": output.frames_done, "bytes": output.bytes,
+                        "encoder": timing.map(|t| t.encoder.as_str()).filter(|label| !label.is_empty()),
+                        "movie": timing.and_then(|t| t.movie.as_deref()),
+                    })
+                })
+                .collect(),
+        );
+    }
     // Preserve the first-output contract of timing. Include later segments
     // without copying output paths, encoder strings or a list of misses.
     if item.last_outputs.len() > 1 {

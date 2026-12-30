@@ -1959,3 +1959,66 @@ fn deadline_reports_a_usable_proxy_on_failure_and_reserves_success_for_delivery(
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishes() {
+    let root = tmp("video-routes");
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("q.ecproj");
+    let p = project.to_str().unwrap();
+    let first = root.join("first.mp4");
+    let second = root.join("second.gif");
+    ok_json(&[
+        "run",
+        "--empty",
+        "--save-as",
+        p,
+        "comp.new",
+        r#"{"name":"Main","width":128,"height":128,"frameRate":30,"duration":0.1}"#,
+        "layer.newSolid",
+        "{}",
+        "renderQueue.add",
+        &json!({"format":"h264","output":first}).to_string(),
+        "render.addOutputModule",
+        &json!({"format":"gif","output":second}).to_string(),
+    ]);
+    let queued = ok_json(&["render", "--queue", "--project", p, "--video-encoder", "software"]);
+    let reports = queued["rendered"][0]["encoderOutputs"].as_array().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0]["module"], 1);
+    assert_eq!(reports[1]["module"], 2);
+    assert_ne!(reports[0]["format"], reports[1]["format"]);
+    assert_eq!(reports[1]["bytes"], second.metadata().unwrap().len());
+
+    for mode in ["software", "auto", "hardware"] {
+        let out = root.join(format!("{mode}.mp4"));
+        let helper = format!("vt-probe={}", root.join("absent-vt-helper").display());
+        let mut args = vec!["render", "--project", p, "--format", "h264", "--audio", "off", "--out", out.to_str().unwrap(), "--video-encoder", mode];
+        if mode == "hardware" {
+            args.extend(["--video-helper", &helper]);
+            let (code, error) = run_json(&args);
+            assert_eq!(code, 1, "{error}");
+            assert!(error["error"].as_str().unwrap().contains("hardware encoding required"), "{error}");
+            assert!(!out.exists());
+            continue;
+        }
+        let result = ok_json(&args);
+        assert_eq!(result["requestedVideoEncoder"], mode);
+        let item = &result["rendered"][0];
+        let outputs = item["encoderOutputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 1);
+        let output = &outputs[0];
+        assert_eq!(output["module"], 1);
+        assert_eq!(output["segment"], 1);
+        assert_eq!(output["bytes"], out.metadata().unwrap().len());
+        assert_eq!(output["frames"], item["timing"]["frames"]);
+        assert_eq!(output["encoder"], item["timing"]["encoder"]);
+        assert_eq!(output["movie"], item["timing"]["movie"]);
+        if mode == "software" {
+            assert_eq!(output["movie"]["choice"], "BuiltInDefault");
+            assert!(output["movie"]["encoder_attempt"].is_null());
+        }
+        std::fs::remove_file(out).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
