@@ -118,7 +118,8 @@ def screen(rows, cases, hashes, mac):
         if pairs is not None:
             for key in ("wall_s", "process_s", "cpu_s", "max_rss_kib", "size"):
                 values = [[row.get(key) for row in group] for group in pairs]
-                if any(type(v) not in (int, float) or not 0 < v < float("inf")
+                types = (int,) if key in ("size", "max_rss_kib") else (int, float)
+                if any(type(v) not in types or not 0 < v < float("inf")
                        for group in values for v in group):
                     reasons.append(f"invalid {key}")
                     continue
@@ -126,6 +127,8 @@ def screen(rows, cases, hashes, mac):
                 metrics[key] = [median(base), median(stock)]
                 if key in ("size", "max_rss_kib") and any(b > a for a, b in zip(base, stock)):
                     reasons.append(f"increased {key}")
+                elif key == "size" and status == "FILE_MATCH" and len(set(base + stock)) != 1:
+                    reasons.append("inconsistent file size")
                 if key in ("wall_s", "process_s") and median(b / a for a, b in zip(base, stock)) > 1:
                     reasons.append(f"slower {key}")
         evidence = "measured CPU pairs" if metrics else "no reportable pairs"

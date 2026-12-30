@@ -24,8 +24,10 @@ def audit_seal(prior, key):
     if prior is None:
         return "no_prior"
     prior_key, validated, movie = prior
-    if prior_key != key:
+    if prior_key[0] != key[0]:
         return "project_changed"
+    if prior_key[1] != key[1]:
+        return "comp_changed"
     try:
         current = digest(movie)
     except OSError:
@@ -34,13 +36,25 @@ def audit_seal(prior, key):
 
 
 def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, identity_shadow=False,
-           sealed_track_audit=False, same_path_edit=False, undo_redo=False, preserve_mtime=False):
+           sealed_track_audit=False, same_path_edit=False, undo_redo=False, preserve_mtime=False,
+           switch_comp=None):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
+    if switch_comp is not None:
+        if revision is not None or same_path_edit or undo_redo or preserve_mtime:
+            raise ValueError("composition switch requires one project without overwrite options")
+        if not switch_comp.strip() or switch_comp == comp:
+            raise ValueError("expected a different composition")
+        revision = seed
+        sealed_track_audit = True
+    elif revision is None:
+        raise ValueError("provide a revision or --switch-comp")
     same_path_edit = same_path_edit or undo_redo or preserve_mtime
     sealed_track_audit = sealed_track_audit or same_path_edit
     identity_shadow = identity_shadow or sealed_track_audit or copy_seed
     seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
+    if switch_comp is not None:
+        seals["comp_changed"] = 0
     rows = {}
     env = job_env(4)
     prior = None
@@ -50,8 +64,9 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
         root = Path(tmp)
 
         baseline = None
+        fixed_digest = digest(seed) if switch_comp is not None else None
 
-        def render(label, project, *, reference=None, repeat=False):
+        def render(label, project, *, selected=comp, reference=None, repeat=False):
             nonlocal prior
             if preserve_mtime:
                 current = project.stat()
@@ -59,13 +74,17 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                     raise ValueError(f"{label}: project size or mtime differs from seed")
             # Only compare inside this fixed CLI/recipe history. Project bytes
             # cannot attest external media. Always render and check the oracle.
-            key = digest(project) if identity_shadow and reference is not None else None
+            audit = identity_shadow and reference is not None
+            fingerprint = digest(project) if fixed_digest is not None or audit else None
+            if fixed_digest is not None and fingerprint != fixed_digest:
+                raise ValueError(f"{label}: project changed during composition switch")
+            key = (fingerprint, selected) if audit else None
             predicted = key is not None and prior is not None and prior[0] == key
             if sealed_track_audit and key is not None:
                 reason = audit_seal(prior, key)
                 seals[reason] += 1
             movie = root / f"{label}.mp4"
-            command = [binary, "render", "--json", "--project", project, "--comp", comp,
+            command = [binary, "render", "--json", "--project", project, "--comp", selected,
                        "--format", "h264", "--video-encoder", "software",
                        "--audio", "off", "--out", movie]
             if reference is not None:
@@ -74,7 +93,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             item, = receipt["rendered"]
             timing = item["timing"]
             hits = timing.get("reused_frames", 0)
-            if item["comp"] != comp or type(timing["frames"]) is not int or timing["frames"] != frames:
+            if item["comp"] != selected or type(timing["frames"]) is not int or timing["frames"] != frames:
                 raise ValueError(f"{label}: unexpected composition or frame count")
             try:
                 info, pictures = decode(movie, size, "h264", False)
@@ -120,6 +139,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
         seed_digest = digest(first) if copy_seed else None
         if preserve_mtime:
             baseline = first.stat()
+        other = switch_comp or comp
         original = render("original", first)
         render("seed", first, reference=original)
         render("repeat", first, reference=original, repeat=True)
@@ -136,19 +156,21 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             if digest(copied) != seed_digest:
                 raise ValueError("seed copy changed during export")
         second = stage(revision)
-        fresh = render("fresh", second)
+        fresh = render("fresh", second, selected=other)
         changed = sum(a != b for a, b in zip(original["pictures"], fresh["pictures"], strict=True))
         if not changed:
             raise ValueError("no visible picture edit in fresh exports")
         # Continuous bitrate AVC may replay only a complete history. The edit
         # must miss even when most inputs match. Its own repeat must hit.
-        render("edit", second, reference=fresh)
-        render("repeat_edit", second, reference=fresh, repeat=True)
+        render("edit", second, selected=other, reference=fresh)
+        render("repeat_edit", second, selected=other, reference=fresh, repeat=True)
         if undo_redo:
             # Both versions are warm even though the immediately prior key differs.
             render("undo", stage(seed), reference=original, repeat=True)
             render("redo", stage(revision), reference=fresh, repeat=True)
     report = dict(frames=frames, changed_frames=changed, rows=rows)
+    if switch_comp is not None:
+        report["compositions"] = [comp, switch_comp]
     if preserve_mtime:
         report["preserve_mtime"] = True
     if same_path_edit:
@@ -166,7 +188,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("seed", type=Path)
-    parser.add_argument("revision", type=Path)
+    parser.add_argument("revision", type=Path, nargs="?")
+    parser.add_argument("--switch-comp", help="select another composition in the seed instead of a revision")
     parser.add_argument("--comp", default="Main")
     parser.add_argument("--size", type=int, nargs=2, required=True, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--frames", type=int, required=True)
@@ -188,4 +211,4 @@ if __name__ == "__main__":
                             identity_shadow=args.identity_shadow,
                             sealed_track_audit=args.sealed_track_audit,
                             same_path_edit=args.same_path_edit, undo_redo=args.undo_redo,
-                            preserve_mtime=args.preserve_mtime)))
+                            preserve_mtime=args.preserve_mtime, switch_comp=args.switch_comp)))

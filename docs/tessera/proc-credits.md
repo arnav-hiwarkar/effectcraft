@@ -89,6 +89,10 @@ Even a smaller PNG reservation can free enough shared capacity to enable
 VP9 display packets for repeated colour or lossless alpha frames in a
 concurrent export. The existing memory and scratch limits still apply.
 
+With screen mode off and an unlimited session budget, the governor logs
+one decline per native multi-frame render admission and skips the sample.
+The ordinary free-memory ceiling still applies.
+
 With screen mode off, a narrower window may reduce overlap for the whole
 export even if the caches empty soon after.
 
