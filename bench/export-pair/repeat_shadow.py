@@ -17,15 +17,23 @@ def compare(label, reference, candidate):
         raise ValueError(f"{label}: movie bytes changed with identical pictures")
 
 
-def shadow(binary, seed, revision, comp, size, frames):
+def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
     rows = {}
     env = job_env(4)
+    prior = None
+    counts = {"match": 0, "mismatch": 0, "decline": 0}
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
 
         def render(label, project, *, reference=None, repeat=False):
+            nonlocal prior
+            # Only compare inside this fixed CLI/recipe history. Project bytes
+            # cannot attest external media. Always render and check the oracle.
+            key = digest(project) if identity_shadow and reference is not None else None
+            predicted = key is not None and prior is not None and prior[0] == key
             movie = root / f"{label}.mp4"
             command = [binary, "render", "--json", "--project", project, "--comp", comp,
                        "--format", "h264", "--video-encoder", "software",
@@ -38,15 +46,29 @@ def shadow(binary, seed, revision, comp, size, frames):
             hits = timing.get("reused_frames", 0)
             if item["comp"] != comp or type(timing["frames"]) is not int or timing["frames"] != frames:
                 raise ValueError(f"{label}: unexpected composition or frame count")
-            info, pictures = decode(movie, size, "h264", False)
-            if info["pix_fmt"] != "yuv420p" or len(pictures) != frames:
-                raise ValueError(f"{label}: wrong pixel format or incomplete decode")
-            rows[label] = dict(sha256=digest(movie), reused_frames=hits)
-            result = dict(**rows[label], pictures=pictures)
-            if reference is not None:
-                compare(label, reference, result)
+            try:
+                info, pictures = decode(movie, size, "h264", False)
+                if info["pix_fmt"] != "yuv420p" or len(pictures) != frames:
+                    raise ValueError(f"{label}: wrong pixel format or incomplete decode")
+                rows[label] = dict(sha256=digest(movie), reused_frames=hits)
+                result = dict(**rows[label], pictures=pictures)
+                if reference is not None:
+                    compare(label, reference, result)
+                if predicted:
+                    compare(f"{label} prior prediction", reference, prior[1])
+            except ValueError as error:
+                if key is None:
+                    raise
+                counts["mismatch"] += 1
+                raise ValueError(f"{error} identity_shadow={json.dumps(counts)}") from error
             if type(hits) is not int or hits != (frames if repeat else 0):
                 raise ValueError(f"{label}: unexpected reuse ({hits})")
+            if key is not None:
+                verdict = "match" if predicted else "decline"
+                rows[label]["identity"] = verdict
+                counts[verdict] += 1
+                # Seal only after the independent picture, byte and reuse gates.
+                prior = (key, result)
             return result
 
         original = render("original", seed)
@@ -60,7 +82,10 @@ def shadow(binary, seed, revision, comp, size, frames):
         # must miss even when most inputs match. Its own repeat must hit.
         render("edit", revision, reference=fresh)
         render("repeat_edit", revision, reference=fresh, repeat=True)
-    return dict(frames=frames, changed_frames=changed, rows=rows)
+    report = dict(frames=frames, changed_frames=changed, rows=rows)
+    if identity_shadow:
+        report["identity_shadow"] = counts
+    return report
 
 
 if __name__ == "__main__":
@@ -71,6 +96,8 @@ if __name__ == "__main__":
     parser.add_argument("--comp", default="Main")
     parser.add_argument("--size", type=int, nargs=2, required=True, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--frames", type=int, required=True)
+    parser.add_argument("--identity-shadow", action="store_true",
+                        help="audit project-byte predictions against fresh pictures and movie bytes")
     args = parser.parse_args()
     print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
-                            args.comp, tuple(args.size), args.frames)))
+                            args.comp, tuple(args.size), args.frames, identity_shadow=args.identity_shadow)))

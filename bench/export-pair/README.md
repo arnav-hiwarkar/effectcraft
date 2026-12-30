@@ -74,6 +74,15 @@ encoded frames reused on the first export of each version and full reuse on both
 repeats. A mismatch reports the first zero-based frame index when pictures differ.
 This checks one cache history and makes no speed or audio claim.
 
+Add `--identity-shadow` to audit a project-file SHA-256 prediction within this
+fixed build, composition and recipe. Each of the four cache-enabled renders
+counts once. Missing or changed prior keys decline. Equal keys must match
+the previous validated movie and the fresh control in both pixels and bytes.
+A wrong picture fails even on a decline and the error includes cumulative
+counts. Predictions never control cache use. This adds four project reads
+and retains one prior set of frame hashes. The key omits external media and
+is unsuitable for authorizing reuse.
+
 ## Diagnosing a changed Main10 sample
 
 Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.
