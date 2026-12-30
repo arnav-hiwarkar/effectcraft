@@ -469,9 +469,15 @@ impl Route {
         };
         let started = stats::timer();
         let (batch, result, prefetched) = if let Some(job) = pending {
-            self.clear();
-            self.descending = job.reverse;
-            (job.batch, job.finish(), true)
+            let (batch, reverse) = (job.batch, job.reverse);
+            let result = job.finish();
+            // An interrupted prediction must leave the active window usable.
+            // Cancellation and terminal errors clear it below.
+            if result.is_ok() {
+                self.clear();
+                self.descending = reverse;
+            }
+            (batch, result, true)
         } else {
             let transfer = if install.sequential_gop { self.forward_transfer(track, target, transfer) } else { transfer };
             let batch = self.demand(format, track, target, room, slots, transfer);
