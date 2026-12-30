@@ -10,7 +10,7 @@ from repeat_shadow import digest, shadow
 
 class RepeatShadow(unittest.TestCase):
     def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
-                    identity=False, same_key=False, audit=False, damage=None,
+                    copy_seed=False, content_only=False, identity=False, same_key=False, audit=False, damage=None,
                     same_path=False, path_only=False, undo_redo=False,
                     preserve_mtime=False, metadata_only=False, edited_bytes=b"edited"):
         # Model a whole-movie cache by project, including misses on bypass.
@@ -28,6 +28,8 @@ class RepeatShadow(unittest.TestCase):
             encoder = cmd[cmd.index("--video-encoder") + 1] if "--video-encoder" in cmd else "hardware"
             if encoder == "software" and "--disk-cache" in cmd:
                 key = (cmd[cmd.index("--disk-cache") + 1], project if path_only else (project, digest(project)))
+                if content_only:
+                    key = digest(project)
                 if metadata_only:
                     stat = project.stat()
                     key = (project, stat.st_size, stat.st_mtime_ns)
@@ -64,7 +66,7 @@ class RepeatShadow(unittest.TestCase):
             with (patch("repeat_shadow.subprocess.check_output", export),
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
                 report = shadow("cli", seed, revision, "Main", (64, 48), 3,
-                                identity_shadow=identity, sealed_track_audit=audit,
+                                copy_seed=copy_seed, identity_shadow=identity, sealed_track_audit=audit,
                                 same_path_edit=same_path, undo_redo=undo_redo, preserve_mtime=preserve_mtime)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
@@ -149,6 +151,33 @@ class RepeatShadow(unittest.TestCase):
                     ValueError, f"edit.*first mismatch at frame 1.*sealed_track_audit=.*{counter}"):
                 self.run_history(audit=True, same_key=same_key, arm="edit",
                                  replay=None if same_key else "abc")
+
+    def test_copy_requires_hits_across_paths(self):
+        self.run_history(audit=True)  # A path-sensitive cache passes the ordinary edit.
+        with self.assertRaisesRegex(ValueError, "copy: unexpected reuse"):
+            self.run_history(copy_seed=True)
+        report = self.run_history(copy_seed=True, content_only=True, audit=True)
+        copied = report["rows"]["copy"]
+        self.assertEqual(copied["reused_frames"], report["frames"])
+        self.assertEqual(copied["identity"], "match")
+        self.assertEqual(copied["seal"], "eligible")
+        self.assertEqual(copied["sha256"], report["rows"]["original"]["sha256"])
+
+    def test_copy_rejects_changed_project_even_with_identical_output(self):
+        def corrupt(source, dest):
+            dest.write_bytes(source.read_bytes() + b" ")
+
+        with patch("repeat_shadow.shutil.copy2", corrupt), self.assertRaisesRegex(
+                ValueError, "seed copy differs"):
+            self.run_history(copy_seed=True, content_only=True)
+
+    def test_copy_checks_both_fresh_and_cached_movies(self):
+        for arm in ("fresh_copy", "copy"):
+            for change, failure in [(dict(replay="axc"), "first mismatch at frame 1"),
+                                    (dict(suffix=b"changed"), "movie bytes changed")]:
+                with self.subTest(arm=arm, change=change), self.assertRaisesRegex(
+                        ValueError, f"^{arm}: {failure}"):
+                    self.run_history(copy_seed=True, content_only=True, arm=arm, **change)
 
     def test_predictions_never_drive_reuse(self):
         control = self.run_history()

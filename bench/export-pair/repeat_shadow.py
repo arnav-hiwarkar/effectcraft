@@ -33,13 +33,13 @@ def audit_seal(prior, key):
     return "eligible" if current == validated["sha256"] else "bytes_changed"
 
 
-def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
+def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, identity_shadow=False,
            sealed_track_audit=False, same_path_edit=False, undo_redo=False, preserve_mtime=False):
     if frames <= 0:
         raise ValueError("expected a positive frame count")
     same_path_edit = same_path_edit or undo_redo or preserve_mtime
     sealed_track_audit = sealed_track_audit or same_path_edit
-    identity_shadow = identity_shadow or sealed_track_audit
+    identity_shadow = identity_shadow or sealed_track_audit or copy_seed
     seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
     rows = {}
     env = job_env(4)
@@ -117,11 +117,24 @@ def shadow(binary, seed, revision, comp, size, frames, *, identity_shadow=False,
             return working
 
         first = stage(seed)
+        seed_digest = digest(first) if copy_seed else None
         if preserve_mtime:
             baseline = first.stat()
         original = render("original", first)
         render("seed", first, reference=original)
         render("repeat", first, reference=original, repeat=True)
+        if copy_seed:
+            # Save As must preserve all hits for a self-contained project.
+            # Check the new path independently before testing its warm export.
+            copied = root / "copy.ecproj"
+            shutil.copy2(first, copied)
+            if digest(copied) != seed_digest:
+                raise ValueError("seed copy differs from source")
+            control = render("fresh_copy", copied)
+            compare("fresh_copy", original, control)
+            render("copy", copied, reference=control, repeat=True)
+            if digest(copied) != seed_digest:
+                raise ValueError("seed copy changed during export")
         second = stage(revision)
         fresh = render("fresh", second)
         changed = sum(a != b for a, b in zip(original["pictures"], fresh["pictures"], strict=True))
@@ -157,6 +170,8 @@ if __name__ == "__main__":
     parser.add_argument("--comp", default="Main")
     parser.add_argument("--size", type=int, nargs=2, required=True, metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--frames", type=int, required=True)
+    parser.add_argument("--copy-seed", action="store_true",
+                        help="audit identity and require full reuse after copying a self-contained seed to a new path")
     parser.add_argument("--identity-shadow", action="store_true",
                         help="audit project-byte predictions against fresh pictures and movie bytes")
     parser.add_argument("--sealed-track-audit", action="store_true",
@@ -169,7 +184,8 @@ if __name__ == "__main__":
                         help="require equal-length revisions and keep the same temporary path and mtime")
     args = parser.parse_args()
     print(json.dumps(shadow(args.binary.resolve(strict=True), args.seed, args.revision,
-                            args.comp, tuple(args.size), args.frames, identity_shadow=args.identity_shadow,
+                            args.comp, tuple(args.size), args.frames, copy_seed=args.copy_seed,
+                            identity_shadow=args.identity_shadow,
                             sealed_track_audit=args.sealed_track_audit,
                             same_path_edit=args.same_path_edit, undo_redo=args.undo_redo,
                             preserve_mtime=args.preserve_mtime)))
