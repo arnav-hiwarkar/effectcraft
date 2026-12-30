@@ -66,6 +66,20 @@ impl Window {
         target.checked_sub(self.first).is_some_and(|i| i < self.frames.len())
     }
 
+    // Under pressure discard speculative edges only. Keep every visited
+    // ordinal together so clipping cannot split a demonstrated loop.
+    fn fit_span(&self, free: usize) -> Option<(usize, usize)> {
+        if self.frames.len() <= free {
+            return Some((0, self.frames.len()));
+        }
+        if self.used == 0 {
+            return None;
+        }
+        let start = self.used.trailing_zeros() as usize;
+        let len = (u64::BITS - self.used.leading_zeros()) as usize - start;
+        (len <= free).then_some((start, len))
+    }
+
     // A native window is dense and has at most 64 frames. Keep the
     // source origin and use mask aligned when a byte limit splits it.
     fn clip(&mut self, skip: usize, keep: usize) {
@@ -253,18 +267,20 @@ impl Route {
             .parked
             .iter()
             .enumerate()
-            .filter(|(_, window)| window.frames.len() <= free)
-            .filter_map(|(i, window)| Some((self.scrub.reuse_distance(window.first, window.used)?, i)))
-            .min()
-            .map(|(_, i)| i);
+            .filter_map(|(i, window)| {
+                let span = window.fit_span(free)?;
+                Some((self.scrub.reuse_distance(window.first, window.used)?, i, span))
+            })
+            .min();
         let mut remaining = MAX_PARKED;
-        if let Some(i) = preferred {
-            free -= self.parked[i].frames.len();
+        if let Some((_, i, (skip, keep))) = preferred {
+            self.parked[i].clip(skip, keep);
+            free -= keep;
             remaining -= 1;
         }
         let mut index = 0;
         self.parked.retain(|window| {
-            let protected = Some(index) == preferred;
+            let protected = preferred.is_some_and(|(_, i, _)| index == i);
             index += 1;
             if protected {
                 return true;
@@ -1365,6 +1381,29 @@ mod tests {
         drop(route);
         assert!(released.upgrade().is_none());
         check(track, 0, &first);
+    }
+
+    #[test]
+    fn tight_pool_keeps_only_the_revisited_span() {
+        let movie = generated_h264_movie(96, 16, 0);
+        let file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        let track = &file.tracks[0];
+        let format = Format { width: 2, height: 2, codec: Codec::Avc, ten: false };
+        let mut route = Route::default();
+        for target in [0, 16, 0] {
+            if route.lookup(target, true).is_none() {
+                let batch = route.demand(format, track, target, WINDOW_LIMIT, 64, Transfer::PooledSurface).unwrap();
+                publish(&mut route, track, batch, target);
+            }
+        }
+        let anchor = Arc::downgrade(&route.cached(0).unwrap().0);
+        let batch = route.demand(format, track, 32, WINDOW_LIMIT, 17, Transfer::PooledSurface).unwrap();
+        assert_eq!(batch.retained().len(), 16);
+        publish(&mut route, track, batch, 32);
+        assert!(route.cached(1).is_none());
+        let hit = route.cached(0).unwrap().0;
+        assert!(Arc::ptr_eq(&anchor.upgrade().unwrap(), &hit));
+        check(track, 0, &hit);
     }
 
     #[test]
