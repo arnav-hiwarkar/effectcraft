@@ -332,6 +332,9 @@ impl Batch {
 #[derive(Default)]
 pub(super) struct Route {
     tried: bool,
+    // Lifetime count of opt-in declines, independent of software decode success.
+    software_requests: u64,
+    unavailable: Option<&'static str>,
     ready: Option<(Format, Arc<process::Install>)>,
     pending: Option<prefetch::Pending>,
     parked: Vec<seek::Window>,
@@ -345,6 +348,17 @@ pub(super) struct Route {
 }
 
 impl Route {
+    fn decode_failure(&mut self, prefetched: bool, error: &io::Error) -> &'static str {
+        if prefetched && error.kind() == io::ErrorKind::Interrupted {
+            return "prefetch_interrupted";
+        }
+        log::warn!("media: hardware decode failed ({error}), using software for this source");
+        self.ready = None;
+        self.unavailable = Some("disabled_after_error");
+        self.clear();
+        if prefetched { "prefetch_failed" } else { "decode_failed" }
+    }
+
     pub(super) fn clear(&mut self) {
         self.sync_scan = None;
         self.scrub = scrub::Scrub::default();
@@ -402,16 +416,31 @@ impl Route {
         if !self.tried {
             self.tried = true;
             if std::env::var_os("EFFECTCRAFT_HW_DECODE").is_some() {
+                self.unavailable = Some("admission");
                 self.ready = Format::admit(file, track).and_then(|f| match process::Install::load() {
-                    Ok(install) => Some((f, Arc::new(install))),
+                    Ok(install) => {
+                        self.unavailable = None;
+                        Some((f, Arc::new(install)))
+                    }
                     Err(error) => {
+                        self.unavailable = Some("install");
                         log::warn!("media: hardware decode unavailable ({error}), using software");
                         None
                     }
                 });
             }
         }
-        let Some((format, install)) = self.ready.clone() else { return Ok(None) };
+        let fallback = |route: &mut Self, reason: &'static str| {
+            route.software_requests = route.software_requests.saturating_add(1);
+            log::debug!(
+                "media: hw_decode route=software_requested track={index} ordinal={target} reason={reason} room_bytes={room} slots={slots} route_total={}",
+                route.software_requests
+            );
+            Ok(None)
+        };
+        let Some((format, install)) = self.ready.clone() else {
+            return self.unavailable.map_or(Ok(None), |reason| fallback(self, reason));
+        };
         if cancelled() {
             self.clear();
             return Err(MediaError::Cancelled);
@@ -434,12 +463,6 @@ impl Route {
             }
             return Ok(Some(hit));
         }
-        let fallback = |reason: &'static str| {
-            if install.pool {
-                log::debug!("media: hardware seek pool fallback=software target={target} room_bytes={room} slots={slots} reason={reason}");
-            }
-            Ok(None)
-        };
         let pending = self.pending.take().filter(|job| job.matches(target, room, slots));
         let transfer = if cfg!(target_os = "macos") {
             self.mac_transfer(target, install.pool)
@@ -454,22 +477,28 @@ impl Route {
         };
         let started = stats::timer();
         let (batch, result, prefetched) = if let Some(job) = pending {
-            self.clear();
-            self.descending = job.reverse;
-            (job.batch, job.finish(), true)
+            let (batch, reverse) = (job.batch, job.reverse);
+            let result = job.finish();
+            // An interrupted prediction must leave the active window usable.
+            // Cancellation and terminal errors clear it below.
+            if result.is_ok() {
+                self.clear();
+                self.descending = reverse;
+            }
+            (batch, result, true)
         } else {
             let transfer = if install.sequential_gop { self.forward_transfer(track, target, transfer) } else { transfer };
             let batch = self.demand(format, track, target, room, slots, transfer);
             let Some(batch) = batch.or_else(|| if install.native { self.native_long_seek(format, track, target, room, slots) } else { None }) else {
-                return fallback("no_batch");
+                return fallback(self, "no_batch");
             };
-            let Some(permit) = process::Permit::acquire() else { return fallback("permit_busy") };
+            let Some(permit) = process::Permit::acquire() else { return fallback(self, "permit_busy") };
             let Some(input) = install.input(batch, file, source, index) else {
                 if cancelled() {
                     self.clear();
                     return Err(MediaError::Cancelled);
                 }
-                return fallback("input_unavailable");
+                return fallback(self, "input_unavailable");
             };
             (batch, install.decode(batch, input, permit, &AtomicBool::new(false)), false)
         };
@@ -483,7 +512,7 @@ impl Route {
                 stats::miss();
                 let hit = self.publish(batch, track, target, pictures);
                 if hit.is_none() {
-                    return fallback("publish_miss");
+                    return fallback(self, "publish_miss");
                 }
                 // A forward prediction entered one picture late has a hole
                 // in its used prefix. A hold must not earn more speculation.
@@ -491,7 +520,9 @@ impl Route {
                     self.forward = false;
                 }
                 log::debug!(
-                    "media: hardware download verified, input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
+                    "media: hw_decode route=batch_published track={index} ordinal={target} requested_api={} pool={} input_frames={} surface_preroll={} pipe_bytes={} cached_frames={} prefetched={prefetched} demand_us={}",
+                    install.api,
+                    install.pool,
                     batch.end - batch.start,
                     batch.download - batch.start,
                     batch.downloads().len() * batch.format.bytes(),
@@ -502,11 +533,9 @@ impl Route {
             }
             // An earlier request may have been cancelled while this one
             // still wants its successor. Leave the route available.
-            Err(error) if prefetched && error.kind() == io::ErrorKind::Interrupted => fallback("prefetch_interrupted"),
             Err(error) => {
-                log::warn!("media: hardware decode failed ({error}), using software for this source");
-                self.ready = None;
-                fallback(if prefetched { "prefetch_failed" } else { "decode_failed" })
+                let reason = self.decode_failure(prefetched, &error);
+                fallback(self, reason)
             }
         }
     }

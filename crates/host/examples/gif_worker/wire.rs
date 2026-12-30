@@ -209,22 +209,41 @@ pub struct Progress {
     running: u64,
     parked: u64,
     resumed: u64,
+    last_position: u64,
+    covered_positions: u64,
 }
 
 impl Progress {
+    // Both replies must bracket the preview inside an incomplete export.
+    // receive enforces monotone counts, so a high-water mark deduplicates
+    // repeated polls even when resume starts at the last running position.
+    fn record_running(&mut self, resumed: bool, issued_at: u64, returned_at: u64) {
+        if resumed {
+            self.resumed += 1;
+        } else {
+            self.running += 1;
+        }
+        if issued_at > self.last_position && returned_at < TOTAL {
+            self.last_position = issued_at;
+            self.covered_positions += 1;
+        }
+    }
+
     fn declined(&self) -> u64 {
         self.issued - self.running - self.parked - self.resumed
     }
 
     pub fn report(&self, failed: bool) {
         eprintln!(
-            "gif_worker_progress issued={} running={} parked={} resumed={} declined={} drive_failed={}",
+            "gif_worker_progress issued={} running={} parked={} resumed={} declined={} drive_failed={} covered_positions={} possible_positions={}",
             self.issued,
             self.running,
             self.parked,
             self.resumed,
             self.declined(),
-            u8::from(failed)
+            u8::from(failed),
+            self.covered_positions,
+            TOTAL - 1
         );
     }
 }
@@ -316,11 +335,7 @@ pub fn drive(
                     }
                     progress.parked += 1;
                 } else if issued_state == state && state == RUNNING {
-                    if running_again {
-                        progress.resumed += 1;
-                    } else {
-                        progress.running += 1;
-                    }
+                    progress.record_running(running_again, issued_done, count);
                     evidence.observe(state, issued_done, pixels);
                 }
             }
@@ -409,6 +424,8 @@ mod integration {
             if result.is_ok() {
                 assert_eq!(progress.declined(), u64::from(!stop));
                 assert!(progress.running >= 2 && progress.parked >= 2);
+                // The simulated worker advances on every unparked poll.
+                assert_eq!(progress.covered_positions, progress.running + progress.resumed);
                 if stop {
                     assert_eq!(progress.resumed, 0);
                 } else {
@@ -421,6 +438,31 @@ mod integration {
     }
 
     #[test]
+    fn repeated_polls_and_export_boundaries_do_not_inflate_coverage() -> io::Result<()> {
+        let mut input = Vec::new();
+        // Each poll consumes the previous preview and issues the next one.
+        // Only issues at 2 and 7 start after zero and return before completion.
+        let counts = [0, 2, 2, 2, 7, 9, TOTAL];
+        let (requests, jobs) = mpsc::sync_channel(counts.len());
+        let (results, replies) = mpsc::sync_channel(counts.len());
+        for (seq, count) in counts.into_iter().enumerate() {
+            send(&mut input, seq as u64, RUNNING, count)?;
+            // Identical pixels are samples but cannot earn pause credit.
+            results.send(Ok(vec![1])).unwrap();
+        }
+        send(&mut input, counts.len() as u64, CLOSED, TOTAL)?;
+        let mut progress = Progress::default();
+        let err = drive(&input[..], io::sink(), false, requests, replies, &mut progress).unwrap_err();
+        progress.report(true);
+        assert!(err.to_string().contains("missing resumed"));
+        assert_eq!(jobs.into_iter().count(), counts.len());
+        assert_eq!(progress.running, counts.len() as u64 - 1);
+        assert_eq!(progress.covered_positions, 2);
+        assert_eq!(progress.declined(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn early_close_declines_the_outstanding_request() -> io::Result<()> {
         let mut input = Vec::new();
         send(&mut input, 0, RUNNING, 1)?;
@@ -430,6 +472,7 @@ mod integration {
         let mut progress = Progress::default();
         assert!(drive(&input[..], io::sink(), false, requests, replies, &mut progress).is_err());
         assert_eq!(jobs.into_iter().count(), 1);
+        assert_eq!(progress.covered_positions, 0);
         assert_eq!(progress.declined(), 1);
         Ok(())
     }
