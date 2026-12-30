@@ -1,5 +1,41 @@
 use std::error::Error;
 
+// Zero-based scene frame at 12 fps. The square moves 68/15 pixels per
+// frame. Whole-second previews remain exact in fifteenths at quarter size.
+// Each fifteenth of a covered edge pixel contributes 17 red levels.
+fn verify_square(pixels: &[u8], frame: usize, divisor: usize) -> Result<(), String> {
+    let width = 640 / divisor;
+    let side = 48 / divisor;
+    let offset = frame * 68 / divisor;
+    let left = 8 / divisor + offset / 15;
+    let edge = (offset % 15) as u8 * 17;
+    for (i, rgba) in pixels.chunks_exact(4).enumerate() {
+        let x = i % width;
+        let red = if !(156 / divisor..204 / divisor).contains(&(i / width)) {
+            0
+        } else if x == left {
+            255 - edge
+        } else if x == left + side {
+            edge
+        } else if (left + 1..left + side).contains(&x) {
+            255
+        } else {
+            0
+        };
+        if rgba != [red, 0, 0, 255] {
+            return Err(format!("wrong pixel at scene frame {frame}, x={x}, y={}", i / width));
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_preview(index: u64, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
+    if (width, height) != (160, 90) || pixels.len() != 160 * 90 * 4 {
+        return Err("wrong preview dimensions or RGBA length".into());
+    }
+    verify_square(pixels, (index % 10) as usize * 12, 4)
+}
+
 pub fn verify(bytes: &[u8], total: u64) -> Result<(), Box<dyn Error>> {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
@@ -13,29 +49,7 @@ pub fn verify(bytes: &[u8], total: u64) -> Result<(), Box<dyn Error>> {
         if (frame.left, frame.top, frame.width, frame.height) != (0, 0, 640, 360) {
             return Err("expected full GIF frame".into());
         }
-        // At 12 fps this square advances 544/120 = 68/15 pixels per frame.
-        // Each fifteenth of a covered edge pixel contributes exactly 17 red levels.
-        // Check the background too, even if the control shares the same renderer bug.
-        let offset = (index - 1) as usize * 68;
-        let left = 8 + offset / 15;
-        let edge = (offset % 15) as u8 * 17;
-        for (i, rgba) in frame.buffer.chunks_exact(4).enumerate() {
-            let x = i % 640;
-            let red = if !(156..204).contains(&(i / 640)) {
-                0
-            } else if x == left {
-                255 - edge
-            } else if x == left + 48 {
-                edge
-            } else if (left + 1..left + 48).contains(&x) {
-                255
-            } else {
-                0
-            };
-            if rgba != [red, 0, 0, 255] {
-                return Err(format!("wrong pixel at GIF frame {index}, x={x}, y={}", i / 640).into());
-            }
-        }
+        verify_square(&frame.buffer, (index - 1) as usize, 1)?;
         elapsed += u64::from(frame.delay);
         if elapsed != (100 * index + 6) / 12 {
             return Err("incorrect GIF timing".into());

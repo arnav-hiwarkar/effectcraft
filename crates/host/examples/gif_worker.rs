@@ -10,6 +10,7 @@
 //! reached_positions counts all interior positions through the last accepted
 //! worker count, including skipped polls. possible_positions covers the full
 //! trial even on stop. Zero reached means no coverage fraction is available.
+//! Each credited preview must match the generated scene at the requested second.
 //! A successful loop still requires worker exit and, on resume, GIF parity checks.
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "gif_worker/decode.rs"]
@@ -138,7 +139,9 @@ mod native {
                 let foreground = scene(endpoint).map_err(|e| e.to_string())?;
                 let comp = foreground.active_comp_id().ok_or("missing composition")?;
                 Ok(move |index: u64| {
-                    foreground.render_rgba8(comp, Tick::from_seconds_f64((index % 10) as f64), 160).map(|(_, _, pixels)| pixels).map_err(|e| e.to_string())
+                    let (width, height, pixels) = foreground.render_rgba8(comp, Tick::from_seconds_f64((index % 10) as f64), 160).map_err(|e| e.to_string())?;
+                    super::decode::verify_preview(index, width, height, &pixels)?;
+                    Ok(pixels)
                 })
             });
             output.write_all(&endpoint.to_le_bytes())?;
@@ -147,6 +150,21 @@ mod native {
             progress.report(result.is_err());
             result
         })
+    }
+
+    #[test]
+    fn preview_must_match_the_requested_second() -> Result<()> {
+        let foreground = scene(576)?;
+        let comp = foreground.active_comp_id().ok_or("missing composition")?;
+        let (width, height, mut pixels) = foreground.render_rgba8(comp, Tick::from_seconds_f64(1.0), 160)?;
+        super::decode::verify_preview(11, width, height, &pixels)?;
+        assert!(super::decode::verify_preview(2, width, height, &pixels).is_err());
+        pixels[0] ^= 1;
+        assert!(super::decode::verify_preview(1, width, height, &pixels).is_err());
+        pixels[0] ^= 1;
+        pixels.pop();
+        assert!(super::decode::verify_preview(1, width, height, &pixels).is_err());
+        Ok(())
     }
 
     pub fn run() -> Result<()> {
