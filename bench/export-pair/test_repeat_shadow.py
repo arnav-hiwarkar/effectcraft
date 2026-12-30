@@ -5,12 +5,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from repeat_shadow import shadow
+from repeat_shadow import digest, shadow
 
 
 class RepeatShadow(unittest.TestCase):
     def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
-                    identity=False, same_key=False):
+                    identity=False, same_key=False, audit=False, damage=None):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
@@ -44,12 +44,48 @@ class RepeatShadow(unittest.TestCase):
         def decode(movie, *_):
             return {"pix_fmt": "yuv420p"}, decoded[movie]
 
+        def read_digest(path):
+            value = digest(path)
+            # Simulate loss or replacement immediately after recording the seal.
+            if damage and path.name == "seed.mp4":
+                damage(path)
+            return value
+
         with tempfile.TemporaryDirectory() as tmp:
             seed, revision = Path(tmp) / "seed", Path(tmp) / "revision"
             seed.write_bytes(b"original")
             revision.write_bytes(b"original" if same_key else b"edited")
-            with patch("repeat_shadow.subprocess.check_output", export), patch("repeat_shadow.decode", decode):
-                return shadow("cli", seed, revision, "Main", (64, 48), 3, identity_shadow=identity)
+            with (patch("repeat_shadow.subprocess.check_output", export),
+                  patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
+                return shadow("cli", seed, revision, "Main", (64, 48), 3,
+                              identity_shadow=identity, sealed_track_audit=audit)
+
+    def test_seal_declines_edit_then_accepts_validated_revision(self):
+        control = self.run_history(identity=True)
+        self.assertNotIn("sealed_track_audit", control)
+        audit = self.run_history(audit=True)
+        self.assertEqual(audit.pop("sealed_track_audit"), dict(
+            eligible=2, no_prior=1, project_changed=1, unreadable=0, bytes_changed=0))
+        for label, reason in zip(("seed", "repeat", "edit", "repeat_edit"),
+                                 ("no_prior", "eligible", "project_changed", "eligible"), strict=True):
+            self.assertEqual(audit["rows"][label].pop("seal"), reason)
+        self.assertEqual(audit, control)
+
+    def test_damaged_prior_declines_despite_matching_project(self):
+        for reason, damage in [("unreadable", Path.unlink),
+                               ("bytes_changed", lambda movie: movie.write_bytes(b"other"))]:
+            with self.subTest(reason=reason):
+                audit = self.run_history(audit=True, damage=damage)
+                self.assertEqual(audit["rows"]["repeat"]["seal"], reason)
+                self.assertEqual(audit["sealed_track_audit"][reason], 1)
+                self.assertEqual(audit["sealed_track_audit"]["eligible"], 1)
+
+    def test_seal_never_excuses_a_wrong_frame_after_cache_fill(self):
+        for same_key, counter in [(False, '"project_changed": 1'), (True, '"eligible": 2')]:
+            with self.subTest(same_key=same_key), self.assertRaisesRegex(
+                    ValueError, f"edit.*first mismatch at frame 1.*sealed_track_audit=.*{counter}"):
+                self.run_history(audit=True, same_key=same_key, arm="edit",
+                                 replay=None if same_key else "abc")
 
     def test_predictions_never_drive_reuse(self):
         control = self.run_history()

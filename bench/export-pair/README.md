@@ -83,6 +83,15 @@ counts. Predictions never control cache use. This adds four project reads
 and retains one prior set of frame hashes. The key omits external media and
 is unsuitable for authorizing reuse.
 
+Add `--sealed-track-audit` to include the identity check and audit the last
+validated silent MP4 before each cache-enabled render. The first render has
+`no_prior`. A different project declines as `project_changed`. For equal keys
+the audit rereads the prior movie and counts `unreadable`, `bytes_changed`
+or `eligible` against its recorded SHA-256. Each row records one reason.
+Eligibility describes this file check only. It cannot authorize replay or
+attest the internal packet cache. Even a missing movie leaves the identity
+prediction and fresh control checks in force. No movie is supplied as input.
+
 ## Diagnosing a changed Main10 sample
 
 Keep the exact comparison above intact. Build the caller with its `reference16` command on the baseline. That command uses the CPU renderer directly at project depth 16 bpc. It writes the background as three little-endian floats, then each frame's premultiplied float RGBA array and its dithered legacy RGBA8 array. Both are before encoding. The 640×360 moving case has a full background. The separate alpha case checks coverage before packing.
