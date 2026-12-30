@@ -26,7 +26,7 @@ pub(super) fn reserved_bytes() -> u128 {
 pub(crate) struct Window<'a> {
     reserved: &'a Mutex<u128>,
     bytes: u128,
-    progress_overrun_bytes: u64,
+    shared_excess_at_admission: u128,
     pub frames: u64,
     group: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -36,6 +36,12 @@ pub(crate) struct Window<'a> {
 }
 
 impl Window<'_> {
+    // Prior windows may already exceed this job's ceiling. Only a forced
+    // single frame can add excess, and stage credits cannot shrink it further.
+    fn progress_overrun_bytes(&self) -> u128 {
+        self.shared_excess_at_admission.min(self.bytes)
+    }
+
     pub fn limited(&self) -> bool {
         self.frames < self.group
     }
@@ -111,9 +117,8 @@ fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64, movie
     Window {
         reserved,
         bytes,
-        // Count only this admission's shortfall, excluding any prior overrun.
-        // Only one forced frame can exceed room, so the difference fits u64.
-        progress_overrun_bytes: bytes.saturating_sub(room) as u64,
+        // Snapshot before another job can release its reservation.
+        shared_excess_at_admission: used.saturating_sub(u128::from(limit)),
         frames,
         group: requested,
         #[cfg(not(target_arch = "wasm32"))]
@@ -284,12 +289,13 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     // must still use the original group even under memory pressure.
     let window =
         if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, shared, frame, requested, job.output.format.is_movie()) };
-    if enabled && !screen && !unlimited && window.progress_overrun_bytes > 0 {
+    if enabled && !screen && !unlimited && window.progress_overrun_bytes() > 0 {
         log::info!(
             target: "effectcraft_export",
-            "{}: memory governor used one-frame progress exception ({frame} estimated bytes exceed remaining shared room by {} bytes)",
+            "{}: memory governor used one-frame progress exception ({frame} estimated bytes exceed remaining shared room by {} bytes), total excess at admission {} bytes",
             job.options.label,
-            window.progress_overrun_bytes
+            window.progress_overrun_bytes(),
+            window.shared_excess_at_admission
         );
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -423,15 +429,16 @@ mod tests {
         let other = reserve(&used, 80, 30, 2, false);
         let exact = reserve(&used, 80, 20, 4, true);
         assert_eq!(exact.frames, 1);
-        assert_eq!(exact.progress_overrun_bytes, 0);
+        assert_eq!(exact.progress_overrun_bytes(), 0);
         drop(exact);
 
         let forced = reserve(&used, 80, 21, 4, true);
         let beyond = reserve(&used, 80, u64::MAX, 4, false);
         drop(other);
         assert_eq!(forced.frames, 1);
-        assert_eq!(forced.progress_overrun_bytes, 1);
-        assert_eq!(u128::from(beyond.progress_overrun_bytes), beyond.bytes);
+        assert_eq!(forced.progress_overrun_bytes(), 1);
+        assert_eq!(beyond.progress_overrun_bytes(), beyond.bytes);
+        assert_eq!(beyond.shared_excess_at_admission, forced.progress_overrun_bytes() + beyond.bytes);
     }
 
     #[test]
