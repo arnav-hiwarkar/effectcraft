@@ -607,6 +607,115 @@ fn strict_export_waits_for_success_before_delivering_files_to_a_sink() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cache_headroom_preserves_vp9_screen_packets() {
+    use effectcraft_render::memory::{Accountant, MemoryHolder};
+
+    // With lossy colour only the lossless coverage lane can display LAST.
+    const CASES: [(&str, Channels, u8); 2] = [("colour.webm", Channels::Rgb, 100), ("alpha.webm", Channels::Rgba, 80)];
+
+    // Isolate the process-wide accountant and switches from other exports.
+    const CHILD: &str = "EFFECTCRAFT_TEST_VP9_DIR";
+    let Some(dir) = std::env::var_os(CHILD) else {
+        let render = |screen: &str, headroom: &str, credits: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "render_settings::cache_headroom_preserves_vp9_screen_packets"])
+                .env(CHILD, dir.path())
+                .env("RAYON_NUM_THREADS", "6")
+                .env("EFFECTCRAFT_STAGE_CREDITS", credits)
+                .env("EFFECTCRAFT_VP9_SCREEN", screen)
+                .env("EFFECTCRAFT_VP9_LOSSLESS_ALPHA", "1")
+                .env("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR", headroom)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let read = |prefix: &str| CASES.map(|(name, _, _)| std::fs::read(dir.path().join(format!("{prefix}{name}"))).unwrap());
+            let batch: u64 = std::fs::read_to_string(dir.path().join("batch")).unwrap().parse().unwrap();
+            (read(""), read("held-"), batch)
+        };
+        let (ordinary, held, batch) = render("0", "0", "0");
+        let (screen, held_screen, screen_batch) = render("1", "0", "0");
+        for (i, (name, _, _)) in CASES.iter().enumerate() {
+            assert!(screen[i].len() < ordinary[i].len(), "{name} should use display packets on repeated pictures");
+            assert!(held_screen[i] == held[i], "PNG pressure should disable display packets in {name}");
+        }
+        for (headroom, credits) in [("1", "0"), ("0", "1"), ("1", "1")] {
+            let (plain, busy, png_batch) = render("0", headroom, credits);
+            let (solo, competing, protected_batch) = render("1", headroom, credits);
+            let mode = format!("headroom={headroom}, credits={credits}");
+            if headroom == "1" {
+                assert!(png_batch < batch, "headroom should narrow ordinary PNG batches with {mode}");
+            }
+            assert_eq!(screen_batch, protected_batch, "screen PNG reservation changed with {mode}");
+            for (i, (name, _, _)) in CASES.iter().enumerate() {
+                assert!(plain[i] == ordinary[i] && busy[i] == held[i], "ordinary {name} changed with {mode}");
+                assert!(solo[i] == screen[i], "screen {name} changed with {mode}");
+                assert!(competing[i] == held_screen[i], "screen {name} changed during PNG export with {mode}");
+            }
+        }
+        return;
+    };
+
+    // A full session cache leaves only the progress frame under headroom.
+    // The original budget still fits six small frames and VP9 scratch.
+    let cache = Arc::new(effectcraft_render::LayerCache::new(16 << 20));
+    let buf = Buf { img: Image::new(320, 256), offset: [0.0; 2], scale: 1.0 };
+    let _pinned = cache.insert(1, Arc::new(buf), Default::default());
+    let holder: Arc<dyn MemoryHolder> = cache;
+    let accountant = Accountant::global();
+    accountant.register(&holder);
+    accountant.set_budget(holder.bytes());
+
+    let (p, cid) = project(FrameRate::new(10, 1), |_, comp| {
+        comp.layers.remove(0); // Keep only the stationary red block.
+    });
+    let render_movies = |prefix: &str| {
+        for (name, channels, quality) in CASES {
+            let output = OutputModule {
+                webm_codec: WebmVideoCodec::Vp9,
+                webm_bitrate: false,
+                keyframe_interval: 7,
+                channels,
+                quality,
+                audio: AudioOutput::Off,
+                ..OutputModule::for_format(OutputFormat::WebM)
+            };
+            let files = run(&p, cid, &custom(0.0, 0.6), &output, name);
+            std::fs::write(std::path::Path::new(&dir).join(format!("{prefix}{name}")), &files.lock().unwrap()[0].1).unwrap();
+        }
+    };
+    render_movies("");
+
+    // The 1.25 MiB budget fits either full window alone. Six PNG frames
+    // leave too little for six VP9 frames, but one PNG frame leaves enough.
+    let png = Job {
+        project: &p,
+        footage: &NoFootage,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &custom(0.0, 0.6),
+        output: &OutputModule::for_format(OutputFormat::PngSequence),
+        path: "batch_[#####].png",
+        sink: Some(&|_, _| {}),
+        nested_switches: true,
+        options: JobOptions::default(),
+    };
+    let result = export(&png, &mut |progress| {
+        if progress.done == 0 {
+            return true;
+        }
+        // The progress callback runs before the PNG reservation drops.
+        std::fs::write(std::path::Path::new(&dir).join("batch"), progress.done.to_string()).unwrap();
+        render_movies("held-");
+        false
+    });
+    assert!(matches!(result, Err(effectcraft_export::ExportError::Cancelled)));
+    assert_eq!(effectcraft_export::credits::receipt().live, 0);
+}
+
 /// Include a fractional-rate Opus tail. A Segment rewrite must cost no
 /// additional budget, and a refusal during the last packet must not publish.
 #[test]
