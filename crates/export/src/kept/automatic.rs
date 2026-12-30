@@ -7,7 +7,44 @@ use effectcraft_project::{Comp, ItemKind, Project};
 use effectcraft_render::{NoFootage, disk_cache::DiskCache, passes::block_on};
 use effectcraft_time::FrameRate;
 
-use crate::{HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, Job, JobOptions};
+use crate::{HardwareJob, HardwarePacket, HardwareRefusal, HardwareRequest, HardwareVideo, Job, JobOptions};
+
+struct Software;
+
+impl HardwareVideo for Software {
+    fn requires_hardware_api(&self) -> bool {
+        true
+    }
+
+    fn open<'a>(&'a self, _: &HardwareRequest, _: Option<&'a AtomicBool>) -> Result<Box<dyn HardwareJob + 'a>, HardwareRefusal> {
+        Ok(Box::new(Software))
+    }
+}
+
+impl HardwareJob for Software {
+    fn on_hardware(&self) -> bool {
+        false
+    }
+    fn description(&self) -> String {
+        "software".into()
+    }
+    fn codec_config(&self) -> &[u8] {
+        panic!("strict admission must precede codec setup")
+    }
+    fn reorder(&self) -> u32 {
+        0
+    }
+    fn submit(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> crate::Result<()> {
+        unreachable!()
+    }
+    fn take_packets(&mut self) -> crate::Result<Vec<HardwarePacket>> {
+        unreachable!()
+    }
+    fn finish(&mut self) -> crate::Result<Vec<HardwarePacket>> {
+        unreachable!()
+    }
+    fn reject(&mut self, _: &str) {}
+}
 
 struct Probe {
     automatic: bool,
@@ -85,6 +122,9 @@ fn only_an_exact_complete_history_bypasses_automatic_provider_startup() {
         let error = attempt(&project, Some(&required), None).unwrap_err();
         assert!(error.to_string().contains("test provider"), "{error}");
         assert_eq!(required.opens.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous delivery");
+        let error = attempt(&project, Some(&Software), None).unwrap_err();
+        assert!(error.to_string().contains("provider did not confirm a hardware API"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), b"previous delivery");
         run(&project, Some(&explicit), None);
         assert_eq!(explicit.opens.load(Ordering::Relaxed), 1);
