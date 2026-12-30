@@ -149,6 +149,7 @@ class AutoReplay(unittest.TestCase):
             records.append({})
             calls = []
             auto_seconds = 1
+            auto_movie = "head"
 
             def launch(command, env, timeout):
                 self.assertNotIn("EFFECTCRAFT_AUTO_HARDWARE", env)
@@ -156,12 +157,12 @@ class AutoReplay(unittest.TestCase):
                 mode = command[1]
                 calls.append((mode, stale))
                 auto = mode == "--auto" and not stale
-                Path(command[5]).write_text("head" if auto else "base")
+                Path(command[5]).write_text(auto_movie if auto else "base")
                 row = self.hw if auto else self.stale if stale else self.cpu
                 return json.dumps(dict(row, render_call_s=auto_seconds if auto else 2, installed_helper_sha256="bridge", installed_table_sha256=digest(table)))
 
             args = Namespace(root=root, scene="demo", sha256=digest(index), project=project,
-                             executable=exe, measure=False, calibration_receipt=False, kbps=500, receipt=root / "result")
+                             executable=exe, measure=False, calibration_receipt=False, replay_calibration=None, kbps=500, receipt=root / "result")
 
             def run_audit():
                 with (patch("hardware_auto.read_capture", return_value=(job, records, [])),
@@ -183,6 +184,53 @@ class AutoReplay(unittest.TestCase):
             self.assertEqual(proof["candidate_sha256"], digest(table))
             self.assertEqual(proof["key"], self.key)
             self.assertEqual(proof["routes"]["stale"]["movie_sha256"], digest(root / "base"))
+
+            self.assertEqual(proof["declines"], {"auto": 0, "stale": 1})
+
+            # Replay a #304 footer (before decline counters) against fresh discovery.
+            prior = json.loads(args.receipt.read_text().splitlines()[-1])
+            del prior["calibration_receipt"]["declines"]
+            args.replay_calibration = root / "prior"
+            args.replay_calibration.write_text(json.dumps(prior))
+            args.receipt = root / "replayed"
+            calls.clear()
+            run_audit()
+            self.assertEqual(calls, [("--control", False), ("--auto", False), ("--auto", True)])
+            self.assertEqual(json.loads(args.receipt.read_text().splitlines()[-1])["calibration_receipt"], proof)
+
+            args.receipt = root / "changed-movie"
+            auto_movie = "different"
+            with self.assertRaisesRegex(ValueError, "bytes differ"):
+                run_audit()
+            self.assertNotIn("complete", json.loads(args.receipt.read_text().splitlines()[-1]))
+            auto_movie = "head"
+
+            args.receipt = root / "declined"
+            with patch.object(self, "hw", self.stale), self.assertRaisesRegex(ValueError, "did not open"):
+                run_audit()
+            failure = json.loads(args.receipt.read_text().splitlines()[-1])
+            self.assertEqual(failure["declines"], {"auto": 1, "stale": 0})
+            self.assertNotIn("complete", failure)
+
+            calls.clear()
+            args.receipt = root / "rejected"
+            for path, value in [(("complete",), False), (("route_verified",), False),
+                                (("calibration_receipt", "workload", "kbps"), 501),
+                                (("calibration_receipt", "routes", "auto", "runs"), 0),
+                                (("calibration_receipt", "generation"), "old"),
+                                (("calibration_receipt", "routes", "auto", "movie_sha256"), "wrong")]:
+                with self.subTest(path=path):
+                    changed = json.loads(json.dumps(prior))
+                    target = changed
+                    for part in path[:-1]:
+                        target = target[part]
+                    target[path[-1]] = value
+                    args.replay_calibration.write_text(json.dumps(changed))
+                    with self.assertRaises(ValueError):
+                        run_audit()
+                    self.assertFalse(calls)
+                    self.assertFalse(args.receipt.exists())
+            args.replay_calibration = None
 
             # A measured interior point can fail the quality screen. Replay
             # still verifies only the requested key at this one frame count.
