@@ -200,6 +200,35 @@ where
     (requests, replies)
 }
 
+// Count accepted preview samples within each phase, not distinct pixels or UI
+// presentations. A request still outstanding at exit or crossing into pause is
+// declined. PreviewEvidence separately decides whether progress is proven.
+#[derive(Default)]
+pub struct Progress {
+    issued: u64,
+    running: u64,
+    parked: u64,
+    resumed: u64,
+}
+
+impl Progress {
+    fn declined(&self) -> u64 {
+        self.issued - self.running - self.parked - self.resumed
+    }
+
+    pub fn report(&self, failed: bool) {
+        eprintln!(
+            "gif_worker_progress issued={} running={} parked={} resumed={} declined={} drive_failed={}",
+            self.issued,
+            self.running,
+            self.parked,
+            self.resumed,
+            self.declined(),
+            u8::from(failed)
+        );
+    }
+}
+
 // The supervisor owns the sole preview credit until it consumes the result.
 // A pending running frame cannot satisfy a parked or resumed request.
 pub fn drive(
@@ -208,6 +237,7 @@ pub fn drive(
     stop: bool,
     requests: mpsc::SyncSender<u64>,
     replies: mpsc::Receiver<Pixels>,
+    progress: &mut Progress,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut command = POLL;
     let mut done = 0;
@@ -216,7 +246,6 @@ pub fn drive(
     let mut parked_pixels = None;
     let mut evidence = PreviewEvidence::default();
     let mut pending = None;
-    let mut completed = 0;
     let mut running_again = false;
     let mut pause_gate = PauseGate::default();
     for seq in 0u64.. {
@@ -273,7 +302,7 @@ pub fn drive(
                     return Err("empty preview".into());
                 }
                 pending = None;
-                completed += 1;
+                let completed = progress.issued;
                 eprintln!("GIF {count}/{TOTAL} issued={issued_done} state={issued_state} preview={completed}");
                 if stable {
                     if let Some(first) = &parked_pixels {
@@ -285,13 +314,20 @@ pub fn drive(
                     } else {
                         parked_pixels = Some(pixels);
                     }
+                    progress.parked += 1;
                 } else if issued_state == state && state == RUNNING {
+                    if running_again {
+                        progress.resumed += 1;
+                    } else {
+                        progress.running += 1;
+                    }
                     evidence.observe(state, issued_done, pixels);
                 }
             }
         }
         if pending.is_none() && evidence.candidate.is_none() && command == POLL && !(resumed && state == PARKED) {
-            requests.send(completed)?;
+            requests.send(progress.issued)?;
+            progress.issued += 1;
             pending = Some((state, done));
         }
         thread::sleep(Duration::from_millis(2));
@@ -363,10 +399,39 @@ mod integration {
             });
             let (requests, replies) =
                 preview_lane(scope, move || Ok(move |index: u64| Ok(vec![if fault == Fault::Frozen { index.min(1) as u8 } else { index as u8 }])));
-            let result = drive(&parent, &parent, stop, requests, replies);
+            let mut progress = Progress::default();
+            let result = drive(&parent, &parent, stop, requests, replies, &mut progress);
+            progress.report(result.is_err());
+            if fault == Fault::Frozen {
+                assert_eq!(progress.parked, 1);
+                assert_eq!(progress.declined(), 1);
+            }
+            if result.is_ok() {
+                assert_eq!(progress.declined(), u64::from(!stop));
+                assert!(progress.running >= 2 && progress.parked >= 2);
+                if stop {
+                    assert_eq!(progress.resumed, 0);
+                } else {
+                    assert!(progress.resumed >= 2);
+                }
+            }
             drop(parent);
             result
         })
+    }
+
+    #[test]
+    fn early_close_declines_the_outstanding_request() -> io::Result<()> {
+        let mut input = Vec::new();
+        send(&mut input, 0, RUNNING, 1)?;
+        send(&mut input, 1, CLOSED, TOTAL)?;
+        let (requests, jobs) = mpsc::sync_channel(1);
+        let (_results, replies) = mpsc::sync_channel(1);
+        let mut progress = Progress::default();
+        assert!(drive(&input[..], io::sink(), false, requests, replies, &mut progress).is_err());
+        assert_eq!(jobs.into_iter().count(), 1);
+        assert_eq!(progress.declined(), 1);
+        Ok(())
     }
 
     #[test]
