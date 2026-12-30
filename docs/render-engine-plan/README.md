@@ -19,6 +19,8 @@ precompute first-click ~10× / session ~1.1× vs 0.27.1.
 
 ## Start here
 
+- [PROOF.md](PROOF.md) — baseline, corpus, counter contracts and qualification cards after #267
+
 - [OVERVIEW-4301.md](OVERVIEW-4301.md) — concise overview, agree/disagree, better/worse
 - [MASTER-PLAN-4301.md](MASTER-PLAN-4301.md) — full phased plan, kill criteria, decisions
 - [ESTIMATE-4301-STACK.md](ESTIMATE-4301-STACK.md) — stacked multipliers by regime, why we missed it
