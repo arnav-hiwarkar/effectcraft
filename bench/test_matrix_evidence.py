@@ -38,6 +38,34 @@ class Evidence(unittest.TestCase):
     def result(self, base=RELEASE):
         return reconcile(Path("."), self.gate, self.pairs, self.files.__getitem__, base, self.head)
 
+    def test_cpu_guard(self):
+        def guarded():
+            return reconcile(Path("."), self.gate, self.pairs, self.files.__getitem__,
+                             RELEASE, self.head, cpu_guard=True)
+
+        with self.assertRaisesRegex(ValueError, "child_cpu_ns"):
+            guarded()
+        with self.assertRaisesRegex(ValueError, "v0.27.1"):
+            reconcile(Path("."), self.gate, self.pairs, self.files.__getitem__,
+                      self.head, self.head, cpu_guard=True)
+        for data in self.files.values():
+            for pair in data.get("rows", []):
+                pair["base"]["child_cpu_ns"] = 100
+                pair["plain"]["child_cpu_ns"] = 105
+        rows = self.files[Path("combined/demo.json")]["rows"]
+        for i in range(3):
+            self.assertEqual(guarded()["status"], "PASS")
+            rows[i]["plain"]["child_cpu_ns"] += 1
+        result = guarded()
+        self.assertIn("combined_cpu", result["held"]["demo"])
+        self.assertEqual(result["paired_base_candidate_cpu_ns"]["demo"]["combined"][0], [100, 106])
+        self.assertEqual(self.result()["status"], "PASS")
+        rows[0]["plain"]["child_cpu_ns"] = 100
+        for invalid in (True, 0, -1, 1.5, "1", None):
+            self.files[Path("demo.json")]["rows"][4]["base"]["child_cpu_ns"] = invalid
+            with self.assertRaisesRegex(ValueError, "stock/demo.*child_cpu_ns"):
+                guarded()
+
     def test_individual_fourfold_wins_do_not_establish_a_tenfold_combined_gain(self):
         result = self.result()
         self.assertFalse(result["tenfold_every_scene_and_pair"])
