@@ -129,6 +129,7 @@ mod native {
         let mut requested = false;
         let mut resumed = false;
         let mut parked_at = None;
+        let mut cancel_gate = CancelGate::default();
         let mut evidence = PreviewEvidence::default();
         let mut previews = 0;
         for seq in 0u64.. {
@@ -155,7 +156,9 @@ mod native {
             evidence.observe(state, done, pixels);
             previews += 1;
             command = POLL;
-            if state == PARKED && !resumed {
+            if stop && requested {
+                command = cancel_gate.next(state, done, evidence.credit.is_some())?;
+            } else if state == PARKED && !resumed {
                 if !requested {
                     return Err("unexpected pause".into());
                 }
@@ -163,7 +166,7 @@ mod native {
                     if done != at {
                         return Err("progress advanced while paused".into());
                     }
-                    command = if stop { STOP } else { RESUME };
+                    command = RESUME;
                     resumed = true;
                 } else {
                     parked_at = Some(done);
