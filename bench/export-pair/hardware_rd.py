@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 from statistics import median
 import subprocess
@@ -196,33 +197,82 @@ def verify_pair(row, arm, index, args, renderer, target, native):
     if renderer == "none was needed":
         raise ValueError("unexpected passthrough")
 
-    # Validate every forced run against the requested adapter. A whole block
-    # can agree on the same wrong provider, even with stable movie bytes.
-    probe = row["probe"]
-    label, report = row["encoder"], row.get("encoder_report")
-    if not isinstance(label, str) or not isinstance(report, str):
-        raise ValueError("missing forced encoder report")
-    providers = report.count(", hardware encoder: ") + report.count(", external encoder (")
     if arm == "base" and native is None:
-        if (row["choice"] != "BuiltInDefault" or probe is not None or row.get("calibration_key") is not None
-                or providers or report != label or ", built-in software encoder (not a hardware encoder)" not in label):
-            raise ValueError("expected forced software without a probe")
+        verify_software(row)
         return
+    adapter = f"{native}-probe" if arm == "base" else args.adapter
+    verify_encoder(row, adapter, target, native_rate=args.native_rate if native else None)
+
+
+_AUTO_SELECTION = "automatic selection with installed BD-rate calibration"
+
+
+# AVC and HEVC settings from export::pipeline::describe_encoder.
+# Accept short codec labels too, but never an additional route or provider.
+_SOFTWARE_PREFIX = re.compile(
+    r"H\.264(?:, [0-9]+ kbps)?"
+    r"|HEVC(?: \(H\.265\))?(?:, profile Main(?: 10)?, (?:[0-9]+ kbps|constant quality [0-9]+))?"
+)
+
+
+# hardware_export rejects reused frames and emits the entire software label.
+# Keep these counters in export::pipeline order. Unknown suffixes need review.
+_SOFTWARE_COUNTERS = re.compile(
+    r"(?:, [0-9]+ exact CPU preview lookup hits)?"
+    r"(?:, [0-9]+ cached inputs re-encoded)?"
+    r"(?:, [0-9]+ direct CPU row packs)?"
+    r"(?:, [0-9]+ direct CPU Main10 packs)?"
+    r"(?:, [0-9]+ matte encodes reused)?"
+    r"(?:, repeated groups planned [0-9]+ frames, loaded [0-9]+)?"
+    r"(?:, in-movie replay planned [0-9]+ frames, muxed [0-9]+)?"
+)
+
+
+def software_detail(label):
+    """Extract only the route inside the software label, excluding settings and counters."""
+    if not isinstance(label, str):
+        return None
+    prefix, _, rest = label.partition(", built-in software encoder (")
+    detail, close, counters = rest.rpartition(")")
+    if close and _SOFTWARE_PREFIX.fullmatch(prefix) and _SOFTWARE_COUNTERS.fullmatch(counters):
+        return detail
+    return None
+
+
+def verify_software(row):
+    if (row["choice"] != "BuiltInDefault" or row["probe"] is not None or row.get("calibration_key") is not None
+            or row.get("encoder_report") != row.get("encoder")
+            or software_detail(row.get("encoder")) != "not a hardware encoder"):
+        raise ValueError("expected forced software without a probe")
+
+
+def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
+    """Check route evidence even when every run agrees on identical movie bytes."""
+    probe = row["probe"]
+    label, report = row.get("encoder"), row.get("encoder_report")
+    if not isinstance(label, str) or not isinstance(report, str):
+        raise ValueError("missing encoder report")
+    providers = report.count(", hardware encoder: ") + report.count(", external encoder (")
     if (not isinstance(probe, dict) or "checked_packets" not in probe
             or "built-in software encoder" in report or providers != 1
-            or ", automatic selection with installed BD-rate calibration" in report):
-        raise ValueError("missing or conflicting forced encoder evidence")
+            or report.count(_AUTO_SELECTION) != int(automatic)
+            or (automatic and _AUTO_SELECTION not in report.split(", "))):
+        raise ValueError("missing or conflicting encoder evidence")
 
-    adapter = f"{native}-probe" if arm == "base" else args.adapter
+    # Normalization may remove counters, never the installed selection.
+    identity = label.partition(", VT helper reported ")[0]
+    if automatic and _AUTO_SELECTION not in identity.split(", "):
+        raise ValueError("missing installed calibration in encoder identity")
+
     packets = probe["checked_packets"]
     if adapter == "vt-probe":
         # VT reports prepared settings, never a forced-IDR packet count.
         # encoder_identity can normalize adaptive queue depth in the suffix.
-        marker = ", VT helper reported "
-        identity = label.partition(marker)[0]
         if (row["choice"] != "PreparedSettingsAccepted" or packets is not None
                 or ", hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared " not in identity
-                or identity != report.partition(marker)[0]):
+                or (automatic and (", VT rate and timing read back at open" not in identity
+                                   or ", no VT property audit" in identity))
+                or identity != report.partition(", VT helper reported ")[0]):
             raise ValueError("expected prepared VideoToolbox settings")
         return
 
@@ -232,7 +282,7 @@ def verify_pair(row, arm, index, args, renderer, target, native):
     # Native comparisons disable B pictures and NVENC trials. Ordinary
     # live probes may check a reordered picture or a longer NVENC trial.
     counts = (3, 4, 7) if api == "NVENC" else (3, 4)
-    if native:
+    if native_rate:
         counts = (3,)
     if row["choice"] != "LiveProbeAccepted" or type(packets) is not int or packets not in counts:
         raise ValueError("missing live forced-IDR evidence in hardware comparison")
@@ -246,7 +296,7 @@ def verify_pair(row, arm, index, args, renderer, target, native):
     # The bridge reports the live mode first. Its summary can repeat the
     # request with a generic bitrate label for held sessions.
     requests = [field.strip() for field in report.partition(marker)[2].split(",") if " request " in field]
-    modes = (args.native_rate.upper(),) if native else ("VBR", "CBR")
+    modes = (native_rate.upper(),) if native_rate else ("VBR", "CBR")
     if (not requests or requests[0] not in {f"{mode} request {target} kbps" for mode in modes}
             or f", {requests[0]}," not in label
             or any(field not in (requests[0], f"bitrate request {target} kbps") for field in requests[1:])):
