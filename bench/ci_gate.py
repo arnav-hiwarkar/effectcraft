@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import expression_scenes
+import paired_launches
 from corpus import FRAMES, aggregate, comparison
 from corpus_report import read, require, score_scene
 
@@ -260,6 +261,23 @@ def adjustment_cost(scenes, held, decodes):
     return result
 
 
+def picture_costs(scenes, held, decodes):
+    # Run every comparison against the original scene holds before propagating
+    # failures. A broken matte should not hide an independent adjustment issue.
+    costs = {}
+    failures = {}
+    for key, compute, names in (
+        ("slider_over_keyed", rig_cost, ("rig", "rigkeys")),
+        ("matte_cost", matte_cost, ("rigmatte", "rigsharp", "rigmattemb", "rigkeys")),
+        ("adjustment_cost", adjustment_cost, ("rigsharp", *expression_scenes.ADJUSTMENTS)),
+    ):
+        cost = costs[key] = compute(scenes, held, decodes)
+        if "withheld" in cost and not any(name in held for name in names):
+            for name in names:
+                failures.setdefault(name, []).append(cost["withheld"])
+    return costs, failures
+
+
 def summary(report):
     lines = [f"## Fresh-process CPU export · {report['comparison']} · {report['status']}",
              "Five alternating pairs per scene, disk cache off. Ratios above 1 favour the candidate.",
@@ -347,6 +365,7 @@ def summary(report):
 
 def run(holds_profile=False, codec_profile=False, *, comparison_label=None):
     require(list(REGIMES) == list(FRAMES) and census.REPS == 5, "wrong census matrix")
+    attempt = paired_launches.new_attempt()
     scenes, held, errors, sources, decodes = {}, {}, {}, set(), {}
     for scene in FRAMES:
         try:
@@ -354,11 +373,12 @@ def run(holds_profile=False, codec_profile=False, *, comparison_label=None):
             # A partial file may exist if the exporter or input recheck failed.
             original = census.export
             try:
-                census.export = with_cpu_usage(original)
+                census.export = paired_launches.record(with_cpu_usage(original), attempt, scene)
                 census.run_scene(scene)
             finally:
                 census.export = original
             data = read(census.REPORT / f"{scene}.json")
+            paired_launches.validate(data["rows"], attempt, scene, census.REPS)
             result, issues = evaluate(scene, data, holds_profile)
             if scene in expression_scenes.RIGS:
                 decodes[scene] = {check["decoded"] for check in data["checks"].values()}
@@ -372,17 +392,19 @@ def run(holds_profile=False, codec_profile=False, *, comparison_label=None):
         except Exception as exc:
             traceback.print_exc()
             errors[scene] = f"{type(exc).__name__}: {exc}"
+    costs = {}
+    if not errors:
+        costs, failures = picture_costs(scenes, held, decodes)
+        held.update(failures)
     status = "INCOMPLETE" if errors else "HOLD" if held else "PASS"
-    report = dict(status=status, mode="fresh-process CPU, disk cache off",
+    report = dict(status=status, attempt=attempt, mode="fresh-process CPU, disk cache off",
                   comparison=comparison_label or (
                       "same head, stock vs patched craft-video" if codec_profile else
                       "same head, exact and card holds off/on" if holds_profile else "base/head"),
                   max_increase_pct=LIMITS, ratio="median paired base/candidate",
                   scenes=scenes, held=held, errors=errors)
     if not errors:
-        report["slider_over_keyed"] = rig_cost(scenes, held, decodes)
-        report["matte_cost"] = matte_cost(scenes, held, decodes)
-        report["adjustment_cost"] = adjustment_cost(scenes, held, decodes)
+        report.update(costs)
         report["including_held"] = {key: aggregate(scenes, key) for key in LIMITS}
         report["original_including_held"] = {key: subset_summary(scenes, key, ORIGINAL) for key in LIMITS}
         report["previous_including_held"] = {key: subset_summary(scenes, key, PREVIOUS) for key in LIMITS}

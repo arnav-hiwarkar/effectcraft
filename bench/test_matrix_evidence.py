@@ -12,6 +12,7 @@ class Evidence(unittest.TestCase):
         self.pairs = {"base-codec": ("base", "base-stack"), "head-codec": ("head", "head-stack"),
                       "application": ("base-stack", "head-stack"), "combined": ("base", "head-stack")}
         self.gate = SimpleNamespace(FRAMES={"demo": 1}, REGIMES={"demo": "demo"},
+                                    picture_costs=lambda *_: ({}, {}),
                                     verify_codec=lambda *_: None, evaluate=lambda *_: ({}, []))
         common = dict(run="1.1", gate="g", generator="p", census="c")
         arms = {}
@@ -24,11 +25,15 @@ class Evidence(unittest.TestCase):
             root = Path(".") if key == "stock" else Path(key)
             self.files[root/"manifest.json"] = dict(**common, base=arms[a], head=arms[b], arms=arms)
             label = "base/head" if key == "stock" else f"{a} vs {b}"
-            self.files[root/"gate.json"] = dict(comparison=label, mode="fresh-process CPU, disk cache off",
+            attempt = f"{len(self.files):032x}"
+            self.files[root/"gate.json"] = dict(attempt=attempt, comparison=label, mode="fresh-process CPU, disk cache off",
                                                  errors={}, held={}, scenes={"demo": {}}, status="PASS")
             rows = [{side: dict(ns=400 if side == "base" else 100) for side in order}
                     for order in [("base", "plain"), ("plain", "base")] * 2 + [("base", "plain")]]
-            self.files[root/"demo.json"] = dict(plan={}, sources={"demo.ecproj": "a"}, checks={"digest": {}}, rows=rows)
+            for i, pair in enumerate(rows):
+                for slot, side in enumerate(pair, 2 * i):
+                    pair[side]["launch"] = [attempt, "demo", slot, side]
+            self.files[root/"demo.json"] = dict(plan={}, sources={"demo.ecproj": "a"}, checks={"digest": {"decoded": "movie"}}, rows=rows)
 
     def result(self, base=RELEASE):
         return reconcile(Path("."), self.gate, self.pairs, self.files.__getitem__, base, self.head)
@@ -83,3 +88,14 @@ class Evidence(unittest.TestCase):
         sources["demo.ecproj"] = "a"
         self.files[Path("head-codec/gate.json")].update(held={"demo": ["changed decode"]}, status="HOLD")
         self.assertNotIn("combined_geomean", self.result())
+
+    def test_missing_duplicate_reordered_and_restarted_launches(self):
+        rows = self.files[Path("combined/demo.json")]["rows"]
+        for changed in (rows[:-1], [rows[2], *rows[1:]], [rows[2], rows[1], rows[0], *rows[3:]]):
+            self.files[Path("combined/demo.json")]["rows"] = changed
+            with self.assertRaises(ValueError):
+                self.result()
+        self.files[Path("combined/demo.json")]["rows"] = rows
+        rows[-1]["plain"]["launch"][0] = "a" * 32
+        with self.assertRaisesRegex(ValueError, "restarted"):
+            self.result()
