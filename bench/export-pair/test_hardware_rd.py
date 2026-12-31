@@ -133,6 +133,22 @@ class DeferredEvidence(unittest.TestCase):
             # Uniform substitutions survive the within-arm stability check.
             manifest = root / "capture.jsonl"
             text = manifest.read_text()
+            # A contradictory first field disappears if parsing keeps only the last.
+            for field, original, conflict in [
+                    ("choice", '"choice": "BuiltInDefault"', '"choice": "PreparedSettingsAccepted"'),
+                    ("pair_key", '"pair_key": 3', '"pair_key": 4')]:
+                def ambiguous(*args, **kwargs):
+                    return fake_export(*args, **kwargs).replace(original, conflict + ", " + original)
+
+                failed = root / field
+                failed.mkdir()
+                with self.subTest(field=field, phase="capture"), patch("hardware_rd.subprocess.check_output", ambiguous):
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        capture(args, failed)
+                    self.assertNotIn('"captured"', (failed / "capture.jsonl").read_text())
+                manifest.write_text(text.replace(original, conflict + ", " + original))
+                with self.subTest(field=field, phase="replay"), self.assertRaisesRegex(ValueError, "duplicate"):
+                    read_capture(root, source)
             for old, new in [("PreparedSettingsAccepted", "LiveProbeAccepted"),
                              ('"checked_packets": null', '"checked_packets": 3'),
                              ("VideoToolbox", "QSV"), ("vt-probe", "qsv-probe"),

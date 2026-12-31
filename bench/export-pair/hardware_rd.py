@@ -14,6 +14,14 @@ import time
 from run import digest
 
 
+# A repeated field can hide a contradictory route at any nesting level.
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate calibration receipt field")
+    return fields
+
+
 @contextmanager
 def timed_movie(movie, expected):
     """Bind probe and quality results to the MP4 retained from the timed run."""
@@ -331,7 +339,7 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
                 receipt = subprocess.check_output(cmd, timeout=3600, env=env)
                 wall = (time.monotonic_ns() - start) // 1000
                 after = child_cpu()
-                row = json.loads(receipt)
+                row = json.loads(receipt, object_pairs_hook=unique_fields)
                 row["child_cpu_us"] = after - before if before is not None and after is not None and after > before else None
                 renderer = renderer or row["renderer_identity"]
                 row.update(wall_us=wall, movie_sha256=digest(movie), index=index)
@@ -351,7 +359,7 @@ def capture(args, directory, *, env=None, calibration=None, observe=None):
 
 def read_capture(directory, reference):
     manifest = directory / "capture.jsonl"
-    records = [json.loads(line) for line in manifest.read_bytes().splitlines()]
+    records = [json.loads(line, object_pairs_hook=unique_fields) for line in manifest.read_bytes().splitlines()]
     if len(records) < 2 or records[-1] != {"captured": True}:
         raise ValueError("incomplete capture")
     header = records[0]
