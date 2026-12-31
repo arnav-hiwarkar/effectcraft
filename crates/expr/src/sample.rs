@@ -45,6 +45,22 @@ thread_local! {
     static DEPTH: RefCell<usize> = const { RefCell::new(0) };
 }
 
+/// Run `f` as an independent top-level read: the nested-sample depth starts
+/// at zero whatever sampling the caller is inside, and the caller's depth is
+/// restored afterwards (including on panic). Test-only, so production reads
+/// cannot use it to escape the depth limit.
+#[cfg(test)]
+pub(crate) fn apart<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEPTH.with(|d| *d.borrow_mut() = self.0);
+        }
+    }
+    let _restore = Restore(DEPTH.with(|d| std::mem::replace(&mut *d.borrow_mut(), 0)));
+    f()
+}
+
 const MAX_CACHE: usize = 32;
 // One 4096 × 2304 float RGBA buffer, or several smaller ones, per active evaluation.
 const MAX_PIXELS: usize = 4096 * 2304;

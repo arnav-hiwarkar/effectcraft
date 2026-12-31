@@ -1806,6 +1806,8 @@ impl<'s, 'c, 'a> Runs<'s, 'c, 'a> {
     }
 
     fn take(&mut self, stream: &Stream, piece: &Piece) -> Option<EncodedUnit> {
+        // Only the native independent-group path below reads this.
+        #[cfg(not(target_arch = "wasm32"))]
         let again = matches!(piece, Piece::Again { .. });
         // One refusal can collapse many future repeats into a single fresh
         // run. Only attribute the group that actually attempted the read.
