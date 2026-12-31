@@ -160,6 +160,9 @@ class DeferredEvidence(unittest.TestCase):
                                   keyint=keyint, bitrate_kbps=int(command[-1]))) + ")")
             identity = label if control else label + ", VT helper reported auto depth cap 4"
             report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2, submit 123 ns, host slot waits 2 (18 ns)"
+            if not control:
+                report += (", host nv12 surface preparation 1/1 inputs, 6 B written, 7 ns of 100 ns"
+                           " first input to flush (7.000%, below 8%, sender only)")
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=identity, encoder_report=report,
                                    choice="BuiltInDefault" if control else "PreparedSettingsAccepted",
                                    probe=None if control else {"pair_key": 3, "checked_packets": None},

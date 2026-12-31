@@ -165,6 +165,19 @@ class AutoReplay(unittest.TestCase):
                  " 0 B copied to scratch, 0 B repacked, fill 5 ns")
         confirm("auto", dict(row, encoder_report=full), dict(row, movie_sha256="same"),
                 self.key, "same", "VideoToolbox", 500)
+        sparse = ", host input 60 B written, 0 B reused in slots (12 ns), 0 proven VT repeats"
+        timer = (", host nv12 surface preparation 20/30 inputs, 60 B written, 8 ns of 100 ns"
+                 " first input to flush (8.000%, at least 8%, sender only)")
+        full = full.replace("30 planar", "10 planar")
+        for suffix in (sparse, timer, sparse + timer):
+            with self.subTest(suffix=suffix):
+                confirm("auto", dict(row, encoder_report=full + suffix), dict(row, movie_sha256="same"),
+                        self.key, "same", "VideoToolbox", 500)
+        for bad in (timer + sparse, sparse + sparse, timer[:-1], timer.replace("20/30", "20/31"),
+                    timer.replace("20/30", "31/30"), sparse.replace("60 B", "unknown B")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                confirm("auto", dict(row, encoder_report=full + bad), dict(row, movie_sha256="same"),
+                        self.key, "same", "VideoToolbox", 500)
         fixed = dict(row, encoder=vt + ", VT helper reported fixed depth 4/4",
                      encoder_report=row["encoder_report"].replace("auto depth 2/4 (trial)", "fixed depth 4/4"))
         confirm("auto", fixed, dict(row, movie_sha256="same"), self.key, "same", "VideoToolbox", 500)

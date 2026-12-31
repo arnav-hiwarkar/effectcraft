@@ -262,7 +262,7 @@ def verify_software(row):
 
 
 # Mirror hardware_export/pair.rs::encoder_identity, allowing only the
-# numeric pressure.rs counters (including the compact receipt forms).
+# numeric queue counters and the ordered host summaries from client.rs.
 _WAITS = r", host slot waits [0-9]+ \([0-9]+ ns\)"
 _AMF_QSV = re.compile(
     r"(, AMF/QSV helper reported ([0-9]+) inputs), ([0-9]+) reads ahead"
@@ -278,6 +278,9 @@ _VT = re.compile(
     r"(?:, baseline [0-9]+\.[0-9]{3} fps)?)?" + _WAITS +
     r"(?:, VT helper reported [0-9]+ fresh inputs \([0-9]+ planar\), [0-9]+ repeats"
     r", [0-9]+ B read from slots, [0-9]+ B copied to scratch, [0-9]+ B repacked, fill [0-9]+ ns)?"
+    r"(?:, host input [0-9]+ B written, [0-9]+ B reused in slots \([0-9]+ ns\), [0-9]+ proven VT repeats)?"
+    r"(?:, host (?:nv12|p010le) surface preparation ([0-9]+)/([0-9]+) inputs, [0-9]+ B written"
+    r", [0-9]+ ns of [0-9]+ ns first input to flush \([0-9]+\.[0-9]{3}%, (?:below|at least) 8%, sender only\))?"
 )
 
 
@@ -291,7 +294,9 @@ def encoder_identity(report, adapter, frames):
         raise ValueError("unexpected hardware counter report")
     identity = counters[1]
     if adapter == "vt-probe":
-        policy, mode, depth, cap = counters.groups()
+        policy, mode, depth, cap, surfaces, inputs = counters.groups()
+        if inputs is not None and (int(inputs) != frames or not 1 <= int(surfaces) <= frames):
+            raise ValueError("inconsistent VT surface input count")
         if int(depth) > int(cap) or (mode == "fixed" and depth != cap):
             raise ValueError("invalid VT depth")
         identity = ", VT helper reported " + (f"auto depth cap {cap}" if mode == "auto" else policy)
