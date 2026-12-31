@@ -1078,6 +1078,7 @@ impl MediaPool {
         pool
     }
 
+    #[cfg(test)]
     fn unregistered(bytes: usize) -> Self {
         Self::with_animations(bytes, Arc::default())
     }
