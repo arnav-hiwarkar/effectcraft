@@ -59,7 +59,7 @@ pub(super) fn fixed_source(layer: &Layer, compare_previous: bool) -> bool {
         return false;
     }
     if compare_previous {
-        // layer_is_static checks two clipped layer keys at the same scale.
+        // layer_is_static checks two clipped content keys at the same scale.
         // Exclude camera clips, mask shutter times and effect dependencies.
         return !layer.is_3d() && !mask_motion_blur(layer, true) && layer.effects().is_none_or(|fx| fx.children.is_empty());
     }

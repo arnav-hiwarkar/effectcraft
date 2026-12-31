@@ -744,8 +744,15 @@ impl<'a> Renderer<'a> {
         let (scale, draft, blur) = (self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer));
         let prev = ctx.time - ctx.comp.frame_rate.frame_duration();
         let before = ctx.at(prev);
-        let now = self.clipped_key(ctx, layer, cache::layer_key(ctx, layer, scale, draft, blur));
-        now.is_some() && now == self.clipped_key(&before, layer, cache::layer_key(&before, layer, scale, draft, blur))
+        // Compare the processed buffer's own key, which folds in the shutter
+        // sample times: a returning motion-blur path can match the previous
+        // frame at the frame instant yet average different pixels over the
+        // shutter. Comparing only the instant keys would call it static and
+        // send the GPU walk down the cached-buffer path, downloading the
+        // effect chain's result instead of keeping the effect resident.
+        let key = |ctx: &EvalCtx| self.content_key(ctx, layer, self.clipped_key(ctx, layer, cache::layer_key(ctx, layer, scale, draft, blur)));
+        let now = key(ctx);
+        now.is_some() && now == key(&before)
     }
 
     /// Rasterisation scale of a layer's source: the output scale, or — for text and shape layers,
