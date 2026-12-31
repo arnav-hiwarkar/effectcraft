@@ -108,28 +108,41 @@ def inventory_counts(rows):
 
 
 def screen(rows, cases, hashes, mac):
-    # Keep capture order before summarize groups samples by arm and repetition.
-    captured = {}
     for row in rows:
         if row["binary"] not in hashes or row.get("sha256") != hashes[row["binary"]]:
             raise ValueError("unexpected binary")
-        captured.setdefault(tuple(row["case"]), []).append(row)
+    # One run.py invocation exhausts each case before starting the next.
+    # Grouping first would hide jobs inserted between the arms of a pair.
+    block = 2 * REPEAT
+    ordered = [tuple(row["case"]) for row in rows] == [
+        case for case in cases for _ in range(block)
+    ]
     verdicts = compare.summarize(rows, cases, "base", "stock", REPEAT,
                                  mac_counters=mac, host_counters=not mac)
     results = []
     for index, (case, status, pairs) in enumerate(verdicts):
+        if pairs is not None and not ordered:
+            status, pairs = "INVALID_SCHEDULE", None
+        captured = rows[index * block:(index + 1) * block]
         if pairs is not None:
+            scene, codec, width, height, _ = case
             # run.py reverses the starting arm every case and every pair.
-            for position, row in enumerate(captured[case]):
+            for position, row in enumerate(captured):
                 rep, arm = divmod(position, 2)
                 expected = ("base", "stock")[(index + rep + arm) % 2]
                 if (row["threads"] != THREADS or type(row["rep"]) is not int
                         or row["rep"] != rep or row["binary"] != expected):
                     status, pairs = "INVALID_SCHEDULE", None
                     break
+                # Matching arms can both describe the wrong export.
+                try:
+                    run.validate_stream(row["video"], (width, height), codec, scene == "alpha")
+                except ValueError:
+                    status, pairs = "INVALID_STREAM", None
+                    break
         # run.measure brackets the entire child lifetime, including the
         # export clock. Check each job before medians can hide a bad sample.
-        if pairs is not None and any(row["wall_s"] > row["process_s"] for row in captured[case]):
+        if pairs is not None and any(row["wall_s"] > row["process_s"] for row in captured):
             status, pairs = "INVALID_TIMING", None
         reasons = [] if status == "FILE_MATCH" else [status]
         metrics = {}

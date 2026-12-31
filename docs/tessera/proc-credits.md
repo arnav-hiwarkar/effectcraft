@@ -82,9 +82,14 @@ When the governor samples caches, it logs one progress exception per
 reservation whose first frame exceeds the remaining shared room after
 other live windows. An exact fit and a later stage-credit decline do
 not count as this exception.
-Remux and single-frame requests skip the sample. With the process-wide
-`EFFECTCRAFT_VP9_SCREEN=1` switch enabled, every native multi-frame render
-declines cache headroom and logs the conflict when both flags are set.
+
+Remux and single-frame requests skip the sample. When enabled, the governor
+logs one decline per such admission, including when screen mode is on or the
+budget is unlimited. A single-frame remux counts only as remux.
+
+With the process-wide `EFFECTCRAFT_VP9_SCREEN=1` switch enabled, every
+native multi-frame render declines cache headroom and logs the conflict
+when both flags are set.
 Even a smaller PNG reservation can free enough shared capacity to enable
 VP9 display packets for repeated colour or lossless alpha frames in a
 concurrent export. The existing memory and scratch limits still apply.

@@ -74,6 +74,11 @@ encoded frames reused on the first export of each version and full reuse on both
 repeats. A mismatch reports the first zero-based frame index when pictures differ.
 This checks one cache history and makes no speed or audio claim.
 
+Every identity audit pins the CLI executable by SHA-256 before and after
+each export, including fresh controls (12 full reads for six exports).
+A changed or unreadable binary fails the run. This cannot detect a swap
+reverted between reads or attest shared libraries or external tools.
+
 Add `--identity-shadow` to audit predictions keyed by project SHA-256 and
 composition name within this fixed build and recipe. Each of the four cache-enabled renders
 counts once. Missing or changed prior keys decline. Equal keys must match
@@ -97,6 +102,14 @@ or `eligible` against its recorded SHA-256. Each row records one reason.
 Eligibility describes this file check only. It cannot authorize replay or
 attest the internal packet cache. Even a missing movie leaves the identity
 prediction and fresh control checks in force. No movie is supplied as input.
+
+Add `--watch-media FILE` once per external source that must stay fixed.
+This enables the sealed track audit and hashes each listed file before and
+after every render against its first SHA-256 (12 full reads per file in the
+six-render history). Unreadable or changed files fail the run. A successful
+report counts distinct supplied paths in `watched_media`. Supply paths as
+seen from the harness working directory. The check cannot discover project
+dependencies or detect changes reverted between reads.
 
 To test two compositions in one unchanged project, omit the revision path
 and supply `--switch-comp` with a distinct name. Both compositions must have
@@ -633,11 +646,20 @@ python3 -B bench/export-pair/stock_proof.py --run "$OUT" "$OUT/proof"
 Keep manifest.json, jobs.jsonl and screen.json together. The manifest
 labels the guard review as static. The screen reports measured CPU samples
 only. The 5× cold target, full GPU and best hardware scenarios remain
-modelled pending separate physical validation. Five alternating
+modelled pending separate physical validation. Keep jobs.jsonl in the
+runner’s original smoke case order, with all jobs for each case together.
+Reordered or interleaved blocks invalidate the entire schedule and
+withhold all medians. Five alternating
 pairs per smoke case include fresh process and whole export clocks,
 CPU, peak RSS, size and platform counters. Peak KiB and file bytes must
 be positive integers. A file match requires one byte count across all
-repetitions of both arms, even if stock is smaller. Any missing pair, invalid
+repetitions of both arms, even if stock is smaller. Even when both arms
+agree, the screen rechecks the recorded stream against the case geometry,
+codec, Main10 depth and alpha requirements before reporting medians.
+Main10 requires 10-bit 4:2:0 samples (yuv420p10le, yuv420p10be, p010le or
+p010be). Matching arms with an unsupported format yield `INVALID_STREAM`
+and no medians.
+Any missing pair, invalid
 counter, changed frame or file, single paired size or RSS increase, or
 median paired export or process time ratio above 1 (stock/base) blocks
 the screen. Linux swap or over 3% steal also blocks it. Investigate noise

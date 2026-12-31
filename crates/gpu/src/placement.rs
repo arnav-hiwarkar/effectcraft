@@ -36,6 +36,12 @@ pub struct PlacementStats {
     pub classic_within_limit: u64,
     /// Of those, runs reaching dispatch after all other admission checks.
     pub classic_dispatched: u64,
+    /// Submitted particle state copies, including those whose map later fails.
+    pub particle_state_copies: u64,
+    /// All births in those buffers, including particles no longer alive.
+    pub particle_state_bytes: u64,
+    /// Simulation calls returning None, which can overlap submitted copies.
+    pub particle_declines: u64,
 }
 
 pub(crate) enum Canvas {
@@ -85,6 +91,19 @@ impl Placement {
     pub fn classic_dispatch(&self) {
         if let Some(mut stats) = self.totals() {
             stats.classic_dispatched = stats.classic_dispatched.saturating_add(1);
+        }
+    }
+
+    pub fn particle_copy(&self, bytes: u64) {
+        if let Some(mut stats) = self.totals() {
+            stats.particle_state_copies = stats.particle_state_copies.saturating_add(1);
+            stats.particle_state_bytes = stats.particle_state_bytes.saturating_add(bytes);
+        }
+    }
+
+    pub fn particle_decline(&self) {
+        if let Some(mut stats) = self.totals() {
+            stats.particle_declines = stats.particle_declines.saturating_add(1);
         }
     }
 
@@ -139,6 +158,8 @@ mod tests {
             let p = Placement::from_flags(flag, None);
             assert!(p.begin().is_none());
             p.canvas(Canvas::Hdr);
+            p.particle_copy(48);
+            p.particle_decline();
             assert!(p.snapshot().is_none());
         }
     }

@@ -9,17 +9,21 @@ from repeat_shadow import digest, shadow
 
 
 class RepeatShadow(unittest.TestCase):
-    def run_history(self, *, arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
+    def run_history(self, *, watch_media=(), replace_media=None,
+                    arm="repeat_edit", edit="axc", replay=None, hits=None, suffix=b"",
                     copy_seed=False, content_only=False, identity=False, same_key=False, audit=False, damage=None,
                     same_path=False, path_only=False, undo_redo=False,
                     preserve_mtime=False, metadata_only=False, edited_bytes=b"edited",
                     switch_comp=None, omit_comp=False, drift=None):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
-        decoded = {}
+        pending = {}
+        decoded = set()
         replacements = {}
 
         def export(cmd, **kwargs):
+            if drift == "between":
+                self.assertEqual(binary.read_bytes(), b"build A", "launched a changed CLI")
             movie = Path(cmd[cmd.index("--out") + 1])
             project = cmd[cmd.index("--project") + 1]
             original = project == seed if same_key else project.read_bytes() == b"original"
@@ -47,6 +51,10 @@ class RepeatShadow(unittest.TestCase):
             if drift == "revision" and movie.stem == "undo":
                 revision.write_bytes(b"edited again")
             if movie.stem == arm:
+                if drift == "binary":
+                    Path(cmd[0]).write_bytes(b"build B")
+                if drift == "missing_binary":
+                    Path(cmd[0]).unlink()
                 if drift == "project":
                     # The CLI already read this version and returns correct old bytes.
                     project.write_bytes(b"changed!")
@@ -54,7 +62,9 @@ class RepeatShadow(unittest.TestCase):
                     pictures = replay
                 if hits is not None:
                     reused = hits
-            decoded[movie] = pictures
+            if movie.stem == arm and replace_media:
+                replace_media()
+            pending[movie] = pictures
             movie.write_bytes(encoder.encode() + pictures.encode() + (suffix if movie.stem == arm else b""))
             if drift == "movie" and movie.stem == arm:
                 # Different container bytes, same decoded pictures.
@@ -66,30 +76,66 @@ class RepeatShadow(unittest.TestCase):
             return json.dumps(dict(rendered=[dict(comp=selected, timing=timing)]))
 
         def decode(movie, *_):
-            pictures = decoded.pop(movie)
+            pictures = pending.pop(movie)
             if movie in replacements:
                 movie.write_bytes(replacements[movie])
+            decoded.add(movie)
             return {"pix_fmt": "yuv420p"}, pictures
 
         def read_digest(path):
             value = digest(path)
+            if drift == "between" and path == seed and decoded:
+                # The fresh export has completed its final input checks.
+                binary.write_bytes(b"build B")
             # Simulate loss or replacement immediately after recording the seal.
-            if damage and path not in decoded and path.name == "seed.mp4":
+            if damage and path in decoded and path.name == "seed.mp4":
                 damage(path)
             return value
 
         with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "cli"
+            binary.write_bytes(b"build A")
             seed, revision = Path(tmp) / "seed", Path(tmp) / "revision"
             seed.write_bytes(b"original")
             revision.write_bytes(b"original" if same_key else edited_bytes)
             with (patch("repeat_shadow.subprocess.check_output", export),
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
-                report = shadow("cli", seed, None if switch_comp is not None else revision, "Main", (64, 48), 3,
+                report = shadow(binary, seed, None if switch_comp is not None else revision, "Main", (64, 48), 3,
+                                watch_media=watch_media,
                                 copy_seed=copy_seed, identity_shadow=identity, sealed_track_audit=audit,
                                 same_path_edit=same_path, switch_comp=switch_comp,
                                 undo_redo=undo_redo, preserve_mtime=preserve_mtime)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
+
+    def test_rebuilt_cli_invalidates_matching_exports(self):
+        for arm in ("original", "seed", "repeat", "fresh", "edit", "repeat_edit"):
+            with self.subTest(arm=arm):
+                with self.assertRaisesRegex(ValueError, f"{arm}: CLI binary changed"):
+                    self.run_history(identity=True, arm=arm, drift="binary")
+
+        with self.assertRaisesRegex(ValueError, "repeat_edit: CLI binary unreadable"):
+            self.run_history(identity=True, drift="missing_binary")
+        with self.assertRaisesRegex(ValueError, "seed: CLI binary changed"):
+            self.run_history(audit=True, drift="between")
+
+    def test_watched_media_drift_invalidates_even_matching_movies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "one", Path(tmp) / "two"
+            first.write_bytes(b"fixed")
+            second.write_bytes(b"before")
+            files = [first, second]
+            report = self.run_history(watch_media=files)
+            self.assertEqual(report["watched_media"], 2)
+            self.assertEqual(report["sealed_track_audit"]["eligible"], 2)
+            for arm in ("original", "seed", "repeat", "fresh", "edit", "repeat_edit"):
+                with self.subTest(arm=arm):
+                    second.write_bytes(b"before")
+                    with self.assertRaisesRegex(ValueError, f"{arm}: watched media changed"):
+                        self.run_history(watch_media=files, arm=arm,
+                                         replace_media=lambda: second.write_bytes(b"after!"))
+            with self.assertRaisesRegex(ValueError, "repeat_edit: watched media unreadable"):
+                self.run_history(watch_media=files, replace_media=second.unlink)
 
     def test_composition_switch_exposes_project_only_cache(self):
         self.run_history(same_path=True, omit_comp=True)
