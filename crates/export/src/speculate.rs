@@ -20,6 +20,8 @@ use crate::kept::{Stream, StreamPlan};
 use crate::render_queue::{AudioOutput, CodecProfile, OutputFormat, RateControlMode, RenderLog, RenderSettings, TimeSpan};
 use crate::{Cx, ExportError, Job, JobOptions, Progress, Report, Result};
 
+pub mod admission;
+
 const SPOOL: u64 = 64 << 20;
 const MOVIE: u64 = 16 << 20;
 const MAX_GROUPS: usize = 16;
