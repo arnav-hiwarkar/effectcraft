@@ -16,6 +16,14 @@ analysis with no CPU callback. Read bytes include unsuccessful attempts and
 are already in the transfer totals. The canvas counters count attempts to
 cross to the CPU for 3D, adjustment or HDR, even if the download fails.
 
+Particle simulation runs on a separate encoder. `particle_state_copies` and
+`particle_state_bytes` count submitted GPU-to-host buffer copies before map
+completion, including every birth, even dead particles. They are separate
+from texture transfer totals. A deferred replay reuses the copy.
+`particle_declines` counts simulation calls returning no result, including
+invalid producer histories and failed reads. A failed read can therefore
+contribute to both counts. An empty successful result is not a decline.
+
 These are placement observations. They exclude CPU-origin chains, work on
 other encoders within a stack, and final delivery. A resident stack alone
 cannot establish full-frame residency or a hardware encode.
@@ -55,6 +63,28 @@ Require matching output, at least two real scenes avoiding CPU fallback
 and at least 10% lower whole export time before promotion. Reject any
 undercount, memory regression or more than 2% slowdown on dense controls.
 
+## H57 · Automatic colour correction on direct uploads
+
+Set `EFFECTCRAFT_GPU_AUTO_GRADE_INPUT=1` before creating the device to let
+a leading Auto Levels, Auto Contrast, Auto Color or Shadow/Highlight use
+the exact CPU pixels just uploaded for the layer. Shadow/Highlight only
+participates on ordinary draws. Clipping still reads the adjusted texture
+once, while automatic amounts alone need no intermediate download.
+Isolated Shadow/Highlight keeps its existing path. The switch defaults
+off and is independent of Equalize. Histogram analysis and temporal
+sampling still run on the CPU. The layer buffer can stay live through
+the first step.
+
+Use `RUST_LOG=effectcraft_gpu=trace` to inspect the first effect, switch
+and grid checks for direct upload candidates. Shared or unpacked footage
+and devices that cannot wait bypass the trial. An earlier operation or
+a changed grid keeps the existing download or isolated restart path.
+
+Compare placement and transfers after drain with each switch separately.
+Check Preserve Transparency, Invert first, expanded coverage and temporal
+smoothing against the CPU reference. Apply the Equalize promotion gates
+below to paired physical-device exports, including peak memory and size.
+
 ## H57 · Equalize layer input trial
 
 Set `EFFECTCRAFT_GPU_EQUALIZE_INPUT=1` before device creation to let a
@@ -71,6 +101,25 @@ Preserve Transparency. Put Invert first as a control. Require exact frames
 and planes, no memory regression and at least 10% lower whole export time
 on two real scenes before promotion. Reject any pixel change or more than
 2% slowdown on controls.
+
+## H57 · Resident HDR output trial
+
+Set `EFFECTCRAFT_GPU_HDR_OUTPUT=1` before device creation to run Project
+Settings ▸ HDR (Compand or Tone Map) on the device. The default is off.
+Without it the finished float canvas is read back, mapped on the CPU and
+uploaded again on every frame, 16 bytes per pixel each way. The trial adds
+the curve to the `convert` kernel, between its matrix and its encode, so
+the step takes one dispatch and the canvas stays resident. It applies to
+projects with a working space, an HDR mode and a standard-range output.
+Clip and HDR outputs never take this step.
+
+With `EFFECTCRAFT_GPU_PLACEMENT=1`, `canvas_hdr` counts the round trips
+that remain. On SwiftShader (software) the step alone was slower than the
+round trip, so software adapters say nothing about the gain. Require frames
+within the compositor's CPU tolerances on physical adapters and at least
+10% lower whole export time on two real HDR scenes before promotion. Reject
+any frame out of tolerance or a median slower than the round trip.
+
 
 ## Physical qualification cards
 
