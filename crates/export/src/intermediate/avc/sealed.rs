@@ -259,6 +259,14 @@ fn sealed_track_wait_times_do_not_mask_packet_equality_or_corruption() {
     let seed = capture(7);
     let mut revision = capture(8);
     assert_eq!(seed.compare_video(&revision), Ok(()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::speculate::{AvcShadow, AvcShadowFailure};
+
+        let control = capture(9);
+        assert_eq!(seed.audit(&revision, &control, || true), Ok(AvcShadow::UnverifiedProvider));
+        assert_eq!(capture_panels(&panels).audit(&revision, &control, || true), Err(AvcShadowFailure::FalseHit(TrackMismatch::Provider)));
+    }
     let byte = revision.index.samples[0].bytes.end - 1;
     Arc::make_mut(&mut revision.source.movie)[byte] ^= 1;
     assert_eq!(seed.compare_video(&revision), Err(TrackMismatch::Sample(0)));
@@ -315,6 +323,7 @@ fn sealed_track_shadow_fails_on_a_wrong_frame_in_either_comparison() {
     // A real changed picture is a miss. Simulate a broken prediction by
     // giving that different render the same picture identity.
     let mut changed = capture_panels(&crate::cert::visibility_tests::panels(160.0, false));
+    assert_eq!(changed.audit(&fresh, &donor, || true), Err(Failure::Control(TrackMismatch::Sample(last))));
     assert_eq!(changed.audit(&fresh, &control, || true), Ok(Outcome::IdentityMiss(TrackMismatch::Picture)));
     changed.picture = fresh.picture.clone();
     assert!(matches!(changed.audit(&fresh, &control, || true), Err(Failure::FalseHit(_))));
