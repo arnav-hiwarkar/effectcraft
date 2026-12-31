@@ -4904,11 +4904,7 @@ fn static_parametric_paths(g: &PropGroup) -> Vec<u64> {
     while let Some(n) = stack.pop() {
         for c in n.groups() {
             match c.match_id.as_str() {
-                m if PARAMETRIC_PATHS.contains(&m) => {
-                    if !c.any_animated() {
-                        out.push(c.uid);
-                    }
-                }
+                m if PARAMETRIC_PATHS.contains(&m) && !c.any_animated() => out.push(c.uid),
                 "group" | "contents" => stack.push(c),
                 _ => {}
             }

@@ -5532,8 +5532,7 @@ fn paused_playback(live_lanes: bool) {
     let path = dir.path().join("preview.gif");
     let (entered, ready) = mpsc::channel();
     let (advance, gate) = mpsc::channel();
-    let mut s = Session::default();
-    s.exporter = Some(Arc::new(FileExporter::default()));
+    let mut s = Session { exporter: Some(Arc::new(FileExporter::default())), ..Default::default() };
     s.execute("comp.new", json!({"width": 32, "height": 18, "duration": 1, "frameRate": 12})).unwrap();
     let cid = s.active_comp_id().unwrap();
     let layer = s.execute("layer.newSolid", json!({"width": 4, "height": 4, "color": "#ff0000"})).unwrap()["layer"].clone();

@@ -559,7 +559,7 @@ mod tests {
         let mut key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap();
         let mut inter = headers.parse_slices(&data[1], &mut readback, None, true).unwrap();
         // Exercise many wraps and a legal higher layer in a short test.
-        let Headers::Hevc { sps, .. } = &mut headers else { unreachable!() };
+        let Headers::Hevc { sps, .. } = &mut headers else { panic!("expected HEVC headers") };
         let sps = std::sync::Arc::make_mut(sps);
         sps.log2_max_poc_lsb = 4;
         sps.max_sub_layers_minus1 = 1;
@@ -605,7 +605,7 @@ mod tests {
         let mut readback = Readback::default();
         let key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap().hevc.unwrap();
         let mut anchor = headers.parse_slices(&data[1], &mut readback, None, true).unwrap().hevc.unwrap();
-        let Headers::Hevc { sps, .. } = headers else { unreachable!() };
+        let Headers::Hevc { sps, .. } = headers else { panic!("expected HEVC headers") };
         let mut sps = (*sps).clone();
         sps.max_num_reorder = 1;
         let mut b = anchor.clone();
@@ -648,7 +648,7 @@ mod tests {
         let mut readback = Readback::default();
         let mut key = headers.parse_slices(&data[0], &mut readback, None, false).unwrap();
         let mut inter = headers.parse_slices(&data[1], &mut readback, None, true).unwrap();
-        let Headers::Avc { sps, .. } = &mut headers else { unreachable!() };
+        let Headers::Avc { sps, .. } = &mut headers else { panic!("expected AVC headers") };
         sps.log2_max_frame_num = 4;
         let mut order = Order::default();
         order.decode(&headers, &key).unwrap();

@@ -3,7 +3,10 @@
 
 use effectcraft_helper_host::video::vt::Calibration;
 
-use super::*;
+use super::{
+    AtomicBool, Codec, EncoderProbe, HardwareCodec, HardwareRefusal, HardwareRequest, Instant, Job, MAX_EXCHANGE, Ordering, Point, VideoAdapter, VideoHelper,
+    VideoHelperEncoder, VideoProvider, running,
+};
 
 // H.264, HEVC and Main10 compete for the same video engine. This limit
 // also covers probes, before a job exists. A nested export must never
@@ -152,6 +155,7 @@ impl VideoHelperEncoder {
 mod tests {
     use serde_json::{Value, json};
 
+    use super::super::{Command, HardwareVideo};
     use super::*;
 
     #[test]

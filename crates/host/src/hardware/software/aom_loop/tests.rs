@@ -3,6 +3,7 @@
 
 use craft_video::av1::{self, EncoderConfig, decode::Decoder};
 
+use super::super::{HardwareCodec, HardwareRequest, Software};
 use super::*;
 
 fn request(frames: u64) -> Request {

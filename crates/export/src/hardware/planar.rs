@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(live.source(&identity, &equal, 9), Some(8));
         assert!(live.source(&identity, &equal, 10).is_none());
         let mut changed = frame.as_ref().clone();
-        let Frame420::Bits10(p) = &mut changed else { unreachable!() };
+        let Frame420::Bits10(p) = &mut changed else { panic!("expected 10-bit planes") };
         p.v[888] ^= 1;
         let pulse = Arc::new(Pixels::Held420(Arc::new(changed)));
         assert!(live.source(&Identity::any_depth(&pulse).unwrap(), &pulse, 9).is_none());
@@ -231,7 +231,7 @@ mod tests {
         let original = Arc::downgrade(&frame);
         let held = Arc::new(Pixels::Held420(Arc::clone(&frame)));
         let lease = SharedI420::new(&held, 64, 64).unwrap();
-        let Frame420::Bits8(planes) = frame.as_ref() else { unreachable!() };
+        let Frame420::Bits8(planes) = frame.as_ref() else { panic!("expected 8-bit planes") };
         for (actual, expected) in lease.planes().unwrap().into_iter().zip([&planes.y, &planes.u, &planes.v]) {
             assert!(std::ptr::eq(actual, expected.as_slice()));
         }
@@ -241,7 +241,7 @@ mod tests {
         assert!(lease.same_storage(&SharedI420::new(&other, 64, 64).unwrap()));
         drop(other);
         drop(held);
-        let Frame420::Bits8(now) = Arc::make_mut(&mut frame) else { unreachable!() };
+        let Frame420::Bits8(now) = Arc::make_mut(&mut frame) else { panic!("expected 8-bit planes") };
         now.v[1023] += 1;
         assert_ne!(lease.planes().unwrap()[2][1023], now.v[1023]);
         let edited = Arc::new(Pixels::Held420(Arc::clone(&frame)));
@@ -464,7 +464,7 @@ mod tests {
         let mut pair = Pair::default();
         pair.record(held(&frame), 0);
         assert_eq!(pair.source(&held(&frame), 2), Some(0));
-        let Frame420::Bits8(planes) = Arc::make_mut(&mut frame) else { unreachable!() };
+        let Frame420::Bits8(planes) = Arc::make_mut(&mut frame) else { panic!("expected 8-bit planes") };
         planes.v[0] += 1;
         assert_eq!(pair.source(&held(&frame), 2), None);
     }

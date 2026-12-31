@@ -8,6 +8,7 @@ use serde_json::Value;
 // Use exactly the decoded software ladder's cubic integrator and overlap policy.
 // This example also runs on platforms where the Linux provider is unavailable.
 #[path = "../../../helpers/software/src/bin/software-bd/curve.rs"]
+#[allow(dead_code)] // shared with software-bd, which uses more of it than this gate
 mod curve;
 #[path = "svt_gate/encoder.rs"]
 mod encoder;

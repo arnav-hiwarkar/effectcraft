@@ -222,7 +222,7 @@ impl EffectcraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_revoked_agent_input(&mut self, ctx: &egui::Context) {
         let Some(scope) = &self.agent_input else { return };
-        if !self.agents.as_ref().is_some_and(|agents| !agents.still_allows(scope)) {
+        if self.agents.as_ref().is_none_or(|agents| agents.still_allows(scope)) {
             return;
         }
         let end = self.agent_pending.min(self.synthetic.len());

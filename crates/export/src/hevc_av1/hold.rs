@@ -307,8 +307,8 @@ mod tests {
         assert!(observer.upgrade().is_none());
         assert!(!displayed(encoder.encode(&parallel, 5).unwrap()));
         assert!(displayed(encoder.encode(&parallel, 6).unwrap()));
-        let Pixels::Held420(frame) = &mut parallel else { unreachable!() };
-        let Frame420::Bits8(p) = Arc::make_mut(frame) else { unreachable!() };
+        let Pixels::Held420(frame) = &mut parallel else { panic!("expected held 4:2:0 pixels") };
+        let Frame420::Bits8(p) = Arc::make_mut(frame) else { panic!("expected 8-bit planes") };
         p.v[63] += 1;
         assert!(!displayed(encoder.encode(&parallel, 7).unwrap()));
         assert!(displayed(encoder.encode(&parallel, 8).unwrap()));
@@ -353,7 +353,7 @@ mod tests {
         compare(3, 481, enc.encode(&Pixels::Held420(parallel.clone()), 3).unwrap());
         assert!(prior.upgrade().is_none());
         let before = Arc::downgrade(&parallel);
-        let Frame420::Bits10(p) = Arc::make_mut(&mut parallel) else { unreachable!() };
+        let Frame420::Bits10(p) = Arc::make_mut(&mut parallel) else { panic!("expected 10-bit planes") };
         *p.v.last_mut().unwrap() = 482;
         assert!(before.upgrade().is_some());
         compare(4, 482, enc.encode(&Pixels::Held420(parallel), 4).unwrap());
@@ -361,7 +361,7 @@ mod tests {
 
         // Spare capacity must not outlive the submission on the lane budget.
         let mut oversized = plain(483);
-        let Pixels::Yuv420(_, Frame420::Bits10(p)) = &mut oversized else { unreachable!() };
+        let Pixels::Yuv420(_, Frame420::Bits10(p)) = &mut oversized else { panic!("expected 10-bit 4:2:0 pixels") };
         p.v.reserve(1024);
         let oversized = Arc::new(oversized);
         let slack = Arc::downgrade(&oversized);

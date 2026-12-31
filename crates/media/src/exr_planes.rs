@@ -1172,7 +1172,7 @@ fn decode(path: &str, source: &ExrSource, flight: &Arc<Flight>, base: Option<Arc
     };
     let wanted: Vec<usize> = wanted.into_iter().filter(|i| *i < index.channels.len()).collect();
     let base = base.filter(|b| Arc::ptr_eq(&b.index, &index));
-    let missing: Vec<usize> = wanted.iter().copied().filter(|id| !base.as_ref().is_some_and(|b| b.ids.binary_search(id).is_ok())).collect();
+    let missing: Vec<usize> = wanted.iter().copied().filter(|id| base.as_ref().is_none_or(|b| b.ids.binary_search(id).is_err())).collect();
     let (w, h) = index.size();
     // The planes the request ends with (those held plus those missing, whether they come from the
     // disk cache or the file) must fit the limit, asked before any of them is allocated (#3749).

@@ -113,7 +113,7 @@ impl Geometry {
         let b = &mut Bits(payload, 0);
         if b.flag()? {
             let slot = b.read(3)?;
-            if !hidden.is_some_and(|mask| *mask & (1 << slot) != 0) || payload.len() != 1 || b.read(4)? != 8 {
+            if hidden.is_none_or(|mask| *mask & (1 << slot) == 0) || payload.len() != 1 || b.read(4)? != 8 {
                 return Err("AV1 repeat needs a showable hidden reference".into());
             }
             return Ok(());

@@ -57,10 +57,10 @@ impl PreviewEvidence {
             *self = Self::default();
             return;
         }
-        if let (Some(second), Some((first, _))) = (self.candidate.take(), &self.baseline) {
-            if done >= second {
-                self.credit = Some((*first, second, done));
-            }
+        if let (Some(second), Some((first, _))) = (self.candidate.take(), &self.baseline)
+            && done >= second
+        {
+            self.credit = Some((*first, second, done));
         }
     }
 

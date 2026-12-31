@@ -21,6 +21,8 @@ impl HardwareVideo for Software {
     }
 }
 
+// Test stub: strict admission must reject this job before any of these run.
+#[allow(clippy::panic, clippy::unreachable)]
 impl HardwareJob for Software {
     fn on_hardware(&self) -> bool {
         false

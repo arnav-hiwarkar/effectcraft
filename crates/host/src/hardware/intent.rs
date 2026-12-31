@@ -1,7 +1,7 @@
 //! Opt-in, uncalibrated rate translation. Never infer quality from a JPEG slider.
 //! Millibits per pixel per frame, then VT quality in thousandths. Interpolate
 //! between anchors so adjacent project settings do not fall into large buckets.
-use super::*;
+use super::{EncodedPacket, ExportError, HardwareCodec, HardwareRefusal, HardwareRequest, NvencCq, Point};
 
 const HEVC8: [(u8, u32, u16); 5] = [(1, 18, 280), (40, 54, 560), (70, 125, 780), (90, 280, 914), (100, 550, 990)];
 const HEVC10: [(u8, u32, u16); 5] = [(1, 22, 300), (40, 65, 580), (70, 150, 800), (90, 336, 930), (100, 660, 995)];

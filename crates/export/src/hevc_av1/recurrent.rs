@@ -68,6 +68,7 @@ mod tests {
 
     const FULL: usize = 64 * 32 * 3;
 
+    #[allow(clippy::unwrap_used)]
     fn movie() -> Hevc<'static> {
         let mut output = OutputModule::for_format(OutputFormat::Hevc);
         output.codec.rate_control = RateControlMode::Quality;

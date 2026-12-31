@@ -206,7 +206,7 @@ mod tests {
                             |px, _, stride, [y, u, v]| yuv420_row_pair_strided(px.as_flattened(), y, stride, u, v, |c| whole(4.0 * c + 0.5) as u16),
                             true,
                         )?),
-                        Codes420::EightMean => unreachable!(),
+                        Codes420::EightMean => panic!("mean codes are checked separately"),
                     };
                     assert_eq!(candidate, to.convert(&rgba, w as usize, h as usize));
                     let vp9 = write_planes_mode(rows, mean_rows, true)?;

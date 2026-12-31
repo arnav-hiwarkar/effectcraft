@@ -508,7 +508,7 @@ fn effective_binding(
     // same key or beating the logical key's own shortcut instead of letting it run.
     // Only a keypad key reporting something other than a digit (NumLock off) is kept out; a
     // layer-number command rebound to any other key runs there.
-    let layer_numbers = super::invoke::layer_numbers_focused(app) && !(physical_key.is_some_and(is_keypad_digit_key) && !is_digit_key(key));
+    let layer_numbers = super::invoke::layer_numbers_focused(app) && (!physical_key.is_some_and(is_keypad_digit_key) || is_digit_key(key));
     // (Per event: a shortcut can change the tool, the selection or the focused panel.)
     let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
     let table = app.session.shortcuts();

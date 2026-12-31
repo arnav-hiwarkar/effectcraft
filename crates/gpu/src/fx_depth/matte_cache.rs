@@ -101,7 +101,7 @@ fn plane_within(a: &Arc<AuxChannels>, layer: &str, sel: &[u32], output: CryptoOu
         c.made += 1;
         // (planes of channels that are gone can't be asked for again; another thread may have
         // made this one meanwhile)
-        c.entries.retain(|e| !e.gone() && !(e.of(a) && e.key == key));
+        c.entries.retain(|e| !(e.gone() || (e.of(a) && e.key == key)));
         // A plane over MAX_BYTES on its own (a 16K Colors plane) is kept only where the common
         // budget trims it: a render without a budget hands it out and keeps nothing.
         if bytes > max_bytes && (budget == usize::MAX || bytes > budget) {

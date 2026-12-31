@@ -31,6 +31,7 @@ fn pulse() -> (Project, ItemId) {
     (project, id)
 }
 
+#[allow(clippy::unwrap_used)]
 fn check_packets(path: &Path, expected: &[String]) {
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts,duration", "-of", "csv=p=0"])
@@ -47,6 +48,7 @@ fn check_packets(path: &Path, expected: &[String]) {
 
 /// A second decoder and presentation clock where installed. Sample the
 /// result back onto the original frame grid, including the last frame.
+#[allow(clippy::unwrap_used)]
 fn check_playback(path: &Path) {
     let Ok(list) = Command::new("ffmpeg").args(["-hide_banner", "-decoders"]).output() else { return };
     if !String::from_utf8_lossy(&list.stdout).lines().any(|line| line.split_whitespace().nth(1) == Some("hevc")) {
@@ -348,6 +350,7 @@ fn an_unrelated_intro_does_not_disable_later_pose_reuse() {
     compare_returns(&project, comp, frames, 120, 11, "duration proof by sampled frames");
 }
 
+#[allow(clippy::panic, clippy::unwrap_used)]
 fn compare_returns(project: &Project, comp: ItemId, frames: i64, runs: u64, poses: u64, proof: &str) {
     let dir = tempfile::tempdir().unwrap();
     let cache = DiskCache::open(dir.path().join("cache"), 1 << 24).unwrap();

@@ -533,6 +533,121 @@ impl<'a> SceneHints<'a> {
     }
 }
 
+/// The validated rate plan for one adapter attempt, or a job a calibrated
+/// VT point already opened during validation.
+#[derive(Clone, Copy)]
+struct AdapterPlan {
+    codec: Codec,
+    profile: &'static str,
+    b1: bool,
+    plan: Option<intent::Plan>,
+    cqp: Option<u8>,
+    cq: Option<NvencCq>,
+}
+
+enum AdapterStart<'a> {
+    Done(Box<Job<'a>>),
+    Ready(AdapterPlan),
+}
+
+fn adapter_command(
+    adapter: &VideoAdapter,
+    selection: Option<nvenc::Selection>,
+    launch: nvenc::Launch,
+    cq: Option<NvencCq>,
+    vt_quality_permille: Option<u16>,
+    profile: &str,
+    frames: u64,
+) -> Command {
+    let mut command = (adapter.command)();
+    if let Some(selection) = selection {
+        // The helper client snapshots this child setting for the probe
+        // cache key and checks its exact receipt before returning a job.
+        command.env("EFFECTCRAFT_NVENC_TRIAL", selection.trial).env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
+    }
+    if let nvenc::Launch::Tail(held) = launch {
+        command.arg(format!("--nvenc-tail={}:{held}", frames));
+        command.env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
+    }
+    if let Some(trial) = adapter.intel {
+        command.arg(trial.argument());
+    }
+    if adapter.mf_b1 {
+        command.arg("--mf-b1");
+    } else if adapter.movie_hold {
+        let api = if adapter.mf_compact { "mf" } else { "vaapi" };
+        command.arg(format!("--{api}-hold={}", frames));
+    } else if adapter.mf_compact {
+        command.arg("--mf-compact");
+    }
+    if let Some(mode) = &adapter.mode {
+        command.arg(format!("--encode-mode={mode}"));
+    }
+    if let Some(q) = vt_quality_permille {
+        command.arg(format!("--vt-quality-permille={q}"));
+    }
+    // This export only opens one profile. Older helpers can ignore
+    // the hint and run full capability discovery as before.
+    if adapter.provider == Some(VideoProvider::VideoToolbox) {
+        command.env("EFFECTCRAFT_VT_PROBE_PROFILE", profile);
+    }
+    if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some() || cq.is_some() || adapter.provider == Some(VideoProvider::D3d12Va))
+        && let Some(provider) = adapter.provider
+    {
+        command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
+    }
+    command
+}
+
+fn describe_rate(
+    description: String,
+    adapter: &VideoAdapter,
+    r: &HardwareRequest,
+    ready: &AdapterPlan,
+    api: Option<VideoProvider>,
+    opened: &Opened,
+    helper: &VideoHelper<'_>,
+) -> Result<String, HardwareRefusal> {
+    Ok(if let (Some(p), Some(target)) = (ready.plan, ready.cq) {
+        format!(
+            "{description}, HEVC VBR target quality {} requested, peak {} kbps requested, repeatable probe size response, 5% guard around {} estimated video bytes, quality and driver settings unverified",
+            target.quality, target.peak_kbps, p.bytes
+        )
+    } else if let (Some(p), Some(qp)) = (ready.plan, ready.cqp) {
+        format!(
+            "{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified",
+            p.bytes
+        )
+    } else if let Some(p) = ready.plan {
+        let mode = adapter
+            .provider
+            .and_then(|provider| opened.bridge.as_ref()?.confirmed_request(provider.name(), ready.profile, r.bit_depth, p.average))
+            .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
+        let limits = if mode == "VBR" && adapter.mode.is_some() {
+            let peak = p.average * 2;
+            format!(", requested peak {peak} kbps and buffer {peak} kbits")
+        } else {
+            String::new()
+        };
+        format!(
+            "{description}, {}-bit, {mode} request {} kbps{limits}, 5% video size guard, no ROI requested, driver controls unverified",
+            r.bit_depth, p.average
+        )
+    } else if api == Some(VideoProvider::VideoToolbox) {
+        if helper.vt_settings_confirmed() {
+            format!("{description}, VT rate and timing read back at open")
+        } else {
+            format!("{description}, VT bitrate requested, no VT property audit")
+        }
+    } else if let Some(provider) = adapter.provider.filter(|p| *p != VideoProvider::VideoToolbox) {
+        let mode = opened.bridge.as_ref().and_then(|receipt| receipt.confirmed_request(provider.name(), ready.profile, r.bit_depth, r.bitrate_kbps));
+        let control = mode.unwrap_or("bitrate");
+        format!("{description}, {control} request {} kbps, no ROI requested, driver controls unverified", r.bitrate_kbps)
+    } else {
+        description
+    })
+}
+
 impl VideoHelperEncoder {
     fn open_scene<'a>(
         &'a self,
@@ -685,21 +800,14 @@ impl VideoHelperEncoder {
         Ok(Box::new(job))
     }
 
-    fn try_adapter<'a>(
+    fn adapter_plan<'a>(
         &self,
         adapter: &VideoAdapter,
         r: &HardwareRequest,
         by: Instant,
         stop: Option<&'a AtomicBool>,
         launch: nvenc::Launch,
-    ) -> Result<Job<'a>, HardwareRefusal> {
-        use VideoError::{CachedTimeout, CachedUnsupported, DeviceBlocked};
-
-        let selection = match launch {
-            nvenc::Launch::Auto(selection) => Some(selection),
-            _ => None,
-        };
-
+    ) -> Result<AdapterStart<'a>, HardwareRefusal> {
         let (codec, profile) = match (r.codec, r.bit_depth) {
             (HardwareCodec::H264, _) => (Codec::H264, "high"),
             (HardwareCodec::Hevc, 10) => (Codec::Hevc, "main10"),
@@ -730,7 +838,7 @@ impl VideoHelperEncoder {
                     "rate":r.rate, "keyint":r.keyint, "fallback_kbps":r.bitrate_kbps, "bitrate_kbps":r.bitrate_kbps
                 }))
                 .map_err(|_| HardwareRefusal::Declined("invalid VT bitrate probe".into()))?;
-                return self.open_calibrated_vt(adapter, &[point], r, by, stop);
+                return self.open_calibrated_vt(adapter, &[point], r, by, stop).map(|job| AdapterStart::Done(Box::new(job)));
             }
         }
         if adapter.provider.is_none() && r.bit_depth != 8 {
@@ -747,7 +855,7 @@ impl VideoHelperEncoder {
             return Err(HardwareRefusal::Declined("low-power trials require an explicit bitrate".into()));
         }
         if let Some(points) = &adapter.vt_points {
-            return self.open_calibrated_vt(adapter, points, r, by, stop);
+            return self.open_calibrated_vt(adapter, points, r, by, stop).map(|job| AdapterStart::Done(Box::new(job)));
         }
         let plan = if adapter.policy != RatePolicy::Plain {
             if self.vt_quality_permille.is_some() {
@@ -758,7 +866,7 @@ impl VideoHelperEncoder {
             }
             let plan = if matches!(adapter.policy, RatePolicy::FixedQp | RatePolicy::HeldQp) { intent::Plan::fixed(r)? } else { intent::Plan::new(r)? };
             if adapter.provider == Some(VideoProvider::VideoToolbox) {
-                return self.open_calibrated_vt(adapter, &[plan.point(r)?], r, by, stop);
+                return self.open_calibrated_vt(adapter, &[plan.point(r)?], r, by, stop).map(|job| AdapterStart::Done(Box::new(job)));
             }
             Some(plan)
         } else if r.quality.is_some() {
@@ -778,43 +886,42 @@ impl VideoHelperEncoder {
         {
             return Err(HardwareRefusal::Declined("NVENC trial requires VBR without B pictures or a manual NVENC override".into()));
         }
-        let mut command = (adapter.command)();
-        if let Some(selection) = selection {
-            // The helper client snapshots this child setting for the probe
-            // cache key and checks its exact receipt before returning a job.
-            command.env("EFFECTCRAFT_NVENC_TRIAL", selection.trial).env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
-        }
-        if let nvenc::Launch::Tail(held) = launch {
-            command.arg(format!("--nvenc-tail={}:{held}", r.frames));
-            command.env("EFFECTCRAFT_HW_RATE", "vbr").env("EFFECTCRAFT_HW_BFRAMES", "0");
-        }
-        if let Some(trial) = adapter.intel {
-            command.arg(trial.argument());
-        }
-        if adapter.mf_b1 {
-            command.arg("--mf-b1");
-        } else if adapter.movie_hold {
-            let api = if adapter.mf_compact { "mf" } else { "vaapi" };
-            command.arg(format!("--{api}-hold={}", r.frames));
-        } else if adapter.mf_compact {
-            command.arg("--mf-compact");
-        }
-        if let Some(mode) = &adapter.mode {
-            command.arg(format!("--encode-mode={mode}"));
-        }
-        if let Some(q) = self.vt_quality_permille {
-            command.arg(format!("--vt-quality-permille={q}"));
-        }
-        // This export only opens one profile. Older helpers can ignore
-        // the hint and run full capability discovery as before.
-        if adapter.provider == Some(VideoProvider::VideoToolbox) {
-            command.env("EFFECTCRAFT_VT_PROBE_PROFILE", profile);
-        }
-        if (adapter.probe || adapter.intel.is_some() || adapter.mode.is_some() || cq.is_some() || adapter.provider == Some(VideoProvider::D3d12Va))
-            && let Some(provider) = adapter.provider
+        Ok(AdapterStart::Ready(AdapterPlan { codec, profile, b1, plan, cqp, cq }))
+    }
+
+    fn device_skipped(&self, adapter: &VideoAdapter, api: Option<VideoProvider>) -> bool {
+        if api == Some(VideoProvider::D3d12Va)
+            && (!cfg!(windows) || adapter.provider != api || !(adapter.probe || matches!(adapter.policy, RatePolicy::Intent | RatePolicy::FixedQp)))
         {
-            command.env("EFFECTCRAFT_HW_PROVIDER", provider.name().to_ascii_lowercase());
+            return true;
         }
+        if api == Some(VideoProvider::MediaFoundation) && !adapter.probe {
+            return true;
+        }
+        (adapter.provider.is_some() && adapter.provider != api) || (self.vt_quality_permille.is_some() && api != Some(VideoProvider::VideoToolbox))
+    }
+
+    fn try_adapter<'a>(
+        &self,
+        adapter: &VideoAdapter,
+        r: &HardwareRequest,
+        by: Instant,
+        stop: Option<&'a AtomicBool>,
+        launch: nvenc::Launch,
+    ) -> Result<Job<'a>, HardwareRefusal> {
+        use VideoError::{CachedTimeout, CachedUnsupported, DeviceBlocked};
+
+        let selection = match launch {
+            nvenc::Launch::Auto(selection) => Some(selection),
+            _ => None,
+        };
+
+        let ready = match self.adapter_plan(adapter, r, by, stop, launch)? {
+            AdapterStart::Done(job) => return Ok(*job),
+            AdapterStart::Ready(ready) => ready,
+        };
+        let AdapterPlan { codec, profile, b1, plan, cqp, cq } = ready;
+        let command = adapter_command(adapter, selection, launch, cq, self.vt_quality_permille, profile, r.frames);
         let mut video =
             (adapter.provider == Some(VideoProvider::VideoToolbox) || self.vt_quality_permille.is_some()).then(vt::VideoPermit::acquire).transpose()?;
         let mut helper = if let Some(permit) = &video {
@@ -846,15 +953,7 @@ impl VideoHelperEncoder {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
             let api = VideoProvider::advertised(&device.api);
-            if api == Some(VideoProvider::D3d12Va)
-                && (!cfg!(windows) || adapter.provider != api || !(adapter.probe || matches!(adapter.policy, RatePolicy::Intent | RatePolicy::FixedQp)))
-            {
-                continue;
-            }
-            if api == Some(VideoProvider::MediaFoundation) && !adapter.probe {
-                continue;
-            }
-            if (adapter.provider.is_some() && adapter.provider != api) || (self.vt_quality_permille.is_some() && api != Some(VideoProvider::VideoToolbox)) {
+            if self.device_skipped(adapter, api) {
                 continue;
             }
             // An unpinned helper identifies its engines only in hello.
@@ -1014,44 +1113,7 @@ impl VideoHelperEncoder {
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }
-            let description = if let (Some(p), Some(target)) = (plan, cq) {
-                format!(
-                    "{description}, HEVC VBR target quality {} requested, peak {} kbps requested, repeatable probe size response, 5% guard around {} estimated video bytes, quality and driver settings unverified",
-                    target.quality, target.peak_kbps, p.bytes
-                )
-            } else if let (Some(p), Some(qp)) = (plan, cqp) {
-                format!(
-                    "{description}, fixed luma QP {qp} requested and observed in probe, 5% size guard around {} estimated video bytes, no ROI requested, driver controls unverified",
-                    p.bytes
-                )
-            } else if let Some(p) = plan {
-                let mode = adapter
-                    .provider
-                    .and_then(|provider| opened.bridge.as_ref()?.confirmed_request(provider.name(), profile, r.bit_depth, p.average))
-                    .ok_or_else(|| HardwareRefusal::Declined("missing or inconsistent provider rate receipt".into()))?;
-                let limits = if mode == "VBR" && adapter.mode.is_some() {
-                    let peak = p.average * 2;
-                    format!(", requested peak {peak} kbps and buffer {peak} kbits")
-                } else {
-                    String::new()
-                };
-                format!(
-                    "{description}, {}-bit, {mode} request {} kbps{limits}, 5% video size guard, no ROI requested, driver controls unverified",
-                    r.bit_depth, p.average
-                )
-            } else if api == Some(VideoProvider::VideoToolbox) {
-                if helper.vt_settings_confirmed() {
-                    format!("{description}, VT rate and timing read back at open")
-                } else {
-                    format!("{description}, VT bitrate requested, no VT property audit")
-                }
-            } else if let Some(provider) = adapter.provider.filter(|p| *p != VideoProvider::VideoToolbox) {
-                let mode = opened.bridge.as_ref().and_then(|receipt| receipt.confirmed_request(provider.name(), profile, r.bit_depth, r.bitrate_kbps));
-                let control = mode.unwrap_or("bitrate");
-                format!("{description}, {control} request {} kbps, no ROI requested, driver controls unverified", r.bitrate_kbps)
-            } else {
-                description
-            };
+            let description = describe_rate(description, adapter, r, &ready, api, &opened, &helper)?;
             if Instant::now() >= by {
                 return Err(HardwareRefusal::Declined("the video helper did not open in time".into()));
             }

@@ -564,10 +564,69 @@ fn replacing_registered_bytes_requires_a_fresh_native_interpretation() {
     assert!(pool.matches_movie(item, &native, &copy));
 }
 
+fn check_avc_display_ranges(movie: &craft_media::isobmff::Mp4File, bytes: &[u8], den: i64) {
+    use craft_media::isobmff::CodecConfig;
+    use craft_video::h264::decode::Decoder;
+    let track = &movie.tracks[0];
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    for range in [0..2, 2..6, 6..8, 8..10] {
+        let mut decoder = Decoder::with_threads(1);
+        decoder.configure_avcc(&config.to_bytes()).unwrap();
+        let mut displayed = Vec::new();
+        for i in range.clone() {
+            let sample = &track.samples[i];
+            assert_eq!(sample.is_sync, i == range.start);
+            let packet = movie.read_sample(bytes, 0, i).unwrap();
+            displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+        }
+        displayed.extend(decoder.flush());
+        assert!(decoder.take_error().is_none());
+        assert!(displayed.iter().map(|p| p.pts).eq(range.map(|i| i as i64 * den)));
+    }
+}
+
+fn check_avc_edge_display(movie: &craft_media::isobmff::Mp4File, bytes: &[u8], source: &craft_media::isobmff::Mp4File, original: &[u8], den: i64) {
+    use craft_media::isobmff::CodecConfig;
+    use craft_video::h264::decode::Decoder;
+    let track = &movie.tracks[0];
+    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
+    let mut decoder = Decoder::with_threads(1);
+    decoder.configure_avcc(&config.to_bytes()).unwrap();
+    let mut displayed = Vec::new();
+    for (i, sample) in track.samples.iter().enumerate() {
+        assert_eq!(sample.is_sync, matches!(i, 0 | 5 | 7));
+        let packet = movie.read_sample(bytes, 0, i).unwrap();
+        if i >= 5 {
+            assert_eq!(packet, source.read_sample(original, 0, i + 2).unwrap());
+        }
+        displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
+    }
+    displayed.extend(decoder.flush());
+    assert!(decoder.take_error().is_none());
+    assert!(displayed.iter().map(|p| p.pts).eq((0..10).map(|i| i * den)));
+}
+
+fn check_mixed_audio_video(movie: &craft_media::isobmff::Mp4File, bytes: &[u8], source: &craft_media::isobmff::Mp4File, original: &[u8]) {
+    let video = &movie.tracks[0];
+    assert_eq!(video.edit_offset, source.tracks[0].edit_offset);
+    assert_eq!(video.samples.len(), source.tracks[0].samples.len());
+    for (i, sample) in video.samples.iter().enumerate() {
+        let input = &source.tracks[0].samples[i];
+        assert_eq!((sample.dts, sample.pts, sample.duration), (input.dts, input.pts, input.duration));
+        assert_eq!(movie.read_sample(bytes, 0, i).unwrap(), source.read_sample(original, 0, i).unwrap());
+    }
+}
+
+fn check_trimmed_samples(movie: &craft_media::isobmff::Mp4File, bytes: &[u8], source: &craft_media::isobmff::Mp4File, original: &[u8]) {
+    assert_eq!(movie.tracks[0].samples.len(), 10);
+    for i in 3..9 {
+        assert_eq!(movie.read_sample(bytes, 0, i - 1).unwrap(), source.read_sample(original, 0, i).unwrap());
+    }
+}
+
 #[test]
 fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
-    use craft_media::isobmff::{CodecConfig, open};
-    use craft_video::h264::decode::Decoder;
+    use craft_media::isobmff::open;
     use effectcraft_export::AvcIntermediate;
     use effectcraft_export::render_queue::H264Preset;
 
@@ -602,14 +661,7 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     let mixed_bytes = std::fs::read(&dest).unwrap();
     let mixed_movie = open(mixed_bytes.as_slice()).unwrap();
     assert!(mixed_movie.tracks.iter().any(|track| track.kind == craft_media::isobmff::TrackKind::Audio));
-    let video = &mixed_movie.tracks[0];
-    assert_eq!(video.edit_offset, source.tracks[0].edit_offset);
-    assert_eq!(video.samples.len(), source.tracks[0].samples.len());
-    for (i, sample) in video.samples.iter().enumerate() {
-        let input = &source.tracks[0].samples[i];
-        assert_eq!((sample.dts, sample.pts, sample.duration), (input.dts, input.pts, input.duration));
-        assert_eq!(mixed_movie.read_sample(mixed_bytes.as_slice(), 0, i).unwrap(), source.read_sample(original.as_ref(), 0, i).unwrap());
-    }
+    check_mixed_audio_video(&mixed_movie, mixed_bytes.as_slice(), &source, original.as_ref());
 
     let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(11) }, ..settings.clone() };
     let edited = job(&p, id, &pool, &trim, &output, path);
@@ -622,26 +674,8 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     assert!(report.timing.encoder.contains("6 samples copied, 4 re-encoded"));
     let bytes = std::fs::read(&dest).unwrap();
     let movie = open(bytes.as_slice()).unwrap();
-    let track = &movie.tracks[0];
-    assert_eq!(track.samples.len(), 10);
-    for i in 3..9 {
-        assert_eq!(movie.read_sample(bytes.as_slice(), 0, i - 1).unwrap(), source.read_sample(original.as_ref(), 0, i).unwrap());
-    }
-    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
-    for range in [0..2, 2..6, 6..8, 8..10] {
-        let mut decoder = Decoder::with_threads(1);
-        decoder.configure_avcc(&config.to_bytes()).unwrap();
-        let mut displayed = Vec::new();
-        for i in range.clone() {
-            let sample = &track.samples[i];
-            assert_eq!(sample.is_sync, i == range.start);
-            let packet = movie.read_sample(bytes.as_slice(), 0, i).unwrap();
-            displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
-        }
-        displayed.extend(decoder.flush());
-        assert!(decoder.take_error().is_none());
-        assert!(displayed.iter().map(|p| p.pts).eq(range.map(|i| i as i64 * rate.den)));
-    }
+    check_trimmed_samples(&movie, bytes.as_slice(), &source, original.as_ref());
+    check_avc_display_ranges(&movie, bytes.as_slice(), rate.den);
 
     // Start one picture before an IDR. The first fragment cannot stand
     // alone, so encode [2,7) and preserve the two later groups verbatim.
@@ -651,22 +685,7 @@ fn avc_trim_keeps_complete_groups_and_drains_both_edges_in_display_order() {
     assert!(report.timing.encoder.contains("5 samples copied, 5 re-encoded"));
     let edge_bytes = std::fs::read(&dest).unwrap();
     let edge_movie = open(edge_bytes.as_slice()).unwrap();
-    let track = &edge_movie.tracks[0];
-    let CodecConfig::Avc(config) = &track.entries[0].codec else { panic!("expected AVC") };
-    let mut decoder = Decoder::with_threads(1);
-    decoder.configure_avcc(&config.to_bytes()).unwrap();
-    let mut displayed = Vec::new();
-    for (i, sample) in track.samples.iter().enumerate() {
-        assert_eq!(sample.is_sync, matches!(i, 0 | 5 | 7));
-        let packet = edge_movie.read_sample(edge_bytes.as_slice(), 0, i).unwrap();
-        if i >= 5 {
-            assert_eq!(packet, source.read_sample(original.as_ref(), 0, i + 2).unwrap());
-        }
-        displayed.extend(decoder.decode(&packet, sample.pts + track.edit_offset).unwrap());
-    }
-    displayed.extend(decoder.flush());
-    assert!(decoder.take_error().is_none());
-    assert!(displayed.iter().map(|p| p.pts).eq((0..10).map(|i| i * rate.den)));
+    check_avc_edge_display(&edge_movie, edge_bytes.as_slice(), &source, original.as_ref(), rate.den);
 
     let other = OutputModule { h264_preset: H264Preset::Speed, ..output.clone() };
     let changed = job(&p, id, &pool, &trim, &other, path);

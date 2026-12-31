@@ -33,7 +33,7 @@ fn main() -> native::Result<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use super::wire::*;
+    use super::wire::{CLOSED, HELLO, PARKED, PAUSE, Progress, RESUME, RUNNING, STOP, STOPPED, TOTAL, Terminal, drive, preview_lane, receive, send, worker_io};
     use effectcraft_engine::{Session, project::render_queue::RenderStatus};
     use effectcraft_host::FileExporter;
     use effectcraft_time::Tick;
@@ -55,8 +55,7 @@ mod native {
         if !(32..=608).contains(&endpoint) {
             return Err("invalid endpoint".into());
         }
-        let mut s = Session::default();
-        s.exporter = Some(Arc::new(FileExporter::default()));
+        let mut s = Session { exporter: Some(Arc::new(FileExporter::default())), ..Default::default() };
         s.execute("comp.new", json!({"width":640,"height":360,"duration":10,"frameRate":12}))?;
         let layer = s.execute("layer.newSolid", json!({"width":48,"height":48,"color":"#ff0000"}))?["layer"].clone();
         for (time, x) in [(0, 32), (10, endpoint)] {

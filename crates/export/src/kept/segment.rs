@@ -1354,7 +1354,9 @@ mod tests {
                 let cursor = cache.open_history(key, bytes, 3, None).unwrap();
                 if !cursor.settled_before(stream.kept.started) {
                     // No file number and change time. Direct delivery must be refused.
-                    assert!(!cfg!(unix));
+                    if cfg!(unix) {
+                        panic!("direct delivery must be refused without file identity");
+                    }
                     return;
                 }
                 runs.segment = Some(Box::new(Segment { key, cursor, count: 3, per_frame: 1 }));
