@@ -28,6 +28,9 @@
 //!   and for float footage (OpenEXR, float TIFF), whose linear values are encoded once
 //!   ([`Pipe::float_curve`]).
 
+#[cfg(feature = "linear-working-f16")]
+pub mod working_color;
+
 use effectcraft_color::{ColorSpace, Conversion};
 use effectcraft_project::{Footage, HdrMode, ProjectSettings};
 use effectcraft_raster::{Image, quantize_px, quantize_row};
@@ -398,7 +401,39 @@ fn quantize_rect(img: &mut Image, r: PxRect, levels: f32) {
 
 /// Convert premultiplied pixels (on straight colour).
 pub fn convert(img: &mut Image, c: &Conversion) {
-    img.data.par_iter_mut().for_each(|p| *p = convert_px(*p, c));
+    let smart = !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_SMART_IDENTITY").is_some_and(|v| v == "1");
+    convert_with(img, c, smart, convert_px);
+}
+
+fn convert_with(img: &mut Image, c: &Conversion, smart: bool, apply: impl Fn([f32; 4], &Conversion) -> [f32; 4] + Sync) {
+    if !smart {
+        img.data.par_iter_mut().for_each(|p| *p = apply(*p, c));
+        return;
+    }
+
+    // Linear curves restore the sign after abs. Only opaque finite pixels
+    // can also drop the divide/multiply by alpha without a rounding change.
+    let identity = c.matrix.is_none() && c.hlg_ootf.is_none() && c.decode.is_none_or(ColorSpace::is_linear) && c.encode.is_none_or(ColorSpace::is_linear);
+    // The conversion is fixed and pointwise. Compare all four input bit
+    // patterns before writing a run. No state crosses a chunk or frame.
+    img.data.par_chunks_mut(1024).for_each(|chunk| {
+        for run in chunk.chunk_by_mut(|a, b| a.map(f32::to_bits) == b.map(f32::to_bits)) {
+            let p = run[0];
+            let finite = p.into_iter().all(f32::is_finite);
+            if finite && (p[3] <= 0.0 || (identity && p[3] == 1.0)) {
+                continue;
+            }
+            let out = apply(p, c);
+            run[0] = out;
+            if finite && out.into_iter().all(f32::is_finite) {
+                run[1..].fill(out);
+            } else {
+                for pixel in &mut run[1..] {
+                    *pixel = apply(*pixel, c);
+                }
+            }
+        }
+    });
 }
 
 /// Convert only the adjustment output that will be blended. The effect
@@ -474,6 +509,53 @@ pub fn output_hdr(img: &mut Image, to_linear: Option<Conversion>, mode: HdrMode,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Count actual scalar evaluations as well as checking every output bit.
+    fn evaluations(input: &[[f32; 4]], c: &Conversion, smart: bool) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let mut img = Image { width: input.len() as u32, height: 1, data: input.to_vec() };
+        convert_with(&mut img, c, smart, |p, c| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            convert_px(p, c)
+        });
+        for (&p, out) in input.iter().zip(img.data) {
+            assert_eq!(out.map(f32::to_bits), convert_px(p, c).map(f32::to_bits));
+        }
+        calls.into_inner()
+    }
+
+    #[test]
+    fn linear_conversion_passes_only_proven_identities() {
+        let opaque = [-0.0, 0.3, 1.5, 1.0];
+        let linear = Conversion::linearize(ColorSpace::AcesCg);
+        assert_eq!(evaluations(&[opaque], &linear, true), 0);
+        assert_eq!(evaluations(&[[0.1, 0.2, 0.3, 0.7]], &linear, true), 1);
+        let matrix = Conversion::new(ColorSpace::AcesCg, true, ColorSpace::Aces2065, true).unwrap();
+        assert_eq!(evaluations(&[opaque], &matrix, true), 1);
+        assert_eq!(evaluations(&[opaque], &Conversion::delinearize(ColorSpace::Srgb), true), 1);
+    }
+
+    #[test]
+    fn cutoff_requires_equal_bits_and_ends_at_each_frame() {
+        let c = Conversion::linearize(ColorSpace::Srgb);
+        let p = [0.0, 0.2, 0.3, 1.0];
+        let mut changed = p;
+        changed[1] = f32::next_up(p[1]);
+        let frame = [p, p, changed, p, [-0.0, 0.2, 0.3, 1.0], p, [0.0, 0.2, 0.3, 0.5], p];
+        assert_eq!(evaluations(&frame, &c, true), frame.len() - 1);
+        // Even a held first pixel must be evaluated again on the next frame.
+        let next = [p, changed];
+        assert_eq!(evaluations(&next, &c, true), next.len());
+        assert_eq!(evaluations(&[[f32::INFINITY; 4]; 2], &c, true), 2);
+    }
+
+    #[test]
+    fn disabled_keeps_scalar_conversion_even_for_repeated_identities() {
+        let input = [[0.1, 0.2, 0.3, 1.0]; 3];
+        assert_eq!(evaluations(&input, &Conversion::linearize(ColorSpace::AcesCg), false), input.len());
+    }
 
     #[test]
     fn adjustment_conversion_leaves_the_input_margin_untouched() {

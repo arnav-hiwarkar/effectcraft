@@ -101,3 +101,21 @@ Preserve Transparency. Put Invert first as a control. Require exact frames
 and planes, no memory regression and at least 10% lower whole export time
 on two real scenes before promotion. Reject any pixel change or more than
 2% slowdown on controls.
+
+## H57 · Resident HDR output trial
+
+Set `EFFECTCRAFT_GPU_HDR_OUTPUT=1` before device creation to run Project
+Settings ▸ HDR (Compand or Tone Map) on the device. The default is off.
+Without it the finished float canvas is read back, mapped on the CPU and
+uploaded again on every frame, 16 bytes per pixel each way. The trial adds
+the curve to the `convert` kernel, between its matrix and its encode, so
+the step takes one dispatch and the canvas stays resident. It applies to
+projects with a working space, an HDR mode and a standard-range output.
+Clip and HDR outputs never take this step.
+
+With `EFFECTCRAFT_GPU_PLACEMENT=1`, `canvas_hdr` counts the round trips
+that remain. On SwiftShader (software) the step alone was slower than the
+round trip, so software adapters say nothing about the gain. Require frames
+within the compositor's CPU tolerances on physical adapters and at least
+10% lower whole export time on two real HDR scenes before promotion. Reject
+any frame out of tolerance or a median slower than the round trip.

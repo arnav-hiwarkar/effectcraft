@@ -9,6 +9,7 @@ mod dispatch;
 mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod shards;
+mod trace;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -345,18 +346,23 @@ impl<E: Send, P: Send> Gops<E, P> {
             progress(encoded)?;
             return Ok(out);
         }
+        let mut trace = trace::Trace::enabled(range.start, &self.ready);
         let mut batch = Batch { ready: &mut self.ready, buffered: &mut self.buffered, complete: false };
         let mut out = Vec::new();
         for k in range {
             let i = lane(k);
             if let Some((packet, bytes)) = batch.ready[i].pop_front() {
+                if let Some(t) = &mut trace {
+                    t.depth(i, batch.ready[i].len());
+                }
                 batch.buffered.consume(bytes);
                 out.push(packet);
                 continue;
             }
             let (encoders, ready) = (&mut self.encoders[i..], &mut batch.ready[i..]);
             let mut indices = vec![k];
-            if !batch.buffered.full() {
+            let full = batch.buffered.full();
+            if !full {
                 // Auto's CPU cap can settle, and a lost GPU bring one in, after the
                 // lanes were made: it bounds the frames rendered and encoded at once.
                 let ahead = job.cpu_cap().map_or(usize::MAX, |cap| cap.saturating_sub(1));
@@ -373,6 +379,9 @@ impl<E: Send, P: Send> Gops<E, P> {
             // Reserve only when there is work ahead. A competing export can make progress
             // (including a nested Rayon export) without waiting for our queues to drain.
             let growth = if indices.len() > 1 { batch.buffered.reserve() } else { None };
+            if let Some(t) = &mut trace {
+                t.begin(i, k, full, indices.len() > 1 && growth.is_none());
+            }
             if growth.is_none() {
                 indices.truncate(1);
             }
@@ -389,13 +398,22 @@ impl<E: Send, P: Send> Gops<E, P> {
                     let bytes = size.saturating_add(size_of::<(P, usize)>());
                     ready[j].push_back((packet, bytes));
                     batch.buffered.add(bytes);
+                    if let Some(t) = &mut trace {
+                        t.depth(i + j, ready[j].len());
+                    }
                 }
             }
             drop(growth);
+            if let Some(t) = &mut trace {
+                t.end();
+            }
             progress(encoded)?;
         }
         progress(0)?;
         batch.complete = true;
+        if let Some(t) = &mut trace {
+            t.complete = true;
+        }
         Ok(out)
     }
 }

@@ -115,6 +115,11 @@ impl Guard {
         self.disabled
     }
 
+    /// Frames compared bit-for-bit and matched, fast frames trusted, and fallbacks.
+    pub fn counts(&self) -> (u64, u64, u64) {
+        (self.verified_frames, self.fast_frames, self.fallbacks)
+    }
+
     pub fn disable(&mut self, reason: Disabled) {
         if self.disabled.is_none() {
             self.disabled = Some(reason);
