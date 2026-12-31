@@ -1,7 +1,7 @@
 //! Initial speed and quality ladders. Native numbers are settings, not measured
 //! equivalences. Calibrate across the full [`super::corpus`] before claiming a gain.
 
-use super::{Backend, MAX_CRF, MAX_PRESET};
+use super::{Av1Config, Backend, MAX_CRF, MAX_PRESET};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
@@ -80,6 +80,23 @@ impl Tier {
     }
 }
 
+/// Advance at most one SVT tier. The thresholds are experimental workload
+/// estimates in pixels per second, independent of the requested bitrate.
+pub(super) fn workload_preset(enabled: bool, config: &Av1Config) -> u8 {
+    let host = config.preset;
+    if !enabled || host > MAX_PRESET || config.fps_den == 0 {
+        return host;
+    }
+    // Two u16 dimensions and a u32 numerator fit in u64 even at their maxima.
+    let pixels = u64::from(config.width) * u64::from(config.height) * u64::from(config.fps_num);
+    let den = u64::from(config.fps_den);
+    match Tier::from_host(host) {
+        Tier::Balanced if pixels >= 1920 * 1080 * 60 * den => 7,
+        Tier::Speed if pixels >= 3840 * 2160 * 60 * den => 9,
+        _ => host,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityControl {
     SvtAv1 { crf: u8 },
@@ -106,6 +123,56 @@ pub fn quality_control(backend: Backend, host_crf: u8) -> QualityControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_respects_intent_and_opt_in() {
+        let mut config = super::super::test_config();
+        config.width = 3840;
+        config.height = 2160;
+        config.fps_num = 60;
+        config.fps_den = 1;
+        for host in 0..=MAX_PRESET {
+            config.preset = host;
+            assert_eq!(workload_preset(false, &config), host);
+            let chosen = workload_preset(true, &config);
+            match Tier::from_host(host) {
+                Tier::Quality | Tier::Draft => assert_eq!(chosen, host),
+                Tier::Balanced => assert_eq!(Tier::from_host(chosen), Tier::Speed),
+                Tier::Speed => assert_eq!(Tier::from_host(chosen), Tier::Draft),
+            }
+        }
+    }
+
+    #[test]
+    fn workload_uses_exact_fractional_rates_and_area() {
+        let mut config = super::super::test_config();
+        config.width = 1920;
+        config.height = 1080;
+        config.fps_num = 60_000;
+        config.fps_den = 1001;
+        assert_eq!(workload_preset(true, &config), config.preset);
+        config.fps_den = 1000;
+        let faster = workload_preset(true, &config);
+        assert!(faster > config.preset);
+        config.width = 2160;
+        config.height = 3840;
+        config.fps_num = 15_000;
+        assert_eq!(workload_preset(true, &config), faster);
+        config.preset = faster;
+        assert_eq!(workload_preset(true, &config), faster);
+    }
+
+    #[test]
+    fn workload_handles_extreme_inputs_without_wraparound() {
+        let mut config = super::super::test_config();
+        config.width = u16::MAX;
+        config.height = u16::MAX;
+        config.fps_num = u32::MAX;
+        config.fps_den = u32::MAX;
+        assert!(workload_preset(true, &config) > config.preset);
+        config.fps_den = 0;
+        assert_eq!(workload_preset(true, &config), config.preset);
+    }
 
     fn speeds(host: u8) -> [u8; 4] {
         let tier = Tier::from_host(host);
