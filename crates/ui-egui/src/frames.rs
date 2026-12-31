@@ -864,6 +864,8 @@ pub enum Admission {
 pub struct Frames {
     /// Opt in to charging prefetch slots by admission while testing fill and first-frame latency.
     pub(crate) prefetch_admissions: bool,
+    /// Opt in to active-viewer freshness and adaptive playback recovery.
+    pub(crate) preview_policy: bool,
     cancel_preview_probe: bool,
     /// Opt in to withdrawing unstarted side-pane renders when the layout hides them.
     prune_hidden_panes: bool,
@@ -1053,6 +1055,7 @@ impl Frames {
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
+            preview_policy: std::env::var("EFFECTCRAFT_PREVIEW_POLICY").is_ok_and(|v| v == "1"),
             prefetch_admissions: std::env::var("EFFECTCRAFT_PREFETCH_ADMISSIONS").is_ok_and(|v| v == "1"),
             cancel_preview_probe: std::env::var("EFFECTCRAFT_CANCEL_PREVIEW_PROBE").is_ok_and(|v| v == "1"),
             prune_hidden_panes: std::env::var("EFFECTCRAFT_PRUNE_HIDDEN_PANES").is_ok_and(|v| v == "1"),
@@ -1313,10 +1316,15 @@ impl Frames {
     /// or view while scrubbing or switching comps. The exact content lookup above also means an
     /// undo can immediately reuse an old cache entry, regardless of its original revision.
     pub fn get_for_viewer(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<(FrameKey, FrameImage)> {
-        self.viewer_frame(wanted, shown).map(|frame| (frame.key, frame.image))
+        self.lookup_viewer_frame(wanted, shown).map(|frame| (frame.key, frame.image))
     }
 
     pub(crate) fn viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<ViewerFrame> {
+        // Only the active viewer owns the seek epoch. Passive panes retain their fallback.
+        self.lookup_viewer_frame(wanted, if self.preview_policy { None } else { shown })
+    }
+
+    fn lookup_viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<ViewerFrame> {
         let mut c = self.cache.lock().ok()?;
         let key = if c.map.contains_key(wanted) {
             *wanted
@@ -1987,6 +1995,14 @@ impl Frames {
         // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
         // this request claims either lands claimed or is found here.
         let Ok(mut q) = self.queue.lock() else { return Admission::Refused };
+        // Even a cache hit moves the viewer. Invalidate before the early return so a
+        // late A cannot satisfy A -> cached B -> A. Leave speculative work reusable.
+        if urgent && self.preview_policy && !q.viewer.is_some_and(|v| v.matches(key)) {
+            let Ok(mut inf) = self.inflight.lock() else { return Admission::Refused };
+            q.viewer = Some(ViewerTarget::next(q.viewer, key));
+            drop_jobs(&mut q, &mut inf, |j| j.urgent, |r| r.urgent);
+        }
+        let seek_epoch = q.viewer.map_or(0, |v| v.seek_epoch);
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
@@ -2104,6 +2120,7 @@ impl Frames {
             for j in q.jobs.iter_mut() {
                 j.urgent = j.key == key;
                 if j.key == key {
+                    j.seek_epoch = seek_epoch;
                     // The viewer waits for it now: it is no longer background work.
                     j.background = false;
                 }
@@ -2119,8 +2136,7 @@ impl Frames {
                     // sound during playback, and an urgent record would be called off when the
                     // shown frame moves on, throwing the look-ahead render away. A record
                     // already called off (its comp was inactive) is not reused: the request
-                    // queues a replacement once it finishes (see below). A remote render can't
-                    // be called off: its result is the frame.
+                    // queues a replacement once it finishes (see below).
                     if r.background && (r.remote || !r.cancel.load(Ordering::Relaxed)) {
                         r.urgent = true;
                         r.background = false;
@@ -2134,19 +2150,21 @@ impl Frames {
             for (k, j) in &mut q.requeue {
                 j.urgent = *k == key;
                 if *k == key {
+                    j.seek_epoch = seek_epoch;
                     j.background = false;
                 }
             }
         }
+        let make_job =
+            |seq| Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, seek_epoch, cancel: Arc::default() };
         if !inf.insert(key) {
             // A running render called off because its comp was inactive can't be reused: it may
             // have read only part of its footage. Queue a replacement for when it finishes.
-            if q.running_cancels.iter().any(|r| r.key == key && !r.remote && r.cancel.load(Ordering::Relaxed)) {
+            if q.running_cancels.iter().any(|r| r.key == key && (!r.remote || self.preview_policy) && r.cancel.load(Ordering::Relaxed)) {
                 if q.requeue.get(&key).is_none_or(|j| urgent || (j.background && want == Want::Prefetch)) {
                     q.seq += 1;
                     let seq = q.seq;
-                    let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, cancel: Arc::default() };
-                    q.requeue.insert(key, job);
+                    q.requeue.insert(key, make_job(seq));
                 }
                 drop(inf);
                 drop(q);
@@ -2181,8 +2199,7 @@ impl Frames {
             return Admission::Joined;
         }
         q.seq += 1;
-        let seq = q.seq;
-        let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, cancel: Arc::default() };
+        let job = make_job(q.seq);
         // A lane's frame: a busy lane takes the next job when it is done, an idle one starts now.
         #[cfg(not(target_arch = "wasm32"))]
         let on_lane = q.on_lane(&job);
@@ -2310,14 +2327,13 @@ impl Frames {
             if let Ok(mut b) = self.remote_busy.lock() {
                 *b += 1;
             }
-            // The viewer may ask for this frame while it renders: its record promotes it, and
-            // `urgent_pending` sees it (a remote render can't be called off, so the token is
-            // never read).
+            // A remote render cannot be interrupted. Its token can still mark a
+            // superseded viewer request so a return seek queues a replacement.
             if let Ok(mut q) = self.queue.lock() {
                 q.running_cancels.push(RunningCancel { key: job.key, cancel: Arc::default(), urgent: job.urgent, background: job.background, remote: true });
             }
             started += 1;
-            let (key, urgent, pane) = (job.key, job.urgent, job.pane.is_some());
+            let (key, viewer_epoch, pane) = (job.key, job.urgent.then_some(job.seek_epoch), job.pane.is_some());
             let fw = self.worker();
             let busy = self.remote_busy.clone();
             let t0 = web_time::Instant::now();
@@ -2332,11 +2348,13 @@ impl Frames {
                         *b = b.saturating_sub(1);
                     }
                     match r {
-                        Ok(f) => fw.finish_key(key, urgent, pane, f.into_image(encoding), None, None, t0),
+                        Ok(f) => {
+                            fw.finish_key(key, viewer_epoch, pane, f.into_image(encoding), None, None, t0);
+                        }
                         Err(e) => {
                             // Not rendered (a stale revision, a lost worker): the viewer asks again.
                             log::debug!("remote frame: {e}");
-                            fw.release(key, urgent, false);
+                            fw.release(key, viewer_epoch.is_some(), false);
                         }
                     }
                 }),
@@ -2556,11 +2574,11 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        let published = self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
-        if !disk_hit
+        if published && !disk_hit
             && let Some((dc, k, since)) = &disk
             // (only a frame that costs more to render again than to read back, #3301)
             && dc.pays_off(ci.bytes(), took_us)
@@ -2592,8 +2610,8 @@ impl Worker {
 
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
-    fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
-        self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
+    fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) -> bool {
+        self.finish_key(job.key, job.urgent.then_some(job.seek_epoch), job.pane.is_some(), img, files, since, t0)
     }
 
     /// Stores a finished frame in the cache with its read files (`pane`: a side pane's frame),
@@ -2602,24 +2620,38 @@ impl Worker {
     fn finish_key(
         &self,
         key: FrameKey,
-        urgent: bool,
+        viewer_epoch: Option<u64>,
         pane: bool,
         img: FrameImage,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         t0: web_time::Instant,
-    ) {
-        if urgent && let Ok(mut l) = self.last.lock() {
-            *l = t0.elapsed().as_secs_f64() * 1000.0;
-        }
+    ) -> bool {
+        let urgent = viewer_epoch.is_some();
         let ram = if img.is_gpu() { 0 } else { img.bytes() };
         let mut published = false;
         {
             // A side pane's job someone else asked for while it rendered lands as theirs. The
             // queue stays locked until the frame is stored: `request_with` holds it from its cache
             // check to its claim, so a request either claims the frame first or finds it stored.
-            let q = self.queue.lock().ok();
-            let pane = pane && !q.as_ref().is_some_and(|q| q.claimed.contains(&key));
+            let Some(q) = self.queue.lock().ok() else {
+                self.release(key, urgent, false);
+                return false;
+            };
+            // Include remote replies and disk hits that raced cancellation. A
+            // background job promoted mid-render has only its cancellation token.
+            if q.viewer.is_some_and(|v| match viewer_epoch {
+                Some(epoch) => v.seek_epoch != epoch || !v.matches(key),
+                None => q.running_cancels.iter().any(|r| r.urgent && r.key == key && r.cancel.load(Ordering::Relaxed)),
+            }) {
+                drop(q);
+                self.release(key, urgent, false);
+                return false;
+            }
+            if urgent && let Ok(mut l) = self.last.lock() {
+                *l = t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            let pane = pane && !q.claimed.contains(&key);
             if let Ok(mut c) = self.cache.lock()
                 && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
             {
@@ -2630,6 +2662,7 @@ impl Worker {
         // (with the locks released: the accountant asks every cache for its bytes)
         effectcraft_engine::render::memory::Accountant::global().note_growth(ram);
         self.release(key, urgent, published);
+        published
     }
 
     /// The job of `key` is no longer queued or running (rendered or dropped). `published`: the
@@ -2910,6 +2943,7 @@ struct Job {
     /// The side pane that asked for it (see [`Frames::request_pane`]).
     pane: Option<u8>,
     seq: u64,
+    seek_epoch: u64,
     /// Set when the viewer no longer waits for this frame (see [`Frames::request_urgent`]).
     cancel: Arc<AtomicBool>,
 }
@@ -2927,13 +2961,32 @@ struct RunningCancel {
     cancel: Arc<AtomicBool>,
     urgent: bool,
     background: bool,
-    /// Rendering elsewhere ([`Frames::dispatch_remote`]): it has no cancellation of its own, so
-    /// its record only tracks promotion and [`Frames::urgent_pending`]; the frame it renders is
-    /// never called off.
+    /// Rendering elsewhere ([`Frames::dispatch_remote`]). A remote job cannot
+    /// be interrupted, but its reply can be rejected at publication.
     remote: bool,
 }
 
+/// Request freshness is separate from the content-addressed FrameKey. Revision
+/// is the edit generation (deliberately ignored by FrameKey equality).
+#[derive(Clone, Copy)]
+struct ViewerTarget {
+    key: FrameKey,
+    seek_epoch: u64,
+}
+
+impl ViewerTarget {
+    fn next(previous: Option<Self>, key: FrameKey) -> Self {
+        let seek_epoch = previous.map_or(0, |v| v.seek_epoch.wrapping_add(u64::from(!v.key.same_frame(&key))));
+        Self { key, seek_epoch }
+    }
+
+    fn matches(self, key: FrameKey) -> bool {
+        self.key.revision == key.revision && self.key == key
+    }
+}
+
 struct Queue {
+    viewer: Option<ViewerTarget>,
     jobs: Vec<Job>,
     /// Frames whose running render was called off, moved to `jobs` once it finishes (see
     /// [`Frames::request_urgent`]): a called-off render may have read only part of its footage.
@@ -2988,6 +3041,7 @@ struct Queue {
 impl Default for Queue {
     fn default() -> Self {
         Queue {
+            viewer: None,
             jobs: Vec::new(),
             requeue: HashMap::new(),
             background_suspended: false,

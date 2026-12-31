@@ -289,7 +289,7 @@ fn retirement_reaches_existing_workers_and_keeps_cpu_frames_and_completion_live(
     let next = key(1, 1, 0);
     frames.inflight.lock().unwrap().insert(next);
     frames.queue.lock().unwrap().running.insert(next);
-    worker.finish_key(next, false, false, img(), None, None, web_time::Instant::now());
+    worker.finish_key(next, None, false, img(), None, None, web_time::Instant::now());
     assert!(frames.is_cached(&next), "CPU retry can still publish");
     assert_eq!(frames.inflight(), 0);
     assert!(frames.queue.lock().unwrap().running.is_empty());
@@ -1152,6 +1152,61 @@ impl RemoteFrames for Holding {
     }
 }
 
+#[test]
+fn preview_policy_rejects_late_replies_after_a_cached_seek_or_same_content_edit() {
+    for (seek, promoted) in [(true, false), (false, false), (true, true)] {
+        let holding = Arc::new(Holding::default());
+        let mut f = Frames { preview_policy: true, ..Default::default() };
+        f.set_remote(Some(holding.clone()));
+        let src = idle_source();
+        let request = |k| f.request_urgent(&src, k, ItemId(1), Tick::ZERO, RenderOpts::default());
+        let complete = || {
+            let (_, done) = holding.jobs.lock().unwrap().pop().unwrap();
+            done(Ok(RemoteFrame { width: 1, height: 1, pixels: RemotePixels::Rgba8(vec![0, 0, 0, 255]), ms: 1.0 }));
+        };
+        let a = key(1, 0, 0);
+        if promoted {
+            f.request_background(&src, a, ItemId(1), Tick::ZERO, RenderOpts::default());
+            assert_eq!(f.dispatch_remote(), 1);
+            assert_eq!(request(a), Admission::Joined);
+        } else {
+            request(a);
+            assert_eq!(f.dispatch_remote(), 1);
+        }
+        let wanted = if seek {
+            let b = key(1, 1, 0);
+            insert(&f, b);
+            assert_eq!(request(b), Admission::Cached);
+            a
+        } else {
+            // An edit elsewhere leaves FrameKey equality unchanged.
+            FrameKey { revision: a.revision + 1, ..a }
+        };
+        assert_eq!(request(wanted), Admission::Joined);
+        complete();
+        assert!(!f.is_cached(&wanted), "the superseded result must not satisfy the replacement");
+        assert_eq!(f.dispatch_remote(), 1);
+        assert_eq!(request(wanted), Admission::Joined, "a repaint keeps the same epoch");
+        complete();
+        assert!(f.is_cached(&wanted));
+        assert!(!f.urgent_pending());
+        assert_eq!(f.inflight(), 0);
+    }
+}
+
+#[test]
+fn preview_policy_keeps_exact_undo_hits_but_skips_intermediate_edits() {
+    let mut f = Frames::default();
+    let (shown, middle, wanted) = (key(1, 0, 0), key(2, 0, 0), key(3, 0, 0));
+    insert(&f, middle);
+    f.preview_policy = false;
+    assert_eq!(f.viewer_frame(&wanted, Some(&shown)).unwrap().key, middle);
+    f.preview_policy = true;
+    assert!(f.viewer_frame(&wanted, Some(&shown)).is_none());
+    let undo = FrameKey { revision: 4, ..middle };
+    assert_eq!(f.viewer_frame(&undo, Some(&shown)).unwrap().key.revision, undo.revision);
+}
+
 /// Two running holes at the end of a loop leave two starts after the wrap.
 /// Hold the jobs through both passes so no worker timing can free a slot.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1495,7 +1550,7 @@ fn a_published_frame_drops_its_replacement() {
     f.request_urgent(&src, k, a, Tick::ZERO, RenderOpts::default());
     assert!(f.urgent_pending(), "the viewer waits for the replacement");
     // The called-off render publishes the frame after all.
-    f.worker().finish_key(k, false, false, img(), None, None, web_time::Instant::now());
+    f.worker().finish_key(k, None, false, img(), None, None, web_time::Instant::now());
     assert!(!f.queue.lock().unwrap().requeue.contains_key(&k), "the replacement is satisfied");
     assert!(!f.urgent_pending());
     assert_eq!(f.inflight(), 0, "the key is forgotten");
@@ -4456,6 +4511,7 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
         urgent: true,
         background: false,
         pane: None,
+        seek_epoch: 0,
         seq: 0,
         cancel: Arc::default(),
     };
@@ -4531,6 +4587,7 @@ fn gpu_worker_routes_admit_display_readback_and_auto_effects() {
         urgent: false,
         background: true,
         pane: None,
+        seek_epoch: 0,
         seq: 1,
         cancel: Arc::default(),
     });
@@ -4994,7 +5051,7 @@ fn a_side_panes_running_frame_someone_else_asks_for_lands_as_theirs() {
     }
     f.release_pane(0);
     f.request_urgent(&idle_source(), shared, ItemId(1), Tick::ZERO, RenderOpts::default());
-    f.worker().finish_key(shared, false, true, img(), None, None, web_time::Instant::now());
+    f.worker().finish_key(shared, None, true, img(), None, None, web_time::Instant::now());
     assert!(f.is_cached(&shared), "the viewer's frame stays");
     assert!(f.queue.lock().unwrap().claimed.is_empty(), "released with the job");
 }
@@ -5011,7 +5068,7 @@ fn a_finishing_side_pane_job_holds_the_queue_until_its_frame_is_stored() {
     f.queue.lock().unwrap().running.insert(shared);
     let worker = f.worker();
     let cache = f.cache.lock().unwrap();
-    let job = std::thread::spawn(move || worker.finish_key(shared, false, true, img(), None, None, web_time::Instant::now()));
+    let job = std::thread::spawn(move || worker.finish_key(shared, None, true, img(), None, None, web_time::Instant::now()));
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while f.queue.try_lock().is_ok() {
         assert!(std::time::Instant::now() < until, "the job stored its frame without the queue");

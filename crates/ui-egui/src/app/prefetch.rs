@@ -1,5 +1,9 @@
 use super::{EffectcraftApp, FrameKey, FrameWindow, ItemId, PlaybackPass, frames};
 
+/// Q0 through Q4 use the existing eighth, quarter, third, half and full
+/// render scales. The viewer still caps Auto at the current magnification.
+const QUALITY: [f64; 5] = [0.125, 0.25, 1.0 / 3.0, 0.5, 1.0];
+
 /// Seconds without a project change before paused prefetch resumes (see
 /// [`EffectcraftApp::editing`]).
 const EDIT_QUIET: f64 = 0.3;
@@ -155,10 +159,12 @@ impl EffectcraftApp {
             return;
         }
         self.start_held_audio(&pass, fit);
-        if self.advance_audio_clock(&pass, step) {
-            return;
+        if !self.advance_audio_clock(&pass, step) {
+            self.advance_frame_clock(&pass, step, fit_ahead);
         }
-        self.advance_frame_clock(&pass, step, fit_ahead);
+        if self.frames.preview_policy && video && self.playback.playing && !self.playback.waiting {
+            self.recover_quality(now, scale);
+        }
     }
 
     /// While paused (scrubbing, editing) the viewer's frame comes first: prefetch only a few
@@ -586,32 +592,51 @@ impl EffectcraftApp {
         lead_of(|k| pass.frame_after(pass.cur, k), &self.frames.cached_snapshot(&pass.series), max)
     }
 
-    /// Settings ▸ Previews ▸ Lower Resolution When Playback Can't Keep Up: a preview at
-    /// Resolution Auto plays under 80 % of its frame rate (its pace, or stalled on a frame that
-    /// isn't cached) two seconds after it started or last stepped down (the first frames at a
-    /// new scale, and the GPU's warm-up frames, take a moment), so it plays on at half `scale`,
-    /// no lower than the Adaptive Resolution Limit. An explicit Resolution is kept.
-    // ponytail: it never steps back up during a play, and frames cached at the higher scale aren't
-    // shown once it stepped down; add both if loops over a partly cached comp need them.
+    fn can_adapt(&self, scale: f64) -> bool {
+        self.session.prefs.previews.adaptive_playback
+            && self.playback.res.is_none()
+            && self.viewer_res().is_auto()
+            && (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Adaptive
+                || !self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, scale)))
+    }
+
+    /// A miss or slow pace can lower Auto after warm-up. Keep the existing
+    /// half-scale step unless the five-rung policy was explicitly selected.
     fn step_down(&mut self, now: f64, scale: f64) {
         let pb = &self.playback;
         let since = pb.adaptive.map_or(pb.starting_since, |(_, t)| t);
         let step = pb.plan.map_or(1, |p| p.step).max(1) as f64;
-        let lower = scale * 0.5;
-        if (self.ui.viewer.cpu_preview != craft_preview_policy::Mode::Adaptive
-            && self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, scale)))
-            || !self.session.prefs.previews.adaptive_playback
-            || pb.res.is_some()
-            || !self.viewer_res().is_auto()
-            || now - since < 2.0
-            // (a rate from before a stall: nothing shown for a second isn't keeping up)
+        if now - since < 2.0 || !self.can_adapt(scale)
+            // A rate from before a stall doesn't count.
             || (pb.shown_at.back().is_some_and(|t| now - t <= 1.0) && pb.achieved_fps().is_some_and(|f| f * step >= pb.fps * 0.8))
-            || lower < self.session.prefs.adaptive_limit() - 1e-9
         {
             return;
         }
-        self.playback.adaptive = Some((lower, now));
-        self.playback.shown_at.clear();
+        let lower = if self.frames.preview_policy {
+            let Some(lower) = QUALITY.into_iter().rev().find(|&q| q < scale) else { return };
+            lower
+        } else {
+            scale * 0.5
+        };
+        if lower >= self.session.prefs.adaptive_limit() - 1e-9 {
+            self.playback.adaptive = Some((lower, now));
+            self.playback.shown_at.clear();
+        }
+    }
+
+    /// Climb one rung after twice the dwell and recent sustained real time
+    /// (95% vs the 80% downgrade threshold). Don't climb on a stale sample
+    /// or when zoom or a drag is already limiting the displayed scale.
+    fn recover_quality(&mut self, now: f64, scale: f64) {
+        let pb = &self.playback;
+        let Some((current, since)) = pb.adaptive else { return };
+        if now - since < 4.0 || current != scale || !pb.keeps_up(now) || !self.can_adapt(scale) {
+            return;
+        }
+        if let Some(higher) = QUALITY.into_iter().find(|&q| q > scale) {
+            self.playback.adaptive = Some((higher, now));
+            self.playback.shown_at.clear();
+        }
     }
 
     /// While the project keeps changing (an edit within [`EDIT_QUIET`] seconds), how long until
@@ -705,6 +730,85 @@ impl EffectcraftApp {
     /// workers; without them frames render one at a time on the UI thread, `Frames::pump`).
     fn frames_parallelism(&self) -> usize {
         self.frames.lanes()
+    }
+}
+
+#[cfg(test)]
+mod preview_policy_tests {
+    use super::*;
+
+    fn playback() -> EffectcraftApp {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.frames.preview_policy = true;
+        app.playback.playing = true;
+        app.playback.fps = 30.0;
+        app.session.prefs.previews.adaptive_playback = true;
+        app.session.prefs.previews.adaptive_resolution_limit = "1/8".into();
+        app
+    }
+
+    fn show(app: &mut EffectcraftApp, now: f64, fps: f64) {
+        for i in (0..=15).rev() {
+            app.playback.frame_shown(now - f64::from(i) / fps);
+        }
+    }
+
+    #[test]
+    fn pressure_and_recovery_walk_the_same_five_scales_without_flapping() {
+        let mut app = playback();
+        let scale = |app: &EffectcraftApp| app.viewer_scale(1.0, 1.0);
+        let mut levels = vec![scale(&app)];
+        let mut now = 0.0;
+        for _ in 0..4 {
+            now += 3.0;
+            let before = scale(&app);
+            app.step_down(now, before);
+            let lower = scale(&app);
+            assert!(lower < before);
+            levels.push(lower);
+            app.step_down(now + 0.5, lower);
+            assert_eq!(scale(&app), lower);
+        }
+        now += 5.0;
+        app.step_down(now, scale(&app));
+        assert_eq!(levels.pop(), Some(scale(&app)), "bounded at the floor");
+        for expected in levels.into_iter().rev() {
+            let before = scale(&app);
+            now += 3.0;
+            show(&mut app, now, 26.0);
+            app.step_down(now, before);
+            app.recover_quality(now, before);
+            assert_eq!(scale(&app), before, "neither direction in the dead band");
+            now += 2.0;
+            app.recover_quality(now, before);
+            assert_eq!(scale(&app), before, "old observations cannot promote");
+            show(&mut app, now, 30.0);
+            app.recover_quality(now, before);
+            assert_eq!(scale(&app), expected);
+            now += 2.5;
+            show(&mut app, now, 30.0);
+            app.recover_quality(now, expected);
+            assert_eq!(scale(&app), expected, "recovery needs a longer dwell");
+        }
+    }
+
+    #[test]
+    fn explicit_resolution_and_the_adaptive_floor_bound_the_ladder() {
+        let mut app = playback();
+        app.playback.res = Some(1);
+        app.step_down(3.0, 1.0);
+        assert!(app.playback.adaptive.is_none());
+        app.playback.res = None;
+        app.session.prefs.previews.adaptive_resolution_limit = "1/2".into();
+        app.step_down(6.0, 1.0);
+        let lower = app.viewer_scale(1.0, 1.0);
+        assert!(lower < 1.0);
+        app.step_down(9.0, lower);
+        assert_eq!(app.viewer_scale(1.0, 1.0), lower);
+        app.session.prefs.previews.adaptive_playback = false;
+        show(&mut app, 12.0, 30.0);
+        app.recover_quality(12.0, lower);
+        assert_eq!(app.viewer_scale(1.0, 1.0), lower);
     }
 }
 
