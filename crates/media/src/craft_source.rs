@@ -2898,9 +2898,9 @@ impl MediaSource for CraftMediaSource {
         if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
             stats::hit();
             let frame = hit.frame.clone();
-            // Consecutive hits advance the position a later cursor switch
-            // parks and resumes from, like a decoded exact picture does.
-            if budget > 0 && !want_draft {
+            // Advance through an emitted batch, but don't let a look back
+            // at a cached picture rewind the next forward resume.
+            if budget > 0 && !want_draft && state.last_target.is_none_or(|last| target_idx > last) {
                 state.last_target = Some(target_idx);
             }
             return Ok(frame);
@@ -6360,18 +6360,23 @@ mod tests {
         let media = open_isobmff_with_workers("split.mp4", source.clone(), 1).unwrap().unwrap();
         let reference = [0, 1].map(|_| open_isobmff_with_workers("single.mp4", Arc::new(movie.bytes.clone()), 1).unwrap().unwrap());
         let reads = || source.reads.iter().map(|n| n.load(Ordering::Relaxed)).sum::<usize>();
+        let check_frame = |frame: &VideoFrame, index: i64| {
+            let time = Tick::from_units(index, 25);
+            let expected = reference[usize::from(index >= 120)].video_frame(FrameRequest::full(time)).unwrap();
+            assert_eq!(frame.pts, time);
+            assert_eq!(frame.pts, expected.pts);
+            let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&frame.data, &expected.data) else {
+                panic!("expected 8-bit planes");
+            };
+            assert!(planes == original, "different pixels at frame {index}");
+        };
         let mut after_switch = 0;
         // More than one speculative block, with both positions well past their sync samples.
         for k in 70..110 {
-            for (i, single) in reference.iter().enumerate() {
-                let time = Tick::from_units(k + i as i64 * 120, 25);
+            for index in [k, k + 120] {
+                let time = Tick::from_units(index, 25);
                 let frame = with_read_ahead(128 << 20, || media.video_frame(FrameRequest::full(time))).unwrap();
-                let expected = single.video_frame(FrameRequest::full(time)).unwrap();
-                assert_eq!(frame.pts, expected.pts);
-                let (PixelData::Yuv8 { planes, .. }, PixelData::Yuv8 { planes: original, .. }) = (&frame.data, &expected.data) else {
-                    panic!("expected 8-bit planes");
-                };
-                assert!(planes == original, "different pixels at {time:?}");
+                check_frame(&frame, index);
             }
             if k == 72 {
                 after_switch = reads();
@@ -6403,35 +6408,30 @@ mod tests {
         let role = |index, budget| {
             let time = Tick::from_units(index, 25);
             let frame = with_read_ahead(budget, || parallel.video_frame(FrameRequest::full(time))).unwrap();
-            assert_eq!(frame.pts, time);
+            check_frame(&frame, index);
             let video = parallel.video.as_ref().unwrap().lock().unwrap();
             let VideoState::Packet(state) = &*video else { panic!("expected packet decoder") };
             state.role
         };
         role(70, 128 << 20);
         role(190, 128 << 20);
-        // A frame-threaded decoder returns finished pictures in batches, so
-        // the read of 190 may already have emitted 191 and 192; how far it
-        // got depends on worker timing. Put the cursor in that state either
-        // way: the switch must not decline, and the parked cursor must
-        // resume at 191 from the pictures it already emitted.
+        // Force the emitted-ahead case regardless of worker timing. Feed real
+        // packets without moving the requested position past 190, so the
+        // pictures and the decoder's reference state agree on resume.
         {
             let mut video = parallel.video.as_ref().unwrap().lock().unwrap();
             let VideoState::Packet(state) = &mut *video else { panic!("expected packet decoder") };
-            let picture = cached_picture(&state.decoded, 190, false).expect("picture 190 is cached").frame.clone();
-            for pts in [191, 192] {
-                if cached_picture(&state.decoded, pts, false).is_none() {
-                    let mut frame = (*picture).clone();
-                    frame.pts = Tick::from_units(pts, 25);
-                    state.cached_bytes += frame.byte_size();
-                    state.decoded.push(CachedFrame { pts, draft: false, frame: Arc::new(frame) });
-                }
+            let track = parallel.video_track_idx.unwrap();
+            while cached_picture(&state.decoded, 195, false).is_none() {
+                assert!(state.next_decode_idx < parallel.file.sample_count(track));
+                parallel.feed_video_packet(state, track, 190, false).unwrap();
             }
-            state.emitted_max_pts = Some(state.emitted_max_pts.map_or(192, |pts| pts.max(192)));
-            state.next_decode_idx = state.next_decode_idx.max(193);
         }
         assert!(matches!(role(71, 128 << 20), CursorRole::Auxiliary(2)));
         let before = reads();
+        // Looking back at a cached picture must not rewind the position
+        // from which this cursor resumes after visiting the other GOP.
+        assert!(matches!(role(70, 128 << 20), CursorRole::Auxiliary(2)));
         assert!(matches!(role(191, 128 << 20), CursorRole::Primary(2)));
         assert_eq!(reads(), before, "resuming the parallel cursor reconstructed its prefix");
         // A consecutive cache hit advances the parked position too.
@@ -6442,8 +6442,13 @@ mod tests {
         let before = reads();
         assert!(matches!(role(193, 128 << 20), CursorRole::Primary(2)));
         assert_eq!(reads(), before, "resuming after a cache hit reconstructed its prefix");
+        // Skipping forward within the emitted batch advances the cursor too.
+        assert!(matches!(role(195, 128 << 20), CursorRole::Primary(2)));
         assert!(matches!(role(73, 128 << 20), CursorRole::Auxiliary(2)));
-        assert!(matches!(role(74, 0), CursorRole::Auxiliary(2)));
+        assert!(matches!(role(196, 128 << 20), CursorRole::Primary(2)));
+        assert!(matches!(role(74, 128 << 20), CursorRole::Auxiliary(2)));
+        assert_eq!(reads(), before, "skipping a cached picture reconstructed a prefix");
+        assert!(matches!(role(75, 0), CursorRole::Auxiliary(2)));
         assert!(matches!(role(190, 0), CursorRole::Primary(2)));
     }
 
