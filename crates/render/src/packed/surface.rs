@@ -12,6 +12,8 @@
 //! completion. The pool must wait for consumer completion before recycling.
 //! Missing support or failed validation sends the frame to the packed fallback.
 
+use effectcraft_project::render_queue::AlphaMode;
+
 use super::plan::{Chroma, Matrix, Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +69,50 @@ pub enum Fallback {
     Synchronisation,
 }
 
+/// Exact layout required by a packed consumer, in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Handoff {
+    pub spec: Spec,
+    pub alpha: Option<AlphaMode>,
+    /// Y and UV row strides, including any padding.
+    pub strides: [u64; 2],
+    /// Required row alignment on both planes. Use one for byte alignment.
+    pub row_alignment: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffDecline {
+    Alpha,
+    Alignment,
+    Stride,
+    Surface(Fallback),
+}
+
 impl Descriptor {
+    /// Report the first obstacle to a zero-copy handoff when
+    /// EFFECTCRAFT_PACKED_HANDOFF_CENSUS=1. A match covers the descriptor
+    /// and row layout only. Import and fence checks still belong to the backend.
+    pub fn handoff_census(&self, device: Device, live: u64, target: Handoff) -> Option<Result<(), HandoffDecline>> {
+        std::env::var_os("EFFECTCRAFT_PACKED_HANDOFF_CENSUS").is_some_and(|v| v == "1").then(|| self.check_handoff(device, live, target))
+    }
+
+    fn check_handoff(&self, device: Device, live: u64, target: Handoff) -> Result<(), HandoffDecline> {
+        if target.alpha.is_some() {
+            return Err(HandoffDecline::Alpha);
+        }
+        self.validate(device, live, target.spec).map_err(|reason| match reason {
+            Fallback::Pitch => HandoffDecline::Stride,
+            other => HandoffDecline::Surface(other),
+        })?;
+        if target.row_alignment == 0 || self.pitches.iter().any(|pitch| !pitch.is_multiple_of(target.row_alignment)) {
+            return Err(HandoffDecline::Alignment);
+        }
+        if self.pitches != target.strides {
+            return Err(HandoffDecline::Stride);
+        }
+        Ok(())
+    }
+
     /// Compare against the live session and the pool's current checkout ID.
     pub fn validate(&self, device: Device, live: u64, expected: Spec) -> Result<(), Fallback> {
         let s = self.spec;
@@ -176,6 +221,38 @@ mod tests {
         assert_eq!(d.validate(Device { adapter: 6, ..d.device }, d.lease, d.spec), Err(Fallback::WrongAdapter));
         assert_eq!(d.validate(Device { generation: 3, ..d.device }, d.lease, d.spec), Err(Fallback::DeviceLost));
         assert_eq!(d.validate(d.device, d.lease + 1, d.spec), Err(Fallback::StaleLease));
+    }
+
+    #[test]
+    fn handoff_requires_exact_strides_and_alignment_on_both_planes() {
+        let d = surface();
+        let target = Handoff { spec: d.spec, alpha: None, strides: d.pitches, row_alignment: 256 };
+        let check = |src: Descriptor, dst| src.check_handoff(d.device, d.lease, dst);
+        assert!(check(d, target).is_ok());
+        assert_eq!(check(d, Handoff { row_alignment: 0, ..target }), Err(HandoffDecline::Alignment));
+        for pitches in [[512, 514], [514, 512]] {
+            assert_eq!(check(Descriptor { pitches, ..d }, Handoff { strides: pitches, ..target }), Err(HandoffDecline::Alignment));
+        }
+        for pitches in [[512, 768], [768, 512]] {
+            assert_eq!(check(Descriptor { pitches, ..d }, target), Err(HandoffDecline::Stride));
+        }
+        // Even matching strides cannot fit a 130-pixel P010 row in 256 bytes.
+        let pitches = [512, 256];
+        assert_eq!(check(Descriptor { pitches, ..d }, Handoff { strides: pitches, ..target }), Err(HandoffDecline::Stride));
+    }
+
+    #[test]
+    fn handoff_preserves_alpha_format_and_checkout_identity() {
+        let d = surface();
+        let target = Handoff { spec: d.spec, alpha: None, strides: d.pitches, row_alignment: 1 };
+        for alpha in [AlphaMode::Straight, AlphaMode::Premultiplied] {
+            assert_eq!(d.check_handoff(d.device, d.lease, Handoff { alpha: Some(alpha), ..target }), Err(HandoffDecline::Alpha));
+        }
+        let nv12 = Spec { format: Format::Nv12, depth: 8, ..d.spec };
+        assert_eq!(d.check_handoff(d.device, d.lease, Handoff { spec: nv12, ..target }), Err(HandoffDecline::Surface(Fallback::Format)));
+        let src = Descriptor { spec: nv12, pitches: [130, 130], ..d };
+        assert!(src.check_handoff(d.device, d.lease, Handoff { spec: nv12, strides: src.pitches, ..target }).is_ok());
+        assert_eq!(d.check_handoff(d.device, d.lease + 1, target), Err(HandoffDecline::Surface(Fallback::StaleLease)));
     }
 
     #[test]
