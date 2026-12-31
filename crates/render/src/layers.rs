@@ -419,6 +419,9 @@ impl<'a> Renderer<'a> {
         let shutter = self.shutter(ctx);
         let samples = if self.opts.draft { 4 } else { adaptive_samples(self.paired_effect_travel(ctx, layer, &source), shutter.samples, shutter.limit) };
         for i in 0..samples {
+            if self.abandoned() {
+                break;
+            }
             let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
             let sample = Renderer {
                 outer,
@@ -780,6 +783,9 @@ impl<'a> Renderer<'a> {
         let mut acc = Image::new(target.width, target.height);
         let k = 1.0 / pl.matrices.len() as f32;
         for m in &pl.matrices {
+            if self.abandoned() {
+                return None;
+            }
             source.accumulate(&mut acc, m, opts.sampling, k);
         }
         target.blend_from(&acc, mode, opacity, pl.seed);
@@ -1894,6 +1900,9 @@ impl<'a> Renderer<'a> {
         let matte = matte.filter(|m| grade.is_some() || m.opaque_extent.is_none() || !m.image.is_empty());
         let anywhere = matte.is_none();
         canvas[y0 * stride..y1 * stride].par_chunks_mut(band * stride).enumerate().for_each(|(b, rows)| {
+            if self.abandoned() {
+                return;
+            }
             let top = r.y0 as usize + b * band;
             if anywhere && let Some(mut colours) = Colours::of(rows, stride, x0..x1) {
                 let n = colours.each.len();

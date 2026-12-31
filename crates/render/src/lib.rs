@@ -118,6 +118,11 @@ pub struct Renderer<'a> {
     pub gpu_cover_union: bool,
     /// Recheck keyed solid panels over a shape at each CPU export sample.
     animated_panel_cover: bool,
+    /// Stop drawing at the next layer, effect, shutter sample or adjustment band once the
+    /// footage reads are called off ([`FootageSource::called_off`]). The frame is then unfinished:
+    /// the caller must discard it. Only for software renders: an accelerator's own caches and the
+    /// Auto timings don't expect unfinished pictures.
+    pub stop_when_called_off: bool,
     /// Enable channel fusion on a retained CPU damage window.
     pub fuse_window_grades: bool,
     /// The part of the frame to draw ([`Renderer::comp_region`]).
