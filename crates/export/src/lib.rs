@@ -82,6 +82,8 @@ pub use reuse::REUSE_HITS;
 pub mod shot;
 pub mod skip;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod smart_speculative;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod speculate;
 mod uncompressed;
 mod webm;
