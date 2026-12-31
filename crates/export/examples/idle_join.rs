@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     use effectcraft_color::Label;
     use effectcraft_export::render_queue::{AudioOutput, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan};
-    use effectcraft_export::speculate::{Conditions, Power, Revision, Speculator};
+    use effectcraft_export::speculate::{Conditions, IdleExport, Power, Revision, Speculator};
     use effectcraft_export::{Job, JobOptions, export};
     use effectcraft_project::{Comp, ItemKind, Keyframe, LayerSource, Project, Solid, Value, build};
     use effectcraft_render::NoFootage;
@@ -76,6 +76,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let fresh = export(&cold, &mut |_| true)?;
     let cold_time = started.elapsed();
+    let sample = || Conditions { idle: true, power: Power::External, spare_memory: 512 << 20, spare_disk: 64 << 20 };
+    if std::env::args_os().len() == 4 && std::env::var_os("EFFECTCRAFT_PRERENDER").is_some_and(|v| v == "1") {
+        let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
+        let idle = IdleExport::default();
+        let mut candidate = candidate;
+        candidate.options.idle = Some(&idle);
+        let prep = Instant::now();
+        let ready = idle.tick(&candidate, std::time::Duration::from_secs(3), revision, sample)?;
+        let idle_time = prep.elapsed();
+        let clicked = Instant::now();
+        let movie = export(&candidate, &mut |_| true)?;
+        let click_time = clicked.elapsed();
+        let reused = movie.timing.reused_frames;
+        let identical = std::fs::read(reference)? == std::fs::read(joined)?;
+        println!(
+            "format={format:?} interval={interval} cold={cold_time:?} idle={idle_time:?} click={click_time:?} ready={ready} reused={reused} identical={identical}"
+        );
+        if !ready || reused != u64::from(interval) || !identical || !movie.audio || !fresh.audio || movie.frames != count as u64 {
+            return Err("expected one opening group and identical movies including audio".into());
+        }
+        return Ok(());
+    }
     let mut worker = Speculator::default();
     let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
     worker.set_whole_groups(whole == Some(true));

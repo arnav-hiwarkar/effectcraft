@@ -4,10 +4,13 @@
 //! immutable job snapshot. Increment the shared counter on edits and reloads,
 //! without recycling values. Call [Speculator::prepare] or [Speculator::prepare_ahead] on an idle worker,
 //! then [Speculator::export] on click or [Speculator::discard] on invalidation.
-//! Ordinary exports never search for speculative work.
+//! With EFFECTCRAFT_PRERENDER=1 ordinary continuous exports also check
+//! their own [JobOptions::idle] handoff. No process-wide ticket search.
+
+mod idle;
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -31,17 +34,59 @@ const MAX_GROUP_FRAMES: u64 = 240;
 const WINDOW_PIXELS: u64 = 8 << 20;
 const MAX_AGE: Duration = Duration::from_secs(120);
 
-#[derive(Clone)]
-pub struct Revision {
-    /// One counter per edit journal, shared with the host.
-    pub clock: Arc<AtomicU64>,
-    /// Read when the snapshot was taken, never inferred from a later clock.
-    pub expected: u64,
+pub use idle::Revision;
+
+fn enabled() -> bool {
+    std::env::var_os("EFFECTCRAFT_PRERENDER").is_some_and(|v| v == "1")
 }
 
-impl Revision {
-    pub(crate) fn current(&self) -> bool {
-        self.clock.load(Ordering::Acquire) == self.expected
+struct Opening {
+    comp: crate::ItemId,
+    settings: RenderSettings,
+    output: crate::render_queue::OutputModule,
+    ticket: Prepared,
+}
+
+/// Share one handoff between an idle worker and its intended foreground job.
+/// Drop or invalidate on edits, reloads, or changes of output intent.
+#[derive(Default)]
+pub struct IdleExport(idle::Handoff<Opening>);
+
+impl IdleExport {
+    /// Call on a background tick with elapsed time since last activity.
+    /// Predict the opening group only. The caller owns the immutable snapshot
+    /// and advances the revision clock before exposing an edit.
+    pub fn tick(&self, job: &Job<'_>, quiet: Duration, revision: Revision, mut sample: impl FnMut() -> Conditions) -> Result<bool> {
+        self.0.prepare(
+            enabled(),
+            quiet,
+            || revision.current(),
+            |current| {
+                let mut worker = Speculator::default();
+                worker.prepare_ahead(job, 0, 1, revision.clone(), false, || if current() { sample() } else { Conditions::default() })?;
+                Ok(worker.ready.map(|ticket| Opening { comp: job.comp, settings: job.settings.clone(), output: job.output.clone(), ticket }))
+            },
+        )
+    }
+
+    /// Also notify foreground preview demand, even if it ends between samples.
+    pub fn invalidate(&self) {
+        drop(self.0.take());
+    }
+
+    pub(crate) fn claim(&self, job: &Job<'_>) -> Option<Prepared> {
+        if !enabled() {
+            return None;
+        }
+        let opening = self.0.take()?;
+        // Unlike explicit speculative joins, this prediction is for one
+        // specific range. Never remap it onto a trim or a different comp.
+        if opening.comp != job.comp || &opening.settings != job.settings || &opening.output != job.output {
+            return None;
+        }
+        let ticket = opening.ticket;
+        let comp = job.project.comp(job.comp)?;
+        (ticket.first_frame == job.settings.first_frame(comp) && ticket.valid(job)).then_some(ticket)
     }
 }
 
@@ -280,7 +325,7 @@ impl Drop for Spool {
     }
 }
 
-struct Prepared {
+pub(crate) struct Prepared {
     first_frame: i64,
     format: OutputFormat,
     profile: CodecProfile,
@@ -290,6 +335,14 @@ struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn cache(&self) -> &DiskCache {
+        &self.spool.cache
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.session.current()
+    }
+
     fn valid(&self, job: &Job<'_>) -> bool {
         if !self.session.current() || self.started.elapsed() > MAX_AGE {
             return false;

@@ -3,6 +3,7 @@ use crate::render_queue::OutputModule;
 use effectcraft_color::Label;
 use effectcraft_project::{Comp, ItemKind, Project};
 use effectcraft_time::FrameRate;
+use std::sync::atomic::AtomicU64;
 
 #[test]
 fn unknown_power_never_grants_permission_and_battery_requires_an_explicit_grant() {
@@ -410,4 +411,86 @@ fn idle_score_requires_costs_and_valid_probability() {
     assert_eq!(IdleForecast { hit_per_mille: 1001, ..forecast }.score_us(), None);
     assert_eq!(IdleForecast { wasted_ms_on_miss: 0, ..forecast }.score_us(), None);
     assert_eq!(IdleForecast { saved_ms_on_hit: u64::MAX, ..forecast }.score_us(), Some(750 * i128::from(u64::MAX) - 1500));
+}
+
+#[test]
+fn ordinary_export_replays_only_the_unchanged_opening() {
+    let _idle = IDLE.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opening.mp4");
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let comp = Comp::new(64, 48, rate, rate.tick_of(5));
+    let id = project.add_item("Opening", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = 3;
+    output.audio = AudioOutput::Off;
+    let idle = IdleExport::default();
+    let job = Job {
+        project: &project,
+        footage: &effectcraft_render::NoFootage,
+        expr: None,
+        accel: None,
+        comp: id,
+        settings: &settings,
+        output: &output,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { idle: Some(&idle), strict_footage: true, ..Default::default() },
+    };
+    let export = |j: &Job| crate::export(j, &mut |_| true).unwrap().timing.reused_frames;
+    assert_eq!(export(&job), 0);
+    let cold = std::fs::read(&path).unwrap();
+    let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
+    // Isolate grants from unrelated exports in the parallel test runner.
+    static POOL: Pool = Pool::new(usize::MAX);
+    let prepare = || {
+        assert!(
+            idle.0
+                .prepare::<ExportError>(
+                    true,
+                    Duration::from_secs(3),
+                    || revision.current(),
+                    |current| {
+                        let mut worker = Speculator::default();
+                        worker.try_prepare(&job, 0, Plan::ONE, revision.clone(), &POOL, |_| current())?;
+                        Ok(worker.ready.map(|ticket| Opening { comp: id, settings: settings.clone(), output: output.clone(), ticket }))
+                    }
+                )
+                .unwrap()
+        );
+    };
+    prepare();
+    let replay = export(&job);
+    assert_eq!(std::fs::read(&path).unwrap(), cold);
+    if !enabled() {
+        assert_eq!(replay, 0);
+        assert!(idle.0.take().is_some());
+        return;
+    }
+    assert_eq!(replay, 3);
+    assert_eq!(export(&job), 0);
+    prepare();
+    let mut changed = output.clone();
+    changed.codec.quality = if changed.codec.quality == 1 { 100 } else { 1 };
+    let options = || JobOptions { idle: Some(&idle), strict_footage: true, ..Default::default() };
+    assert_eq!(export(&Job { output: &changed, options: options(), ..job }), 0);
+    prepare();
+    // Even a missed clock bump must not authorize a different picture.
+    use effectcraft_project::{LayerSource, Solid, build};
+    let mut painted = project.clone();
+    let pixel = Solid { width: 1, height: 1, color: [1.0, 1.0, 1.0], pixel_aspect: 1.0 };
+    let item = painted.add_item("Pixel", Label::Red, None, ItemKind::Solid(pixel));
+    let layer = build::layer(&mut painted, project.comp(id).unwrap(), "Pixel", LayerSource::Solid { item }, (1, 1), None);
+    painted.comp_mut(id).unwrap().layers.push(layer);
+    assert_eq!(export(&Job { project: &painted, options: options(), ..job }), 0);
+    prepare();
+    let trim = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(1), end: rate.tick_of(5) }, ..settings.clone() };
+    assert_eq!(export(&Job { settings: &trim, options: options(), ..job }), 0);
+    prepare();
+    revision.clock.fetch_add(1, Ordering::Release);
+    assert_eq!(export(&job), 0);
 }
