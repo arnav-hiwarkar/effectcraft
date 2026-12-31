@@ -71,7 +71,9 @@ def rig(scene):
         for col in range(10):
             name = f"Tile {row+1}-{col+1}"
             x, y = 96 + 192 * col, 108 + 216 * row
-            color = "#ffce68" if row % 2 else "#c6f6ff"
+            # Only 0/255 channels keep matte and direct draws byte-identical.
+            # Other colours can differ by 1 LSB at AA edges and HOLD the gate.
+            color = "#ffff00" if row % 2 else "#ffffff"
             # Each opaque fill covers the tile's entire shutter sweep (at
             # most 184 x 87), so only the moving alpha determines coverage.
             if scene in MATTED:
