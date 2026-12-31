@@ -28,6 +28,9 @@
 //!   and for float footage (OpenEXR, float TIFF), whose linear values are encoded once
 //!   ([`Pipe::float_curve`]).
 
+#[cfg(feature = "linear-working-f16")]
+pub mod working_color;
+
 use effectcraft_color::{ColorSpace, Conversion};
 use effectcraft_project::{Footage, HdrMode, ProjectSettings};
 use effectcraft_raster::{Image, quantize_px, quantize_row};
