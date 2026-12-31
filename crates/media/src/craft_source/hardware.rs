@@ -566,7 +566,7 @@ impl Route {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, Codec, Format, Track, Transfer, WINDOW_LIMIT, colour, isobmff, picture, regular};
+    use super::{Batch, Codec, Format, Transfer, WINDOW_LIMIT, colour, isobmff, picture, regular};
     use crate::craft_source::tests::generated_h264_movie;
 
     #[test]
