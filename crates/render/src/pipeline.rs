@@ -1541,7 +1541,7 @@ impl<'a> Renderer<'a> {
                     crate::pointwise::align_paint(&mut buf, layer_size, origin);
                     buf
                 });
-            } else if video().all(|(s, g)| self.skips_cover(s, || self.effect_params(ctx, layer, g))) {
+            } else if video().all(|(s, g)| self.skips_cover(s, g, || self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
                 target.cover(layer_size);
@@ -2661,8 +2661,18 @@ impl<'a> Renderer<'a> {
     }
 
     /// Echo makes its picture of the layer's own pictures alone, as large as those are.
-    fn skips_cover(&self, spec: &effectcraft_effects::EffectSpec, params: impl FnOnce() -> Params) -> bool {
-        (spec.id == "ec.time.echo" && self.active_accel().is_none()) || spec.skips_cover_for(params)
+    fn skips_cover(&self, spec: &effectcraft_effects::EffectSpec, g: &effectcraft_project::PropGroup, params: impl FnOnce() -> Params) -> bool {
+        if spec.id == "ec.time.echo" && self.active_accel().is_none() {
+            return true;
+        }
+        // An expression may keep state, so a cover decision that depends on the
+        // parameters must not ask for them before the effect itself does: such a
+        // stack keeps the cover (the decision is only an optimisation).
+        let decides_by_params = matches!(spec.id, "ec.generate.fill" | "ec.color.curves" | "ec.color.levels" | "ec.color.levelsic");
+        if decides_by_params && g.any_prop(&mut |p| p.has_expression()) {
+            return false;
+        }
+        spec.skips_cover_for(params)
     }
 
     /// Is what follows for `layer` worth finding the transparent margins of its picture (most of a
@@ -2683,7 +2693,7 @@ impl<'a> Renderer<'a> {
             let GroupKind::Effect { effect } = &g.kind else { continue };
             let Some(spec) = effectcraft_effects::find(effect).filter(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id)) else { continue };
             // (an expression may keep state: its values are not asked for twice)
-            if g.any_prop(&mut |p| p.has_expression()) || !self.skips_cover(spec, || self.effect_params(ctx, layer, g)) {
+            if g.any_prop(&mut |p| p.has_expression()) || !self.skips_cover(spec, g, || self.effect_params(ctx, layer, g)) {
                 return false;
             }
             effects = true;
