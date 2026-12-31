@@ -50,6 +50,15 @@ class Ladder(unittest.TestCase):
             p["quality"] = dict(p["quality"], u=b["quality"]["u"] - 8)
         self.assertTrue(judged(head)[1].startswith("kill"))
 
+    def test_pictures_are_paired_by_position(self):
+        # Three flat pictures; the decode is off by one level in each.
+        source = b"".join(bytes([v]) * 24 for v in (10, 90, 200))
+        near = b"".join(bytes([v + 1]) * 24 for v in (10, 90, 200))
+        self.assertGreater(min(s.picture_psnr(source, near, 4, 4).values()), 48)
+        self.assertLess(max(s.picture_psnr(source, near[24:] + near[:24], 4, 4).values()), 10)
+        with self.assertRaises(ValueError):
+            s.picture_psnr(source, near[24:], 4, 4)
+
     def test_shards_are_judged_together_and_only_under_one_setup(self):
         def shard(name, head, **changed):
             return s.report(dict(arms={"offline": {}, "x": {}}, build="a", **changed), {name: {"offline": BASE, "x": head}})

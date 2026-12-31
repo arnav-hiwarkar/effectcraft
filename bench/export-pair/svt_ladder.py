@@ -144,17 +144,30 @@ def encode(raw, dst, size, params, rate):
     return dict(wall_s=wall, cpu_s=usage.ru_utime + usage.ru_stime, build=build)
 
 
-def psnr(raw, movie, size, frames):
-    log = subprocess.run(
-        ["ffmpeg", "-nostdin", "-hide_banner", "-xerror", "-i", str(movie), "-f", "rawvideo", "-pix_fmt", "yuv420p",
-         "-s", size, "-r", "30", "-i", str(raw), "-lavfi",
-         "[0:v]setpts=N,settb=1/30[a];[1:v]setpts=N,settb=1/30[b];[a][b]psnr=shortest=0:repeatlast=0", "-f", "null", "-"],
-        capture_output=True, text=True, check=True).stderr
-    if int(re.findall(r"frame=\s*(\d+)", log)[-1]) != frames:
-        raise RuntimeError("wrong decoded picture count")
-    # Lossless planes read "inf". Cap them so a curve stays finite.
-    found = re.search(r"PSNR y:(\S+) u:(\S+) v:(\S+)", log)
-    return {p: min(float(v), 100.) for p, v in zip("yuv", found.groups())}
+def picture_psnr(source, decoded, width, height):
+    """PSNR per plane, pairing pictures by position.
+
+    ffmpeg's psnr filter pairs by timestamp. With IVF against raw input it
+    silently scored each picture against its neighbour.
+    """
+    import numpy as np
+    luma, chroma = width * height, (width // 2) * (height // 2)
+    pictures = [np.frombuffer(data, np.uint8).reshape(-1, luma + 2 * chroma) for data in (source, decoded)]
+    if pictures[0].shape != pictures[1].shape:
+        raise ValueError("wrong decoded picture count")
+    sse = np.zeros(3)
+    for a, b in zip(*pictures):
+        square = (a.astype(np.int32) - b) ** 2
+        sse += [part.sum(dtype=np.int64) for part in np.split(square, [luma, luma + chroma])]
+    samples = np.array([luma, chroma, chroma]) * len(pictures[0])
+    # Cap identical planes so a curve stays finite.
+    return {p: 100. if e == 0 else min(100., 10 * math.log10(65025 * n / e)) for p, e, n in zip("yuv", sse, samples)}
+
+
+def psnr(raw, movie, size):
+    decoded = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(movie), "-fps_mode", "passthrough",
+                              "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    return picture_psnr(raw.read_bytes(), decoded, *map(int, size.split("x")))
 
 
 def ivf_payload(path, frames):
@@ -227,7 +240,7 @@ def main():
                     runs = [encode(raw, movie, args.size, ARMS[arm], rate) for _ in range(args.repeat)]
                     builds.update(r["build"] for r in runs)
                     result[arm].append(dict(rate=rate, bytes=ivf_payload(movie, args.frames),
-                                            quality=psnr(raw, movie, args.size, args.frames),
+                                            quality=psnr(raw, movie, args.size),
                                             **{k: min(r[k] for r in runs) for k in ("wall_s", "cpu_s")}))
                 print(f"{name}: {i + 1}/{len(args.crf)} rates", file=sys.stderr, flush=True)
             return result
