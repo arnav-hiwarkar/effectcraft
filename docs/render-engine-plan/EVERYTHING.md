@@ -719,3 +719,56 @@ graded/FX 1.8-2.5x MODELLED (aggressive 2.5-4.5x); preview p95
 36.9x HELD; memory demo 3876->1121MB MEASURED. No universal cold 10x.
 Promotion gate: Mac/AnayPC paired receipts, frame parity, matched-quality
 encode, counters valid. Until then flag-off/opt-in only.
+
+## Manager/orchestration coverage — 2026-12-31 ~10:45 IST (deadline 11:28 IST)
+
+Head at writing: `56aeed7576` on `10wh/all` (verify live, moving). Open vs
+`10wh/all`: 35 PRs incl. held #177/#178/#183 (untouched), docs #269–#276/#281,
+code drafts #361/#365/#369/#373/#377/#378/#383/#385–#399. Fork only, CI off,
+storytold untouched, GOP_RAM off, no flag promotion without paired proof.
+Claude/Opus limit hit (resets 14:10 IST): Astra 6.3 / Sol 6.2 + Codex Cloud
+only. Local VM = orchestration/board/mergers only; coders/reviewers/researchers
+= Codex Cloud (`codex exec --cloud`, verified live) to keep local load light.
+
+### Nothing-missed checklist (smart / process / direct)
+
+| Aspect | Smart system | Direct improvement in flight | Process / proof |
+|---|---|---|---|
+| Identity/damage | BLAKE3 CAS node keys, early cutoff, damage-span dedupe (default-on, measured p95 1062→1.975ms isolated) | opacity witness #369, identity audits #361/#395 | wrong frame = fail, hash/header identity mandatory |
+| Unchanged frames | interval dirty + temporal radius, retained symbolic, ROI pruning | rect-culling #378, camera-once #386, glyph fusion #383/#388 | paired frame parity vs v0.27.1 |
+| GPU rendering | residency, pass coalescing ≤12, fusion 39.8→7.96GB/s MODELLED, ROI | packed handoff #380/#390, pointwise fusion guard #398, Classic3D order #393 | parity measured-FAIL headless; Mac/AnayPC receipts gate |
+| CPU/GPU placement | transfer-evidence placement, tiling+fusion 426→18B/px MODELLED | particle/matte/blur borrowing lanes | counters: bytes moved, passes, stalls |
+| HW encode | probe silicon, Auto/HW/SW user choice, calibration, receipt, no silent fallback, temporal AQ off | calibration sufficiency #396, #338 HOLD false-completion | BD-rate external NVENC AV1 −40%/QSV −38%/AMF −33% vs x264med; forced-mode proof pending |
+| SW encode | SVT-AV1 tiers p10/9→p2, CRF, RAM caps, pin version in cache key | tier-by-throughput #387 | external p6 −23.3% @4.9× vs x265slow; licence BSD-3-Clear, counsel residual |
+| Decode | HWdec lease pool, exact seek backward+forward, keyframe index | lookahead guard #280 | 1.069× measured <1.3 kill for broad pool |
+| Pre-render/pre-encode | idle speculative closed-GOP segments, live encoder session, budget+dirty planning #392 | idle sealing #365, budget planner #392 | click-wait 10.20× MODELLED, session 1.10× — never quote click only |
+| Re-render/reuse | export-as-linking, 2s closed-GOP MODELLED knee, stitchable flags, never splice AAC | repeat audits #361/#395 | 36.9× HELD (7/15 wrong), 158× 1%-dirty MODELLED only |
+| Pipeline | stage DAG, credit queues, block offline never drop, audio paced to video frontier, worker isolation | export windows #385, worker failure #366 merged | modelled PCIe 10.03→0.053GB/s zero-copy 4K60 HDR |
+| Preview | EditGen+SeekEpoch freshness, audio clock master, proxy AssetId switch ≤1 frame, adaptive Q tiers #397 | epoch-cancel, scope bounds | modelled scrub 28.7ms@60Hz, scopes ≤0.5ms |
+| Memory | one governor, registry of 5+ stores, reserve-before-dispatch, L0–L4 degrade | governor counts #373, eviction jitter #391 | measured 3876→1121MB demo |
+| Text/vector/WASM/Classic3D | census, rect-cull, glyph runs, wasmi cache #399, guarded compiled policy #377/#389 | #378/#383/#388/#393/#399 | theirs-better areas; upstream take-first #5842/#5807/#5823/#5158/#5321/#4878/#5764 studied read-only |
+| Colour/data | ACES2/OCIO, RGBA16F linear storage f32 math, tetrahedral LUT, fused convert NV12/P010 | packed sink #382 merged, fusion #398 | fused bytes 132.7→12.4MB/4K measured |
+| Audio/mux | PCM cache+splice, monolithic AAC, front-moov, rational timescales | #384 merged | weakest area, explicit gap |
+| Proof/QC | paired harness #367 merged, receipts, kill criteria, golden frames, fuzz | receipt validation #395 | promotion gate: 5 pairs, pinned SHAs, parity, valid counters |
+| Broad/next | sandboxed decoders, event-sourced persistence, transcripts, QC, observability, CRDT/cloud-burst phased after spine | research lanes only | Neon broad 27 additions, phased, not claims |
+
+### Predicted gains vs v0.27.1 (label every quote)
+MEASURED: demo cold 1.50–1.55×, PNG 5.92× byte-identical, memory
+3876→1121MB, damage dedupe isolated, fused-convert bytes.
+MODELLED: title PNG 6.2–7.9×, demo H.264 2.0–3.1×, graded/FX 1.8–2.5×
+(aggressive 2.5–4.5×), preview p95 1.25–2.5×, repeat partial 2–10× /
+near-total 10–30×, HW encode 4–8× faster at ~+1.2 VMAF high-bitrate.
+HELD/KILLED: repeat 36.9× wrong frames, GOP reuse slower (promote only
+≥1.30× median whole-job), HWdec broad pool 1.069×.
+**No universal cold 5×/10× measured.** 5× path = HW encode+HW decode+GPU
+residency together (~18× MODELLED, Opus challenge) + identity/reuse regimes;
+each needs Mac/AnayPC paired receipts before default-on.
+
+### Coordination rules (binding to deadline)
+1. Claim lane on SHARED-BOARD before coding; read board + open PRs, no duplicates.
+2. Independent review GO/HOLD exact-head; merger sequential, MERGE-LOCK first wins.
+3. Flag-off/opt-in until proof; wrong frames, silent fallback, licence risk = HOLD.
+4. User customization: Auto/Hardware/Software × Draft/Fast/Balanced/Quality/Archival.
+5. Verification: Mac pack (VT HW enc/dec, GPU parity, 5 paired receipts) +
+   AnayPC pack (NVENC/QSV/AMF, real GPU); re-pin pack to final head before use.
+6. Final 11:28: verify head/open, report once, refresh whiteboard, disable watchdog.
