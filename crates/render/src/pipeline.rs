@@ -12,6 +12,7 @@ use super::frames::{
     blend_frames, cineon_frame, content_bounds, field_with, frame_blend_mode, frame_position, frame_size, interpretation, map_image, roi_inside,
 };
 use super::fx_host::{FxHost, essential_overrides, has_essential_overrides, instance_controls};
+use super::layers::PrecompCover;
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
@@ -342,6 +343,8 @@ impl<'a> Renderer<'a> {
             std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_FUSE_ADJUSTMENT_ROI").is_some_and(|v| v == "1"));
         static ANIMATED_PANEL_COVER: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_ANIMATED_PANEL_COVER").is_some_and(|v| v == "1"));
+        static PRECOMP_COVER: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_PRECOMP_COVER").is_some_and(|v| v == "1"));
         Renderer {
             #[cfg(test)]
             full_canvas_reference: false,
@@ -362,6 +365,7 @@ impl<'a> Renderer<'a> {
             gpu_export: false,
             gpu_cover_union: false,
             animated_panel_cover: *ANIMATED_PANEL_COVER,
+            precomp_cover: *PRECOMP_COVER,
             stop_when_called_off: false,
             fuse_adjustment_roi: *FUSE_ADJUSTMENT_ROI,
             fuse_window_grades: false,
@@ -1346,16 +1350,22 @@ impl<'a> Renderer<'a> {
             self.job, ctx.comp_id.0, ctx.time.0, candidates - visible.len());
         let (below, visible) = visible.split_at(hidden);
         self.read_hidden(ctx, below);
-        if blank_start && self.draw_over_footage(ctx, canvas, visible) {
+        let drawn = if blank_start { self.draw_precomp_cover(ctx, visible, size) } else { None };
+        if let Some(cover) = drawn.as_ref().filter(|cover| cover.opaque) {
+            let (below, visible) = visible.split_at(cover.hidden);
+            self.read_hidden(ctx, below);
+            return self.draw_visible_with(ctx, canvas, visible, false, false, drawn.as_ref());
+        }
+        if blank_start && self.draw_over_footage(ctx, canvas, visible, drawn.as_ref()) {
             return;
         }
-        self.draw_visible(ctx, canvas, visible, blank && hidden == 0, blank_start && hidden == 0);
+        self.draw_visible_with(ctx, canvas, visible, blank && hidden == 0, blank_start && hidden == 0, drawn.as_ref());
     }
 
     /// Draw the footage that should hide the layers below it first, on a clear canvas. If each pixel
     /// has turned out opaque they are not needed. Otherwise (it could not be read, say) `canvas` stays
-    /// clear, and `false`.
-    fn draw_over_footage(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer]) -> bool {
+    /// clear, and `false`. `drawn`: a precomp above that footage whose picture is there already.
+    fn draw_over_footage(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], drawn: Option<&PrecompCover<'_>>) -> bool {
         let size = (canvas.width, canvas.height);
         let hidden = self.covered_by_footage(ctx, visible, size, false);
         if hidden == 0 {
@@ -1372,11 +1382,24 @@ impl<'a> Renderer<'a> {
         log::trace!(target: "effectcraft_cover", "cpu_footage job={:?} comp={} tick={} hidden={hidden}", self.job, ctx.comp_id.0, ctx.time.0);
         self.read_hidden(ctx, below);
         *canvas = own;
-        self.draw_visible(ctx, canvas, above, false, false);
+        self.draw_visible_with(ctx, canvas, above, false, false, drawn);
         true
     }
 
-    pub(crate) fn draw_visible(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], mut blank: bool, blank_start: bool) {
+    pub(crate) fn draw_visible(&self, ctx: &EvalCtx<'a>, canvas: &mut Canvas, visible: &[&'a Layer], blank: bool, blank_start: bool) {
+        self.draw_visible_with(ctx, canvas, visible, blank, blank_start, None);
+    }
+
+    /// [`Self::draw_visible`], with the picture of one of the layers `drawn` ahead of its turn.
+    fn draw_visible_with(
+        &self,
+        ctx: &EvalCtx<'a>,
+        canvas: &mut Canvas,
+        visible: &[&'a Layer],
+        mut blank: bool,
+        blank_start: bool,
+        drawn: Option<&PrecompCover<'_>>,
+    ) {
         let mut skip_adjustments = None;
         let mut previous_blur = None;
         let mut i = 0;
@@ -1411,12 +1434,14 @@ impl<'a> Renderer<'a> {
                 self.pipe.quantize(canvas.image());
                 blank = false;
             } else {
-                let changed = match self.collapsed(ctx, visible[i]) {
-                    Some(collapsed) => {
-                        previous_blur = None;
-                        self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank)
-                    }
-                    None => self.draw_layer_reusing(ctx, visible[i], canvas, blank, &mut previous_blur),
+                let changed = if let Some(cover) = drawn.filter(|cover| std::ptr::eq(cover.layer, visible[i])) {
+                    previous_blur = None;
+                    self.place_precomp_cover(ctx, cover, canvas, blank)
+                } else if let Some(collapsed) = self.collapsed(ctx, visible[i]) {
+                    previous_blur = None;
+                    self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank)
+                } else {
+                    self.draw_layer_reusing(ctx, visible[i], canvas, blank, &mut previous_blur)
                 };
                 i += 1;
                 // 8/16 bpc: the comp is an integer buffer after every layer (only the pixels the
