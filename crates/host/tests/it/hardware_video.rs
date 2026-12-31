@@ -781,7 +781,10 @@ fn native_refusal_uses_history(enabled: bool, streamed: bool) {
     // Make the reader cross its payload threshold without a 64 MiB fixture.
     let timing = run(&HardwareExporter::new(encoder), Some(1));
     assert_eq!(timing.encoder.contains("streamed complete video from disk"), streamed);
-    assert!(timing.encoder.contains("all encoder sessions are in use"), "{}", timing.encoder);
+    // A named adapter's receipt is sanitised (VideoAdapter::refusal): the
+    // helper's raw reply text must not leak into it, only the error code.
+    assert!(timing.encoder.contains("VAAPI refused (OutOfMemory)"), "{}", timing.encoder);
+    assert!(!timing.encoder.contains("all encoder sessions are in use"), "{}", timing.encoder);
     assert_eq!(timing.reused_frames, if enabled { FRAMES } else { 0 });
     assert_eq!(timing.movie.unwrap().choice == EncoderChoice::CachedVideo, enabled);
     assert!(std::fs::read(&path).unwrap() == reference);

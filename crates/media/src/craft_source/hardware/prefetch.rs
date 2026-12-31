@@ -109,6 +109,9 @@ mod tests {
         let picture = output::read(batch, &[1, 2, 3, 4, 5, 6][..]).unwrap().frames.pop().unwrap();
         let frame = Arc::new(picture.clone());
         let mut route = Route { frames: (0..4).map(|_| Arc::clone(&frame)).collect(), forward: true, used: 1, ..Route::default() };
+        // The route's four clones are the only extra owners: keeping `frame`
+        // alive would keep the planes alive past `route.clear()` below.
+        drop(frame);
         assert!(!route.record_hit(0));
         assert!(!route.record_hit(1));
         assert!(route.record_hit(2));
