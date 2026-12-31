@@ -1946,6 +1946,8 @@ mod tests {
         // Parameters are not evaluated for effects whose answer cannot depend on them
         // (evaluating them can run expressions).
         let (spec, _) = defaults("ec.blur.gaussian");
+        assert!(spec.skips_cover_for(|| panic!("params evaluated")));
+        let (spec, _) = defaults("ec.distort.twirl");
         assert!(!spec.skips_cover_for(|| panic!("params evaluated")));
         // Flag off (default in tests): the cover decision is unchanged.
         if !rect_cull_pointwise_enabled() {
