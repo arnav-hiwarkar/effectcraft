@@ -1778,6 +1778,11 @@ fn prepare_mux(job: &Cx, comp: &Comp, w: u32, h: u32, total: u64, window: crate:
     let cursor = span_start.to_units_floor(i64::from(sr));
     let samples = (span_end.to_units_floor(i64::from(sr)) - cursor).max(0) as u64;
     let with_audio = requested && samples > 0;
+    let mut window = window;
+    let keyint = job.output.keyint(rate.as_f64());
+    if with_audio && job.even_groups && even::takes(job.output, keyint) {
+        window.align_audio(keyint);
+    }
     let movie_ts = movie_clock(rate, with_audio.then_some(sr))?;
     // Silent ProRes has no track edit. Keep the original MOV header clock
     // when it represents the complete duration exactly. Sample timing always

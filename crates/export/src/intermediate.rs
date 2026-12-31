@@ -190,8 +190,8 @@ impl Movie {
     fn plain_footage(&self, job: &Job<'_>, comp: &Comp) -> bool {
         let mut expected = Comp::new(self.size.0, self.size.1, self.rate, comp.duration);
         expected.work_area = comp.work_area;
-        // Rebuild each layer against the same empty comp. Only its timing
-        // may differ. Check the entire tree, including all switches, IDs,
+        // Rebuild each layer against the same empty comp. Only timing
+        // and display names may differ. Check all switches, IDs,
         // effects, expressions and any future additions to the layer model.
         let mut project = Project::default();
         for layer in &comp.layers {
@@ -202,6 +202,9 @@ impl Movie {
             }
             project.next_id = layer.id.0;
             let mut plain = build::layer(&mut project, &expected, &layer.name, layer.source.clone(), self.size, None);
+            // build::layer uniquifies the layer name after naming the root
+            // group. Repeated clips can therefore have different display names.
+            plain.props.name.clone_from(&layer.props.name);
             plain.label = source.label;
             plain.start_time = layer.start_time;
             plain.in_point = layer.in_point;

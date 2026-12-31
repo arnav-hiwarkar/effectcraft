@@ -5061,7 +5061,7 @@ mod tests {
         assert!(line.contains("Later GPU fallback: 11 of 12 frames rendered on the CPU after the GPU became unavailable"), "{line}");
         // Lost while Auto measures: the job picks the CPU and the GPU's measured frames are dropped
         if let Some(measured) = measured {
-            assert!(measured.renderer.starts_with("Software Rendering (measured on the first frames"), "{}", measured.renderer);
+            assert!(measured.renderer.starts_with("Software Rendering (GPU unavailable after warm-up: GPU n/a, CPU "), "{}", measured.renderer);
             assert_eq!(measured.gpu_fallback_frames, 0, "{}", measured.summary());
         }
     }

@@ -94,12 +94,13 @@ fn export_bytes(format: OutputFormat, name: &str) -> Vec<u8> {
 #[test]
 fn h264_movie_bytes_are_pinned() {
     let data = export_bytes(OutputFormat::H264, "/out/pinned.mp4");
-    // The shared encoder revision includes craft-video's later motion-search work (four-axis
-    // sub-pel refinement and gating 16x8/8x16 searches on the 8x8 result). The app's encoder
-    // configuration and input path are unchanged, but its coded decisions and output bytes differ
-    // from the earlier craft-video pin. craft-video pins those decisions and checks bit-exact
-    // decoding against its reconstruction with FFmpeg/ffprobe oracles.
-    assert_eq!((data.len(), fnv1a(&data)), (102_462, 9_984_203_720_367_148_918), "H.264 MP4");
+    // Silent MP4 now uses the video clock for exact presentation edits. Restoring
+    // only mvhd's clock (30 -> 1000) and the mvhd, tkhd and elst durations
+    // (60 -> 2000) reproduces the previous whole-file pin 9_984_203_720_367_148_918.
+    let movie = craft_media::isobmff::open(data.as_slice()).unwrap();
+    assert_eq!(movie.timescale, movie.tracks[0].timescale);
+    assert_eq!(movie.duration, 2 * u64::from(movie.timescale));
+    assert_eq!((data.len(), fnv1a(&data)), (102_462, 16_214_678_652_996_600_188), "H.264 MP4");
 }
 
 #[test]
