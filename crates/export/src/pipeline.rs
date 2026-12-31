@@ -812,6 +812,9 @@ pub(crate) struct Cx<'a> {
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
     free: std::sync::OnceLock<Option<u64>>,
+    pub(crate) gop_memory: std::sync::OnceLock<Option<u64>>,
+    pub(crate) gop_small_cpu_decline: std::sync::OnceLock<()>,
+    pub(crate) gop_decoders: std::sync::OnceLock<Option<crate::gop::Decoders>>,
     /// Static eligibility only. Each GOP pass still checks the renderer and its own frame keys.
     gop_holds: std::sync::OnceLock<bool>,
     gop_spans: std::sync::OnceLock<Option<crate::cert::still::StillSpans<'a>>>,
@@ -1089,6 +1092,9 @@ impl<'a> Cx<'a> {
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             free: Default::default(),
+            gop_memory: Default::default(),
+            gop_small_cpu_decline: Default::default(),
+            gop_decoders: Default::default(),
             gop_holds: Default::default(),
             gop_spans: Default::default(),
             sparse_tiles: crate::switch::Exact::Tiles.on(),
@@ -1301,6 +1307,8 @@ impl<'a> Cx<'a> {
                 format!("AVC source passthrough ({method}): {copied} samples copied, 0 re-encoded")
             } else if let Some(method) = self.passed_through.get() {
                 format!("{}, intermediate passthrough ({method})", self.master_description())
+            } else if frames == 0 && self.hardware.get().is_none() && self.options.hardware.is_some_and(|hook| hook.requires_hardware_api()) {
+                format!("{}, hardware required, no encoder receipt", self.output.format.label())
             } else {
                 let mut label = describe_encoder(self.job.output, self.hardware.get());
                 if let Some(&copied) = self.linked_samples.get() {
@@ -2663,6 +2671,9 @@ impl<'a> Cx<'a> {
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
         let log = self.kept.get().map(|k| k.log());
         let mut r = self.renderer_on(on);
+        if let Some(Some(decoders)) = self.gop_decoders.get() {
+            r.footage = decoders.source(i, self.job.footage);
+        }
         r.reads = log.as_ref();
         let region = self.clip_output(&mut r);
         let draw = |t| self.render_at(&r, t, region.is_some());
@@ -3051,16 +3062,29 @@ impl<'a> Cx<'a> {
             && beside.0.as_ref().is_some_and(|pools| pools.encode.current_thread_index().is_none())
     }
 
+    #[cfg(test)]
+    fn send_planes(
+        &self,
+        comp: &Comp,
+        ks: &[u64],
+        held: &Held<Pixels>,
+        size: (u32, u32),
+        input: Input,
+        mut send: impl FnMut(u64, Arc<Pixels>) -> bool,
+    ) -> crate::Result<()> {
+        self.send_plane_runs(comp, ks, held, size, input, |run, picture| run.iter().all(|&k| send(k, Arc::clone(picture))))
+    }
+
     /// Steady-state RGB movie frames, with the same held poses as `shared`. Deliver
     /// each picture as soon as its map finishes, even when later maps are pending.
-    pub(crate) fn send_planes(
+    pub(crate) fn send_plane_runs(
         &self,
         comp: &Comp,
         ks: &[u64],
         held: &Held<Pixels>,
         (w, h): (u32, u32),
         input: Input,
-        mut send: impl FnMut(u64, Arc<Pixels>) -> bool,
+        mut send: impl FnMut(&[u64], &Arc<Pixels>) -> bool,
     ) -> crate::Result<()> {
         let source = self.plane_source(input).ok_or_else(|| crate::ExportError::Encode("unsupported packed input".into()))?;
         let on = crate::JobRenderer::Gpu;
@@ -3100,11 +3124,9 @@ impl<'a> Cx<'a> {
                     Ok(Arc::new(frame))
                 })?
             };
-            for k in run {
-                if !send(k, picture.clone()) {
-                    // The encoder's error is reported by the caller.
-                    return Ok(());
-                }
+            if !send(&run, &picture) {
+                // The encoder's error is reported by the caller.
+                return Ok(());
             }
             last = Some(Last { layout, picture, key, frame: end, files: None, proof: None });
         }
@@ -5792,6 +5814,25 @@ mod tests {
             .unwrap();
             assert_eq!(retried, [12, 13, 15]);
             maps.high.store(0, Ordering::Relaxed);
+        }
+
+        // Strict footage lets this static comp prove a hold. The next
+        // window must receive the very same picture, with its own indices.
+        {
+            let strict = Job { options: crate::JobOptions { strict_footage: true, renderer: Some(&shared), ..Default::default() }, ..job };
+            let stream = Cx::new(&strict);
+            let held = Held::new();
+            let mut sent = Vec::new();
+            for window in [[6, 7, 8], [9, 10, 11]] {
+                stream
+                    .send_plane_runs(comp, &window, &held, (16, 8), Input::Yuv420(Yuv420::default()), |indices, picture| {
+                        sent.push((indices.to_vec(), Arc::clone(picture)));
+                        true
+                    })
+                    .unwrap();
+            }
+            assert_eq!(sent.iter().map(|(indices, _)| indices.as_slice()).collect::<Vec<_>>(), [&[6, 7, 8][..], &[9, 10, 11][..]]);
+            assert!(Arc::ptr_eq(&sent[0].1, &sent[1].1));
         }
 
         // A resized lease failure must render and resize that picture on its

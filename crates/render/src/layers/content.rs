@@ -138,6 +138,9 @@ impl Renderer<'_> {
         // Sample order is part of the f32 result. Drop the source before
         // painting the next one, including when the plan was already painted.
         for sample in samples {
+            if self.abandoned() {
+                break;
+            }
             let b = self.authored(sample.render(self.cache_to_keep()));
             let m = Mat3::translate(vec2(off[0] - b.offset[0], off[1] - b.offset[1]));
             effectcraft_raster::accumulate_warp(&mut acc, &b.img, &m, Sampling::Bilinear, k);

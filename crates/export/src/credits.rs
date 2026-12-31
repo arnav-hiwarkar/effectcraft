@@ -4,6 +4,9 @@
 //! retires, including on cancellation. These counters measure estimates, not RSS.
 #![cfg(not(target_arch = "wasm32"))]
 
+#[cfg(feature = "pipeline-planner")]
+pub mod pipeline;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 

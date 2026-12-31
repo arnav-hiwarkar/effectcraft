@@ -25,6 +25,9 @@ mod placement;
 use placement::Placed;
 pub use placement::TextPlacement;
 
+#[cfg(feature = "text-atlas")]
+pub mod atlas;
+
 /// Evaluated per-character animation state (sums of every animator, weighted by selection).
 #[derive(Clone, Copy, Debug)]
 pub struct CharXf {
@@ -639,9 +642,13 @@ impl PlacedGlyph {
     }
     /// Whether [`Self::bold`] grows the outline as evenly in layer space as in character space:
     /// no bold, or a matrix that only rotates and scales uniformly.
-    fn bold_is_even(&self) -> bool {
+    fn bold_is_even(&self, guard: bool) -> bool {
         let [[a, b, _], [c, d, _], _] = self.m2().0;
         let n = a * a + b * b + c * c + d * d;
+        // An overflowing norm would turn the relative tolerance into infinity.
+        if guard && !n.is_finite() {
+            return false;
+        }
         self.bold == 0.0 || ((a * a + c * c - b * b - d * d).abs() <= 1e-9 * n && (a * b + c * d).abs() <= 1e-9 * n)
     }
 }
@@ -1223,11 +1230,13 @@ fn passes(geom: &TextGeom) -> Vec<Pass> {
     v
 }
 
+const MIN_GROWTH: f64 = 1e-9;
+
 /// Coverage of the outline grown by `d` on every side (shrunk when `d` is negative): the fill
 /// merged with, or cut by, a round stroke `2|d|` wide, which keeps the edges anti-aliased.
 fn grown_coverage(paths: &[BezPath], mm: &Mat3, w: u32, h: u32, d: f64) -> Mask {
     let mut cov = effectcraft_path::fill_coverage(paths, mm, w, h, FillRule::NonZero);
-    if d.abs() < 1e-9 {
+    if d.abs() < MIN_GROWTH {
         return cov;
     }
     let st = StrokeStyle { width: 2.0 * d.abs(), join: effectcraft_path::Join::Round, ..Default::default() };
@@ -1289,6 +1298,22 @@ fn blit(dst: &mut Image, src: &Image, at: [i64; 2], mode: BlendMode) {
     }
 }
 
+// A singleton grows in character space, a run in layer space. Keep both on the
+// same side of grown_coverage's cutoff, even under very small character scales.
+fn compatible_radii(q: &PlacedGlyph, g: &PlacedGlyph, guard: bool) -> bool {
+    let (a, b) = (q.bold_in_layer(), g.bold_in_layer());
+    let valid = |glyph: &PlacedGlyph, radius: f64| {
+        glyph.xf.opacity.is_finite()
+            && glyph.fill.into_iter().all(f32::is_finite)
+            && glyph.stroke_width.is_finite()
+            && glyph.bold >= 0.0
+            && (2.0 * glyph.bold).is_finite()
+            && (2.0 * radius).is_finite()
+            && (glyph.bold >= MIN_GROWTH) == (radius >= MIN_GROWTH)
+    };
+    (a - b).abs() < 1e-6 && (!guard || ((q.bold == 0.0) == (g.bold == 0.0) && (a >= MIN_GROWTH) == (b >= MIN_GROWTH) && valid(q, a) && valid(g, b)))
+}
+
 /// An opaque, unblurred fill pass: where such fills of one colour touch or overlap, compositing
 /// them one by one would let their anti-aliased edges show the background through.
 fn solid_fill(g: &PlacedGlyph, stroke: bool) -> bool {
@@ -1300,6 +1325,11 @@ fn solid_fill(g: &PlacedGlyph, stroke: bool) -> bool {
 /// crossbars of "ff") or overlap join without a seam (#415). Under an Inter-Character Blending
 /// mode other than Normal every character is still composited onto the others on its own.
 fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
+    static GUARD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GUARD_FILL_RUNS").is_some_and(|v| v == "1"));
+    runs_with_guard(geom, *GUARD)
+}
+
+fn runs_with_guard(geom: &TextGeom, guard: bool) -> Vec<(Vec<usize>, bool)> {
     let mut out: Vec<(Vec<usize>, bool)> = vec![];
     for (gi, stroke) in passes(geom) {
         let g = &geom.glyphs[gi];
@@ -1310,11 +1340,13 @@ fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
         // its own space only when the bold stays round there.
         if geom.blend == BlendMode::Normal
             && solid_fill(g, stroke)
-            && g.bold_is_even()
+            && g.bold_is_even(guard)
             && let Some((run, false)) = out.last_mut()
-            && run.last().is_some_and(|&p| {
+            // All passes share this layer's clip. The raster uses the first glyph's
+            // radius, so comparing only neighbours can accumulate error along a run.
+            && (if guard { run.first() } else { run.last() }).is_some_and(|&p| {
                 let q = &geom.glyphs[p];
-                solid_fill(q, false) && q.fill == g.fill && q.bold_is_even() && (q.bold_in_layer() - g.bold_in_layer()).abs() < 1e-6
+                solid_fill(q, false) && q.fill == g.fill && q.bold_is_even(guard) && compatible_radii(q, g, guard)
             })
         {
             run.push(gi);
@@ -1327,7 +1359,17 @@ fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
 
 /// Draw glyphs (paths mapped by `to_px` from layer space into `img`).
 fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Option<usize>, cache: Option<&crate::LayerCache>) {
-    let (w, h) = (img.width as i64, img.height as i64);
+    visit_passes(geom, [img.width, img.height], to_px, s, only, PassTarget::Paint(img, cache));
+}
+
+enum PassTarget<'a> {
+    Paint(&'a mut Image, Option<&'a crate::LayerCache>),
+    #[cfg(feature = "text-atlas")]
+    Atlas(&'a mut dyn FnMut(coverage::Raster<'_>, [i64; 2], [f32; 4], f64, [f64; 2]) -> bool),
+}
+
+fn visit_passes(geom: &TextGeom, size: [u32; 2], to_px: &Mat3, s: f64, only: Option<usize>, mut target: PassTarget<'_>) -> bool {
+    let [w, h] = size.map(i64::from);
     let runs = match only {
         Some(o) => character_passes(geom, o).into_iter().flatten().map(|(gi, st)| (vec![gi], st)).collect(),
         None => runs(geom),
@@ -1361,18 +1403,25 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             continue;
         }
-        let raster = coverage::Raster {
-            paths: &paths,
-            matrix: Mat3::translate(vec2(-rect[0] as f64, -rect[1] as f64)) * m,
-            size: [(rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32],
-            bold,
-            stroke: stroke.then_some((g.stroke_width, g.join)),
+        let matrix = Mat3::translate(vec2(-rect[0] as f64, -rect[1] as f64)) * m;
+        let size = [(rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32];
+        let raster = coverage::Raster { paths: &paths, matrix, size, bold, stroke: stroke.then_some((g.stroke_width, g.join)) };
+        let (img, cache) = match &mut target {
+            PassTarget::Paint(img, cache) => (&mut **img, *cache),
+            #[cfg(feature = "text-atlas")]
+            PassTarget::Atlas(visit) => {
+                if !visit(raster, [rect[0], rect[1]], if stroke { g.stroke } else { g.fill }, g.xf.opacity, blur) {
+                    return false;
+                }
+                continue;
+            }
         };
         let mask = raster.mask(cache);
         let mode = if only.is_some() { BlendMode::Normal } else { geom.blend };
         let col = if stroke { g.stroke } else { g.fill };
         paint_pass(img, [rect[0], rect[1]], mode, &mask, col, g.xf.opacity, blur);
     }
+    true
 }
 
 /// Buffer pixels kept around a clip (see [`raster_window`]).

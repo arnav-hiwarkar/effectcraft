@@ -1363,6 +1363,82 @@ fn touching_glyphs_join_without_a_seam() {
     assert!(multiply[3] < 0.9, "{multiply:?}");
 }
 
+fn fill_run_glyph(bold: f64) -> PlacedGlyph {
+    PlacedGlyph {
+        local: BezPath::new(),
+        m: Mat4::IDENTITY,
+        xf: CharXf::default(),
+        fill: [1.0; 4],
+        stroke: [0.0; 4],
+        stroke_width: 0.0,
+        join: effectcraft_path::Join::Miter,
+        bold,
+        apply_fill: true,
+        char_index: 0,
+        rest: [0.0; 2],
+    }
+}
+
+#[test]
+fn guarded_fill_runs_limit_drift_from_the_painted_radius() {
+    let step = 0.75e-6;
+    let glyphs = [1.0, 1.0 + step, 1.0 + 2.0 * step, 1.0 + 2.0 * step].map(fill_run_glyph).to_vec();
+    let geom = TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend: BlendMode::Normal };
+    assert_eq!(runs_with_guard(&geom, false).len(), 1);
+    assert_eq!(runs_with_guard(&geom, true), vec![(vec![0, 1], false), (vec![2, 3], false)]);
+}
+
+#[test]
+fn guarded_fill_runs_preserve_growth_across_character_scales() {
+    let mut scaled = fill_run_glyph(1.0);
+    scaled.m = Mat4::scale(vec3(0.5e-9, 0.5e-9, 1.0));
+    let mut geom = TextGeom { doc: TextDoc::default(), glyphs: vec![scaled, fill_run_glyph(1e-9)], fill_stroke: 0, blend: BlendMode::Normal };
+    // The first glyph would suppress the second glyph's growth in layer space.
+    assert_eq!(runs_with_guard(&geom, false).len(), 1);
+    assert_eq!(runs_with_guard(&geom, true).len(), 2);
+    geom.glyphs[0] = fill_run_glyph(0.5e-9);
+    assert_eq!(runs_with_guard(&geom, true).len(), 2);
+    geom.glyphs[0] = fill_run_glyph(1.0);
+    geom.glyphs[0].m = Mat4::scale(vec3(2e-9, 2e-9, 1.0));
+    assert_eq!(runs_with_guard(&geom, true).len(), 1);
+}
+
+#[test]
+fn guarded_fill_runs_isolate_invalid_glyphs_on_either_side() {
+    let mut geom = TextGeom {
+        doc: TextDoc::default(),
+        glyphs: vec![fill_run_glyph(1.0), fill_run_glyph(1.0), fill_run_glyph(1.0)],
+        fill_stroke: 0,
+        blend: BlendMode::Normal,
+    };
+    geom.glyphs[1].xf.opacity = f64::INFINITY;
+    assert_eq!(runs_with_guard(&geom, true).len(), 3);
+    // Unit determinant, but squaring the horizontal scale overflows the evenness test.
+    geom.glyphs[1] = fill_run_glyph(1.0);
+    geom.glyphs[1].m = Mat4::scale(vec3(1e160, 1e-160, 1.0));
+    assert_eq!(runs_with_guard(&geom, true).len(), 3);
+}
+
+#[test]
+fn guarded_fill_runs_break_at_paint_and_blend_boundaries() {
+    let mut geom = TextGeom { doc: TextDoc::default(), glyphs: vec![fill_run_glyph(0.0), fill_run_glyph(0.0)], fill_stroke: 0, blend: BlendMode::Normal };
+    assert_eq!(runs_with_guard(&geom, true).len(), 1);
+    geom.blend = BlendMode::Multiply;
+    assert_eq!(runs_with_guard(&geom, true).len(), 2);
+    geom.blend = BlendMode::Normal;
+    for change in ["color", "opacity", "blur", "bold"] {
+        let mut glyph = fill_run_glyph(0.0);
+        match change {
+            "color" => glyph.fill[0] = 0.0,
+            "opacity" => glyph.xf.opacity = 50.0,
+            "blur" => glyph.xf.blur[0] = 1.0,
+            _ => glyph.bold = 0.5e-6,
+        }
+        geom.glyphs[1] = glyph;
+        assert_eq!(runs_with_guard(&geom, true).len(), 2, "{change}");
+    }
+}
+
 /// #1676: Faux Bold, and the synthetic bold of a style the family has no face for, are drawn.
 #[test]
 fn faux_bold_and_synthetic_bold_thicken_the_glyphs() {

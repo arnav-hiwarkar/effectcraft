@@ -1,6 +1,10 @@
 //! Host memory for export batches. A GPU render cap alone doesn't limit the
 //! completed images waiting for conversion or the next batch beside the encoder.
 
+mod governor;
+#[cfg(target_os = "linux")]
+mod strict;
+
 use std::sync::{Mutex, PoisonError};
 
 use effectcraft_project::Comp;
@@ -24,6 +28,7 @@ pub(super) fn reserved_bytes() -> u128 {
 pub(crate) struct Window<'a> {
     reserved: &'a Mutex<u128>,
     bytes: u128,
+    shared_excess_at_admission: u128,
     pub frames: u64,
     group: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -32,7 +37,17 @@ pub(crate) struct Window<'a> {
     unfunded: Option<credits::Unfunded>,
 }
 
+pub(crate) fn next_group_end(start: u64, total: u64, group: u64) -> Option<u64> {
+    (start < total).then(|| start.saturating_add(group - start % group).min(total))
+}
+
 impl Window<'_> {
+    // Prior windows may already exceed this job's ceiling. Only a forced
+    // single frame can add excess, and stage credits cannot shrink it further.
+    fn progress_overrun_bytes(&self) -> u128 {
+        self.shared_excess_at_admission.min(self.bytes)
+    }
+
     pub fn limited(&self) -> bool {
         self.frames < self.group
     }
@@ -46,7 +61,7 @@ impl Window<'_> {
 
     /// The next boundary after frame `start` ([`Window::ends_group`]); `None` at the end.
     pub fn next_end(&self, start: u64, total: u64) -> Option<u64> {
-        (start < total).then(|| ((start / self.group + 1) * self.group).min(total))
+        next_group_end(start, total, self.group)
     }
 
     /// Last complete mix boundary at or before `end`, including a short final group.
@@ -108,6 +123,8 @@ fn reserve(reserved: &Mutex<u128>, limit: u64, frame: u64, requested: u64, movie
     Window {
         reserved,
         bytes,
+        // Snapshot before another job can release its reservation.
+        shared_excess_at_admission: used.saturating_sub(u128::from(limit)),
         frames,
         group: requested,
         #[cfg(not(target_arch = "wasm32"))]
@@ -215,15 +232,24 @@ fn frame_cost<'a>(comp: &Comp, settings: &RenderSettings, output: &'a OutputModu
     }
 }
 
-pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
+#[cfg(target_os = "linux")]
+pub(super) fn strict_enabled() -> bool {
+    std::env::var_os("EFFECTCRAFT_EXPORT_STRICT_WINDOW").is_some_and(|v| v == "1")
+}
+
+pub(crate) fn vp9_screen_enabled() -> bool {
+    !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_VP9_SCREEN").is_some_and(|v| v == "1")
+}
+
+pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> crate::Result<Window<'static>> {
     admit_cost(job, comp, total, false)
 }
 
-pub(crate) fn admit_remux(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
+pub(crate) fn admit_remux(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> crate::Result<Window<'static>> {
     admit_cost(job, comp, total, true)
 }
 
-fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Window<'static> {
+fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> crate::Result<Window<'static>> {
     let cost = FrameCost { remux, ..frame_cost(comp, job.settings, job.output) };
     let frame = cost.legacy();
     let requested = rayon::current_num_threads().clamp(2, 16) as u64;
@@ -236,18 +262,74 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     } else {
         requested
     };
-    // A system query can start a subprocess. A single frame must run anyway.
-    let free = if requested > 1 && !cost.remux { job.free_memory() } else { None };
+    #[cfg(target_os = "linux")]
+    let strict = strict_enabled();
+    #[cfg(target_os = "linux")]
+    if strict && (!crate::peak::installed() || vp9_screen_enabled()) {
+        return Err(crate::ExportError::Unsupported("Strict export windows require the Linux peak guard and VP9 screen mode disabled".into()));
+    }
+    // Legacy single-frame and remux jobs always progress. Strict jobs
+    // must check available memory even for their smallest reservation.
+    let query = requested > 1 && !cost.remux;
+    #[cfg(target_os = "linux")]
+    let query = query || strict;
+    let free = if query { job.free_memory() } else { None };
     // Free RAM already excludes resident caches. Leave half for their growth
     // and unmeasured allocations. Respect a smaller session budget too.
-    let budget = effectcraft_render::memory::Accountant::global().budget() as u64;
-    let limit = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2).min(budget);
+    let accountant = effectcraft_render::memory::Accountant::global();
+    let budget = accountant.budget() as u64;
+    let available = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2);
+    let limit = available.min(budget);
+    #[cfg(target_os = "linux")]
+    if strict {
+        crate::peak::enforce_at(crate::peak::Checkpoint::Admission)?;
+    }
     #[cfg(target_os = "linux")]
     let limit = crate::peak::batch_budget(limit);
+    #[cfg(target_os = "linux")]
+    if strict {
+        let session = if budget == usize::MAX as u64 { budget } else { budget.saturating_sub(accountant.total() as u64) };
+        let window = strict::reserve(&RESERVED, &credits::SHARED, &cost, requested, limit.min(session), limit as usize)
+            .ok_or_else(|| crate::ExportError::Unsupported("Strict export window could not reserve a complete frame before dispatch".into()))?;
+        // A reuse holder could have registered between census and grant.
+        // Check again after publishing our window, outside both locks.
+        if budget != usize::MAX as u64 && reserved_bytes() > u128::from(budget.saturating_sub(accountant.total() as u64)) {
+            return Err(crate::ExportError::Unsupported("Strict export window lost session headroom before dispatch".into()));
+        }
+        log::info!(target: "effectcraft_export", "{}: strict reservation {} bytes for {} of {requested} frames", job.options.label, window.bytes, window.frames);
+        return Ok(window);
+    }
+    // Retained caches may already own stage credits. Debit only RESERVED,
+    // sampling before its lock, and keep the original stage ceiling.
+    let flag = (!cfg!(target_arch = "wasm32")).then(|| std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR")).flatten();
+    let enabled = flag.as_deref() == Some(std::ffi::OsStr::new("1"));
+    let decline = enabled.then(|| governor::decline(cost.remux, requested, budget)).flatten();
+    let shared = if let Some(reason) = decline {
+        log::info!(target: "effectcraft_export", "{}: memory governor declined for {reason}", job.options.label);
+        limit
+    } else {
+        let shared = governor::limit(flag.as_deref(), limit, budget, || accountant.total() as u64);
+        if shared < limit {
+            log::info!(target: "effectcraft_export", "{}: memory governor reduced shared bytes from {limit} to {shared}", job.options.label);
+        } else if enabled {
+            // Count successful samples even when another ceiling already binds.
+            log::info!(target: "effectcraft_export", "{}: memory governor sampled caches, shared bytes unchanged at {limit}", job.options.label);
+        }
+        shared
+    };
     // A remux needs one packet slot, but the audio mix and progress clock
     // must still use the original group even under memory pressure.
     let window =
-        if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, limit, frame, requested, job.output.format.is_movie()) };
+        if cost.remux { reserve_remux(&RESERVED, frame, requested) } else { reserve(&RESERVED, shared, frame, requested, job.output.format.is_movie()) };
+    if enabled && decline.is_none() && window.progress_overrun_bytes() > 0 {
+        log::info!(
+            target: "effectcraft_export",
+            "{}: memory governor used one-frame progress exception ({frame} estimated bytes exceed remaining shared room by {} bytes), total excess at admission {} bytes",
+            job.options.label,
+            window.progress_overrun_bytes(),
+            window.shared_excess_at_admission
+        );
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let window = if credits::enabled() {
         let window = window.with_credits(&credits::SHARED, &cost, limit as usize);
@@ -259,9 +341,9 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
         window
     };
     if !cost.remux && window.limited() {
-        log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {limit} shared bytes)", job.options.label, window.frames);
+        log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {shared} shared bytes)", job.options.label, window.frames);
     }
-    window
+    Ok(window)
 }
 
 #[cfg(test)]
@@ -371,6 +453,24 @@ mod tests {
         drop(held);
         assert_eq!(POOL.receipt().live, 0);
         assert_eq!(POOL.receipt().unfunded, 0);
+    }
+
+    #[test]
+    fn progress_exception_distinguishes_exact_fit_from_a_forced_frame() {
+        let used = Mutex::new(0);
+        let other = reserve(&used, 80, 30, 2, false);
+        let exact = reserve(&used, 80, 20, 4, true);
+        assert_eq!(exact.frames, 1);
+        assert_eq!(exact.progress_overrun_bytes(), 0);
+        drop(exact);
+
+        let forced = reserve(&used, 80, 21, 4, true);
+        let beyond = reserve(&used, 80, u64::MAX, 4, false);
+        drop(other);
+        assert_eq!(forced.frames, 1);
+        assert_eq!(forced.progress_overrun_bytes(), 1);
+        assert_eq!(beyond.progress_overrun_bytes(), beyond.bytes);
+        assert_eq!(beyond.shared_excess_at_admission, forced.progress_overrun_bytes() + beyond.bytes);
     }
 
     #[test]

@@ -124,6 +124,18 @@ or an expression on either panel declines the cut. Compare
 on the same sequence, including a one-column reveal. Check RGBA against
 a fresh full draw and measure untraced export time through close.
 
+`EFFECTCRAFT_PRECOMP_COVER=1` makes a CPU export draw a plain 2D precomp
+that spans the frame before the layers below it, and leave those out if
+each pixel is opaque. If not, the same picture is placed in its usual
+turn. The trace has one `cpu_precomp_cover` record per picture drawn
+ahead, with `outcome=opaque` or `not_opaque` and the number of layers
+hidden, which `cpu_cover.hidden_layers` does not include. Read them from
+the raw trace: the census reports do not add them up. Damage windows,
+32 bpc, linear blending, collapsed or resampled precomps and those with an
+expression or plug-in inside are not tried and leave no record. A backdrop
+prepared for a batch of frames bypasses the check. No speedup has been
+measured.
+
 ## H92 wall split and H97 encode screen
 
 With a current capture, `stages.wall_ns` partitions elapsed time through

@@ -1056,3 +1056,49 @@ fn sealed_track_requires_commit_and_records_actual_provider_fallback() {
     assert!(matches!(block_on(SealedAvcTrack::render(forced, 1 << 20, &mut |_| true)), Err(ExportError::Encode(_))));
     assert_eq!(std::fs::read(dest).unwrap(), b"previous");
 }
+
+#[cfg(feature = "sealed-track")]
+#[test]
+fn abandoned_sealed_track_never_publishes_and_allows_a_fresh_capture() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use effectcraft_export::{Progress, SealedAvcTrack};
+
+    let pool = MediaPool::new();
+    let (p, id) = crate::support::project(None);
+    let settings = RenderSettings::default();
+    let output = OutputModule { audio: AudioOutput::Off, h264_preset: H264Preset::Balanced, ..OutputModule::for_format(OutputFormat::H264) };
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("previous.mp4");
+    std::fs::write(&dest, b"previous").unwrap();
+    let make = || job(&p, id, &pool, &settings, &output, dest.to_str().unwrap());
+    let check_private = || {
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    };
+
+    let stop = AtomicBool::new(true);
+    let mut pending = make();
+    pending.options.stop = Some(&stop);
+    let early = block_on(SealedAvcTrack::render(pending, 1 << 20, &mut |_| panic!("abandoned before admission")));
+    assert!(matches!(early, Err(ExportError::Cancelled)));
+    check_private();
+
+    // Revoke the host grant at final progress without vetoing the callback.
+    stop.store(false, Ordering::Relaxed);
+    let mut running = make();
+    running.options.stop = Some(&stop);
+    let late = block_on(SealedAvcTrack::render(running, 1 << 20, &mut |progress: &Progress| {
+        if progress.done == progress.total {
+            stop.store(true, Ordering::Relaxed);
+        }
+        true
+    }));
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(matches!(late, Err(ExportError::Cancelled)));
+    check_private();
+
+    let fresh = block_on(SealedAvcTrack::render(make(), 1 << 20, &mut |_| true)).unwrap();
+    assert!(!fresh.bytes().is_empty());
+    check_private();
+}

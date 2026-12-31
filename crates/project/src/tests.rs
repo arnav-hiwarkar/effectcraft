@@ -899,6 +899,36 @@ fn dirty_spans_match_layers_across_stack_edits() {
 }
 
 #[test]
+fn swarm_preview_reorder_dirties_only_the_overlap() {
+    use crate::swarm_preview::SwarmPreviewConfig;
+    let (mut p, id) = project_with_layer();
+    let mut second = p.comp(id).unwrap().layers[0].clone();
+    second.id = crate::LayerId(p.alloc());
+    let (split, end) = (Tick::from_seconds_f64(4.0), second.out_point);
+    second.in_point = split;
+    let c = p.comp_mut(id).unwrap();
+    c.shutter_angle = 0.0;
+    c.shutter_phase = 0.0;
+    c.layers[0].out_point = split;
+    c.layers.push(second);
+    let on = SwarmPreviewConfig { enabled: true, ..SwarmPreviewConfig::default() };
+    let spans = |q: &Project, cfg: &SwarmPreviewConfig| q.comp(id).unwrap().changed_spans_cfg(p.comp(id).unwrap(), false, &|_| false, false, &[], cfg, &[]);
+    // Non-overlapping swap: nothing either layer draws can change.
+    let mut q = p.clone();
+    q.comp_mut(id).unwrap().layers.swap(0, 1);
+    assert_eq!(spans(&q, &on), Some(vec![]), "kept: the swap crosses no shared frame");
+    assert_eq!(spans(&q, &SwarmPreviewConfig::default()), None, "flag off: whole-comp invalidation, as before");
+    // Overlapping swap: only the overlap is dirty.
+    let mut p2 = p.clone();
+    p2.comp_mut(id).unwrap().layers[1].in_point = Tick::from_seconds_f64(2.0);
+    let mut q2 = p2.clone();
+    q2.comp_mut(id).unwrap().layers.swap(0, 1);
+    let got = q2.comp(id).unwrap().changed_spans_cfg(p2.comp(id).unwrap(), false, &|_| false, false, &[], &on, &[]);
+    assert_eq!(got, Some(vec![(Tick::from_seconds_f64(2.0), split)]), "dirty only where both are active");
+    let _ = end;
+}
+
+#[test]
 fn dirty_spans_reach_shared_children_and_matte_users() {
     use crate::{LayerId, MatteKind, TrackMatte};
     let (mut p, id) = project_with_layer();

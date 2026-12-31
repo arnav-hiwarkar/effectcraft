@@ -184,7 +184,7 @@ impl Renderer<'_> {
             }
         }
         let canvas = match self.artifact(ctx, &p.artifact)? {
-            CachedPixels::Glyph(_) => return None,
+            CachedPixels::Glyph(_) | CachedPixels::Pcm(_) => return None,
             CachedPixels::Layer(buf) => Canvas::of(Arc::unwrap_or_clone(buf).img),
             CachedPixels::Backdrop(px) => {
                 let (w, h) = crate::frame_size(ctx.comp.width, ctx.comp.height, self.opts.scale);

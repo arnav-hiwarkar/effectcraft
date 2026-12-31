@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use crate::{DrainReceipt, I420, Install, Packet, Request, invalid, packets, process, run};
 
 /// Borrowed for one producer call. Overwrite every sample, including on reuse.
-/// Tight, planar, progressive limited-range BT.709, eight bits per sample.
+/// Tight, planar, progressive limited range. Tiered SVT uses its requested sample layout.
 pub struct PlanesMut<'a> {
     pub y: &'a mut [u8],
     pub u: &'a mut [u8],
@@ -56,8 +56,7 @@ impl Slots {
             return Err(invalid("packed FFmpeg input needs the owned picture API"));
         }
         // Request validation bounds all arithmetic even on 32-bit targets.
-        let pixels = (request.width * request.height) as usize;
-        let chroma = request.chroma_samples();
+        let [pixels, chroma, _] = request.plane_bytes();
         let slots = request.frames.min(2) as usize;
         if slots * (pixels + 2 * chroma) > budget {
             return Err(invalid("I420 slots exceed input byte budget"));

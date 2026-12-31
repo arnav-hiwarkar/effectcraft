@@ -5,7 +5,7 @@
 use craft_media::ByteSource;
 use craft_media::isobmff::{CodecConfig, Mp4File};
 
-use super::{Batch, Codec, Format, INPUT_LIMIT, MAX_FRAMES, Route, Track, Transfer, WINDOW_LIMIT};
+use super::{Batch, Codec, FRAGMENT_LIMIT, Format, MAX_FRAMES, Route, Track, Transfer, WINDOW_LIMIT};
 
 const MAGIC: &[u8; 8] = b"ECVTDEC1";
 
@@ -89,7 +89,7 @@ pub(super) fn input(batch: Batch, file: &Mp4File, source: &dyn ByteSource, index
     };
     let mut out = header(batch, &sets)?;
     batch.samples(file, source, index, |data, _| unit(&mut out, data))?;
-    (out.len() <= INPUT_LIMIT + (1 << 20)).then_some(out)
+    (out.len() <= FRAGMENT_LIMIT).then_some(out)
 }
 
 fn header(batch: Batch, sets: &[&[u8]]) -> Option<Vec<u8>> {

@@ -126,7 +126,7 @@ pub use vr::eyes as vr_eyes;
 // effectcraft-gpu fx_noise.
 pub use generate::LATTICE_COORDINATE_MAX;
 pub use keying2::{InnerOuterPlan, inner_outer_plan};
-pub use noise::remove_grain_level;
+pub use noise::{remove_grain_level, remove_grain_level_lazy};
 pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, noise_offset_px, sub_scaling_ratio};
 pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
 pub use textfx::{TextLayer, text_layer, text_layer_window};

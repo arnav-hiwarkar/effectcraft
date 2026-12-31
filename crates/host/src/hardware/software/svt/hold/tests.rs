@@ -205,7 +205,7 @@ fn static_reads_reach_the_peer_before_any_release_and_still_require_an_ordered_t
             cfg.keyint = 5;
             cfg.rate = av1::RateControl::ConstantQ(80);
             let mut encoder = av1::Encoder::new(cfg).unwrap();
-            let picture = av1::Frame { y: &Y, u: &U, v: &V, y_stride: 64, uv_stride: 32 };
+            let picture = av1::Frame { y: &Y.map(u16::from), u: &U.map(u16::from), v: &V.map(u16::from), y_stride: 64, uv_stride: 32 };
             for i in 0u32..5 {
                 let index = if wrong_release && i == 3 { 4 } else { i };
                 wire.write_all(&0u32.to_le_bytes())?;

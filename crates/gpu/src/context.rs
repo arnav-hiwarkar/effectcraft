@@ -333,6 +333,14 @@ pub(crate) struct Transfers {
     float_payload: std::sync::atomic::AtomicU64,
     float_map_bytes: std::sync::atomic::AtomicU64,
     frame_payload: std::sync::atomic::AtomicU64,
+    pub(crate) batch_passes: std::sync::atomic::AtomicU64,
+    pub(crate) batch_hazards: std::sync::atomic::AtomicU64,
+    pub(crate) batch_capacity: std::sync::atomic::AtomicU64,
+    pub(crate) batch_ends: std::sync::atomic::AtomicU64,
+    pub(crate) grain_inputs: std::sync::atomic::AtomicU64,
+    pub(crate) grain_hits: std::sync::atomic::AtomicU64,
+    pub(crate) grain_fallbacks: std::sync::atomic::AtomicU64,
+    pub(crate) grain_declines: std::sync::atomic::AtomicU64,
 }
 
 /// A snapshot of [`GpuContext::transfer_stats`].
@@ -349,6 +357,22 @@ pub struct TransferStats {
     pub float_map_bytes: u64,
     /// Active subset returned by top-level synchronous Gpu::render calls.
     pub frame_payload: u64,
+    /// Pointwise steps in opt-in fused dispatches.
+    pub batch_passes: u64,
+    /// Fused runs flushed before an incompatible effect.
+    pub batch_hazards: u64,
+    /// Fused runs flushed at capacity with more steps pending.
+    pub batch_capacity: u64,
+    /// Fused runs ending at the last step.
+    pub batch_ends: u64,
+    /// Remove Grain analyses supplied with exact upload pixels (history still takes precedence).
+    pub grain_inputs: u64,
+    /// Historical samples resolved by the lazy path without an upload buffer.
+    pub grain_hits: u64,
+    /// Current image downloads on opt-in paths without an applicable upload or history hit.
+    pub grain_fallbacks: u64,
+    /// Opt-in samples that needed a current image but could not download it.
+    pub grain_declines: u64,
 }
 
 /// `WGPU_ADAPTER_NAME` trimmed; empty or whitespace-only counts as unset (an empty
@@ -895,6 +919,11 @@ pub struct GpuContext {
     pub(crate) transfers: Transfers,
     pub(crate) placement: crate::placement::Placement,
     pub(crate) equalize_input: bool,
+    pub(crate) grain_input: bool,
+    pub(crate) auto_grade_input: bool,
+    pub(crate) pass_batch: bool,
+    /// Compand / tone-map the finished canvas here instead of on the CPU (opt-in trial).
+    pub(crate) hdr_output: bool,
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
@@ -1073,7 +1102,7 @@ impl GpuContext {
         Ok(ctx)
     }
 
-    fn compositor(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
+    pub(crate) fn compositor(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Result<GpuContext, String> {
         let info = adapter.get_info();
         let median_kernel = crate::fx_noise::MedianKernel::for_adapter(info.backend, info.device_type);
         #[cfg(test)]
@@ -1236,7 +1265,11 @@ impl GpuContext {
             pictures: Default::default(),
             upload_staging: crate::upload::Staging::new(plan_limits),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
+            grain_input: std::env::var_os("EFFECTCRAFT_GPU_GRAIN_INPUT").is_some_and(|v| v == "1"),
+            auto_grade_input: std::env::var_os("EFFECTCRAFT_GPU_AUTO_GRADE_INPUT").is_some_and(|v| v == "1"),
             equalize_input: std::env::var_os("EFFECTCRAFT_GPU_EQUALIZE_INPUT").is_some_and(|v| v == "1"),
+            pass_batch: std::env::var_os("EFFECTCRAFT_GPU_PASS_BATCH").is_some_and(|v| v == "1"),
+            hdr_output: std::env::var_os("EFFECTCRAFT_GPU_HDR_OUTPUT").is_some_and(|v| v == "1"),
             upload_full_warned: Default::default(),
             pool,
             staging: Default::default(),
@@ -1490,8 +1523,11 @@ impl GpuContext {
             return;
         }
         map_for_read(buffer, ticket, move |b, mapping| {
-            let result =
-                b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| crate::readback::packed(&view, row, stride, height));
+            let result = b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| {
+                #[cfg(feature = "readback-counters")]
+                crate::readback_counters::record(view.len());
+                crate::readback::packed(&view, row, stride, height)
+            });
             mapping.unmap(|| b.unmap());
             result
         });
@@ -1554,7 +1590,10 @@ impl GpuContext {
     pub(crate) fn queued_view(&self, map: &QueuedMap) -> Result<wgpu::BufferView, String> {
         map.ticket.begin_wait();
         self.wait_mapped(&map.rx)??;
-        self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))
+        let view = self.readbacks.run_device(|| map.buffer.get_mapped_range(..))?.map_err(|e| format!("GPU mapped range: {e}"))?;
+        #[cfg(feature = "readback-counters")]
+        crate::readback_counters::record(view.len());
+        Ok(view)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1819,10 +1858,14 @@ impl GpuContext {
     /// without opening a second device on `llvmpipe`).
     #[cfg(test)]
     pub(crate) fn without_kernel(&self, entry: &'static str) -> GpuContext {
-        let mut pipelines = self.pipelines.clone();
-        let mut unavailable = self.unavailable.clone();
-        let mut effect_pipelines = self.effect_pipelines.clone();
-        Self::drop_from(&mut pipelines, &mut unavailable, &mut effect_pipelines, entry);
+        let mut ctx = self.test_context();
+        ctx.drop_kernel(entry);
+        ctx
+    }
+
+    /// Share the device and pipelines while isolating flags, caches and counters.
+    #[cfg(test)]
+    pub(crate) fn test_context(&self) -> GpuContext {
         GpuContext {
             device: self.device.clone(),
             queue: self.queue.clone(),
@@ -1836,9 +1879,9 @@ impl GpuContext {
             modules: self.modules.clone(),
             layout: self.layout.clone(),
             layout_ext: self.layout_ext.clone(),
-            pipelines,
-            unavailable,
-            effect_pipelines,
+            pipelines: self.pipelines.clone(),
+            unavailable: self.unavailable.clone(),
+            effect_pipelines: self.effect_pipelines.clone(),
             display: self.display.clone(),
             dummy_tex: self.dummy_tex.clone(),
             dummy: self.dummy.clone(),
@@ -1853,7 +1896,11 @@ impl GpuContext {
             staging: Default::default(),
             transfers: Default::default(),
             placement: Default::default(),
+            grain_input: self.grain_input,
+            auto_grade_input: self.auto_grade_input,
             equalize_input: self.equalize_input,
+            pass_batch: self.pass_batch,
+            hdr_output: self.hdr_output,
             ahead: Default::default(),
             damage: None,
             damage_export_only: false,
@@ -1981,6 +2028,14 @@ impl GpuContext {
             float_payload: t.float_payload.load(Relaxed),
             float_map_bytes: t.float_map_bytes.load(Relaxed),
             frame_payload: t.frame_payload.load(Relaxed),
+            batch_passes: t.batch_passes.load(Relaxed),
+            batch_hazards: t.batch_hazards.load(Relaxed),
+            batch_capacity: t.batch_capacity.load(Relaxed),
+            batch_ends: t.batch_ends.load(Relaxed),
+            grain_inputs: t.grain_inputs.load(Relaxed),
+            grain_hits: t.grain_hits.load(Relaxed),
+            grain_fallbacks: t.grain_fallbacks.load(Relaxed),
+            grain_declines: t.grain_declines.load(Relaxed),
         }
     }
 

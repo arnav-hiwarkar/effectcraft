@@ -23,6 +23,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::eval::EvalCtx;
+use crate::raster_census::{self, Kind};
 
 #[derive(Clone, Debug)]
 enum Paint {
@@ -660,10 +661,24 @@ fn paint(img: &mut Image, r: PxRect, cov: &Mask, opacity: f32, blend: BlendMode,
     }
 }
 
+/// The buffer matrix shifted so that the pixel rectangle starts at 0,0.
+fn patch_matrix(m: &Mat3, r: PxRect) -> Mat3 {
+    Mat3::translate(vec2(-(r.x0 as f64), -(r.y0 as f64))) * *m
+}
+
+/// Tell the opt-in raster census about a painted draw (hit tests are not counted). The colour
+/// is left out: it does not change the coverage.
+fn census(d: &Draw, paths: &[BezPath], m: &Mat3, r: PxRect) {
+    let (rule, stroke) = match &d.paint {
+        Paint::Fill { rule, .. } | Paint::Gradient { rule, stroke: None, .. } => (Some(rule), None),
+        Paint::Stroke { style, .. } | Paint::Gradient { stroke: Some(style), .. } => (None, Some((style, d.xf.mean_scale()))),
+    };
+    raster_census::record(Kind::Shape, &(paths, rule, stroke), &patch_matrix(m, r), &(), [r.w, r.h]);
+}
+
 /// Coverage of one draw inside its pixel rectangle.
 fn draw_coverage(d: &Draw, paths: &[BezPath], m: &Mat3, r: PxRect) -> Mask {
-    // Rasterise into a small mask: shift the buffer matrix so the rectangle starts at 0,0.
-    let sub = Mat3::translate(vec2(-(r.x0 as f64), -(r.y0 as f64))) * *m;
+    let sub = patch_matrix(m, r);
     let stroke = |style: &StrokeStyle| {
         // Strokes scale with their group transform.
         let mut st = style.clone();
@@ -838,7 +853,13 @@ impl crate::layers::content::Artwork for Resolved {
                 px += jobs[j].2.w as usize * jobs[j].2.h as usize;
                 j += 1;
             }
-            let covs: Vec<Mask> = jobs[i..j].par_iter().map(|(d, paths, r)| draw_coverage(d, paths, &m, *r)).collect();
+            let covs: Vec<Mask> = jobs[i..j]
+                .par_iter()
+                .map(|(d, paths, r)| {
+                    census(d, paths, &m, *r);
+                    draw_coverage(d, paths, &m, *r)
+                })
+                .collect();
             for ((d, _, r), cov) in jobs[i..j].iter().zip(&covs) {
                 match &d.paint {
                     Paint::Fill { color, .. } | Paint::Stroke { color, .. } => paint(&mut img, *r, cov, d.opacity, d.blend, |_, _| *color),

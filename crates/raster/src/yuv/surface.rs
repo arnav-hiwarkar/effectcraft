@@ -2,6 +2,8 @@
 //! No codec padding or field conversion. The caller owns negotiation and submission.
 
 mod bytes;
+#[cfg(feature = "fp16-surface")]
+pub mod fp16;
 pub use bytes::{rgba8_pair, rgba8_pair_over};
 
 use crate::{Image, Px};

@@ -2,6 +2,8 @@
 //! Every input to a warp must match, including the immutable source allocation.
 //! A cache miss costs work, never a guess based on time, layer ID or pixel probes.
 
+mod counters;
+
 use std::sync::{Arc, Weak};
 
 use effectcraft_color::BlendMode;
@@ -426,11 +428,20 @@ fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sou
     let previous = previous.filter(|f| (f.image.width, f.image.height) == size && f.image.levels == levels);
     let cols = w.div_ceil(SIDE);
     let total = cols * h.div_ceil(SIDE);
+    let layers = stack.len();
+    let report = |active, routed| {
+        if root && log::log_enabled!(target: "effectcraft_gpu_roi", log::Level::Trace) {
+            let counters::Counters { reused_tiles, roi_saved, culled, scheduled } = counters::Counters::new(total, active, layers, routed);
+            log::trace!(target: "effectcraft_gpu_roi",
+                "plan {w}x{h} layers={layers} tiles={total} active={active} reused_tiles={reused_tiles} roi_saved={roi_saved} culled={culled} scheduled={scheduled}");
+        }
+    };
     if let Some(old) = &previous
         && old.stack.len() == stack.len()
         && old.stack.iter().zip(&stack).all(|(a, b)| a.same(b))
     {
         log::trace!(target: "effectcraft_damage", "{w}x{h} dirty=0/{total} exact hold");
+        report(0, None);
         return Some(Some(old.image.clone()));
     }
     let current = coverage(size, &stack);
@@ -445,6 +456,7 @@ fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sou
         }
         if ids.is_empty() {
             log::trace!(target: "effectcraft_gpu", "damage: held all {total} groups");
+            report(0, None);
             return Some(Some(old.image.clone()));
         }
         if ids.len() * 2 < total as usize {
@@ -457,8 +469,9 @@ fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sou
     let tiled = can_tile && (routing.is_some() || patch.is_some()) && e.g.has_kernel("warp_tiles");
     let groups = if tiled { count } else { total };
     let changes = patch.as_ref().filter(|_| tiled).map_or_else(Vec::new, |(old, ids)| Frame::changes_from(old, ids, cols));
+    let routed = routing.as_ref().filter(|_| tiled).map(|route| route.warps);
     #[cfg(test)]
-    let warps = routing.as_ref().filter(|_| tiled).map_or(groups as usize * stack.len(), |route| route.warps);
+    let warps = routed.unwrap_or(groups as usize * stack.len());
     let mut canvas = e.zeros(w, h);
     if let Some(route) = routing.filter(|_| tiled) {
         log::trace!(target: "effectcraft_gpu", "damage: {} warp groups over {groups}/{total} tiles for {} layers", route.warps, stack.len());
@@ -494,6 +507,7 @@ fn draw_stack(e: &mut Enc, r: &Renderer, size: (u32, u32), stack: Vec<Draw>, sou
     if !root {
         return Some(Some(canvas));
     }
+    report(groups, routed);
     canvas.escape();
     e.damage = Some(Arc::new(Frame {
         stack: stack.into(),
@@ -616,6 +630,9 @@ mod tests {
         let cols = size.0.div_ceil(SIDE);
         let plan = routes(cols, stack.len(), &current, None).unwrap();
         eprintln!("UHD cards: {} routed warp groups vs {} dense", plan.warps, stack.len() * current.len());
+        let stats = counters::Counters::new(current.len() as u32, current.len() as u32, stack.len(), Some(plan.warps));
+        assert_eq!(stats.scheduled + stats.culled, 1_036_800);
+        assert!(stats.culled > 990_000);
         let mut textures = [vec![None; current.len()], vec![None; current.len()]];
         for (i, lists) in plan.layers.iter().enumerate() {
             for (first, target, origins) in lists.batches() {

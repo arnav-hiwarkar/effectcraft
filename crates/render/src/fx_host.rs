@@ -27,7 +27,13 @@ pub(crate) struct FxHost<'r, 'a, 'c> {
     pub(crate) aux: &'c OnceLock<Option<Arc<effectcraft_raster::AuxChannels>>>,
 }
 
-impl FxHost<'_, '_, '_> {
+impl<'a> FxHost<'_, 'a, '_> {
+    /// The renderer for the pixels an effect reads. They are always drawn to the end: effects
+    /// keep results made from them (Roto Brush's segmentations) without knowing of the render.
+    fn reader(&self) -> Renderer<'a> {
+        Renderer { stop_when_called_off: false, ..self.r.nested() }
+    }
+
     /// Another layer's pixels in source, effect or composition space. `within` is the rectangle
     /// of the running layer's effect space the effect reads them in, when it says (see
     /// [`EffectHost::layer_within`]).
@@ -98,7 +104,7 @@ impl FxHost<'_, '_, '_> {
         if (other.id == self.layer.id && masks_and_effects) || self.r.depth > MAX_FX_DEPTH {
             return None;
         }
-        let sub = self.r.nested();
+        let sub = self.reader();
         // A 3D model or primitive layer has no 2D source of its own: an effect referencing one
         // reads it as After Effects does — the layer rendered on its own through the comp's
         // camera (Create 3D Layer Instance's effect), in the layer's effect space (the
@@ -118,7 +124,7 @@ impl FxHost<'_, '_, '_> {
         if self.r.depth > MAX_FX_DEPTH {
             return None;
         }
-        let sub = self.r.nested();
+        let sub = self.reader();
         if other.source.is_model() {
             return Some(self.pixels(&sub, self.ctx, other, sub.solo_3d(self.ctx, other), false, within));
         }
@@ -235,7 +241,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let n = effects.min(self.index);
         let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
         let ctx = self.ctx.at(t);
-        let sub = Renderer { compact: self.r.compact_for(&ctx, self.layer), ..self.r.nested() };
+        let sub = Renderer { compact: self.r.compact_for(&ctx, self.layer), ..self.reader() };
         sub.layer_input(&ctx, self.layer, n).map(|b| (*b).clone())
     }
 
@@ -293,7 +299,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return None;
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
-        let sub = self.r.nested();
+        let sub = self.reader();
         if other.source.is_model() {
             return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }
@@ -313,7 +319,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return None;
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
-        let sub = self.r.nested();
+        let sub = self.reader();
         if other.source.is_model() {
             return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }
@@ -334,7 +340,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return None;
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
-        let sub = self.r.nested();
+        let sub = self.reader();
         if other.source.is_model() {
             return Some(self.pixels(&sub, &ctx, other, sub.solo_3d(&ctx, other), false, None));
         }

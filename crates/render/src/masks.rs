@@ -9,6 +9,7 @@ use effectcraft_raster::{Mask, box_blur_mask};
 use rayon::prelude::*;
 
 use crate::eval::EvalCtx;
+use crate::raster_census::{self, Kind};
 
 /// What mask motion blur may do in a render (from the renderer's motion blur gate).
 #[derive(Clone, Copy, Debug, Default)]
@@ -252,6 +253,7 @@ fn feathered(sp: &effectcraft_keyframe::ShapePath, m: &Mat3, (w, h): (u32, u32),
     // Buffer pixels -> grid pixels.
     let to_grid = Mat3::scale(vec2(1.0 / gx.step as f64, 1.0 / gy.step as f64)) * Mat3::translate(vec2((gx.pad * gx.step) as f64, (gy.pad * gy.step) as f64));
     let mg = to_grid * *m;
+    raster_census::record(Kind::Mask, &(sp, exp, variable && linear), &mg, &(gx, gy, w, h), [gw, gh]);
     let mut cov = if variable {
         effectcraft_path::feather::variable_feather_coverage(sp, &mg, gw, gh, exp, linear)
     } else if exp.abs() > 0.01 {

@@ -516,6 +516,205 @@ fn a_newer_viewer_frame_calls_off_the_one_rendering() {
     assert_eq!(f.inflight(), 0, "released");
 }
 
+/// Block key lookup after the worker claims A. A scrub to B and back must
+/// replace the skipped job, while a completed disk hit satisfies both requests.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_preview_before_disk_lookup_requeues_only_a_skipped_hit() {
+    use effectcraft_engine::render::reads::{FileStamp, ReadFile};
+    use std::sync::atomic::AtomicUsize;
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", serde_json::json!({"width": 16, "height": 16, "duration": 1})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let opts = RenderOpts::default();
+    let a = FrameKey { comp: cid.0, ..key(1, 0, opts_hash(&opts)) };
+    let b = FrameKey { frame: 1, ..a };
+    let next = s.project.comp(cid).unwrap().frame_rate.tick_of(b.frame);
+    let red = [255, 0, 0, 255].repeat(256);
+    for enabled in [false, true] {
+        let mut frames = Frames { cancel_preview_probe: enabled, ..Default::default() };
+        frames.set_remote(Some(Arc::new(Idle))); // Control when the replacement starts.
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let dk = frame_disk_key(&frames.content_keys, &s.project, &a, a.opts);
+        let files = [ReadFile::new("/virtual", FileStamp::Virtual)].into_iter().collect();
+        assert!(disk.put_frame(dk, 16, 16, &red, &files, Some(&|_| Some((1, 1))), 0));
+        disk.flush();
+        let src = RenderSource { project: s.project.clone(), disk: Some(disk), ..idle_source() };
+        let mut worker = frames.worker();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        worker.virtual_id = Some(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Some((1, 1))
+        }));
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        let keys = frames.content_keys.lock().unwrap();
+        let first = worker.clone();
+        let task = std::thread::spawn(move || first.run_next(None));
+        let start = std::time::Instant::now();
+        while !frames.queue.lock().unwrap().running.contains(&a) {
+            assert!(!task.is_finished() && start.elapsed().as_secs() < 10, "worker did not claim A");
+            std::thread::yield_now();
+        }
+        frames.request_urgent(&src, b, cid, next, opts);
+        assert_eq!(frames.request_urgent(&src, a, cid, Tick::ZERO, opts), Admission::Joined);
+        drop(keys);
+        assert!(task.join().unwrap());
+        assert_eq!(reads.load(Ordering::Relaxed), usize::from(!enabled));
+        assert_eq!(frames.is_cached(&a), !enabled);
+        assert_eq!(worker.run_next(None), enabled);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let Some(FrameImage::Cpu(image)) = frames.get(&a) else { panic!("missing settled preview") };
+        assert_eq!(image.as_raw(), red.as_slice());
+        assert!(!frames.is_cached(&b));
+        assert_eq!(frames.inflight(), 0);
+        assert!(!frames.urgent_pending());
+        let q = frames.queue.lock().unwrap();
+        assert!(q.jobs.is_empty() && q.requeue.is_empty() && q.claimed.is_empty());
+        assert!(q.running.is_empty() && q.running_cancels.is_empty());
+    }
+}
+
+/// Scrub away and back while a worker validates a disk entry. Only a miss needs
+/// a fresh render, and only the replacement should do that work with the opt-in.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_preview_during_disk_lookup_preserves_the_replacement() {
+    use effectcraft_engine::project::{Layer, Property, Value};
+    use effectcraft_engine::render::EvalCtx;
+    use effectcraft_engine::render::reads::{FileStamp, ReadFile};
+    use serde_json::json;
+
+    struct Probe(AtomicBool);
+    impl ExprHost for Probe {
+        fn eval(&self, ctx: &EvalCtx, _: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
+            self.0.store(true, Ordering::Relaxed);
+            // B is transparent so rendering its time under A’s key fails the pixel check.
+            Ok(if ctx.time == Tick::ZERO { value.clone() } else { Value::Scalar(0.0) })
+        }
+    }
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 16, "height": 16, "duration": 1})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let layer = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].clone();
+    s.execute("prop.setExpression", json!({"layer": layer, "path": "transform/opacity", "expression": "value"})).unwrap();
+    let opts = RenderOpts::default();
+    let a = FrameKey { comp: cid.0, ..key(1, 0, opts_hash(&opts)) };
+    let b = FrameKey { frame: 1, ..a };
+    let next = s.project.comp(cid).unwrap().frame_rate.tick_of(b.frame);
+    let red = [255, 0, 0, 255].repeat(256);
+    for (enabled, hit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut frames = Frames { skip_cancelled_renders: enabled, ..Default::default() };
+        frames.set_remote(Some(Arc::new(Idle))); // Drive the local worker one job at a time.
+        let frames = Arc::new(frames);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let dk = frame_disk_key(&frames.content_keys, &s.project, &a, a.opts);
+        let files = [ReadFile::new("/virtual", FileStamp::Virtual)].into_iter().collect();
+        assert!(disk.put_frame(dk, 16, 16, &red, &files, Some(&|_| Some((1, 1))), 0));
+        disk.flush();
+        let probe = Arc::new(Probe(AtomicBool::new(false)));
+        let src = RenderSource { project: s.project.clone(), expr: Some(probe.clone()), disk: Some(disk), ..idle_source() };
+        let mut worker = frames.worker();
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        let viewer = frames.clone();
+        worker.virtual_id = Some(Arc::new(move |_| {
+            viewer.request_urgent(&src, b, cid, next, opts);
+            assert_eq!(viewer.request_urgent(&src, a, cid, Tick::ZERO, opts), Admission::Joined);
+            hit.then_some((1, 1))
+        }));
+        assert!(worker.run_next(None));
+        assert_eq!(probe.0.swap(false, Ordering::Relaxed), !enabled && !hit, "first attempt with enabled={enabled}, hit={hit}");
+        assert_eq!(frames.is_cached(&a), hit);
+        assert_eq!(frames.urgent_pending(), !hit);
+        assert_eq!(worker.run_next(None), !hit, "only a miss needs the replacement");
+        assert_eq!(probe.0.load(Ordering::Relaxed), !hit);
+        let Some(FrameImage::Cpu(image)) = frames.get(&a) else { panic!("missing settled preview") };
+        assert_eq!(image.size, [16, 16]);
+        assert_eq!(image.as_raw(), red.as_slice(), "settled A with enabled={enabled}, hit={hit}");
+        assert!(!frames.is_cached(&b));
+        assert_eq!(frames.inflight(), 0);
+        assert!(!frames.urgent_pending());
+        let q = frames.queue.lock().unwrap();
+        assert!(q.jobs.is_empty() && q.requeue.is_empty());
+        assert!(q.running.is_empty() && q.running_cancels.is_empty());
+    }
+}
+
+/// The viewer moves on while a software render evaluates its first layer. With the opt-in the
+/// layer above is never drawn. Either way the frame is not cached, and coming back to it over the
+/// same layer cache shows it whole.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_superseded_software_render_stops_midway_and_keeps_nothing_unfinished() {
+    use effectcraft_engine::project::{Layer, Property, Value};
+    use effectcraft_engine::render::EvalCtx;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Runs `leave` once, on the first evaluation for the bottom layer; counts the top layer's.
+    struct MoveOn {
+        bottom: u64,
+        leave: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        top: AtomicUsize,
+    }
+    impl ExprHost for MoveOn {
+        fn eval(&self, _: &EvalCtx, layer: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
+            if layer.id.0 != self.bottom {
+                self.top.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(leave) = self.leave.lock().unwrap().take() {
+                leave();
+            }
+            Ok(value.clone())
+        }
+    }
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 16, "height": 16, "duration": 1})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let mut add = |color: &str| {
+        let layer = s.execute("layer.newSolid", json!({"color": color})).unwrap()["layer"].clone();
+        s.execute("effect.apply", json!({"layers": [layer], "effect": "ec.blur.gaussian"})).unwrap();
+        s.execute("prop.setExpression", json!({"layer": layer, "path": "effects/#1/blurriness", "expression": "value"})).unwrap();
+        layer.as_u64().unwrap()
+    };
+    let bottom = add("#ff0000");
+    add("#0000ff");
+    let opts = RenderOpts::default();
+    let a = FrameKey { comp: cid.0, ..key(1, 0, opts_hash(&opts)) };
+    let b = FrameKey { frame: 1, ..a };
+    let next = s.project.comp(cid).unwrap().frame_rate.tick_of(b.frame);
+    let drawn_after_leaving = |enabled: bool| {
+        let mut frames = Frames { stop_cancelled_renders: enabled, ..Default::default() };
+        frames.set_remote(Some(Arc::new(Idle))); // Drive the local worker one job at a time.
+        let frames = Arc::new(frames);
+        let host = Arc::new(MoveOn { bottom, leave: Mutex::default(), top: AtomicUsize::new(0) });
+        let src = RenderSource { project: s.project.clone(), expr: Some(host.clone()), ..idle_source() };
+        let (viewer, elsewhere) = (frames.clone(), src.clone());
+        *host.leave.lock().unwrap() = Some(Box::new(move || {
+            viewer.request_urgent(&elsewhere, b, cid, next, opts);
+        }));
+        let worker = frames.worker();
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        assert!(worker.run_next(None));
+        assert!(host.leave.lock().unwrap().is_none(), "the viewer moved on during the render");
+        let top = host.top.load(Ordering::SeqCst);
+        assert!(!frames.is_cached(&a), "an abandoned frame was cached");
+        assert!(worker.run_next(None), "the newer frame renders");
+        assert!(frames.is_cached(&b));
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        assert!(worker.run_next(None));
+        let Some(FrameImage::Cpu(image)) = frames.get(&a) else { panic!("missing settled preview") };
+        assert_eq!(image.as_raw(), [0, 0, 255, 255].repeat(256).as_slice(), "the frame is whole");
+        assert_eq!(frames.inflight(), 0);
+        top
+    };
+    assert!(drawn_after_leaving(true) < drawn_after_leaving(false), "the abandoned render drew its next layer");
+}
+
 /// Quitting while frames render: `main` returned with a worker still inside a frame's GPU work,
 /// and the process's exit handlers tore the device down under it (SIGSEGV or abort at exit).
 /// `shutdown` returns only once the running frame is done, and the queued ones never start.
@@ -5312,4 +5511,39 @@ fn foreground_reserve_completes_cache_first_while_export_stays_paused() {
     }
     app.session.poll_render();
     assert_eq!(std::fs::read(path).unwrap(), std::fs::read(control).unwrap());
+}
+
+#[test]
+fn swarm_preview_stale_scan_protects_live_and_inflight_series() {
+    let f = Frames::default();
+    f.set_budget(1024);
+    let live = key(1, 0, 0);
+    let sibling = FrameKey { frame: 1, ..live };
+    let busy = FrameKey { content: live.content + 1, ..live };
+    let stale = FrameKey { view: live.view + 1, ..live };
+    for k in [live, sibling, busy, stale] {
+        insert(&f, k);
+    }
+    let cfg = SwarmPreviewConfig { enabled: true, stale_grace_ms: 0, ..Default::default() };
+    let mut cache = f.cache.lock().unwrap();
+    cache.release_stale(u64::MAX, &[live], &HashSet::from([busy.content]), &cfg);
+    assert!(!cache.map.contains_key(&stale));
+    assert!([live, sibling, busy].iter().all(|k| cache.map.contains_key(k)));
+}
+
+#[test]
+fn stale_scan_keeps_displayed_and_requested_series_across_edits() {
+    let f = Frames::default();
+    let displayed = key(1, 0, 0);
+    let wanted = key(2, 0, 0);
+    let stale = key(3, 0, 0);
+    for k in [displayed, wanted, stale] {
+        insert(&f, k);
+    }
+    let cfg = SwarmPreviewConfig { enabled: true, ..Default::default() };
+    let mut cache = f.cache.lock().unwrap();
+    cache.release_stale(u64::MAX, &[wanted, displayed], &HashSet::new(), &cfg);
+    assert!(cache.map.contains_key(&displayed));
+    assert!(cache.map.contains_key(&wanted));
+    assert!(!cache.map.contains_key(&stale));
 }

@@ -556,7 +556,8 @@ mod tests {
     fn svt_collects_a_buffered_packet_before_a_split_delimiter_and_checks_buffered_eof() -> io::Result<()> {
         use craft_video::av1;
         let mut encoder = av1::Encoder::new(av1::EncoderConfig::new(64, 64, 30, 1)).unwrap();
-        let picture = av1::Frame { y: &[90; 4096], u: &[120; 1024], v: &[145; 1024], y_stride: 64, uv_stride: 32 };
+        let (y, u, v) = ([90u8; 4096], [120u8; 1024], [145u8; 1024]);
+        let picture = av1::Frame { y: &y.map(u16::from), u: &u.map(u16::from), v: &v.map(u16::from), y_stride: 64, uv_stride: 32 };
         let samples = [(); 3].map(|_| encoder.encode(&picture).unwrap().data);
         let mut replies = Vec::new();
         let mut split = 0;
@@ -575,7 +576,7 @@ mod tests {
             let (mut job, mut wire) = session(3)?;
             wire.set_read_timeout(Some(STALL))?;
             for _ in 0..2 {
-                job.submit(picture.y, picture.u, picture.v).unwrap();
+                job.submit(&y, &u, &v).unwrap();
             }
             wire.read_exact(&mut [0; 8])?;
             // The first credit wait reads this burst. Collection must not

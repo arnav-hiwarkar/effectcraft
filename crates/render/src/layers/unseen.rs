@@ -5,8 +5,9 @@
 use effectcraft_geom::Vec2;
 use effectcraft_project::{AlphaMode, GroupKind, ItemId, ItemKind};
 use effectcraft_raster::Sampling;
+use rayon::prelude::*;
 
-use super::{BlendMode, EvalCtx, Layer, LayerSource, Quality, Renderer, SourceWindow, styles, vec2};
+use super::{Arc, BlendMode, Buf, Canvas, EvalCtx, Layer, LayerSource, Quality, Region, Renderer, SourceWindow, styles, vec2};
 use crate::frames::content_bounds;
 
 /// Can where the layer lies and what it shows be asked for ahead of drawing it? An expression may keep
@@ -40,6 +41,18 @@ fn bounds(points: impl IntoIterator<Item = Vec2>) -> Option<[f64; 4]> {
 
 fn has_effects(layer: &Layer) -> bool {
     layer.switches.effects && layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled))
+}
+
+/// The picture of a precomp layer, drawn before the layers below it to see whether it hides them.
+/// It is what the layer is drawn with either way.
+pub(crate) struct PrecompCover<'a> {
+    pub layer: &'a Layer,
+    /// How many of the visible layers lie below.
+    pub hidden: usize,
+    /// Each pixel of the canvas gets an opaque one of the picture.
+    pub opaque: bool,
+    body: Arc<Buf>,
+    key: Option<u64>,
 }
 
 impl Renderer<'_> {
@@ -96,11 +109,16 @@ impl Renderer<'_> {
 
     /// Is there an expression in `comp` or a comp inside it?
     fn has_expressions(&self, comp: ItemId) -> bool {
+        self.any_inside(comp, |l| l.props.any_prop(&mut |p| p.has_expression()))
+    }
+
+    /// Is there a layer that `is` so in `comp` or a comp inside it?
+    fn any_inside(&self, comp: ItemId, is: impl Fn(&Layer) -> bool) -> bool {
         let mut seen = std::collections::HashSet::from([comp]);
         let mut todo = vec![comp];
         while let Some(comp) = todo.pop() {
             for l in self.project.comp(comp).iter().flat_map(|c| &c.layers) {
-                if l.props.any_prop(&mut |p| p.has_expression()) {
+                if is(l) {
                     return true;
                 }
                 if let LayerSource::Comp { item } = l.source
@@ -247,6 +265,83 @@ impl Renderer<'_> {
             && !self.blurred(ctx, layer)
             && self.drawn_plainly(ctx, layer)
             && self.spans_canvas(ctx, layer, size, exact)
+    }
+
+    /// Draw the topmost precomp that may hide all below it, for an export frame on the CPU. Only its
+    /// pixels tell whether it does ([`PrecompCover::opaque`]). Whoever leaves the layers below out
+    /// calls [`Self::read_hidden`] for them.
+    pub(crate) fn draw_precomp_cover<'l>(&self, ctx: &EvalCtx, visible: &[&'l Layer], size: (u32, u32)) -> Option<PrecompCover<'l>> {
+        if !self.precomp_cover
+            || self.job.is_none()
+            || self.opts.backend != crate::Backend::Cpu
+            || self.active_accel().is_some()
+            || !self.top
+            || self.depth != 0
+            || self.clip.is_some()
+            || self.part.is_some()
+            || self.opacity_mul != 1.0
+            // Rounded, a colour below an opaque one leaves no trace. Unrounded, it need not be finite.
+            || self.pipe.levels.is_none()
+            || self.pipe.to_blend().is_some()
+            || self.vector_failure.is_some_and(|failure| failure.get().is_some())
+        {
+            return None;
+        }
+        let hidden = self.topmost_cover(ctx, visible, |_, l| self.precomp_may_hide(ctx, l, size));
+        // Footage higher up is cheaper to try, and hides this precomp too.
+        if hidden == 0 || self.covered_by_footage(ctx, visible, size, false) > hidden {
+            return None;
+        }
+        let layer = visible[hidden];
+        let styled = self.styled(ctx, layer, None)?;
+        // A picture that is short of something it needs is not evidence.
+        let whole = !self.footage.called_off() && self.vector_failure.is_none_or(|failure| failure.get().is_none());
+        let opaque = whole && self.fills_opaquely(ctx, layer, &styled.body, size);
+        log::trace!(target: "effectcraft_cover", "cpu_precomp_cover job={:?} comp={} tick={} hidden={} outcome={}",
+            self.job, ctx.comp_id.0, ctx.time.0, if opaque { hidden } else { 0 }, if opaque { "opaque" } else { "not_opaque" });
+        Some(PrecompCover { layer, hidden, opaque, body: styled.body, key: styled.key })
+    }
+
+    /// Draw the layer of `cover` in its turn, with the picture that is there already.
+    pub(crate) fn place_precomp_cover(&self, ctx: &EvalCtx, cover: &PrecompCover, canvas: &mut Canvas, blank: bool) -> Region {
+        self.draw_plain(ctx, cover.layer, (&cover.body, cover.key), canvas, 1.0, blank)
+    }
+
+    /// Could the picture of precomp `layer`, once drawn, hide the canvas? It must also come out the
+    /// same drawn before the layers below it: no expression or plug-in in it, which may keep state.
+    fn precomp_may_hide(&self, ctx: &EvalCtx, layer: &Layer, size: (u32, u32)) -> bool {
+        let LayerSource::Comp { item } = layer.source else { return false };
+        let plugin = |effect: &str| !effectcraft_effects::registry().iter().any(|spec| spec.id == effect);
+        let runs_plugin = |l: &Layer| l.effects().is_some_and(|fx| fx.groups().any(|g| matches!(&g.kind, GroupKind::Effect { effect } if plugin(effect))));
+        self.proxy_for(item).is_none()
+            && !layer.switches.collapse
+            && layer.track_matte.is_none()
+            && layer.masks().is_none_or(|m| m.children.is_empty())
+            && layer.layer_styles().is_none()
+            && self.independent_2d(ctx, layer)
+            && !self.blurred(ctx, layer)
+            && self.drawn_plainly(ctx, layer)
+            && self.layer_opacity(ctx, layer) == 1.0
+            && self.spans_canvas(ctx, layer, size, false)
+            && !self.any_inside(item, |l| l.props.any_prop(&mut |p| p.has_expression()) || runs_plugin(l))
+    }
+
+    /// Does each pixel of the canvas get exactly one pixel of `body`, and an opaque one?
+    fn fills_opaquely(&self, ctx: &EvalCtx, layer: &Layer, body: &Buf, (width, height): (u32, u32)) -> bool {
+        let m = self.window_matrix(ctx, layer, SourceWindow::of(body));
+        if !m.is_affine() || !super::whole_pixel_shift(&m) {
+            return false;
+        }
+        let img = &body.img;
+        let (x, y) = (-m.0[0][2], -m.0[1][2]);
+        let inside = |start: f64, len: u32, limit: u32| len > 0 && start >= 0.0 && start + f64::from(len) <= f64::from(limit);
+        if !inside(x, width, img.width) || !inside(y, height, img.height) {
+            return false;
+        }
+        let (x, y, stride) = (x as usize, y as usize, img.width as usize);
+        img.data[y * stride..(y + height as usize) * stride]
+            .par_chunks(stride)
+            .all(|row| row[x..x + width as usize].iter().all(|p| p[3] == 1.0 && p.iter().all(|v| v.is_finite())))
     }
 
     /// Does the layer's rectangle reach over the whole canvas, with room for what is sampled around

@@ -246,10 +246,9 @@ fn radial(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-fn unsharp_core(img: &Image, amount: f32, sigma: f64, threshold: f32) -> Image {
+fn unsharp_core(img: &mut Image, amount: f32, sigma: f64, threshold: f32) {
     let blurred = gaussian_blur(img, sigma, sigma, true);
-    let mut out = img.clone();
-    out.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, bl)| {
+    img.data.par_iter_mut().zip(blurred.data.par_iter()).for_each(|(o, bl)| {
         for c in 0..3 {
             let d = o[c] - bl[c];
             if d.abs() * 255.0 >= threshold {
@@ -257,18 +256,17 @@ fn unsharp_core(img: &Image, amount: f32, sigma: f64, threshold: f32) -> Image {
             }
         }
     });
-    out
 }
 
 fn sharpen(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let a = ctx.params.f("amount") as f32 / 50.0;
-    b.img = unsharp_core(&b.img, a, 1.0 * b.scale, 0.0);
+    unsharp_core(&mut b.img, a, b.scale, 0.0);
     b
 }
 
 fn unsharp(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let a = ctx.params.f("amount") as f32 / 100.0;
-    b.img = unsharp_core(&b.img, a, (ctx.params.f("radius") * b.scale).max(0.1), ctx.params.f("threshold") as f32);
+    unsharp_core(&mut b.img, a, (ctx.params.f("radius") * b.scale).max(0.1), ctx.params.f("threshold") as f32);
     b
 }
 
@@ -1455,6 +1453,29 @@ mod tests {
                 for p in &out.img.data {
                     assert!(p[..3].iter().all(|v| (v - 0.5).abs() < 0.01) && (p[3] - 1.0).abs() < 1e-4, "{p:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sharpening_reuses_the_input_and_preserves_filtered_channels() {
+        for id in ["ec.blur.sharpen", "ec.blur.unsharp"] {
+            let mut img = Image::new(9, 7);
+            img.set(4, 3, [1.0, 0.01, 0.0, 0.5]);
+            let pixels = img.data.as_ptr();
+            let mut params = vec![("amount", num(100.0))];
+            if id == "ec.blur.unsharp" {
+                params.push(("threshold", num(10.0)));
+            }
+            let out = run_fx(id, &params, img, 0.0, EffectEnv::default()).img;
+            assert_eq!(out.data.as_ptr(), pixels, "{id}");
+            let [red, green, _, alpha] = out.get(4, 3);
+            assert!(red > 1.0, "{id}");
+            assert_eq!(alpha, 0.5, "{id}");
+            if id == "ec.blur.unsharp" {
+                assert_eq!(green, 0.01);
+            } else {
+                assert!(green > 0.01);
             }
         }
     }

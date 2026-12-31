@@ -488,6 +488,39 @@ fn a_worker_loss_skips_both_applied_and_pending_finishes_in_dispatch_order() {
     assert_eq!(rows[2].status, RenderStatus::Failed("worker exited".into()));
 }
 
+/// The web host drops a reply it cannot read, and a dead worker sends none for the items after
+/// the one it died on: neither may be announced as rendered or stay "Rendering".
+#[test]
+fn a_worker_that_ends_without_a_finish_fails_that_item_instead_of_crediting_it() {
+    use crate::offload::WorkerReply;
+    use crate::render_queue::ItemUpdate;
+
+    for crashed in [false, true] {
+        let (mut s, comps) = three_comps();
+        s.execute("renderQueue.add", json!({"comps": comps})).unwrap();
+        let [a, b, c] = [0, 1, 2].map(|i| s.project.render_queue[i].id);
+        let inbox = remote_job(&mut s, vec![a, b, c]);
+        inbox.push(WorkerReply::Item { update: ItemUpdate::Finished { id: a, status: RenderStatus::Done, seconds: 1.0, output: None, timing: None } });
+        inbox.push(WorkerReply::Item { update: ItemUpdate::Started { id: b, unix: 2 } });
+        s.poll_render();
+        assert_eq!(s.project.render_queue[1].status, RenderStatus::Rendering);
+        if crashed {
+            inbox.push(WorkerReply::Failed { error: "worker exited".into() });
+        }
+        s.events.clear();
+        inbox.push(WorkerReply::Done);
+        s.poll_render();
+        assert!(s.render_job.is_none());
+        let rows = &s.project.render_queue;
+        assert_eq!(rows[0].status, RenderStatus::Done);
+        assert!(rows[1..].iter().all(|i| matches!(i.status, RenderStatus::Failed(_))), "{:?}", rows[1..].iter().map(|i| &i.status).collect::<Vec<_>>());
+        assert_eq!(rows[1].status == RenderStatus::Failed("worker exited".into()), crashed);
+        let toasts = toasts(&s);
+        assert!(toasts.iter().any(|(m, error)| *error && m.contains("2 failed")), "{toasts:?}");
+        assert!(!toasts.iter().any(|(m, _)| m.starts_with("Rendered")), "{toasts:?}");
+    }
+}
+
 #[test]
 fn a_revised_finish_moves_behind_surviving_failures_across_polls() {
     use crate::offload::WorkerReply;

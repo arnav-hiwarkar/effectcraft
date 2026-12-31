@@ -897,7 +897,8 @@ fn only_the_last_directional_pass_can_drop_the_adjustment_halo() {
         if !terminal {
             add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
         }
-        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        r.fuse_adjustment_roi = false;
         let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
         let full = r.apply_effects(&ctx, &layer, buf.clone(), true);
         let out = r.adjust_window(&ctx, &layer, buf.clone(), window);
@@ -907,6 +908,46 @@ fn only_the_last_directional_pass_can_drop_the_adjustment_halo() {
         } else {
             assert_eq!(out.offset, full.offset);
             assert_eq!(out.img, full.img);
+        }
+    }
+}
+
+#[test]
+fn fused_adjustment_roi_stops_at_the_last_neighbour_read() {
+    let mut img = crate::Image::new(40, 24);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let a = (i * 71 % 257) as f32 / 256.0;
+        *px = [a * a, a * 0.5, a, a];
+    }
+    let buf = crate::Buf { img, offset: [-3.5, 2.25], scale: 1.0 };
+    use effectcraft_project::BitDepth;
+    for (directional, depth) in [(true, BitDepth::Bpc8), (false, BitDepth::Bpc16), (false, BitDepth::Bpc32)] {
+        let (mut p, cid, comp) = setup();
+        p.settings.bit_depth = depth;
+        let mut layer = solid(&mut p, &comp, [1.0; 3], 40, 24);
+        layer.switches.adjustment = true;
+        let (id, param) = if directional { ("ec.blur.directional", "length") } else { ("ec.blur.fastbox", "radius") };
+        for radius in [3.5, 7.25] {
+            add_effect_200(&mut p, &mut layer, id, &[(param, Value::Scalar(radius))]);
+            add_effect_200(&mut p, &mut layer, "ec.channel.invert", &[]);
+        }
+        add_effect_200(&mut p, &mut layer, "ec.color.tint", &[]);
+        let mut r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+        r.fuse_adjustment_roi = false;
+        let full = r.apply_effects(&ctx, &layer, buf.clone(), true);
+        r.fuse_adjustment_roi = true;
+        for [x, y] in [[3, 2], [16, 0], [32, 18]] {
+            let window = effectcraft_effects::AdjustmentWindow { x: 0, y: 0, canvas_width: 40, output: Some([x, y, 40, 24]) };
+            let out = r.adjust_window(&ctx, &layer, buf.clone(), window);
+            // At 60% coverage the extra box crop pays only when it also saves quantization work.
+            if directional || x == 32 || (x == 16 && depth == BitDepth::Bpc16) {
+                assert_eq!(out.offset, [buf.offset[0] - f64::from(x), buf.offset[1] - f64::from(y)]);
+                assert_eq!(out.img, full.img.crop(i64::from(x), i64::from(y), 40 - x, 24 - y));
+            } else {
+                assert_eq!(out.offset, full.offset);
+                assert_eq!(out.img, full.img);
+            }
         }
     }
 }

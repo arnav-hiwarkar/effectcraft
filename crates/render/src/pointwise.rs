@@ -559,6 +559,27 @@ pub(crate) fn apply_band(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
     buf
 }
 
+/// The last spatial kernel may already have emitted just the requested ROI.
+/// Estimate read/write traffic for one fused run plus integer-depth rounding.
+/// Cropping adds one ROI copy but saves both passes over the discarded pixels.
+/// Equal traffic favours fewer passes.
+/// Only used for grid-preserving stacks admitted by adjustment_reach.
+pub(crate) fn trim_halo(pipe: Pipe, mut buf: Buf, [x, y, right, bottom]: [u32; 4]) -> Buf {
+    if right > buf.img.width || bottom > buf.img.height || x >= right || y >= bottom {
+        return buf;
+    }
+    let (w, h) = (right - x, bottom - y);
+    let area = u64::from(w) * u64::from(h);
+    let full = u64::from(buf.img.width) * u64::from(buf.img.height);
+    let passes = if pipe.levels.is_some() { 2 } else { 1 };
+    if area < (full - area).saturating_mul(passes) {
+        buf.img = buf.img.into_crop(i64::from(x), i64::from(y), w, h);
+        buf.offset[0] -= f64::from(x);
+        buf.offset[1] -= f64::from(y);
+    }
+    buf
+}
+
 pub(crate) fn apply(pipe: Pipe, steps: &[FxStep], mut buf: Buf) -> Buf {
     let pixels = &mut buf.img.data;
     // At most one extra palette scan. Don't break up a table just to

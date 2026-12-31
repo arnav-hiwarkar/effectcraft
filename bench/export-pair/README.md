@@ -29,6 +29,22 @@ python3 -B bench/export-pair/run.py "$OUT/results.jsonl" "$OUT/base" "$OUT/stock
 python3 -B bench/export-pair/compare.py "$OUT/results.jsonl" base stock
 ```
 
+For the H01 Linux noise screen, append `--host-counters` to **both** commands
+that use results.jsonl. The runner reads aggregate CPU ticks from /proc/stat
+and swap pages from /proc/vmstat immediately around each process, outside
+the measured interval and before decoding. Each successful row records
+`host_delta`. Guest ticks already count toward user and nice time.
+
+The comparator screens both binaries whenever any selected row has counters.
+The option also rejects wholly uninstrumented receipts. One launch above 3%
+steal, any swap in either direction, missing or negative counters, or zero
+total ticks withholds the case and the suite aggregate. Preserve the receipts
+and investigate pressure before repeating the full set. Host totals cannot
+distinguish external swap from candidate pressure or detect every short stall.
+This screen does not establish control drift, balanced blocks or a cold CLI
+speedup. Compare stock 0.27.1 (`2a24a6de4`) and stock fork separately from
+patched builds and record both source revisions alongside binary hashes.
+
 Use Python 3.11 or newer and FFmpeg with ffprobe. The default run alternates order across three repetitions, four Rayon threads, 21 cases. Add `--full` to both commands for 1920×1080 in the first twelve cases. Matte runs span 24 frames to include full coverage and then edge motion. The nine other scenes in this group run four frames by default and twelve with `--full`. Use `--codecs-only` on both for the compressed subset. Keep any patched codec binary separate and verify its actual craft-video compiler-artifact manifest path before including it. Keep the machine free of builds during timing.
 
 The comparison reports median paired job wall ratios and maximum RSS per side. It requires all repeats, stable binary identity, matching geometry and native pixel format, matching decoded hashes for every frame, and motion except in the covered control. Changed compressed outputs require separate quality analysis. The comparison withholds speedups for those cases. One repetition is a screening result only. File equality is stricter than decoded pixel equality. Neither establishes correct presentation timestamps or colour metadata.
@@ -40,6 +56,97 @@ ratio with its case. Values above one favour the candidate. The two MiB
 columns separately show maximum peaks. A missing or rejected case withholds
 all aggregates. Runs below five pairs are screens. Keep compressed-only and
 full-corpus summaries separate.
+
+## Shadow check for repeat exports
+
+Run this opt-in check with one EffectCraft CLI build and two fixed projects containing
+the same length composition and a visible picture edit. Supply the coded size and
+frame count. Keep external media unchanged throughout the run.
+
+```sh
+python3 -B bench/export-pair/repeat_shadow.py "$CLI" seed.ecproj edit.ecproj --comp Main --size 1920 1080 --frames 60
+```
+
+The check renders silent CPU H.264 movies in a temporary directory. For each project
+it compares a fresh export with the first export into a shared private cache and an
+unchanged repeat. It requires identical decoded pictures and file hashes, zero
+encoded frames reused on the first export of each version and full reuse on both
+repeats. A mismatch reports the first zero-based frame index when pictures differ.
+Every movie must have a readable stream inventory and no audio track, even
+if all exports contain identical audio. Picture comparisons cover the first
+video stream. This checks one cache history and makes no speed claim.
+
+Every identity audit pins the CLI executable by SHA-256 before and after
+each export, including fresh controls (12 full reads for six exports).
+A changed or unreadable binary fails the run. This cannot detect a swap
+reverted between reads or attest shared libraries or external tools.
+
+Add `--identity-shadow` to audit predictions keyed by project SHA-256 and
+composition name within this fixed build and recipe. Each of the four cache-enabled renders
+counts once. Missing or changed prior keys decline. Equal keys must match
+the previous validated movie and the fresh control in both pixels and bytes.
+A wrong picture fails even on a decline and the error includes cumulative
+counts. Predictions never control cache use. The audit hashes the project
+before and after every render, including fresh controls (12 reads for the
+six-render history). A persistent edit during export or a different project
+digest from the corresponding fresh control fails the run even if the movie
+matches. It also hashes each MP4 before and after decoding to reject a
+persistent replacement between picture and byte checks. This adds one full
+movie read per export. The audit retains one prior set of frame hashes.
+It cannot detect an edit reverted between reads or attest external media,
+so it cannot authorize reuse.
+
+Add `--sealed-track-audit` to include the identity check and audit the last
+validated silent MP4 before each cache-enabled render. The first render has
+`no_prior`. A different project declines as `project_changed`. For equal keys
+the audit rereads the prior movie and counts `unreadable`, `bytes_changed`
+or `eligible` against its recorded SHA-256. Each row records one reason.
+Eligibility describes this file check only. It cannot authorize replay or
+attest the internal packet cache. Even a missing movie leaves the identity
+prediction and fresh control checks in force. No movie is supplied as input.
+
+Add `--watch-media FILE` once per external source that must stay fixed.
+This enables the sealed track audit and hashes each listed file before and
+after every render against its first SHA-256 (12 full reads per file in the
+six-render history). Unreadable or changed files fail the run. A successful
+report counts distinct supplied paths in `watched_media`. Supply paths as
+seen from the harness working directory. The check cannot discover project
+dependencies or detect changes reverted between reads.
+
+To test two compositions in one unchanged project, omit the revision path
+and supply `--switch-comp` with a distinct name. Both compositions must have
+the requested size and frame count and differ visibly. For example,
+
+```sh
+python3 -B bench/export-pair/repeat_shadow.py "$CLI" seed.ecproj --comp Main --switch-comp Alternate --size 1920 1080 --frames 60
+```
+
+This includes the sealed track audit and records both names in `compositions`.
+The project digest must stay fixed before and after each export. The `edit` row must
+decline with `comp_changed` and reuse zero frames. Both unchanged repeats must
+hit fully. Project overwrite options cannot be combined with this check.
+
+Use `--same-path-edit` for self-contained projects. It includes the sealed
+track audit and copies both revisions in turn to one temporary project path.
+This tests whether saving over a cached project incorrectly replays old frames.
+The inputs remain untouched. Relative media paths may break in the temporary
+directory. The report includes `same_path_edit: true` and the same four seal
+decisions. The edit must miss and its repeat must hit.
+
+Use `--preserve-mtime` with equal-length self-contained projects to challenge
+a cache keyed by path, size and modification time. This includes
+`--same-path-edit` and also works with `--undo-redo`. Each overwrite restores
+the temporary seed's modification time. The probe fails if size or mtime
+differs before any render. A successful report adds `preserve_mtime: true`.
+This tests project overwrites only. Change time (ctime) can still differ.
+
+Use `--undo-redo` to include `--same-path-edit` and then restore the seed
+and the edit in turn at that same path. Both versions must still fit in the
+cache. Each restoration must reuse every frame and match its own fresh
+control in pictures and bytes. The single-prior shadow declines both times
+because the preceding version differs. Expect six audit decisions in total,
+including three `project_changed` declines. The two extra movies and project
+copies are temporary. The report includes `undo_redo: true`.
 
 ## Diagnosing a changed Main10 sample
 
@@ -435,6 +542,25 @@ fraction includes the cost of reading the old MP4. The residual includes
 startup and I/O, so it cannot isolate mux CPU. This fixed-contract screen
 measures iterative cuts only. It neither exercises the native exporter
 nor licenses reuse across settings, offsets or mutable user files.
+
+### Closed GOP scheduling
+
+Run `python3 gop_shards.py /path/to/export-pair fresh.jsonl` with a driver
+built from this revision. The moving HEVC quality case requests two Rayon
+threads for 60 + 13 frames. Add `--control` with another log for serial
+bitrate mode. The scene reverses direction before the GOP boundary.
+A frozen 13-frame tail fails even if all arms agree. Each run clears inherited
+EffectCraft variables and tests unset, zero and one for
+`EFFECTCRAFT_GOP_SHARDS` in both orders. Each export must report one
+fresh scheduler opening. Quality requires two lanes and shards only
+for flag value `1`. Bitrate requires one lane without shards in all three
+arms. Both require a zero-based 30 fps timeline with sync samples at
+frames 0 and 60 only.
+Compare process_s, wall_s and max_rss_kib only after all six rows pass
+stream, ordered decoded frame and file hash equality. The debug receipt
+confirms admission only. Timing includes logging and cannot establish
+simultaneous lane use or the UHD RAM budget.
+
 ### Cold one-frame startup screen
 
 Run `python3 startup.py /path/to/export-pair --pairs 5 > startup.jsonl`
@@ -458,3 +584,93 @@ This is a scheduling proxy. The synthetic trial only checks FFmpeg exit,
 without the installed adapter's binary verification or packet admission.
 The native control has no external trial. Its output and codec settings
 need not match the proxy. Neither path measures sustained movie throughput.
+
+### Mac process counters
+
+On the Mac, use Python 3.11+, ffmpeg and ffprobe on PATH. Build the same
+export-pair caller in both trees with the archive steps above. Use v0.27.1
+as BASE and the pinned fork revision as HEAD. From bench/export-pair with
+OUT still set to the absolute build directory, run on AC power with other
+workloads stopped. The build loop names the candidate stock.
+
+```sh
+(
+set -e
+TMPDIR="$(mktemp -d "$PWD/mac.XXXXXXXX")"
+export TMPDIR
+test -d "$TMPDIR"
+echo "Keep receipts in $TMPDIR"
+sw_vers > "$TMPDIR/host.txt"
+sysctl hw.model hw.memsize >> "$TMPDIR/host.txt"
+shasum -a 256 "$OUT/base" "$OUT/stock" >> "$TMPDIR/host.txt"
+python3 run.py --mac-counters --cpu --repeat 5 "$TMPDIR/mac.jsonl" "$OUT/base" "$OUT/stock"
+python3 compare.py --mac-counters --repeat 5 "$TMPDIR/mac.jsonl" base stock > "$TMPDIR/comparison.txt"
+cat "$TMPDIR/comparison.txt"
+)
+```
+
+Return the directory with both source SHAs and any build repairs. A failed
+command, changed frame or missing counter blocks a speed claim. Inspect
+PIXEL_MATCH separately for file differences. Report whole export wall time,
+process time, output bytes and peak memory together.
+
+The opt-in field mac_usage records wait4 CPU seconds, peak bytes, page faults
+and context switches for the export process. Zero event counts are allowed.
+These counters cannot establish host idleness or hardware encoder use.
+Comparison requires consistent CPU and RSS totals across each receipt and
+withholds scores for incomplete pairs. Pass the flag during comparison to
+detect a completely absent counter set. Regenerate old Darwin receipts before
+comparison because earlier max_rss_kib values were in bytes on Darwin.
+
+### Stock default audit and device screen
+
+From a clean fork checkout with Git history through `90003cf56d`, run
+`python3 -B bench/export-pair/stock_proof.py`. The static inventory covers
+31 reviewed trials including #268 (`EFFECTCRAFT_GOP_RAM`, native only,
+exactly `1` to opt in). #224 and #236 share a switch, leaving 30 distinct
+controls across 27 environment switches, two derived booleans and one
+excluded feature. The check compares production guard lines at HEAD to
+the reviewed commit and checks the overlap parser, derived host defaults
+and Cargo feature separately. A changed guard needs review. This static
+check cannot detect every downstream bypass or establish runtime use.
+`unreviewed_switches` lists the variables production code gained since
+v0.27.1 that no reviewed trial covers. Some of them are on by default.
+For a real project through the shipped CLI, use [release_pair.md](release_pair.md).
+
+For a Mac or Linux AnayPC run, use the archive build loop above with
+`BASE` extracted from v0.27.1 (`2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`)
+and `HEAD` from the current fork commit. Keep build logs, any repairs and
+host details with the results. The manifest records expected revisions
+and hashes the supplied binaries. Only the build records establish which
+sources produced them. On a quiet machine run once in a new directory.
+
+```sh
+python3 -B bench/export-pair/stock_proof.py --run "$OUT" "$OUT/proof"
+```
+
+Keep manifest.json, jobs.jsonl and screen.json together. The manifest
+labels the guard review as static. The screen reports measured CPU samples
+only. The 5× cold target, full GPU and best hardware scenarios remain
+modelled pending separate physical validation. Keep jobs.jsonl in the
+runner’s original smoke case order, with all jobs for each case together.
+Reordered or interleaved blocks invalidate the entire schedule and
+withhold all medians. Five alternating
+pairs per smoke case include fresh process and whole export clocks,
+CPU, peak RSS, size and platform counters. Peak KiB and file bytes must
+be positive integers. A file match requires one byte count across all
+repetitions of both arms, even if stock is smaller. Invalid CPU, RSS or
+size samples and contradictory lengths for a file match withhold all
+case medians. Valid regressions retain their measurements and blockers.
+Even when both arms
+agree, the screen rechecks the recorded stream against the case geometry,
+codec, Main10 depth and alpha requirements before reporting medians.
+Main10 requires 10-bit 4:2:0 samples (yuv420p10le, yuv420p10be, p010le or
+p010be). Matching arms with an unsupported format yield `INVALID_STREAM`
+and no medians.
+Any missing pair, invalid
+counter, changed frame or file, single paired size or RSS increase, or
+median paired export or process time ratio above 1 (stock/base) blocks
+the screen. Linux swap or over 3% steal also blocks it. Investigate noise
+before attributing regressions. A clean SCREEN_ONLY permits further
+measurement. It cannot qualify default routing, GPU, hardware codecs or
+a speed claim. Native Windows lacks the runner's wait4 counters.

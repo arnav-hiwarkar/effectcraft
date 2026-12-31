@@ -9,6 +9,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+ingest = []
+
 [dependencies]
 craft-doc = { workspace = true, features = ["pcraft-pixels"] }
 craft-docpath = { workspace = true }
