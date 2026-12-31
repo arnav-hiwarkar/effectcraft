@@ -356,6 +356,20 @@ pub fn levels_channels_identity(ctx: &EffectCtx) -> bool {
     levels_channel_settings(ctx).iter().all(|l| l.0 == LEVELS_IDENTITY)
 }
 
+/// Alpha a Levels instance gives a fully transparent pixel through its Alpha channel
+/// controls (the master controls are RGB-only via `map_straight`, which leaves transparent
+/// pixels untouched), under both clip settings: the larger, so `<= 0` is safe at either
+/// bit depth. Exact: the same settings parse and `level_alpha` the render path uses.
+pub(crate) fn levels_alpha_at_zero(params: &crate::Params) -> f32 {
+    let ids = levels_channel_ids(4);
+    let v: [f32; 5] = std::array::from_fn(|k| params.get(&ids[k]).map(|v| v.as_f64() as f32).unwrap_or(LEVELS_IDENTITY[k]));
+    let v = [v[0], v[1], v[2].max(0.01), v[3], v[4]];
+    if v == LEVELS_IDENTITY {
+        return 0.0;
+    }
+    level_alpha(0.0, v, (true, true)).max(level_alpha(0.0, v, (false, false)))
+}
+
 /// Exposure's per-channel (gain, offset, gamma) for R, G, B: the Master group's values, or the
 /// Red / Green / Blue groups' with Channels = Individual Channels.
 pub fn exposure_settings(ctx: &EffectCtx) -> [(f32, f32, f32); 3] {

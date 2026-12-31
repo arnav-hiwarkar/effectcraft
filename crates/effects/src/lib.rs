@@ -865,12 +865,47 @@ impl EffectSpec {
     /// layer's transparent area; feathered, a mask edge outside the painted pixels still blurs into
     /// them. Both keep the cover.
     pub fn skips_cover_for(&self, params: impl FnOnce() -> Params) -> bool {
-        self.skips_cover()
-            || (self.id == "ec.generate.fill" && {
-                let p = params();
-                !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0
-            })
+        if self.skips_cover() {
+            return true;
+        }
+        if self.id == "ec.generate.fill" {
+            let p = params();
+            return !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0;
+        }
+        // Opt-in (default off): rect-culling for transparency-preserving pointwise colour
+        // effects, so a text/shape stack of only these keeps its painted-rect buffer
+        // instead of covering the whole layer rectangle. Promotion needs paired
+        // whole-job numbers and pixel parity on a text-heavy comp; kill if <1.30x there.
+        rect_cull_pointwise_enabled() && self.pointwise_preserves_transparency(&params())
     }
+
+    /// True when this instance is a per-pixel colour effect that maps a fully transparent
+    /// pixel to a fully transparent pixel, so it paints nothing outside the layer's
+    /// painted rectangle and needs no cover beyond it. Pure predicate (the opt-in gate
+    /// lives in [`EffectSpec::skips_cover_for`]); fail-closed on NaN.
+    ///
+    /// - Curves / Levels / Levels (Individual Controls): only when the alpha mapping
+    ///   sends 0 to <= 0, evaluated with the render path's own curve/levels math. An
+    ///   alpha mapping that lifts 0 paints the whole layer rectangle and keeps the cover.
+    /// - Exposure: alpha is untouched and the RGB map is `map_straight`, which returns
+    ///   transparent pixels unchanged.
+    pub fn pointwise_preserves_transparency(&self, params: &Params) -> bool {
+        match self.id {
+            "ec.color.curves" => color2::curves_alpha_at_zero(params) <= 0.0,
+            "ec.color.levels" => color_fx::levels_alpha_at_zero(params) <= 0.0,
+            "ec.color.levelsic" => color2::levels_ic_alpha_at_zero(params) <= 0.0,
+            "ec.color.exposure" => true,
+            _ => false,
+        }
+    }
+}
+
+/// Opt-in gate for pointwise rect-culling (`EFFECTCRAFT_RECT_CULL_POINTWISE=1`), read once.
+/// Default off: stock behaviour is byte-for-byte the cover path.
+pub fn rect_cull_pointwise_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_RECT_CULL_POINTWISE").is_some_and(|v| v == "1"));
+    *ON
 }
 
 pub(crate) fn p(id: &'static str, name: &'static str, default: Value, ui: ParamUi) -> ParamSpec {
@@ -1857,6 +1892,43 @@ mod tests {
         assert_eq!((dx, dy), (50, 30));
         assert_eq!(align_plan(offset, scale, size, 80, 40), Some((50, 30)));
         assert_eq!(align_plan([-64.0, -128.0], 1.0, size, 80, 40), None);
+    }
+
+    #[test]
+    fn pointwise_rect_cull_only_when_transparency_is_preserved() {
+        let defaults = |id: &str| {
+            let spec = find(id).expect(id);
+            (spec, Params { values: spec.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() })
+        };
+        // Defaults: identity alpha mappings and Exposure preserve transparency.
+        for id in ["ec.color.curves", "ec.color.levels", "ec.color.levelsic", "ec.color.exposure"] {
+            let (spec, params) = defaults(id);
+            assert!(spec.pointwise_preserves_transparency(&params), "{id} defaults");
+        }
+        // Curves: hardened alpha (0 -> 0) culls; lifted alpha (0 -> 0.5) paints the layer.
+        let (spec, mut params) = defaults("ec.color.curves");
+        params.values.insert("alpha".into(), Value::Str("0,0 0.5,0.25 1,1".into()));
+        assert!(spec.pointwise_preserves_transparency(&params));
+        params.values.insert("alpha".into(), Value::Str("0,0.5 1,1".into()));
+        assert!(!spec.pointwise_preserves_transparency(&params));
+        // Levels: alpha Output Black above 0 lifts transparency; at/below 0 culls.
+        let (spec, mut params) = defaults("ec.color.levels");
+        params.values.insert("alphaOutBlack".into(), Value::Scalar(0.25));
+        assert!(!spec.pointwise_preserves_transparency(&params));
+        params.values.insert("alphaOutBlack".into(), Value::Scalar(-0.25));
+        assert!(spec.pointwise_preserves_transparency(&params));
+        // Levels (Individual Controls): same through its alpha group.
+        let (spec, mut params) = defaults("ec.color.levelsic");
+        params.values.insert("alpha/alphaOutBlack".into(), Value::Scalar(0.25));
+        assert!(!spec.pointwise_preserves_transparency(&params));
+        // A non-pointwise effect never culls, whatever its params.
+        let (spec, params) = defaults("ec.blur.gaussian");
+        assert!(!spec.pointwise_preserves_transparency(&params));
+        // Flag off (default in tests): the cover decision is unchanged.
+        if !rect_cull_pointwise_enabled() {
+            let (spec, params) = defaults("ec.color.curves");
+            assert!(!spec.skips_cover_for(|| params.clone()));
+        }
     }
 
     #[test]
