@@ -95,6 +95,7 @@ pub struct FrameKeys {
     parts: RwLock<HashMap<Part, u128>>,
     activity: Option<Activity>,
     solid_spans: bool,
+    pub(super) dag_memo: bool,
 }
 
 /// In a static generated composition the set of active layers determines
@@ -161,15 +162,18 @@ impl FrameKeys {
     /// For frames of `comp` by `r`, or a renderer with the same project and options.
     pub fn new(r: &Renderer, comp: ItemId) -> FrameKeys {
         let (base, comps, stable_inputs) = Self::base(r, comp).map_or_else(Default::default, |(base, comps, stable)| (Some(base), comps, stable));
-        FrameKeys { comp, base, comps, stable_inputs, whole: OnceLock::new(), parts: RwLock::default(), activity: None, solid_spans: false }
+        FrameKeys { comp, base, comps, stable_inputs, whole: OnceLock::new(), parts: RwLock::default(), activity: None, solid_spans: false, dag_memo: false }
     }
 
     /// For an export that will request many keys from this same renderer.
     /// Keep all file and packet validity checks independent of this memo.
     /// EFFECTCRAFT_REPEAT_SOLID_SPANS=1 lets static CPU solid stacks retain
     /// their keys across trims at samples where activity is unchanged.
+    /// EFFECTCRAFT_FRAME_DAG_MEMO=1 shares repeated nested layer walks within one key.
     pub fn for_export(r: &Renderer, comp: ItemId, samples: u64) -> Self {
-        Self::export_plan(r, comp, samples, std::env::var_os("EFFECTCRAFT_REPEAT_SOLID_SPANS").is_some_and(|v| v == "1"))
+        let mut keys = Self::export_plan(r, comp, samples, std::env::var_os("EFFECTCRAFT_REPEAT_SOLID_SPANS").is_some_and(|v| v == "1"));
+        keys.dag_memo = keys.stable_inputs && keys.comps.len() > 1 && std::env::var_os("EFFECTCRAFT_FRAME_DAG_MEMO").is_some_and(|v| v == "1");
+        keys
     }
 
     fn export_plan(r: &Renderer, comp: ItemId, samples: u64, solid_spans: bool) -> Self {

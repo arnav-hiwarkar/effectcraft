@@ -1,6 +1,8 @@
 //! Optional diagnostics for the GPU compositing walk. Keep the observation local
 //! to one stack until finish: context-wide transfer deltas mix concurrent frames.
 
+pub mod smart;
+
 use std::ffi::OsStr;
 use std::sync::{Mutex, PoisonError};
 

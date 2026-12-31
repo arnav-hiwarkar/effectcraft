@@ -52,6 +52,8 @@ pub mod frontier;
 mod gop;
 pub mod grain;
 mod hardware;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hardware_calibration;
 mod hevc_av1;
 mod intermediate;
 pub mod jnd;
@@ -79,6 +81,8 @@ mod switch;
 pub use reuse::REUSE_HITS;
 pub mod shot;
 pub mod skip;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod smart_speculative;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod speculate;
 mod uncompressed;
@@ -184,6 +188,9 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
+    /// Optional one-shot idle handoff for this output only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub idle: Option<&'a speculate::IdleExport>,
     /// Opt in to bounded, forward-only video MP4 fragments with optional
     /// early delivery. The default remains a progressive, seekable movie.
     pub fragmented_mp4: Option<FragmentedMp4<'a>>,
@@ -364,6 +371,23 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
 /// A rated video is taken whole or encoded from the beginning. Independently
 /// encoded frames and constant-quality groups can still be reused after edits.
 pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(idle) = job.options.idle
+        && let Some(ticket) = idle.claim(job)
+    {
+        let reader = Job {
+            options: JobOptions {
+                idle: None,
+                kept: Some(ticket.cache()),
+                label: job.options.label.clone(),
+                overflow: job.options.overflow.clone(),
+                ..job.options
+            },
+            ..*job
+        };
+        let mut guarded = |p: &Progress| ticket.current() && progress(p) && ticket.current();
+        return export_with_policy(&reader, &mut guarded, kept::RateReuse::Whole, false, None, |_| {}).await;
+    }
     export_with_policy(job, progress, kept::RateReuse::Whole, false, None, |_| {}).await
 }
 
@@ -508,6 +532,9 @@ async fn export_with_setup(
     });
     if let Some(t) = &timing {
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary());
+    }
+    if let Some(census) = effectcraft_render::raster_census::report() {
+        log::info!(target: "effectcraft_export", "{}: {census}", cx.job.options.label);
     }
     let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()))?;
     if let Ok(rep) = &mut r {
@@ -669,7 +696,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
-    let window = admission::admit(cx, comp, st.total);
+    let window = admission::admit(cx, comp, st.total)?;
     let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
     let earlier: std::collections::HashMap<u64, kept::Piece> =
         stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
@@ -1216,7 +1243,7 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     let cs_per_frame = 100.0 * rate.den as f64 / rate.num as f64;
     let mut clock = 0.0f64;
     let mut emitted = 0u64;
-    let window = admission::admit(job, comp, st.total);
+    let window = admission::admit(job, comp, st.total)?;
     let mut i = 0;
     while i < st.total {
         let end = (i + window.frames).min(st.total);
