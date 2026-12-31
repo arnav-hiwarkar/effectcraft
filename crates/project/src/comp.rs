@@ -352,6 +352,14 @@ fn timing_markers(m: &[Marker]) -> impl Iterator<Item = (Tick, Tick)> + '_ {
     m.iter().filter(|m| is_timing_marker(m)).map(|m| (m.time, m.duration))
 }
 
+/// Changes known to the caller beyond the direct layer comparison.
+#[derive(Default)]
+pub(crate) struct SpanChanges<'a> {
+    pub elsewhere: bool,
+    pub touched: &'a [LayerId],
+    pub extra_reached: &'a [LayerId],
+}
+
 impl Comp {
     /// Draws the same pixels as `o`: equal but for its layers' Lock and Shy switches, Hide Shy
     /// Layers, the viewer's Resolution, the work area (a preview and render range only) and, as
@@ -445,7 +453,7 @@ impl Comp {
         elsewhere: bool,
         touched: &[LayerId],
     ) -> Option<Vec<(Tick, Tick)>> {
-        self.changed_spans_cfg(o, with_markers, heard, elsewhere, touched, SwarmPreviewConfig::from_env(), &[])
+        self.changed_spans_cfg(o, with_markers, heard, SpanChanges { elsewhere, touched, extra_reached: &[] }, SwarmPreviewConfig::from_env())
     }
 
     /// [`Self::changed_spans`] with an explicit swarm-preview config and
@@ -464,10 +472,8 @@ impl Comp {
         o: &Comp,
         with_markers: bool,
         heard: &dyn Fn(LayerId) -> bool,
-        elsewhere: bool,
-        touched: &[LayerId],
+        SpanChanges { elsewhere, touched, extra_reached }: SpanChanges<'_>,
         cfg: &SwarmPreviewConfig,
-        extra_reached: &[LayerId],
     ) -> Option<Vec<(Tick, Tick)>> {
         // An expression that may read outside its own layer: it names another comp, layer,
         // footage, the project or its precomp's source, or its layer's `index` (a layer added or

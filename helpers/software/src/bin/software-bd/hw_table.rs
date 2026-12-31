@@ -324,7 +324,10 @@ mod tests {
                         row[5] = "vt-screened".into();
                     }
                     if scene == "cards" && level == 2 {
-                        row[8] = (2000 << level).to_string();
+                        // Matching 8000 bytes exactly lets the steeper Y and V curves
+                        // dip below software just before the knot. Save 10 bytes to
+                        // clear that dip while retaining the local U loss.
+                        row[8] = "7990".into();
                         row[14] = "32/31.99/32/32/cards/hw".into();
                     }
                 }
