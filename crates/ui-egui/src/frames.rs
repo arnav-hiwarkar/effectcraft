@@ -2232,7 +2232,9 @@ impl Frames {
                     // FrameKey equality ignores revision: a queued job promoted
                     // after a same-content edit must publish as the new revision,
                     // not be freshness-rejected with no replacement queued.
-                    j.key.revision = key.revision;
+                    if self.preview_policy {
+                        j.key.revision = key.revision;
+                    }
                     j.seek_epoch = seek_epoch;
                     // The viewer waits for it now: it is no longer background work.
                     j.background = false;
@@ -2263,7 +2265,9 @@ impl Frames {
             for (k, j) in &mut q.requeue {
                 j.urgent = *k == key;
                 if *k == key {
-                    j.key.revision = key.revision;
+                    if self.preview_policy {
+                        j.key.revision = key.revision;
+                    }
                     j.seek_epoch = seek_epoch;
                     j.background = false;
                 }
