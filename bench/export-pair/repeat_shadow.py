@@ -121,7 +121,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                 # Bind the decoded pictures and the recorded bytes to one
                 # stable movie, including on fresh controls.
                 before = digest(movie) if identity_shadow else None
-                info, pictures = decode(movie, size, "h264", False)
+                info, pictures = decode(movie, size, "h264", False, silent=True)
                 if info["pix_fmt"] != "yuv420p" or len(pictures) != frames:
                     raise ValueError(f"{label}: wrong pixel format or incomplete decode")
                 movie_digest = digest(movie)

@@ -28,6 +28,9 @@
 //!   and for float footage (OpenEXR, float TIFF), whose linear values are encoded once
 //!   ([`Pipe::float_curve`]).
 
+#[cfg(feature = "linear-working-f16")]
+pub mod working_color;
+
 use effectcraft_color::{ColorSpace, Conversion};
 use effectcraft_project::{Footage, HdrMode, ProjectSettings};
 use effectcraft_raster::{Image, quantize_px, quantize_row};
@@ -245,7 +248,19 @@ impl Pipe {
     /// the canvas has already been quantised after each layer. For an opaque pixel
     /// and independent channel curves there are only 256 possible channel inputs.
     pub(crate) fn convert_and_quantize(&self, img: &mut Image, c: &Conversion) {
-        if !self.convert_8bit::<true>(img, c) {
+        if self.convert_8bit::<true>(img, c) {
+            return;
+        }
+        if cfg!(feature = "blocked-color-output")
+            && let Some(levels) = self.levels
+        {
+            // Keep 8 KiB of converted pixels hot for the existing vectorised quantizer.
+            // Neither operation depends on row boundaries or neighbouring pixels.
+            let smart = smart_identity_enabled();
+            img.data.par_chunks_mut(512).for_each(|block| {
+                convert_block(block, c, levels, smart, convert_px);
+            });
+        } else {
             convert(img, c);
             self.quantize(img);
         }
@@ -398,7 +413,60 @@ fn quantize_rect(img: &mut Image, r: PxRect, levels: f32) {
 
 /// Convert premultiplied pixels (on straight colour).
 pub fn convert(img: &mut Image, c: &Conversion) {
-    img.data.par_iter_mut().for_each(|p| *p = convert_px(*p, c));
+    convert_with(img, c, smart_identity_enabled(), convert_px);
+}
+
+fn smart_identity_enabled() -> bool {
+    !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_SMART_IDENTITY").is_some_and(|v| v == "1")
+}
+
+fn convert_block(block: &mut [[f32; 4]], c: &Conversion, levels: f32, smart: bool, apply: impl Fn([f32; 4], &Conversion) -> [f32; 4]) {
+    // Transparent pixels can still have hidden RGB or signed zeros.
+    if block.as_flattened().iter().all(|v| v.to_bits() == 0) {
+        return;
+    }
+    if smart {
+        convert_smart_chunk(block, c, apply);
+    } else {
+        for p in &mut *block {
+            *p = apply(*p, c);
+        }
+    }
+    quantize_row(block, levels);
+}
+
+fn convert_with(img: &mut Image, c: &Conversion, smart: bool, apply: impl Fn([f32; 4], &Conversion) -> [f32; 4] + Sync) {
+    if !smart {
+        img.data.par_iter_mut().for_each(|p| *p = apply(*p, c));
+        return;
+    }
+
+    img.data.par_chunks_mut(1024).for_each(|chunk| convert_smart_chunk(chunk, c, &apply));
+}
+
+fn convert_smart_chunk(chunk: &mut [[f32; 4]], c: &Conversion, apply: impl Fn([f32; 4], &Conversion) -> [f32; 4]) {
+    // Linear curves restore the sign after abs. Only opaque finite pixels
+    // can also drop the divide/multiply by alpha without a rounding change.
+    let identity = c.matrix.is_none() && c.hlg_ootf.is_none() && c.decode.is_none_or(ColorSpace::is_linear) && c.encode.is_none_or(ColorSpace::is_linear);
+    // The conversion is fixed and pointwise. Compare all four input bit
+    // patterns before writing a run. No state crosses a chunk or frame.
+
+    for run in chunk.chunk_by_mut(|a, b| a.map(f32::to_bits) == b.map(f32::to_bits)) {
+        let p = run[0];
+        let finite = p.into_iter().all(f32::is_finite);
+        if finite && (p[3] <= 0.0 || (identity && p[3] == 1.0)) {
+            continue;
+        }
+        let out = apply(p, c);
+        run[0] = out;
+        if finite && out.into_iter().all(f32::is_finite) {
+            run[1..].fill(out);
+        } else {
+            for pixel in &mut run[1..] {
+                *pixel = apply(*pixel, c);
+            }
+        }
+    }
 }
 
 /// Convert only the adjustment output that will be blended. The effect
@@ -475,6 +543,53 @@ pub fn output_hdr(img: &mut Image, to_linear: Option<Conversion>, mode: HdrMode,
 mod tests {
     use super::*;
 
+    // Count actual scalar evaluations as well as checking every output bit.
+    fn evaluations(input: &[[f32; 4]], c: &Conversion, smart: bool) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = AtomicUsize::new(0);
+        let mut img = Image { width: input.len() as u32, height: 1, data: input.to_vec() };
+        convert_with(&mut img, c, smart, |p, c| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            convert_px(p, c)
+        });
+        for (&p, out) in input.iter().zip(img.data) {
+            assert_eq!(out.map(f32::to_bits), convert_px(p, c).map(f32::to_bits));
+        }
+        calls.into_inner()
+    }
+
+    #[test]
+    fn linear_conversion_passes_only_proven_identities() {
+        let opaque = [-0.0, 0.3, 1.5, 1.0];
+        let linear = Conversion::linearize(ColorSpace::AcesCg);
+        assert_eq!(evaluations(&[opaque], &linear, true), 0);
+        assert_eq!(evaluations(&[[0.1, 0.2, 0.3, 0.7]], &linear, true), 1);
+        let matrix = Conversion::new(ColorSpace::AcesCg, true, ColorSpace::Aces2065, true).unwrap();
+        assert_eq!(evaluations(&[opaque], &matrix, true), 1);
+        assert_eq!(evaluations(&[opaque], &Conversion::delinearize(ColorSpace::Srgb), true), 1);
+    }
+
+    #[test]
+    fn cutoff_requires_equal_bits_and_ends_at_each_frame() {
+        let c = Conversion::linearize(ColorSpace::Srgb);
+        let p = [0.0, 0.2, 0.3, 1.0];
+        let mut changed = p;
+        changed[1] = f32::next_up(p[1]);
+        let frame = [p, p, changed, p, [-0.0, 0.2, 0.3, 1.0], p, [0.0, 0.2, 0.3, 0.5], p];
+        assert_eq!(evaluations(&frame, &c, true), frame.len() - 1);
+        // Even a held first pixel must be evaluated again on the next frame.
+        let next = [p, changed];
+        assert_eq!(evaluations(&next, &c, true), next.len());
+        assert_eq!(evaluations(&[[f32::INFINITY; 4]; 2], &c, true), 2);
+    }
+
+    #[test]
+    fn disabled_keeps_scalar_conversion_even_for_repeated_identities() {
+        let input = [[0.1, 0.2, 0.3, 1.0]; 3];
+        assert_eq!(evaluations(&input, &Conversion::linearize(ColorSpace::AcesCg), false), input.len());
+    }
+
     #[test]
     fn adjustment_conversion_leaves_the_input_margin_untouched() {
         let mut original = Image::new(17, 9);
@@ -523,6 +638,60 @@ mod tests {
                     let (x, y) = (i as u32 % 23, i as u32 / 23);
                     let w = if x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 { want.data[i] } else { *p };
                     assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "{levels} {r:?} px ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_runs_reuse_conversion_before_rounding() {
+        let c = Conversion::linearize(ColorSpace::Srgb);
+        let p = [0.17, 0.23, 0.31, 0.5];
+        let mut expected = [convert_px(p, &c); 512];
+        quantize_row(&mut expected, 255.0);
+        for smart in [false, true] {
+            let calls = std::cell::Cell::new(0);
+            let mut block = [p; 512];
+            convert_block(&mut block, &c, 255.0, smart, |pixel, c| {
+                calls.set(calls.get() + 1);
+                convert_px(pixel, c)
+            });
+            assert_eq!(calls.get(), if smart { 1 } else { block.len() });
+            for (a, b) in block.iter().zip(expected) {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_output_matches_two_pass_across_rows_and_block_tails() {
+        use effectcraft_project::BitDepth;
+        let mut canvas = Image::new(103, 16);
+        canvas.data[1023] = [-0.0, 1.0, 0.0, 0.0];
+        for (i, p) in canvas.data.iter_mut().enumerate().skip(1024) {
+            let v = (i % 1024) as f32 / 1023.0;
+            *p = match i % 5 {
+                0 => [v, -0.0, 2.0, 0.0],
+                1 => [v, v * 0.5, 0.0, v],
+                2 => [-0.1, 1.5, v, 1.0],
+                3 => [f32::NAN, f32::INFINITY, v, 0.5],
+                _ => [v, 0.25, v, 1.0],
+            };
+        }
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            let pipe = Pipe::of(&ProjectSettings { bit_depth: depth, ..Default::default() });
+            for c in [
+                Conversion { decode: None, hlg_ootf: None, matrix: None, encode: None },
+                Conversion::hlg_to_sdr(ColorSpace::Srgb, false),
+                Conversion::linearize(ColorSpace::Srgb),
+            ] {
+                let mut expected = canvas.clone();
+                convert(&mut expected, &c);
+                pipe.quantize(&mut expected);
+                let mut actual = canvas.clone();
+                pipe.convert_and_quantize(&mut actual, &c);
+                for (p, q) in actual.data.iter().zip(&expected.data) {
+                    assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "{depth:?}, {c:?}");
                 }
             }
         }

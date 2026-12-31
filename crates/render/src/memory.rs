@@ -107,6 +107,9 @@ pub fn preview_overage(budget: usize) -> usize {
 /// [`tick`]'s units (microseconds).
 const PROCESS_READ_EVERY: u64 = 250_000;
 
+static PRESSURE_TIERS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_MEMORY_PRESSURE_TIERS").is_some_and(|v| v == "1"));
+
 /// The process's memory as the accountant watches it ([`Accountant::set_process_memory`]).
 struct ProcessWatch {
     /// Reads the memory the process uses now, in bytes (`None`: unknown).
@@ -123,6 +126,23 @@ struct ProcessWatch {
     /// stays in the reading (the allocator keeps it), so it counts as freed; the caches give way
     /// again only for memory that grew beyond that, and are never emptied for one reading.
     credited: u64,
+    hard: bool,
+}
+
+/// Return (remaining credit, bytes to shed, remove preview allowance).
+/// Keep credit through small dips below purge, but never hide growth after recovery.
+/// Hard pressure still sheds unprotected items first, until effective usage falls
+/// through the lower boundary or the process returns to its purge limit.
+fn pressure_plan(used: u64, purge: u64, hard: u64, credit: u64, was_hard: bool) -> (u64, u64, bool) {
+    let line = (purge as f64 * TRIM_TO) as u64;
+    // A dip can return freed memory to the system even while usage stays above purge.
+    let credit = credit.min(used.saturating_sub(line));
+    if used <= purge {
+        return (credit, 0, false);
+    }
+    let effective = used.saturating_sub(credit);
+    let release = purge.max((hard as f64 * TRIM_TO) as u64);
+    (credit, effective.saturating_sub(line), effective > hard || (was_hard && effective > release))
 }
 
 /// What an item is worth keeping at `now` ([`tick`]): its cost to make again per byte, divided
@@ -202,7 +222,7 @@ impl Accountant {
             balancing: Mutex::new(None),
             requested: AtomicBool::new(false),
             clock,
-            process: Mutex::new(ProcessWatch { read: None, purge_at: u64::MAX, hard_at: u64::MAX, read_at: None, credited: 0 }),
+            process: Mutex::new(ProcessWatch { read: None, purge_at: u64::MAX, hard_at: u64::MAX, read_at: None, credited: 0, hard: false }),
         }
     }
 
@@ -212,6 +232,11 @@ impl Accountant {
     pub fn set_process_memory(&self, read: fn() -> Option<u64>, purge_at: u64, hard_at: u64) {
         {
             let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
+            if *PRESSURE_TIERS && (p.purge_at != purge_at || p.hard_at != hard_at.max(purge_at)) {
+                p.hard = false;
+                p.credited = 0;
+                p.read_at = None;
+            }
             p.read = Some(read);
             p.purge_at = purge_at;
             p.hard_at = hard_at.max(purge_at);
@@ -225,11 +250,18 @@ impl Accountant {
     fn process_excess(&self, now: u64) -> (u64, bool) {
         let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(read) = p.read else { return (0, false) };
+        // Only a successful reading can release hard pressure. With tiers off, hard stays false.
         if p.read_at.is_some_and(|at| now.saturating_sub(at) < PROCESS_READ_EVERY) {
-            return (0, false);
+            return (0, p.hard);
         }
         p.read_at = Some(now);
-        let Some(used) = read() else { return (0, false) };
+        let Some(used) = read() else { return (0, p.hard) };
+        if *PRESSURE_TIERS {
+            let (credit, excess, hard) = pressure_plan(used, p.purge_at, p.hard_at, p.credited, p.hard);
+            p.credited = credit;
+            p.hard = hard;
+            return (excess, hard);
+        }
         if used <= p.purge_at {
             p.credited = 0;
             return (0, false);
@@ -243,6 +275,11 @@ impl Accountant {
     /// The caches freed `bytes` for the process's memory.
     fn credit(&self, bytes: usize) {
         let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
+        // A limit change during eviction invalidates this pass's reading. Balances are
+        // serialized, so no newer reading can replace it before this pass finishes.
+        if p.read_at.is_none() {
+            return;
+        }
         p.credited = p.credited.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 
@@ -524,6 +561,48 @@ pub fn decode_limit(floor: usize, need: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purge_jitter_only_sheds_new_growth() {
+        let plan = |used, credit| pressure_plan(used, 1000, 1500, credit, false);
+        let (_, freed, _) = plan(1001, 0);
+        let (credit, excess, _) = plan(999, freed);
+        assert_eq!(excess, 0);
+        assert_eq!(plan(1001, credit).1, 1001 - 999);
+        let (reset, _, _) = plan(800, credit);
+        assert_eq!(plan(1001, reset).1, freed);
+    }
+
+    #[test]
+    fn rebound_above_purge_charges_growth_after_a_partial_recovery() {
+        let (_, freed, _) = pressure_plan(1400, 1000, 1500, 0, false);
+        let (credit, excess, _) = pressure_plan(1100, 1000, 1500, freed, false);
+        assert_eq!(excess, 0);
+        assert_eq!(pressure_plan(1400, 1000, 1500, credit, false).1, 1400 - 1100);
+    }
+
+    #[test]
+    fn hard_pressure_survives_skipped_and_failed_reads() {
+        let acc = Accountant::new(1000);
+        {
+            let mut watch = acc.process.lock().unwrap();
+            watch.read = Some(|| None);
+            watch.read_at = Some(0);
+            watch.hard = true;
+        }
+        assert_eq!(acc.process_excess(PROCESS_READ_EVERY - 1), (0, true));
+        assert_eq!(acc.process_excess(PROCESS_READ_EVERY), (0, true));
+    }
+
+    #[test]
+    fn preview_allowance_returns_only_after_hard_pressure_eases() {
+        let plan = |used, previous| pressure_plan(used, 1000, 1500, 0, previous).2;
+        assert!(!plan(1499, false));
+        let hard = plan(1501, false);
+        assert!(hard && plan(1499, hard));
+        assert!(!plan(1200, hard));
+        assert!(!pressure_plan(1501, 1000, 1500, 400, hard).2);
+    }
 
     /// A holder of items `(used, bytes, cost_us)`, least recently used first.
     struct Fake {
