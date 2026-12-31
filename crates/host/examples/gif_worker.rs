@@ -134,9 +134,9 @@ mod native {
         Err("sequence exhausted".into())
     }
 
-    fn supervise(mut input: impl Read, mut output: impl Write, endpoint: u16, stop: bool) -> Result<()> {
+    fn supervise(mut input: impl Read, mut output: impl Write, endpoint: u16, stop: bool) -> Result<Terminal> {
         let mut hello = [0; 8];
-        input.read_exact(&mut hello)?;
+        input.read_exact(&mut hello).map_err(|err| worker_io(err, 0))?;
         if &hello != HELLO {
             return Err("worker version mismatch".into());
         }
@@ -151,7 +151,7 @@ mod native {
                     Ok(pixels)
                 })
             });
-            output.write_all(&endpoint.to_le_bytes())?;
+            output.write_all(&endpoint.to_le_bytes()).map_err(|err| worker_io(err, 0))?;
             let mut progress = Progress::default();
             let result = drive(input, output, stop, requests, replies, &mut progress);
             progress.report(result.is_err());
@@ -171,6 +171,32 @@ mod native {
         pixels[0] ^= 1;
         pixels.pop();
         assert!(super::decode::verify_preview(1, width, height, &pixels).is_err());
+        Ok(())
+    }
+
+    // Only the supervisor owns the publication file. Linking the worker's
+    // stage directly would expose later writes through any alias of that file.
+    fn publish(dest: &Path, verified: &[u8]) -> Result<()> {
+        let mut part = tempfile::Builder::new().suffix(".part").tempfile_in(dest.parent().ok_or("missing parent")?)?;
+        part.write_all(verified)?;
+        part.as_file().sync_all()?;
+        part.persist_noclobber(dest)?;
+        Ok(())
+    }
+
+    #[test]
+    fn publication_is_independent_of_stage_and_preserves_a_late_arrival() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("output.gif");
+        let stage = dir.path().join("stage.gif");
+        fs::write(&stage, b"verified")?;
+        let verified = fs::read(&stage)?;
+        publish(&dest, &verified)?;
+        fs::write(&stage, b"changed")?;
+        assert_eq!(fs::read(&dest)?, verified);
+        assert!(publish(&dest, b"replacement").is_err());
+        assert_eq!(fs::read(&dest)?, verified);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         Ok(())
     }
 
@@ -206,9 +232,14 @@ mod native {
                 if let Ok(Some(status)) = child.try_wait() {
                     return Ok(status);
                 }
-                if std::time::Instant::now() >= deadline || !matches!(cancel.recv_timeout(Duration::from_millis(10)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                let expired = std::time::Instant::now() >= deadline;
+                if expired || !matches!(cancel.recv_timeout(Duration::from_millis(10)), Err(mpsc::RecvTimeoutError::Timeout)) {
                     let _ = child.kill();
-                    return child.wait();
+                    let status = child.wait()?;
+                    if expired {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "GIF worker timed out"));
+                    }
+                    return Ok(status);
                 }
             }
         });
@@ -220,15 +251,19 @@ mod native {
             let _ = abort.send(());
         }
         let status = guard.join().map_err(|_| "worker guard failed")??;
-        trial?;
+        finish(trial, status, dir.path(), &dest, endpoint)
+    }
+
+    fn finish(trial: Result<Terminal>, status: std::process::ExitStatus, dir: &Path, dest: &Path, endpoint: u16) -> Result<()> {
+        let terminal = trial?;
         if !status.success() {
-            return Err("worker failed".into());
+            return Err(format!("GIF worker failed after {terminal:?}: {status}").into());
         }
-        if stop {
+        if terminal == Terminal::Stopped {
             return Ok(());
         }
-        let stage = dir.path().join("stage.gif");
-        let control = dir.path().join("control.gif");
+        let stage = dir.join("stage.gif");
+        let control = dir.join("control.gif");
         let mut reference = scene(endpoint)?;
         start(&mut reference, &control, true)?;
         complete(&mut reference)?;
@@ -238,7 +273,24 @@ mod native {
         }
         // Byte parity alone could accept two identically truncated exports.
         super::decode::verify(&bytes, TOTAL)?;
-        fs::hard_link(stage, dest)?;
+        publish(dest, &bytes)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_and_terminal_must_agree_before_starting_control_export() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("output.gif");
+        let finish_trial = |trial, code| finish(trial, ExitStatus::from_raw(code << 8), dir.path(), &dest, 576);
+        let missing = supervise(io::empty(), io::sink(), 576, false);
+        assert!(finish_trial(missing, 0).unwrap_err().to_string().contains("without a terminal report"));
+        for terminal in [Terminal::Closed, Terminal::Stopped] {
+            assert!(finish_trial(Ok(terminal), 1).unwrap_err().to_string().contains("worker failed"));
+        }
+        finish_trial(Ok(Terminal::Stopped), 0)?;
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         Ok(())
     }
 }

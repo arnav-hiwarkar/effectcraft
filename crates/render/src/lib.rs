@@ -21,6 +21,7 @@ pub mod masks;
 pub mod memory;
 pub mod packed;
 pub mod passes;
+pub mod raster_census;
 pub mod reads;
 pub mod shapes;
 pub mod styles;
@@ -121,6 +122,13 @@ pub struct Renderer<'a> {
     /// Draw a precomp that may hide the layers below it first in a CPU export, and leave them out
     /// once all its pixels turn out opaque.
     precomp_cover: bool,
+    /// Stop drawing at the next layer, effect, shutter sample or adjustment band once the
+    /// footage reads are called off ([`FootageSource::called_off`]). The frame is then unfinished:
+    /// the caller must discard it. Only for software renders: an accelerator's own caches and the
+    /// Auto timings don't expect unfinished pictures.
+    pub stop_when_called_off: bool,
+    /// Propagate adjustment output bounds through a fused CPU colour suffix.
+    fuse_adjustment_roi: bool,
     /// Enable channel fusion on a retained CPU damage window.
     pub fuse_window_grades: bool,
     /// The part of the frame to draw ([`Renderer::comp_region`]).
@@ -152,6 +160,8 @@ pub struct Renderer<'a> {
     pub(crate) inherited: Option<(Quality, bool)>,
     /// Classic 3D depth of field is left to an accelerator ([`three_d::Plane3d::dof`]).
     pub(crate) defer_dof: bool,
+    /// Stage timers of the Classic 3D run being drawn, when a census is on.
+    census: Option<&'a three_d::compose::census::Stages>,
     /// This renderer draws into the top-level frame's canvas (the top comp, or a collapsed
     /// precomp drawn straight into it): the region of interest's offset applies.
     top: bool,

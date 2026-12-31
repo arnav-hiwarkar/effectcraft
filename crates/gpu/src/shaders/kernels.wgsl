@@ -304,9 +304,28 @@ fn store_q(p: vec2<i32>, v: vec4<f32>, levels: f32, inv: f32) {
     }
 }
 
+// render::color::compand: linear up to 80%, then an exponential knee approaching 1.
+fn compand(v: f32) -> f32 {
+    if (v <= 0.8) {
+        return v;
+    }
+    return 0.8 + 0.2 * (1.0 - exp((0.8 - v) / 0.2));
+}
+
+// render::color::tone_map: extended Reinhard on luminance with white at 4.
+fn tone_map(c: vec3<f32>) -> vec3<f32> {
+    let l = luminance(c);
+    if (l <= 0.0) {
+        return c;
+    }
+    return c * ((1.0 + l / 16.0) / (1.0 + l));
+}
+
 // Colour conversion on straight colour (render::color::convert).
 // u[0] = (decode curve, has matrix, encode curve, has HLG OOTF); f[0..3] = matrix rows;
 // f[3] = the OOTF's luminance weights (xyz) and exponent (w).
+// u[1].x = the HDR step on linear light before the encode curve (render::color::output_hdr):
+// 0 = none, 1 = compand, 2 = tone map.
 @compute @workgroup_size(16, 16)
 fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = out_dims();
@@ -333,6 +352,11 @@ fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
         let m1 = P.f[1].xyz;
         let m2 = P.f[2].xyz;
         c = vec3<f32>(m0.x * c.x + m0.y * c.y + m0.z * c.z, m1.x * c.x + m1.y * c.y + m1.z * c.z, m2.x * c.x + m2.y * c.y + m2.z * c.z);
+    }
+    if (P.u[1].x == 1u) {
+        c = vec3<f32>(compand(c.x), compand(c.y), compand(c.z));
+    } else if (P.u[1].x == 2u) {
+        c = tone_map(c);
     }
     let ec = P.u[0].z;
     if (ec != 0u) {

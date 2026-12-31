@@ -4,7 +4,11 @@ Run from this directory. Use one trusted, installed helper and a single
 machine for all timed exports. Use the same patched build for both arms
 when measuring hardware eligibility. A comparison against 0.27.1 belongs
 in a separate diagnostic run. Each plan covers one API and one codec at
-30 fps in limited-range BT.709 I420. A plan has these JSON fields.
+30 fps in limited-range BT.709 I420. Forced capture and replay reject
+duplicate JSON fields anywhere in an export report or capture manifest,
+including nested probe data. A failed capture has no completion footer.
+
+A plan has these JSON fields.
 
 | Field | Value |
 | --- | --- |
@@ -81,6 +85,16 @@ python3 hardware_auto.py trial "$COHORT_SHA256" /installed/hardware_export \
 Add `--calibration-receipt` to save the verified point and separate counts
 of ordinary and deliberately stale Auto declines. Each run records cumulative
 counts before validation, including an unexpected decline that ends the audit.
+Before marking the route verified, replay checks the fresh software and Auto
+encoder reports against the same provider and probe rules as forced capture.
+Both reports for hardware must match the job dimensions and 30/1 frame
+rate. VideoToolbox requires the bitrate probe’s exact prepared fields,
+including a positive integer key interval matching the scored capture.
+Peak, quality and size controls invalidate this probe. Auto must report
+installed calibration and repeat the scored bridge mode (VBR or CBR). A bridge
+report must name one packet count and one device, numbered from one. Queue and
+wait counters can vary between runs. Matching movie bytes and keys
+alone cannot establish which route ran.
 Version 2 records the request, actual route, evidence source and fallback
 reason per arm. The hardware arm comes from the pinned forced probe capture.
 Only software and the two Auto arms run during installed replay. An external

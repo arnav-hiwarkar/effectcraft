@@ -631,6 +631,9 @@ excluded feature. The check compares production guard lines at HEAD to
 the reviewed commit and checks the overlap parser, derived host defaults
 and Cargo feature separately. A changed guard needs review. This static
 check cannot detect every downstream bypass or establish runtime use.
+`unreviewed_switches` lists the variables production code gained since
+v0.27.1 that no reviewed trial covers. Some of them are on by default.
+For a real project through the shipped CLI, use [release_pair.md](release_pair.md).
 
 For a Mac or Linux AnayPC run, use the archive build loop above with
 `BASE` extracted from v0.27.1 (`2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`)
@@ -653,7 +656,10 @@ withhold all medians. Five alternating
 pairs per smoke case include fresh process and whole export clocks,
 CPU, peak RSS, size and platform counters. Peak KiB and file bytes must
 be positive integers. A file match requires one byte count across all
-repetitions of both arms, even if stock is smaller. Even when both arms
+repetitions of both arms, even if stock is smaller. Invalid CPU, RSS or
+size samples and contradictory lengths for a file match withhold all
+case medians. Valid regressions retain their measurements and blockers.
+Even when both arms
 agree, the screen rechecks the recorded stream against the case geometry,
 codec, Main10 depth and alpha requirements before reporting medians.
 Main10 requires 10-bit 4:2:0 samples (yuv420p10le, yuv420p10be, p010le or
