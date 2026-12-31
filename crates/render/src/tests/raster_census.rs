@@ -24,7 +24,7 @@ fn project(text: &str, fill: [f32; 4]) -> (Project, ItemId) {
     let mut next = p.next_id;
     let mut ids = Ids(&mut next);
     let rect = build::shape_rect(&mut ids, [50.0, 30.0], [0.0, 0.0], 0.0);
-    let paint = build::shape_fill(&mut ids, fill);
+    let paint = build::shape_fill(&mut ids, fill.map(f64::from));
     let group = build::shape_group(&mut ids, "Box", vec![rect, paint]);
     let mask = build::mask(&mut ids, "Mask", ShapePath::rect([30.0, 30.0], 20.0, 20.0), MaskMode::Add, [255, 0, 0]);
     p.next_id = next;
