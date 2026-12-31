@@ -163,6 +163,20 @@ mod tests {
     }
 
     #[test]
+    fn workload_keeps_speed_until_the_exact_4k60_boundary() {
+        let mut config = super::super::test_config();
+        config.width = 3840;
+        config.height = 2160;
+        config.preset = 8;
+        // One numerator step below 60 fps rounds to 60 in f32.
+        config.fps_den = u32::MAX / 60;
+        config.fps_num = 60 * config.fps_den - 1;
+        assert_eq!(workload_preset(true, &config), config.preset);
+        config.fps_num += 1;
+        assert_eq!(Tier::from_host(workload_preset(true, &config)), Tier::Draft);
+    }
+
+    #[test]
     fn workload_handles_extreme_inputs_without_wraparound() {
         let mut config = super::super::test_config();
         config.width = u16::MAX;
