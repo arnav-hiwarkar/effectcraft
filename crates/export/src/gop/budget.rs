@@ -36,7 +36,12 @@ impl MemoryHolder for Holder {
 fn shared() -> &'static Budget {
     static HOLDER: OnceLock<Arc<dyn MemoryHolder>> = OnceLock::new();
     if effectcraft_render::memory::governor_enabled() {
-        Accountant::global().register(HOLDER.get_or_init(|| Arc::new(Holder(&SHARED))));
+        // Registered once: the holder lives in `HOLDER` for the process.
+        HOLDER.get_or_init(|| {
+            let holder: Arc<dyn MemoryHolder> = Arc::new(Holder(&SHARED));
+            Accountant::global().register(&holder);
+            holder
+        });
     }
     &SHARED
 }

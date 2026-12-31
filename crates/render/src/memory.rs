@@ -70,7 +70,9 @@ pub fn tick() -> u64 {
 /// builds): stores outside the common budget then register with the [`Accountant`] too, and
 /// exports leave room for what it counts.
 pub fn governor_enabled() -> bool {
-    !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR").is_some_and(|v| v == "1")
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR").is_some_and(|v| v == "1"));
+    *ON
 }
 
 /// Inserts balance at most this often ([`Accountant::note_growth`])…
