@@ -155,6 +155,8 @@ pub struct Renderer<'a> {
     pub(crate) inherited: Option<(Quality, bool)>,
     /// Classic 3D depth of field is left to an accelerator ([`three_d::Plane3d::dof`]).
     pub(crate) defer_dof: bool,
+    /// Stage timers of the Classic 3D run being drawn, when a census is on.
+    census: Option<&'a three_d::compose::census::Stages>,
     /// This renderer draws into the top-level frame's canvas (the top comp, or a collapsed
     /// precomp drawn straight into it): the region of interest's offset applies.
     top: bool,
