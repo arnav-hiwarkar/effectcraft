@@ -12,6 +12,7 @@ workspace = true
 [features]
 pcm-cache = []
 linear-working-f16 = ["dep:craft-color"]
+text-atlas = []
 
 [dependencies]
 craft-color = { workspace = true, optional = true }

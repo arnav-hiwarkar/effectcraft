@@ -25,6 +25,9 @@ mod placement;
 use placement::Placed;
 pub use placement::TextPlacement;
 
+#[cfg(feature = "text-atlas")]
+pub mod atlas;
+
 /// Evaluated per-character animation state (sums of every animator, weighted by selection).
 #[derive(Clone, Copy, Debug)]
 pub struct CharXf {
@@ -1356,7 +1359,17 @@ fn runs_with_guard(geom: &TextGeom, guard: bool) -> Vec<(Vec<usize>, bool)> {
 
 /// Draw glyphs (paths mapped by `to_px` from layer space into `img`).
 fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Option<usize>, cache: Option<&crate::LayerCache>) {
-    let (w, h) = (img.width as i64, img.height as i64);
+    visit_passes(geom, [img.width, img.height], to_px, s, only, PassTarget::Paint(img, cache));
+}
+
+enum PassTarget<'a> {
+    Paint(&'a mut Image, Option<&'a crate::LayerCache>),
+    #[cfg(feature = "text-atlas")]
+    Atlas(&'a mut dyn FnMut(coverage::Raster<'_>, [i64; 2], [f32; 4], f64, [f64; 2]) -> bool),
+}
+
+fn visit_passes(geom: &TextGeom, size: [u32; 2], to_px: &Mat3, s: f64, only: Option<usize>, mut target: PassTarget<'_>) -> bool {
+    let [w, h] = size.map(i64::from);
     let runs = match only {
         Some(o) => character_passes(geom, o).into_iter().flatten().map(|(gi, st)| (vec![gi], st)).collect(),
         None => runs(geom),
@@ -1390,18 +1403,25 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             continue;
         }
-        let raster = coverage::Raster {
-            paths: &paths,
-            matrix: Mat3::translate(vec2(-rect[0] as f64, -rect[1] as f64)) * m,
-            size: [(rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32],
-            bold,
-            stroke: stroke.then_some((g.stroke_width, g.join)),
+        let matrix = Mat3::translate(vec2(-rect[0] as f64, -rect[1] as f64)) * m;
+        let size = [(rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32];
+        let raster = coverage::Raster { paths: &paths, matrix, size, bold, stroke: stroke.then_some((g.stroke_width, g.join)) };
+        let (img, cache) = match &mut target {
+            PassTarget::Paint(img, cache) => (&mut **img, *cache),
+            #[cfg(feature = "text-atlas")]
+            PassTarget::Atlas(visit) => {
+                if !visit(raster, [rect[0], rect[1]], if stroke { g.stroke } else { g.fill }, g.xf.opacity, blur) {
+                    return false;
+                }
+                continue;
+            }
         };
         let mask = raster.mask(cache);
         let mode = if only.is_some() { BlendMode::Normal } else { geom.blend };
         let col = if stroke { g.stroke } else { g.fill };
         paint_pass(img, [rect[0], rect[1]], mode, &mask, col, g.xf.opacity, blur);
     }
+    true
 }
 
 /// Buffer pixels kept around a clip (see [`raster_window`]).
