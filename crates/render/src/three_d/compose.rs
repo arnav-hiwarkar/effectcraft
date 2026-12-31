@@ -261,7 +261,7 @@ fn recurring_pair(geos: &[Geo], accepts_lights: bool) -> Repeat {
     let mut second = 0u64;
     for (i, g) in rest.iter().enumerate() {
         if !same(first, g) {
-            if !same(*other.get_or_insert(g), g) {
+            if !same(other.get_or_insert(g), g) {
                 return Repeat::Never;
             }
             second |= 1u64 << (i + 1);
