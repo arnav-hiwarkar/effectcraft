@@ -83,13 +83,27 @@ pub(crate) fn render_window((w, h): (u32, u32), total: u64, requested: u64) -> u
 struct Plan {
     groups: usize,
     pixels: u64,
+    /// Start no further group that is unlikely to finish within this time.
+    until: Duration,
 }
 
 impl Plan {
-    const ONE: Self = Self { groups: 1, pixels: WINDOW_PIXELS };
+    const ONE: Self = Self { groups: 1, pixels: WINDOW_PIXELS, until: Duration::MAX };
 
     fn ahead(groups: usize) -> Self {
-        Self { groups: groups.min(MAX_GROUPS), pixels: WINDOW_PIXELS * MAX_GROUPS as u64 }
+        Self { groups: groups.min(MAX_GROUPS), pixels: WINDOW_PIXELS * MAX_GROUPS as u64, until: Duration::MAX }
+    }
+
+    // No total pixel allowance: 128 Mi pixels end after one two-second HD
+    // group and before any UHD group. Work stays bounded by group count and
+    // length, spool space and per-frame preemption. Expiry retires the whole
+    // ticket, so stop early enough to leave half its life for the click.
+    fn whole(groups: usize) -> Self {
+        Self { groups: groups.min(MAX_GROUPS), pixels: u64::MAX, until: MAX_AGE / 2 }
+    }
+
+    fn admits_another(&self, elapsed: Duration, slowest: Duration) -> bool {
+        elapsed.saturating_add(slowest) <= self.until
     }
 
     // The horizon bounds work across all groups. A partial final group
@@ -336,6 +350,7 @@ pub struct Speculator {
     receipt: Receipt,
     waste_guard: bool,
     payload_guard: bool,
+    whole_groups: bool,
 }
 
 impl Speculator {
@@ -357,6 +372,13 @@ impl Speculator {
         self.payload_guard = enabled;
     }
 
+    /// Let prepare_ahead continue past its total pixel allowance, so UHD
+    /// groups and more than one HD group can be sealed. Every other limit
+    /// and the exact replay checks are unchanged. Off by default.
+    pub fn set_whole_groups(&mut self, enabled: bool) {
+        self.whole_groups = enabled;
+    }
+
     pub fn receipt(&self) -> Receipt {
         self.receipt
     }
@@ -376,7 +398,8 @@ impl Speculator {
     }
 
     /// Visit at most `groups` consecutive aligned groups (capped at 16).
-    /// The total allowance is 128 Mi pixels across all visits. Groups
+    /// The total allowance is 128 Mi pixels across all visits unless
+    /// [Self::set_whole_groups] is enabled. Groups
     /// larger than the single-call allowance use one-frame render batches.
     /// Returns true if any verified work is ready, even if the next group
     /// was preempted. A revision change, stop or error retires the whole
@@ -390,7 +413,8 @@ impl Speculator {
         allow_battery: bool,
         sample: impl FnMut() -> Conditions,
     ) -> Result<bool> {
-        self.try_prepare(job, start, Plan::ahead(groups), revision, &credits::SHARED, grants(allow_battery, sample))
+        let plan = if self.whole_groups { Plan::whole(groups) } else { Plan::ahead(groups) };
+        self.try_prepare(job, start, plan, revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
     fn admit(&mut self, mut plan: Plan) -> Plan {
@@ -505,7 +529,8 @@ impl Batch {
         pool: &'static Pool,
         permitted: &mut dyn FnMut(bool) -> bool,
     ) -> Result<Option<Spool>> {
-        let mut began = Instant::now();
+        let opened = Instant::now();
+        let mut began = opened;
         if plan.groups == 0 || !permitted(true) {
             return Ok(None);
         }
@@ -532,7 +557,8 @@ impl Batch {
                     break;
                 }
                 if i != 0 {
-                    if !permitted(true) {
+                    let slowest = self.groups.iter().map(|g| g.cost).max().unwrap_or_default();
+                    if !plan.admits_another(opened.elapsed(), slowest) || !permitted(true) {
                         break;
                     }
                     began = Instant::now();
