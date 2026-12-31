@@ -1,6 +1,6 @@
 //! Which frames of a comp an edit can change: frame caches keep the others.
 
-use super::comp::Comp;
+use super::comp::{Comp, SpanChanges};
 use super::item::{Heard, ItemId};
 use super::layer::{Layer, LayerSource, reads_other_frames};
 use super::swarm_preview::SwarmPreviewConfig;
@@ -92,7 +92,8 @@ impl Project {
         // them before `changed_spans`.
         let cfg = SwarmPreviewConfig::from_env();
         let extra = extra_reached(&new_c, &old_c, cfg);
-        let mut spans = b.changed_spans_cfg(&a, heard.expressions, &|l| heard.contains(comp, l), elsewhere, &touched, cfg, &extra)?;
+        let changes = SpanChanges { elsewhere, touched: &touched, extra_reached: &extra };
+        let mut spans = b.changed_spans_cfg(&a, heard.expressions, &|l| heard.contains(comp, l), changes, cfg)?;
         spans.extend(nested);
         // Collapse exact repeats before memoizing, or aligned copies multiply them at every
         // level. Keep first-seen order and all distinct cuts, even when the spans overlap.

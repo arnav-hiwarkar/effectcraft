@@ -900,6 +900,7 @@ fn dirty_spans_match_layers_across_stack_edits() {
 
 #[test]
 fn swarm_preview_reorder_dirties_only_the_overlap() {
+    use crate::comp::SpanChanges;
     use crate::swarm_preview::SwarmPreviewConfig;
     let (mut p, id) = project_with_layer();
     let mut second = p.comp(id).unwrap().layers[0].clone();
@@ -912,7 +913,8 @@ fn swarm_preview_reorder_dirties_only_the_overlap() {
     c.layers[0].out_point = split;
     c.layers.push(second);
     let on = SwarmPreviewConfig { enabled: true, ..SwarmPreviewConfig::default() };
-    let spans = |q: &Project, cfg: &SwarmPreviewConfig| q.comp(id).unwrap().changed_spans_cfg(p.comp(id).unwrap(), false, &|_| false, false, &[], cfg, &[]);
+    let spans =
+        |q: &Project, cfg: &SwarmPreviewConfig| q.comp(id).unwrap().changed_spans_cfg(p.comp(id).unwrap(), false, &|_| false, SpanChanges::default(), cfg);
     // Non-overlapping swap: nothing either layer draws can change.
     let mut q = p.clone();
     q.comp_mut(id).unwrap().layers.swap(0, 1);
@@ -923,7 +925,7 @@ fn swarm_preview_reorder_dirties_only_the_overlap() {
     p2.comp_mut(id).unwrap().layers[1].in_point = Tick::from_seconds_f64(2.0);
     let mut q2 = p2.clone();
     q2.comp_mut(id).unwrap().layers.swap(0, 1);
-    let got = q2.comp(id).unwrap().changed_spans_cfg(p2.comp(id).unwrap(), false, &|_| false, false, &[], &on, &[]);
+    let got = q2.comp(id).unwrap().changed_spans_cfg(p2.comp(id).unwrap(), false, &|_| false, SpanChanges::default(), &on);
     assert_eq!(got, Some(vec![(Tick::from_seconds_f64(2.0), split)]), "dirty only where both are active");
     let _ = end;
 }

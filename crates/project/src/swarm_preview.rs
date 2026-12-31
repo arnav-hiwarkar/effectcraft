@@ -79,8 +79,7 @@ impl SwarmPreviewConfig {
     /// Parse from an environment lookup (injectable for tests). Invalid
     /// values fall back to the default for that knob, never to "on".
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
-        let mut cfg = Self::default();
-        cfg.enabled = get("EFFECTCRAFT_SWARM_PREVIEW").is_some_and(|v| v == "1");
+        let mut cfg = Self { enabled: get("EFFECTCRAFT_SWARM_PREVIEW").is_some_and(|v| v == "1"), ..Self::default() };
         let num = |name: &str| get(name).and_then(|v| v.trim().parse::<u64>().ok());
         if let Some(v) = num("EFFECTCRAFT_SWARM_PREVIEW_STALE_GRACE_MS") {
             cfg.stale_grace_ms = v;
@@ -280,7 +279,7 @@ pub enum RoiDecision {
 
 pub fn roi_decision(full_pixels: u64, roi_pixels: u64, cfg: &SwarmPreviewConfig) -> RoiDecision {
     let saved_pixels = full_pixels.saturating_sub(roi_pixels);
-    let saved_permille = if full_pixels == 0 { 0 } else { u32::try_from(saved_pixels.saturating_mul(1_000) / full_pixels).unwrap_or(1000) };
+    let saved_permille = u32::try_from(saved_pixels.saturating_mul(1_000).checked_div(full_pixels).unwrap_or(0)).unwrap_or(1000);
     if cfg.enabled && roi_pixels > 0 && roi_pixels < full_pixels && saved_permille >= cfg.roi_min_saving_permille {
         RoiDecision::Accept { saved_pixels, saved_permille }
     } else {
