@@ -373,6 +373,7 @@ impl<'a> Renderer<'a> {
             collapse3d: None,
             inherited: None,
             defer_dof: false,
+            census: None,
             top: true,
             through: [None; MAX_THROUGH],
             through_lost: false,
@@ -562,6 +563,7 @@ impl<'a> Renderer<'a> {
             opacity_mul: 1.0,
             collapse3d: None,
             defer_dof: false,
+            census: None,
             top: false,
             through: [None; MAX_THROUGH],
             through_lost: false,
@@ -652,9 +654,13 @@ impl<'a> Renderer<'a> {
         let (l2c, _) = self.layer_to_comp(ctx, layer);
         let outer = Some(self.outer.map_or(l2c, |o| o * l2c));
         let world = self.world_matrix(ctx, layer);
+        let cameras = self.census.filter(|_| self.collapse3d.is_none());
+        if let Some(stages) = cameras {
+            stages.needs_cameras(1);
+        }
         let c3 = Collapse3d {
             world: self.collapse3d.map_or(world, |c| c.world * world),
-            cam: three_d::compose::camera_for(self, ctx),
+            cam: three_d::compose::census::timed(cameras, |s| &s.camera, || three_d::compose::camera_for(self, ctx)),
             parent: self.collapse3d.map_or(*ctx, |c| c.parent),
         };
         // Motion blur follows the precomp layer's own motion too.
