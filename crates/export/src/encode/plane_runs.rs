@@ -18,10 +18,109 @@ pub(super) fn in_sequence(run: &RangeInclusive<u64>, next: u64, end: u64) -> boo
     !run.is_empty() && *run.start() == next && *run.end() < end
 }
 
+/// Pull packed pictures only when the planner grants a conversion slot.
+/// A packet batch belongs to its submission even when the codec delays
+/// output. Keep the actual frame ID through the write and audio receipt.
+#[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+pub(super) fn drain<P, T, U>(
+    plan: &mut crate::credits::pipeline::Planner<P>,
+    mut input: impl Iterator<Item = (RangeInclusive<u64>, T)>,
+    end: u64,
+    mut encode: impl FnMut(u64, &T) -> crate::Result<U>,
+    mut write: impl FnMut(u64, U, Option<u64>) -> crate::Result<Option<u64>>,
+) -> crate::Result<u64> {
+    use crate::credits::{Stage, pipeline::Work};
+    let invalid = || super::enc("invalid packed frame handoff");
+    let mut held = None;
+    let mut picture = None;
+    let mut packets = None;
+    while let Some(work) = plan.dispatch().map_err(|_| invalid())? {
+        let mut result = work;
+        match work.stage {
+            Stage::Convert => {
+                if held.is_none() {
+                    let Some((run, pixels)) = input.next() else {
+                        // Let the caller report a producer error before a short batch.
+                        return Ok(work.frame);
+                    };
+                    if !in_sequence(&run, work.frame, end) {
+                        return Err(invalid());
+                    }
+                    held = Some((run, pixels));
+                }
+                let (run, _) = held.as_mut().ok_or_else(invalid)?;
+                result.frame = run.next().ok_or_else(invalid)?;
+                picture = Some(result.frame);
+            }
+            Stage::Encode => {
+                let frame = picture.take().ok_or_else(invalid)?;
+                let (run, pixels) = held.as_ref().ok_or_else(invalid)?;
+                packets = Some((frame, encode(frame, pixels)?));
+                if run.is_empty() {
+                    held = None;
+                }
+                result.frame = frame;
+            }
+            Stage::Mux => {
+                let (frame, batch) = packets.take().ok_or_else(invalid)?;
+                let audio_until = write(frame, batch, work.audio_until)?;
+                result = Work { frame, audio_until, ..work };
+            }
+            _ => return Err(invalid()),
+        }
+        plan.complete(result).map_err(|_| invalid())?;
+    }
+    if !plan.finished() || input.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc::sync_channel};
+
+    #[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn packed_consumer_keeps_absolute_ids_and_only_mixes_at_the_original_boundary() {
+        use crate::credits::pipeline::Planner;
+        let mut written = Vec::new();
+        for (frames, run) in [(5..7, 5..=6), (7..8, 7..=7)] {
+            let mut plan = Planner::packed((), frames.clone(), Some(8));
+            drain(
+                &mut plan,
+                [(run, 12)].into_iter(),
+                frames.end,
+                |k, p| Ok((k, *p)),
+                |k, packet, mix| {
+                    assert_eq!(packet, (k, 12));
+                    written.push((k, mix));
+                    Ok(mix)
+                },
+            )
+            .unwrap();
+            assert!(plan.finished());
+        }
+        assert_eq!(written, [(5, None), (6, None), (7, Some(8))]);
+    }
+
+    #[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn packed_consumer_rejects_a_bad_run_before_encoding_and_disconnects_the_producer() {
+        let mut plan = crate::credits::pipeline::Planner::packed((), 5..8, None);
+        let (tx, rx) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(move || {
+                tx.send((6..=7, ())).unwrap();
+                assert!(tx.send((7..=7, ())).is_err());
+            });
+            let result = drain(&mut plan, rx.into_iter(), 8, |_, _| -> crate::Result<()> { panic!("encoded a shifted frame") }, |_, _, _| Ok(None));
+            assert!(result.is_err());
+            producer.join().unwrap();
+        });
+        assert!(!plan.finished());
+    }
 
     #[test]
     fn held_handoff_preserves_every_submission_and_picture() {
