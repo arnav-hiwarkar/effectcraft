@@ -76,6 +76,21 @@ all render windows. A lower free-memory ceiling already reflects those
 caches. Retained buffers can also hold stage credits, so the stage pool
 keeps its existing ceiling.
 
+With the switch set at startup, stores that otherwise stay outside the
+common budget register with it too, and so count in the sample:
+
+| Store | Charged | Under pressure |
+|---|---|---|
+| Animated GIF and WebP (`Animated images`) | Frame bytes by its headers before a decode starts, then what it holds | Dropped by value once unused for two seconds |
+| Closed-GOP lookahead (`Export packet queues`), only with `EFFECTCRAFT_SHARED_GOP_BUDGET=1` | Queued packets and the claim of the pass being encoded | Never dropped |
+
+Help ▸ System Compatibility Report lists each by that name. An animation
+that still does not fit after the caches gave way decodes anyway and logs
+the overrun. An animation purged or forgotten during its decode loses its
+charge early. Not registered: WebAssembly instances, `sampleImage` results,
+roto state and GPU pools. GPU pools are device memory with their own cap;
+adding them here would count unified memory twice.
+
 This snapshot cannot bound later cache growth or RSS. The one-frame
 progress exception still applies even when caches exceed the budget.
 When the governor samples caches, it logs one progress exception per
