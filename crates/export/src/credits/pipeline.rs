@@ -32,8 +32,8 @@ pub enum Error {
     UnexpectedCompletion,
 }
 
-pub struct Planner {
-    _permit: Permit,
+pub struct Planner<P = Permit> {
+    _permit: P,
     total: u64,
     capacity: [u64; 4],
     completed: [u64; 5],
@@ -76,6 +76,25 @@ impl Planner {
             next_audio: audio_group.and_then(|group| next_group_end(0, total, group)),
             failed: false,
         })
+    }
+}
+
+impl<P> Planner<P> {
+    /// Streaming MP4 already reserves its entire window. The GPU fuses
+    /// decode and composite into conversion, so the first observable work
+    /// is taking a packed picture. A window never crosses a mix boundary.
+    pub(crate) fn packed(window: P, frames: std::ops::Range<u64>, next_audio: Option<u64>) -> Self {
+        let (start, end) = (frames.start, frames.end);
+        Self {
+            _permit: window,
+            total: end,
+            capacity: [1; 4],
+            completed: [end, end, start, start, start],
+            active: [None; 5],
+            audio_group: None,
+            next_audio: next_audio.filter(|&at| at == end),
+            failed: false,
+        }
     }
 
     /// Prefer draining downstream. None means wait for a completion or check

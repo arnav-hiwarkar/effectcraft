@@ -2610,9 +2610,10 @@ async fn write_movie_stream<'a>(
         } else if ready.is_empty()
             && let Some(source) = streaming()
         {
-            // A one-picture handoff releases each CPU copy as soon as the encoder
-            // accepts it. Dropping either endpoint releases its blocked peer.
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            // With a planner, rendezvous at the conversion grant. The GPU can
+            // prepare another picture, but cannot queue it behind a stalled mux.
+            let planned = cfg!(all(feature = "pipeline-planner", not(target_arch = "wasm32")));
+            let (tx, rx) = std::sync::mpsc::sync_channel(usize::from(!planned));
             let held = &held;
             let produce = async move {
                 let frames = (i..end).collect::<Vec<_>>();
@@ -2620,23 +2621,40 @@ async fn write_movie_stream<'a>(
                     plane_runs::send(indices, coalesce, |run| tx.send((run, Arc::clone(picture))).is_ok())
                 })
             };
+            // Borrow the existing reservation across the entire scoped join.
+            // On error dropping rx wakes a blocked producer before the window retires.
+            #[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+            let mut plan = crate::credits::pipeline::Planner::packed(&window, i..end, window.next_end(i, total).filter(|_| with_audio));
             let (encoded_end, rendered) = job
                 .beside(beside, produce, || -> Result<u64> {
-                    let mut next = i;
-                    for (run, picture) in rx {
-                        if !plane_runs::in_sequence(&run, next, end) {
-                            return Err(enc("out-of-order packed frame"));
+                    let mut submit = |k, picture: &Arc<Pixels>| {
+                        if coalesce {
+                            check_movie_stop(job)?;
                         }
-                        for k in run {
-                            if coalesce {
-                                check_movie_stop(job)?;
-                            }
-                            let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
-                            next += 1;
-                            write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
-                        }
+                        job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), picture, k))
+                    };
+                    #[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+                    {
+                        plane_runs::drain(&mut plan, rx.into_iter(), end, &mut submit, |k, packets, boundary| {
+                            write_video(&mut audio, &mut mux, Video::Encoded(&packets, k + 1), &mut capture)?;
+                            boundary.map(|at| audio_after(&mut audio, &mut mux, at, &mut cursor)).transpose()
+                        })
                     }
-                    Ok(next)
+                    #[cfg(any(not(feature = "pipeline-planner"), target_arch = "wasm32"))]
+                    {
+                        let mut next = i;
+                        for (run, picture) in rx {
+                            if !plane_runs::in_sequence(&run, next, end) {
+                                return Err(enc("out-of-order packed frame"));
+                            }
+                            for k in run {
+                                let packets = submit(k, &picture)?;
+                                next += 1;
+                                write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
+                            }
+                        }
+                        Ok(next)
+                    }
                 })
                 .await?;
             let written = encoded_end?;
@@ -2644,6 +2662,7 @@ async fn write_movie_stream<'a>(
             if written != end {
                 return Err(enc("incomplete packed frame batch"));
             }
+            #[cfg(any(not(feature = "pipeline-planner"), target_arch = "wasm32"))]
             audio_after(&mut audio, &mut mux, end, &mut cursor)?;
             st.advance(end - i)?;
         } else {
