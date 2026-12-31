@@ -452,6 +452,36 @@ impl Speculator {
         self.try_prepare(job, start, Plan::ONE, revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
+    /// Opt in with EFFECTCRAFT_CUT_CACHE=1 and automatic keyframes (two
+    /// seconds). Supply a half-open edit in output frames and the maximum
+    /// temporal dependency on either side, also in frames. On moved cuts
+    /// include both old and new extents. Advance the revision on every edit
+    /// as usual: this hint only selects work, never authorizes reuse.
+    ///
+    /// Like prepare_ahead, may seal only a bounded prefix of the request.
+    pub fn prepare_dirty(
+        &mut self,
+        job: &Job<'_>,
+        dirty: Range<u64>,
+        radius: u64,
+        revision: Revision,
+        allow_battery: bool,
+        sample: impl FnMut() -> Conditions,
+    ) -> Result<bool> {
+        if job.output.keyframe_interval != 0 || !revision.current() {
+            return Ok(false);
+        }
+        let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
+        let total = job.settings.frame_count(comp);
+        let Some(cuts) = crate::kept::anchors::Anchors::partition(job, comp, total) else { return Ok(false) };
+        let interval = u64::from(job.output.keyint(job.settings.rate(comp).as_f64()));
+        let Some(span) = cuts.dirty_span(dirty, radius, interval) else { return Ok(false) };
+        // Count only the bounded prefix the worker can visit. A short shot
+        // still consumes one group, even when several fit in two seconds.
+        let groups = std::iter::successors(Some(span.start), |&start| cuts.end(start, interval)).take_while(|&start| start < span.end).take(MAX_GROUPS).count();
+        self.prepare_ahead(job, span.start, groups, revision, allow_battery, sample)
+    }
+
     /// Visit at most `groups` consecutive aligned groups (capped at 16).
     /// The total allowance is 128 Mi pixels across all visits unless
     /// [Self::set_whole_groups] is enabled. Groups

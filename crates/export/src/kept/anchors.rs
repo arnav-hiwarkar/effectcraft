@@ -12,6 +12,12 @@ pub(crate) struct Anchors {
 
 impl Anchors {
     pub(crate) fn new(job: &Job<'_>, comp: &Comp, total: u64) -> Option<Self> {
+        Self::partition(job, comp, total).filter(|cuts| cuts.edges.len() > 2)
+    }
+
+    /// Include the uncut partition for idle planning. The linker uses its
+    /// ordinary zero-based grid when there are no interior edges.
+    pub(crate) fn partition(job: &Job<'_>, comp: &Comp, total: u64) -> Option<Self> {
         if !matches!(job.output.format, OutputFormat::Hevc | OutputFormat::Av1)
             || job.output.codec.rate_control != RateControlMode::Quality
             || job.options.hardware.is_some()
@@ -50,7 +56,24 @@ impl Anchors {
         }
         edges.sort_unstable();
         edges.dedup();
-        (edges.len() > 2).then_some(Self { edges })
+        Some(Self { edges })
+    }
+
+    /// Expand in output frames before snapping outwards, so dependencies
+    /// can cross a cut even though an independent encode never does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dirty_span(&self, dirty: std::ops::Range<u64>, radius: u64, interval: u64) -> Option<std::ops::Range<u64>> {
+        let total = *self.edges.last()?;
+        if dirty.is_empty() || dirty.start >= total || interval == 0 {
+            return None;
+        }
+        let align = |frame| {
+            let shot = self.edges[self.edges.partition_point(|&edge| edge <= frame) - 1];
+            frame - (frame - shot) % interval
+        };
+        let first = align(dirty.start.saturating_sub(radius));
+        let last = align(dirty.end.saturating_add(radius).min(total) - 1);
+        Some(first..self.end(last, interval)?)
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -105,5 +128,30 @@ impl Anchors {
             let _ = stream.keys.set(StreamKeys { on, frames, actions, recurring_files: false });
         }
         pieces
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::Anchors;
+
+    #[test]
+    fn dirty_groups_restart_at_cuts_and_exclude_touching_neighbors() {
+        let cuts = Anchors { edges: vec![0, 17, 130, 160] };
+        let interval = 2 * 25;
+        assert_eq!(cuts.dirty_span(67..117, 0, interval), Some(67..117));
+        assert_eq!(cuts.dirty_span(67..117, 1, interval), Some(17..130));
+        assert_eq!(cuts.dirty_span(129..130, 1, interval), Some(117..160));
+        assert_eq!(cuts.dirty_span(17..18, 1, interval), Some(0..67));
+    }
+
+    #[test]
+    fn uncut_dirty_span_clips_to_movie_and_rejects_empty_edits() {
+        let cuts = Anchors { edges: vec![0, 121] };
+        assert_eq!(cuts.dirty_span(120..u64::MAX, 0, 60), Some(120..121));
+        assert_eq!(cuts.dirty_span(80..81, u64::MAX, 60), Some(0..121));
+        assert_eq!(cuts.dirty_span(60..60, 1, 60), None);
+        assert_eq!(cuts.dirty_span(121..122, 1, 60), None);
+        assert_eq!(cuts.dirty_span(0..1, 0, 0), None);
     }
 }
