@@ -8,6 +8,8 @@
 //! preview issue confirmed by an incomplete running poll sent after the
 //! supervisor received the pixels. Repeated pixels count, skipped positions
 //! do not. This does not measure UI latency.
+//! Parked samples require the same parked count on a poll sent after
+//! pixel receipt. Drift declines the pending sample and fails the trial.
 //! reached_positions counts all interior positions through the last accepted
 //! worker count, including skipped polls. possible_positions covers the full
 //! trial even on stop. Zero reached means no coverage fraction is available.
