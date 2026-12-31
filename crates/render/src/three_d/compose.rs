@@ -15,10 +15,12 @@
 
 #[cfg(test)]
 mod backdrop;
+pub(crate) mod census;
 mod matte;
 mod penumbra;
 mod shadows;
 
+use census::{Stages, timed};
 use matte::{ScreenMatte, matte_for};
 use penumbra::FlatMap;
 use shadows::Shadows;
@@ -395,12 +397,12 @@ fn prepare_all<'a>(
 ) -> Vec<Item<'a>> {
     let prepare = |buf, local| prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf, local, fixed_cam });
     if crate::text::per_char_3d(ctx, layer) {
-        return crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache_to_keep())
+        return timed(r.census, |s| &s.source, || crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache_to_keep()))
             .into_iter()
             .filter_map(|(buf, m)| prepare(r.to_blend(buf, None, &Arc::default()), m))
             .collect();
     }
-    r.blend_layer_buf(ctx, layer).and_then(|buf| prepare(buf, Mat4::IDENTITY)).into_iter().collect()
+    timed(r.census, |s| &s.source, || r.blend_layer_buf(ctx, layer)).and_then(|buf| prepare(buf, Mat4::IDENTITY)).into_iter().collect()
 }
 
 /// A processed plane and its mapping into the layer's coordinate system.
@@ -418,9 +420,13 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
     }
     let comp = view_size(r, ctx);
     let s = r.opts.scale;
-    let cam = fixed_cam.copied().unwrap_or_else(|| camera_for(r, ctx));
+    // A collapsed precomp reuses its parent's camera, so only the others evaluate one.
+    let cameras = r.census.filter(|_| fixed_cam.is_none() && r.collapse3d.is_none());
+    let camera_at = |ctx: &EvalCtx| fixed_cam.copied().unwrap_or_else(|| timed(cameras, |s| &s.camera, || camera_for(r, ctx)));
+    let cam = camera_at(ctx);
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * r.world_matrix(ctx, layer) * local;
+    let world_at = |ctx: &EvalCtx| timed(r.census, |s| &s.world, || outer * r.world_matrix(ctx, layer) * local);
+    let world = world_at(ctx);
     // Depth of field: a bokeh blur by each buffer pixel's circle of confusion (constant for a
     // layer facing the camera, progressive for a tilted one).
     let mut plane_dof = None;
@@ -433,13 +439,17 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
                 bounds = padded_bounds;
             }
         } else {
-            buf = dof_blur(&cam, &dof, world, buf);
+            buf = timed(r.census, |s| &s.dof, || dof_blur(&cam, &dof, world, buf));
             bounds = buf_bounds(&buf);
         }
     }
     let n = if in_run { mb_samples(r, ctx, layer) } else { 1 };
+    if let Some(stages) = cameras {
+        stages.needs_cameras(n);
+    }
+    let project = |c, m| timed(r.census, |s| &s.project, || geo(&c, m, bounds, comp, s, out, r.out_offset()));
     let geos: Vec<Geo> = if n <= 1 {
-        geo(&cam, world, bounds, comp, s, out, r.out_offset()).into_iter().collect()
+        project(cam, world).into_iter().collect()
     } else {
         let fd = ctx.comp.frame_duration().seconds();
         let angle = ctx.comp.shutter_angle / 360.0;
@@ -447,10 +457,8 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         let poses = (0..n).map(|i| {
             let f = phase + angle * i as f64 / (n - 1) as f64;
             let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
-            let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
-            (c, outer * r.world_matrix(&sub, layer) * local)
+            (camera_at(&sub), world_at(&sub))
         });
-        let project = |c, m| geo(&c, m, bounds, comp, s, out, r.out_offset());
         if r.defer_dof { poses.filter_map(|(c, m)| project(c, m)).collect() } else { shutter_geometry(poses, project) }
     };
     if geos.is_empty() && in_run {
@@ -639,12 +647,21 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         return;
     }
     let out = (canvas.width, canvas.height);
+    let stages = census::enabled().then(Stages::default);
+    let counted = Renderer { census: stages.as_ref(), ..*r };
+    let r = &counted;
+    let t0 = stages.as_ref().map(|_| web_time::Instant::now());
     let mut g = gather(r, ctx, run, out, true);
+    let gathered = t0.map(|t| t.elapsed());
     if g.items.iter().any(|it| it.matte.is_some()) && std::env::var_os("EFFECTCRAFT_EARLY_MATTE").is_some_and(|v| v == "1") {
         matte::enable_early_mattes(&mut g.items, &g.lights);
     }
     let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
+    let t0 = stages.as_ref().map(|_| web_time::Instant::now());
     composite(canvas, &g.items, &g.lights, &casters, run[0].id.0 as u32);
+    if let (Some(stages), Some(gathered), Some(t0)) = (&stages, gathered, t0) {
+        census::emit(stages, &g.items, casters.len(), g.lights.len(), gathered, t0.elapsed());
+    }
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
         r.draw_layer(ctx, l, canvas, false);
     }
@@ -1464,6 +1481,56 @@ pub(crate) fn draw_sky(r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut 
             *d = [p[0] * op + d[0] * k, p[1] * op + d[1] * k, p[2] * op + d[2] * k, p[3] * op + d[3] * k];
         }
     });
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::census::{Shutter, Stages};
+    use super::{Renderer, Tick, gather};
+    use crate::three_d::tests::{camera, set, setup_sized, solid3};
+    use effectcraft_keyframe::{Keyframe, Value};
+
+    /// What the census says of two blurred planes, one of them moving, under a camera that is
+    /// held or moving during the shutter.
+    fn census(camera_moves: bool) -> (Shutter, usize) {
+        let (mut p, cid, comp) = setup_sized(65, 33);
+        let mut cam = camera(&mut p, &comp);
+        let glide = |from: [f64; 3], by: f64| {
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3(from)), Keyframe::new(comp.frame_duration(), Value::Vec3([from[0] + by, from[1], from[2]]))]
+        };
+        if camera_moves {
+            cam.props.prop_mut("transform/position").unwrap().keys = glide([32.5, 16.5, -90.0], 9.0);
+        }
+        let mut still = solid3(&mut p, &comp, [1.0; 3], 20, 12, [30.0, 16.0, 0.0]);
+        let mut moving = solid3(&mut p, &comp, [1.0; 3], 20, 12, [30.0, 16.0, 5.0]);
+        set(&mut still, "transform/rotationY", Value::Scalar(20.0));
+        moving.props.prop_mut("transform/position").unwrap().keys = glide([30.0, 16.0, 5.0], 8.0);
+        for l in [&mut still, &mut moving] {
+            l.switches.motion_blur = true;
+        }
+        for l in [cam, still, moving] {
+            p.comp_mut(cid).unwrap().layers.push(l);
+        }
+        let stages = Stages::default();
+        let r = Renderer { census: Some(&stages), ..Renderer::new(&p, &crate::NoFootage, Default::default()) };
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let scene = gather(&r, &ctx, &[&ctx.comp.layers[1], &ctx.comp.layers[2]], (65, 33), true);
+        (Shutter::of(&scene.items), stages.camera_repeats())
+    }
+
+    #[test]
+    fn a_moving_camera_leaves_no_still_plane_and_every_plane_repeats_the_camera() {
+        let (held, repeats) = census(false);
+        assert_eq!((held.planes, held.blurred, held.still), (2, 2, 1), "{held:?}");
+        assert!(held.lookups < held.samples && held.lookup_px < held.sample_px, "{held:?}");
+        // Two planes read the same camera at the same times, so one of them repeats it all.
+        assert_eq!(repeats, held.samples / 2 + 1);
+
+        let (moving, moving_repeats) = census(true);
+        assert_eq!((moving.blurred, moving.still), (2, 0), "{moving:?}");
+        assert!(moving.lookups > held.lookups, "{moving:?}");
+        assert_eq!(moving_repeats, repeats);
+    }
 }
 
 #[cfg(test)]
