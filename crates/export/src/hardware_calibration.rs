@@ -85,6 +85,23 @@ mod tests {
     }
 
     #[test]
+    fn scatter_limit_is_inclusive_even_for_subnormal_ratios() {
+        let fresh = Some(Duration::ZERO);
+        // Mean 10, sample deviation 1. Scaling by the smallest positive
+        // subnormal preserves the ratio but would underflow raw squares.
+        let boundary = [9.0, 9.0, 10.0, 11.0, 11.0];
+        assert_eq!(assess(&boundary, fresh), Some(Decision::Sufficient));
+        let mut tiny = boundary.map(|x| x * f64::from_bits(1));
+        assert_eq!(assess(&tiny, fresh), Some(Decision::Sufficient));
+
+        let mut above = boundary;
+        above[4] = above[4].next_up();
+        assert_eq!(assess(&above, fresh), Some(Decision::ReprobeUnstable));
+        tiny[4] = tiny[4].next_up();
+        assert_eq!(assess(&tiny, fresh), Some(Decision::ReprobeUnstable));
+    }
+
+    #[test]
     fn invalid_or_extreme_ratios_cannot_mask_variance() {
         let mut blocks = [f64::MAX; MIN_BLOCKS];
         let fresh = Some(Duration::ZERO);
