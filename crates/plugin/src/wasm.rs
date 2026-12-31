@@ -3,6 +3,7 @@
 mod cache;
 mod census;
 pub(crate) mod guarded;
+mod pool;
 
 use std::sync::Mutex;
 
@@ -39,6 +40,7 @@ struct Inst {
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
     render: Renderer,
+    last_request: usize,
 }
 
 /// An instance whose ABI version (and so its render export) is not selected yet.
@@ -62,7 +64,7 @@ impl Pending {
             2 => Renderer::V2(self.instance.get_typed_func::<_, i32>(&self.store, "ec_render2").map_err(|_| missing("ec_render2"))?),
             v => return Err(unsupported(v as i32)),
         };
-        Ok(Inst { store: self.store, memory: self.memory, alloc: self.alloc, render })
+        Ok(Inst { store: self.store, memory: self.memory, alloc: self.alloc, render, last_request: 0 })
     }
 }
 
@@ -141,6 +143,7 @@ pub struct WasmPlugin {
     module: Module,
     /// Idle instances.
     pool: Mutex<Vec<Inst>>,
+    bounded_pool: bool,
     /// Encode and decode frames directly in guest memory instead of through a host buffer.
     in_place: bool,
     census: Option<Box<census::Census>>,
@@ -187,6 +190,7 @@ impl WasmPlugin {
             c.admit(hash, bytes, &module);
         }
         let census = std::env::var_os("EFFECTCRAFT_WASM_JIT_CENSUS").is_some_and(|v| v == "1").then(|| Box::new(census::Census::new(abi)));
+        let bounded_pool = std::env::var_os("EFFECTCRAFT_WASM_BUFFER_POOL").is_some_and(|v| v == "1");
         let in_place = std::env::var_os("EFFECTCRAFT_WASM_IN_PLACE").is_some_and(|v| v == "1");
         // No compiled engine ships yet, so the guard is not stored: wasmi renders
         // every frame either way and there is no compiled path to disable.
@@ -195,20 +199,33 @@ impl WasmPlugin {
             // Honest receipt, once per load: the mode was asked for, no engine exists yet.
             eprintln!("wasm_compiled mode={} approved={} engine=unavailable fallback=interpreter", compiled.mode().name(), u8::from(compiled.approved()));
         }
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, reuse: cache.is_some(), module, pool: Mutex::new(vec![inst]), in_place, census })
+        Ok(WasmPlugin { manifest, source: source.to_string(), abi, reuse: cache.is_some(), module, pool: Mutex::new(vec![inst]), bounded_pool, in_place, census })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
-    fn take(&self) -> Result<Inst, String> {
-        if let Some(i) = self.pool.lock().ok().and_then(|mut p| p.pop()) {
+    fn take(&self, bytes: usize) -> Result<Inst, String> {
+        if let Some(i) = self.pool.lock().ok().and_then(|mut p| {
+            if !self.bounded_pool {
+                return p.pop();
+            }
+            let index = pool::select(p.iter().map(|i| i.last_request), bytes)?;
+            Some(p.remove(index))
+        }) {
             return Ok(i);
         }
         instantiate(self.module.engine(), &self.module, self.abi)
     }
 
     /// Return a working instance to the pool.
-    fn give_back(&self, inst: Inst) {
+    fn give_back(&self, mut inst: Inst, bytes: usize) {
         if let Ok(mut p) = self.pool.lock() {
+            if self.bounded_pool {
+                let idle = p.iter().map(|i| i.memory.data(&i.store).len());
+                if !pool::fits(idle, inst.memory.data(&inst.store).len()) {
+                    return;
+                }
+                inst.last_request = bytes;
+            }
             p.push(inst);
         }
     }
@@ -288,12 +305,8 @@ impl WasmPlugin {
             check_pixels(frame.width, frame.height, n)?;
         }
         let mut attempt = self.census.as_ref().map(|c| c.attempt(n));
-        let params_bytes = params.flat.len() * 8;
-        let total = params_bytes + n * 16;
-        if total > i32::MAX as usize {
-            return Err("frame too large for a 32-bit plug-in".into());
-        }
-        let mut inst = self.take()?;
+        let (params_bytes, _, total) = buffer_layout(params.flat.len(), n, 1)?;
+        let mut inst = self.take(total)?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
         let buf = self.send(&mut inst, base, params.flat, &[Some(&*frame.pixels)], n * 16, &mut attempt)?;
@@ -311,7 +324,7 @@ impl WasmPlugin {
             Err(e) => Err(e),
         };
         if r.is_ok() {
-            self.give_back(inst);
+            self.give_back(inst, total);
             if let Some(a) = attempt {
                 a.success();
             }
@@ -335,18 +348,13 @@ impl WasmPlugin {
             check_pixels(frame.width, frame.height, n)?;
         }
         let mut attempt = self.census.as_ref().map(|c| c.attempt(n));
-        let params_bytes = params.flat.len() * 8;
-        let frame_bytes = n * 16;
-        let total = params_bytes + frame_bytes * 3;
-        if total > i32::MAX as usize {
-            return Err("frame too large for a 32-bit plug-in".into());
-        }
+        let (params_bytes, frame_bytes, total) = buffer_layout(params.flat.len(), n, 3)?;
         let prepare = |(t, img): (f64, PluginImage)| neighbour_pixels(img, frame, self.reuse).map(|px| (t, px));
         let prev_px = prev.map(prepare).transpose()?;
         let next_px = next.map(prepare).transpose()?;
         let prev = prev_px.as_ref().filter(|(_, px)| px.len() == n);
         let next = next_px.as_ref().filter(|(_, px)| px.len() == n);
-        let mut inst = self.take()?;
+        let mut inst = self.take(total)?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * (n as u64 * 3)).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
         let frames = [Some(&*frame.pixels), prev.map(|(_, px)| px.as_slice()), next.map(|(_, px)| px.as_slice())];
@@ -386,13 +394,24 @@ impl WasmPlugin {
             Err(e) => Err(e),
         };
         if r.is_ok() {
-            self.give_back(inst);
+            self.give_back(inst, total);
             if let Some(a) = attempt {
                 a.success();
             }
         }
         r
     }
+}
+
+/// Check the entire guest buffer before selecting an instance or allocating host scratch.
+fn buffer_layout(params: usize, pixels: usize, frames: usize) -> Result<(usize, usize, usize), String> {
+    let params_bytes = params.saturating_mul(8);
+    let frame_bytes = pixels.saturating_mul(16);
+    let total = params_bytes.saturating_add(frame_bytes.saturating_mul(frames));
+    if total > MAX_MEMORY {
+        return Err("frame too large for a 32-bit plug-in".into());
+    }
+    Ok((params_bytes, frame_bytes, total))
 }
 
 fn check_pixels(width: u32, height: u32, count: usize) -> Result<(), String> {
@@ -486,21 +505,57 @@ impl EffectPlugin for WasmPlugin {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectPlugin, PluginFrame, PluginImage, PluginParams, WasmPlugin, census, neighbour_times};
+    use super::{EffectPlugin, MAX_MEMORY, PluginFrame, PluginImage, PluginParams, WasmPlugin, buffer_layout, census, neighbour_times};
     use crate::tests::{gain_module, neighbour_module};
+
+    #[test]
+    fn buffer_layout_rejects_overflow_and_counts_both_neighbours() {
+        let pixels = MAX_MEMORY / 48;
+        assert!(buffer_layout(2, pixels, 3).is_ok());
+        assert!(buffer_layout(3, pixels, 3).is_err());
+        assert!(buffer_layout(0, pixels + 1, 3).is_err());
+        assert!(buffer_layout(0, usize::MAX / 48 + 1, 3).is_err());
+        assert!(buffer_layout(usize::MAX / 8 + 1, 1, 1).is_err());
+    }
+
+    #[test]
+    fn bounded_pool_discards_trapped_instance_after_size_selection() {
+        let module = gain_module("org.test.pool", "local.get $t f64.const 0.5 f64.gt if unreachable end");
+        let mut plugin = WasmPlugin::new(module.as_bytes(), "pool").unwrap();
+        plugin.bounded_pool = true;
+        let params = PluginParams { manifest: plugin.manifest(), flat: &[0.5, 0.0, 0.0, 0.0, 1.0], texts: &[] };
+        let render = |pixels: &mut [[f32; 4]], time| {
+            let mut frame = PluginFrame { width: pixels.len() as u32, height: 1, pixels, scale: 1.0, origin: [0.0; 2], layer_size: [2.0, 1.0] };
+            plugin.render(&mut frame, &params, time)
+        };
+        let input = [0.75, 0.5, 0.25, 1.0];
+        let mut small = [input];
+        render(&mut small, 0.0).unwrap();
+        let held = plugin.take(0).unwrap();
+        let small_request = held.last_request;
+        let mut large = [input; 2];
+        render(&mut large, 0.0).unwrap();
+        plugin.give_back(held, small_request);
+        let before_trap = large;
+        assert!(render(&mut large, 1.0).is_err());
+        assert_eq!(large, before_trap);
+        let idle = plugin.pool.lock().unwrap();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].last_request, small_request);
+}
 
     #[test]
     fn translation_hits_share_code_but_keep_guest_memory_private() {
         let cache = super::cache::Cache::new(2, 1 << 20);
         let bytes = gain_module("org.test.reuse", "");
         let first = WasmPlugin::load(bytes.as_bytes(), "a", Some(&cache)).unwrap();
-        let mut inst = first.take().unwrap();
+        let mut inst = first.take(0).unwrap();
         inst.memory.write(&mut inst.store, 0, &[42]).unwrap();
-        first.give_back(inst);
+        first.give_back(inst, 0);
         let second = WasmPlugin::load(bytes.as_bytes(), "b", Some(&cache)).unwrap();
         assert!(wasmi::Engine::same(first.module.engine(), second.module.engine()));
         assert_eq!(second.source(), "b");
-        let inst = second.take().unwrap();
+        let inst = second.take(0).unwrap();
         assert_eq!(inst.memory.data(&inst.store)[0], 0);
         let changed = gain_module("org.test.reuse", "unreachable");
         let other = WasmPlugin::load(changed.as_bytes(), "a", Some(&cache)).unwrap();
