@@ -72,7 +72,9 @@ it compares a fresh export with the first export into a shared private cache and
 unchanged repeat. It requires identical decoded pictures and file hashes, zero
 encoded frames reused on the first export of each version and full reuse on both
 repeats. A mismatch reports the first zero-based frame index when pictures differ.
-This checks one cache history and makes no speed or audio claim.
+Every movie must have a readable stream inventory and no audio track, even
+if all exports contain identical audio. Picture comparisons cover the first
+video stream. This checks one cache history and makes no speed claim.
 
 Every identity audit pins the CLI executable by SHA-256 before and after
 each export, including fresh controls (12 full reads for six exports).

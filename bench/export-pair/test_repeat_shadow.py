@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from repeat_shadow import digest, shadow
+from run import decode as decode_movie
 
 
 class RepeatShadow(unittest.TestCase):
@@ -14,7 +15,7 @@ class RepeatShadow(unittest.TestCase):
                     copy_seed=False, content_only=False, identity=False, same_key=False, audit=False, damage=None,
                     same_path=False, path_only=False, undo_redo=False,
                     preserve_mtime=False, metadata_only=False, edited_bytes=b"edited",
-                    switch_comp=None, omit_comp=False, drift=None):
+                    switch_comp=None, omit_comp=False, drift=None, extra_stream=None):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
         decoded = {}
@@ -69,7 +70,19 @@ class RepeatShadow(unittest.TestCase):
                 timing["reused_frames"] = reused
             return json.dumps(dict(rendered=[dict(comp=selected, timing=timing)]))
 
-        def decode(movie, *_):
+        def decode(movie, *args, **kwargs):
+            if extra_stream is not None and arm in ("all", movie.stem):
+                video = dict(codec_type="video", codec_name="h264", pix_fmt="yuv420p", width=64, height=48)
+
+                def probe(cmd, **options):
+                    if cmd[0] == "ffprobe":
+                        streams = [video] if "-select_streams" in cmd else [video, extra_stream]
+                        return json.dumps(dict(streams=streams))
+                    return "\n".join(f"{ord(c):064x}" for c in decoded[movie])
+
+                with patch("run.subprocess.check_output", probe):
+                    return decode_movie(movie, *args, **kwargs)
+
             return {"pix_fmt": "yuv420p"}, decoded[movie]
 
         def read_digest(path):
@@ -97,6 +110,12 @@ class RepeatShadow(unittest.TestCase):
                                 undo_redo=undo_redo, preserve_mtime=preserve_mtime)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
+
+    def test_silent_history_rejects_audio_even_on_matching_exports(self):
+        with self.assertRaisesRegex(ValueError, "original.*audio stream"):
+            self.run_history(arm="all", extra_stream=dict(codec_type="audio", codec_name="aac"))
+        with self.assertRaisesRegex(ValueError, "repeat_edit.*stream type"):
+            self.run_history(extra_stream={})
 
     def test_rebuilt_cli_invalidates_matching_exports(self):
         for arm in ("original", "seed", "repeat", "fresh", "edit", "repeat_edit"):

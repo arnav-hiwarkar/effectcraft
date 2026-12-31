@@ -118,7 +118,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             if item["comp"] != selected or type(timing["frames"]) is not int or timing["frames"] != frames:
                 raise ValueError(f"{label}: unexpected composition or frame count")
             try:
-                info, pictures = decode(movie, size, "h264", False)
+                info, pictures = decode(movie, size, "h264", False, silent=True)
                 if info["pix_fmt"] != "yuv420p" or len(pictures) != frames:
                     raise ValueError(f"{label}: wrong pixel format or incomplete decode")
                 rows[label] = dict(sha256=digest(movie), reused_frames=hits)
