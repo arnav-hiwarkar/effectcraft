@@ -1,7 +1,7 @@
 //! Native idle spool differential probe. Pass a new directory, hevc or av1,
 //! and 2, 3 or 4 seconds per closed group. Keep both movies for decode checks.
-//! Add "ahead" or "whole" to prepare the entire 720p movie from its start,
-//! with or without the total pixel allowance, instead of the middle group.
+//! Add "ahead" to exercise the default 720p budget (one 2-second group,
+//! cold fallback for 3 or 4 seconds), or "whole" to replay the entire movie.
 //! The moving card and synthetic idle grants are local to this experiment.
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -92,11 +92,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let receipt = worker.receipt();
     let identical = std::fs::read(reference)? == std::fs::read(joined)?;
     println!("format={format:?} interval={interval} cold={cold_time:?} click={click_time:?} ready={ready} identical={identical} {receipt:?}");
-    let expected = if whole == Some(true) { count as u64 } else { u64::from(interval) };
-    if !ready || receipt.replayed_frames != expected || !identical || !movie.audio || !fresh.audio || movie.frames != count as u64 {
-        return Err("expected every prepared group to replay and identical full movies including audio".into());
+    let frames = count as u64;
+    if !identical || !movie.audio || !fresh.audio || movie.frames != frames || fresh.frames != frames {
+        return Err("expected identical full movies including audio".into());
+    }
+    check_replay(whole, interval, frames, ready, receipt.replayed_frames)?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn check_replay(whole: Option<bool>, interval: u32, frames: u64, ready: bool, replayed: u64) -> Result<(), String> {
+    // The default allowance fits 145 frames at 720p. A partial first group
+    // cannot produce a ticket, even if a later short tail would fit.
+    let expected = match whole {
+        Some(true) => frames,
+        Some(false) if interval > 145 => 0,
+        _ => u64::from(interval),
+    };
+    let expected_ready = expected != 0;
+    if ready != expected_ready || replayed != expected {
+        return Err(format!("expected ready={expected_ready} replayed={expected}, got ready={ready} replayed={replayed}"));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::check_replay;
+
+    #[test]
+    fn ahead_requires_both_the_ticket_state_and_exact_replay() {
+        for interval in [120, 180, 240] {
+            let frames = 2 * u64::from(interval) + 17;
+            let fits = interval == 120;
+            let replay = if fits { u64::from(interval) } else { 0 };
+            let check = |ready, n| check_replay(Some(false), interval, frames, ready, n);
+            assert!(check(fits, replay).is_ok());
+            assert!(check(!fits, replay).is_err());
+            assert!(check(fits, replay + 1).is_err());
+            assert!(check(!fits, if fits { 0 } else { u64::from(interval) }).is_err());
+        }
+    }
+
+    #[test]
+    fn whole_includes_the_tail_and_middle_replays_only_one_group() {
+        for interval in [120, 180, 240] {
+            let group = u64::from(interval);
+            let frames = 2 * group + 17;
+            assert!(check_replay(Some(true), interval, frames, true, frames).is_ok());
+            assert!(check_replay(Some(true), interval, frames, true, 2 * group).is_err());
+            assert!(check_replay(None, interval, frames, true, group).is_ok());
+            assert!(check_replay(None, interval, frames, false, 0).is_err());
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
