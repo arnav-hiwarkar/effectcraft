@@ -1443,6 +1443,16 @@ fn a_trimmed_rotating_precomp_keeps_the_untrimmed_shutter_grid_and_blur_reach() 
         let worst = actual.data.iter().flatten().zip(reference.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(worst <= 1e-4, "pass {pass}: {worst}");
     }
+    // A pointwise stack trimmed by rect-culling keeps the untrimmed shutter grid:
+    // the cropped window alone would travel less and pick fewer samples.
+    add_effect_200(&mut p, &mut layer, "ec.color.exposure", &[]);
+    let r = Renderer::new(&p, &NoFootage, RenderOpts { motion_blur: true, ..Default::default() });
+    let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let full = r.apply_effects(&ctx, &layer, r.masked_source(&ctx, &layer).unwrap(), false);
+    let mut trimmed = full.clone();
+    trimmed.trim();
+    assert!(trimmed.img.data.len() < full.img.data.len());
+    assert_eq!(r.placement(&ctx, &layer, &trimmed).matrices.len(), r.placement(&ctx, &layer, &full).matrices.len());
 }
 
 /// Echo keeps a precomp's picture for each time it reads, without the margins too.

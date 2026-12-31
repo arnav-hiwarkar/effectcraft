@@ -568,6 +568,12 @@ impl<'a> Renderer<'a> {
         let mut full = SourceWindow { size: [width, height], offset: [0.0; 2], scale };
         for g in layer.effects().filter(|_| layer.switches.effects).into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
+            // Pointwise colour effects and Fill grow nothing beyond the picture, so a
+            // stack trimmed for them (rect-culling) keeps the original extent. Their
+            // parameters are not asked for: an expression is not evaluated twice.
+            if matches!(effect.as_str(), "ec.generate.fill" | "ec.color.curves" | "ec.color.levels" | "ec.color.levelsic" | "ec.color.exposure") {
+                continue;
+            }
             if !matches!(effect.as_str(), "ec.blur.gaussian" | "ec.blur.fastbox") || g.any_prop(&mut |p| p.has_expression()) {
                 return None;
             }
