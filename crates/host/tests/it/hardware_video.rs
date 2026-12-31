@@ -273,7 +273,7 @@ impl StandIn {
         assert_eq!(input.len, u64::from(open.width) * u64::from(open.height) * 3);
         let bytes = self.read(input);
         let (y, uv) = bytes.split_at(bytes.len() * 2 / 3);
-        let component = |i: usize| uv.chunks_exact(4).flat_map(|pair| [pair[i], pair[i + 1]]).collect();
+        let component = |i: usize| uv.as_chunks::<4>().0.iter().flat_map(|pair| [pair[i], pair[i + 1]]).collect();
         self.encode_picture(job, frame, slot, [y.to_vec(), component(0), component(2)]);
     }
 

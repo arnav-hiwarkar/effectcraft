@@ -2016,7 +2016,7 @@ fn collapsed_titles_keep_distinct_selector_histories_at_the_same_current_value()
     let mut r = Renderer::new(&f.p, &NoFootage, RenderOpts::default());
     r.expr = Some(&Expressions);
     let expected = r.comp_frame(id, secs(1.0));
-    assert!(expected.data.chunks_exact(401).any(|row| row[..200] != row[200..400]), "different histories must change the glyphs");
+    assert!(expected.data.as_chunks::<401>().0.iter().any(|row| row[..200] != row[200..400]), "different histories must change the glyphs");
     r.cache = Some(&cache);
     assert!(r.comp_frame(id, secs(1.0)).data == expected.data, "one copy reused the other's history");
 }

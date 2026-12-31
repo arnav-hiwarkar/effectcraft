@@ -34,7 +34,7 @@ fn sample(raw: &Path, bytes: u64) -> io::Result<[u8; 192]> {
     let mut file = File::open(raw)?;
     let mut key = [0; 192];
     let last = bytes.checked_sub(64).ok_or(io::ErrorKind::UnexpectedEof)?;
-    for (offset, block) in [0, last / 2, last].into_iter().zip(key.chunks_exact_mut(64)) {
+    for (offset, block) in [0, last / 2, last].into_iter().zip(key.as_chunks_mut::<64>().0.iter_mut()) {
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(block)?;
     }

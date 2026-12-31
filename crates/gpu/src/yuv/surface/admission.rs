@@ -141,7 +141,16 @@ fn reference(image: &Image, mode: Conversion, format: Option<Format>) -> Option<
     }
     // Planar Main10 stores low-aligned codes in separate chroma planes.
     let codes = |p: &[u8]| (u16::from_le_bytes([p[0], p[1]]) >> 6).to_le_bytes();
-    Some(y.chunks_exact(2).chain(uv.chunks_exact(4)).chain(uv[2..].chunks(4)).flat_map(codes).collect())
+    Some(
+        y.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| p.as_slice())
+            .chain(uv.as_chunks::<4>().0.iter().map(|p| p.as_slice()))
+            .chain(uv[2..].chunks(4))
+            .flat_map(codes)
+            .collect(),
+    )
 }
 
 #[cfg(test)]

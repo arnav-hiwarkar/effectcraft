@@ -154,7 +154,7 @@ impl Picture {
         if self.ten_bit {
             let (y, uv) = data.split_at_mut(y_end);
             for (plane, code) in [(y, 504u16), (uv, 512u16)] {
-                for word in plane.chunks_exact_mut(2) {
+                for word in plane.as_chunks_mut::<2>().0.iter_mut() {
                     word.copy_from_slice(&code.to_le_bytes());
                 }
             }
@@ -921,7 +921,7 @@ mod tests {
         let mut src = Fragments(&data);
         let mut dst = vec![0xa5; picture.height * 7];
         picture.fill_plane(0, 7, &mut dst, &mut Input::Surface(&mut src)).unwrap();
-        for (row, expected) in dst.chunks_exact(7).zip(data.chunks_exact(4)) {
+        for (row, expected) in dst.as_chunks::<7>().0.iter().zip(data.as_chunks::<4>().0.iter()) {
             assert_eq!(&row[..4], expected);
             assert_eq!(&row[4..], &[0xa5; 3]);
         }

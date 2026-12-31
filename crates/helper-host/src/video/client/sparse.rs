@@ -183,7 +183,7 @@ mod tests {
         let mut frame = vec![0; BLOCK * (MAX_RUNS + 1) * 2 + 2];
         let mut file = vec![255; frame.len()];
         upload(&mut slot, &mut file, &frame);
-        for pair in frame.chunks_exact_mut(2 * BLOCK) {
+        for pair in frame.as_chunks_mut::<{ 2 * BLOCK }>().0.iter_mut() {
             pair[BLOCK - 1] = 1;
         }
         assert_eq!(upload(&mut slot, &mut file, &frame).0, 1);

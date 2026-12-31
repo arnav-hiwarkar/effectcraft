@@ -356,7 +356,7 @@ mod tests {
         let cache = PreviewCache::default();
         let convert = |img: &Image| Arc::new(img.packed(Pack::Premultiplied));
         let viewer = cache.render(&r, id, Tick::ZERO, convert, Vec::as_slice).unwrap();
-        assert!(viewer.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+        assert!(viewer.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[3] < 255));
         let export = Renderer::new(&project, &NoFootage, RenderOpts::default());
         let hit = cache.get(&export, id, Tick::ZERO).unwrap();
         assert_eq!(hit.expanded().data, image.data);
@@ -467,7 +467,7 @@ mod tests {
         let cache = PreviewCache::default();
         let convert = |img: &Image| Arc::new(img.packed(Pack::Premultiplied));
         let viewer = cache.render(&r, id, Tick::ZERO, convert, Vec::as_slice).unwrap();
-        assert!(viewer.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+        assert!(viewer.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[3] < 255));
         let hit = |p: &Project, opts| cache.get(&Renderer::new(p, &NoFootage, opts), id, Tick::ZERO).is_some();
         assert!(hit(&project.clone(), r.opts));
         let mut changed = project.clone();

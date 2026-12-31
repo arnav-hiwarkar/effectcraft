@@ -193,7 +193,7 @@ fn half_rate_proxy_retains_even_motion_but_cannot_predict_an_odd_flash() {
     // An odd-only disappearance has the same endpoint transforms and pixels.
     let midpoint = |source: &[u8]| {
         let mut predicted = source.to_vec();
-        for row in predicted.chunks_exact_mut(64 * 3) {
+        for row in predicted.as_chunks_mut::<{ 64 * 3 }>().0.iter_mut() {
             row.rotate_right(2 * 3);
         }
         predicted

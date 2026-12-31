@@ -102,7 +102,7 @@ fn mae(a: &[u8], b: &[u8], depth: u8) -> Result<u32> {
         (error, a.len() as u64)
     } else {
         let mut error = 0_u64;
-        for (x, y) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+        for (x, y) in a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0.iter()) {
             let (p, q) = (u16::from_le_bytes([x[0], x[1]]), u16::from_le_bytes([y[0], y[1]]));
             if p > 1023 || q > 1023 {
                 return Err("expected low-aligned 10-bit samples".into());

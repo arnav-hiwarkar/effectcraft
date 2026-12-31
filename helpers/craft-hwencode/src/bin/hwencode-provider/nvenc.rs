@@ -178,7 +178,7 @@ pub(super) fn paint(bytes: &mut [u8], p: &Open, frame: usize, alternate: bool, p
         if step == 1 {
             row.fill(code);
         } else {
-            for word in row.chunks_exact_mut(2) {
+            for word in row.as_chunks_mut::<2>().0.iter_mut() {
                 word[1] = code;
             }
         }

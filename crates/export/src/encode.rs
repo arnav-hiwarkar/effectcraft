@@ -3507,7 +3507,7 @@ mod tests {
                 pixels[6 * row.len() - 1] ^= 1;
             }
             let mut reference = make(Channels::Rgb).pack_rgba8(&pixels, false).unwrap();
-            reference.alpha = Some(pixels.chunks_exact(4).map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16).collect());
+            reference.alpha = Some(pixels.as_chunks::<4>().0.iter().map(|p| (f32::from(p[3]) * 1023.0 / 255.0).round() as u16).collect());
             assert_eq!(rgba.pack_rgba8(&pixels, false).unwrap(), reference);
             assert_eq!(rgba.pack_rgba8(&pixels, true).unwrap(), reference);
         }

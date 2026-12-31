@@ -162,7 +162,7 @@ fn valid_p010(bytes: &[u8]) -> bool {
     bytes.chunks(64 * 1024).all(|block| {
         let (words, tail) = block.as_chunks::<8>();
         let bits = words.iter().fold(0u64, |bits, &word| bits | u64::from_le_bytes(word));
-        bits & 0x003f_003f_003f_003f == 0 && tail.chunks_exact(2).all(|word| word[0] & 0x3f == 0)
+        bits & 0x003f_003f_003f_003f == 0 && tail.as_chunks::<2>().0.iter().all(|word| word[0] & 0x3f == 0)
     })
 }
 
@@ -192,7 +192,7 @@ impl Input<'_> {
                 if layout.surface_layout() == SurfaceLayout::P010le {
                     for &[lo, hi] in &changes.spans {
                         let part = bytes.get(lo as usize..hi as usize).ok_or_else(|| VideoError::Request("invalid patch extent".into()))?;
-                        if part.chunks_exact(2).any(|word| word[0] & 0x3f != 0) {
+                        if part.as_chunks::<2>().0.iter().any(|word| word[0] & 0x3f != 0) {
                             return Err(VideoError::Request("a P010LE patch has nonzero low six bits".into()));
                         }
                     }
@@ -1950,7 +1950,7 @@ mod tests {
         for (offset, len) in cases {
             let mut storage = vec![0; offset + len];
             let bytes = &mut storage[offset..];
-            for (i, word) in bytes.chunks_exact_mut(2).enumerate() {
+            for (i, word) in bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 word.copy_from_slice(&(((i % 1024) as u16) << 6).to_le_bytes());
             }
             assert!(valid_p010(bytes));
@@ -1958,7 +1958,7 @@ mod tests {
             for at in len.saturating_sub(22)..len {
                 for bit in 0..8 {
                     bytes[at] ^= 1 << bit;
-                    let valid = bytes.chunks_exact(2).all(|word| u16::from_le_bytes([word[0], word[1]]) & 63 == 0);
+                    let valid = bytes.as_chunks::<2>().0.iter().all(|word| u16::from_le_bytes([word[0], word[1]]) & 63 == 0);
                     assert_eq!(valid_p010(bytes), valid, "offset {offset}, byte {at}, bit {bit}");
                     bytes[at] ^= 1 << bit;
                 }

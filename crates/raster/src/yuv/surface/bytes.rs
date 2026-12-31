@@ -309,7 +309,7 @@ mod tests {
         let tint = [65, 23, 17, 94];
         let colours = [opaque, tint, tint, [65, 23, 17, 213], [0; 4], opaque, [11, 0, 0, 0], tint];
         let mut top = [[0; 4]; 514];
-        for (run, colour) in top.chunks_exact_mut(64).zip(colours) {
+        for (run, colour) in top.as_chunks_mut::<64>().0.iter_mut().zip(colours) {
             run.fill(colour);
         }
         let mut bottom = top;

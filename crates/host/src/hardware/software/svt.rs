@@ -386,7 +386,7 @@ impl Job<'_> {
         let mut command = [0; 28];
         command[..4].copy_from_slice(&index.to_le_bytes());
         if self.ffmpeg {
-            for (chunk, (start, len)) in command[4..].chunks_exact_mut(8).zip(ranges) {
+            for (chunk, (start, len)) in command[4..].as_chunks_mut::<8>().0.iter_mut().zip(ranges) {
                 chunk[..4].copy_from_slice(&(start as u32).to_le_bytes());
                 chunk[4..].copy_from_slice(&(len as u32).to_le_bytes());
             }

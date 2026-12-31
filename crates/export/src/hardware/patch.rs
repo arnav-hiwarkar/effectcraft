@@ -223,7 +223,7 @@ mod tests {
                 Pixels::Surface(SurfaceFormat::P010Le, bytes) if render != BitDepth::Bpc8 => bytes,
                 _ => panic!("P010 source changed"),
             };
-            let words = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
+            let words = bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>();
             assert_eq!(words, [0, 64, 128, 192, 4096, 32704, 60160, 65472, 32768, 61440, 32832, 4160]);
             assert!(same_codes(&Frame420::Bits10(planes.clone()), &bytes));
             let mut changed = planes.clone();

@@ -15,7 +15,7 @@ pub(super) fn transfer(mut source: impl Read, mut destination: impl Write, mut r
         let count = remaining.min(chunk.len() as u64) as usize;
         let block = &mut chunk[..count];
         source.read_exact(block)?;
-        if deep && block.chunks_exact(2).any(|v| v[1] > 3) {
+        if deep && block.as_chunks::<2>().0.iter().any(|v| v[1] > 3) {
             return Err("expected low-aligned little-endian 10-bit codes".into());
         }
         destination.write_all(block)?;
