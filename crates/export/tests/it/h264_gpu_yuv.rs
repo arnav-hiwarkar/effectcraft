@@ -262,6 +262,27 @@ fn frames_after_the_accelerator_stops_render_on_the_cpu() {
     assert!(a == c);
 }
 
+#[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+#[test]
+fn streamed_mp4_matches_cpu_with_continuous_audio_across_a_short_tail() {
+    use effectcraft_export::render_queue::AudioOutput;
+    let d = out_dir("planned-gpu-audio");
+    let (mut p, cid) = project();
+    let comp = p.comp_mut(cid).unwrap();
+    comp.frame_rate = FrameRate::new(30_000, 1001);
+    comp.duration = comp.frame_rate.tick_of(11);
+    comp.layers[0].in_point = comp.frame_rate.tick_of(5);
+    comp.layers[0].out_point = comp.frame_rate.tick_of(9);
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let output = OutputModule { audio: AudioOutput::On, audio_sample_rate: 44_100, ..OutputModule::for_format(OutputFormat::H264) };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let accel = Fake::new(true, false, usize::MAX);
+    let cpu = pool.install(|| run_as(&p, cid, None, &settings, &output, &d.join("cpu.mp4")));
+    let packed = pool.install(|| run_as(&p, cid, Some(&accel), &settings, &output, &d.join("packed.mp4")));
+    assert!(packed == cpu, "streaming changed MP4 samples or interleaving");
+    assert_eq!(accel.pending.load(Ordering::SeqCst), 0);
+}
+
 /// The first batch settles the renderer, then one frame leads the encoder. Lose
 /// the device while filling the ring, with another batch still to render.
 #[test]

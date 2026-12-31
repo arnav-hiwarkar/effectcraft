@@ -863,14 +863,66 @@ const AAC_FRAME: u32 = craft_audio::aac::FRAME_LEN as u32;
 /// One encoded sample of a movie's audio track: its bytes and its duration in audio samples.
 type AudioSample = (Vec<u8>, u32);
 
-/// One audio step of a movie: mixing and encoding count as audio, muxing the encoded samples as
-/// writing, so a slow destination shows up as writing. Each part keeps its time on an error.
-fn audio_step<W: Write + std::io::Seek>(job: &Cx, mux: &mut Mp4Writer<W>, track: usize, encode: impl FnOnce() -> Result<Vec<AudioSample>>) -> Result<()> {
-    let samples = job.timed(Stage::Audio, encode)?;
-    write_audio(job, mux, track, &samples)
+/// One packet budget for the entire 48 kHz track, including priming once.
+/// Check the actual mux submissions independently of encoder statistics.
+struct AacPlan {
+    samples: u64,
+    remaining: u64,
 }
 
-fn write_audio<W: Write + std::io::Seek>(job: &Cx, mux: &mut Mp4Writer<W>, track: usize, samples: &[AudioSample]) -> Result<()> {
+impl AacPlan {
+    fn new(track: &TrackConfig, movie_ts: u32, priming: i64) -> Result<Self> {
+        let [edit] = track.edits.as_slice() else { return Err(enc("Expected one AAC edit")) };
+        let scale = u64::from(movie_ts / 48_000);
+        if scale == 0
+            || !movie_ts.is_multiple_of(48_000)
+            || !edit.segment_duration.is_multiple_of(scale)
+            || edit.media_time != priming
+            || edit.media_rate != 0x10000
+        {
+            return Err(enc("Invalid 48 kHz AAC edit or priming"));
+        }
+        let samples = edit.segment_duration / scale;
+        let media = samples.checked_add_signed(priming).ok_or_else(|| enc("AAC media duration overflow"))?;
+        Ok(Self { samples, remaining: media.div_ceil(u64::from(AAC_FRAME)) })
+    }
+
+    fn submit(&mut self, packets: &[AudioSample]) -> Result<()> {
+        if packets.iter().any(|(data, duration)| data.is_empty() || *duration != AAC_FRAME) {
+            return Err(enc("Invalid AAC access unit"));
+        }
+        self.remaining = self.remaining.checked_sub(packets.len() as u64).ok_or_else(|| enc("Extra AAC access units"))?;
+        Ok(())
+    }
+
+    fn finish(self, samples: u64) -> Result<()> {
+        if self.samples != samples {
+            return Err(enc("AAC edit length disagrees with the selected span"));
+        }
+        if self.remaining != 0 {
+            return Err(enc("Missing AAC access units"));
+        }
+        Ok(())
+    }
+}
+
+/// One audio step of a movie: mixing and encoding count as audio, muxing the encoded samples as
+/// writing, so a slow destination shows up as writing. Each part keeps its time on an error.
+fn audio_step<W: Write + std::io::Seek>(
+    job: &Cx,
+    mux: &mut Mp4Writer<W>,
+    track: usize,
+    plan: Option<&mut AacPlan>,
+    encode: impl FnOnce() -> Result<Vec<AudioSample>>,
+) -> Result<()> {
+    let samples = job.timed(Stage::Audio, encode)?;
+    write_audio(job, mux, track, plan, &samples)
+}
+
+fn write_audio<W: Write + std::io::Seek>(job: &Cx, mux: &mut Mp4Writer<W>, track: usize, plan: Option<&mut AacPlan>, samples: &[AudioSample]) -> Result<()> {
+    if let Some(plan) = plan {
+        plan.submit(samples)?;
+    }
     job.timed(Stage::Write, || -> Result<()> {
         for (data, duration) in samples {
             mux.write_sample(track, WriteSample { data, duration: *duration, composition_offset: 0, is_sync: true }).map_err(mux_err)?;
@@ -1481,6 +1533,7 @@ fn encode_aac(encoder: &mut craft_audio::aac::Encoder, pcm: &[f32], channels: us
 mod pcm_receipt;
 
 struct MovieAudio {
+    plan: Option<AacPlan>,
     #[cfg(feature = "pcm-cache")]
     receipt: Option<pcm_receipt::Receipt>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1517,6 +1570,14 @@ impl MovieTracks {
             vcfg.edits = vec![craft_media::isobmff::Edit { segment_duration, media_time: start, media_rate: 0x10000 }];
         }
         let vt = job.timed(Stage::Write, || mux.add_track(vcfg).map_err(mux_err))?;
+        let plan = if let Some((Audio::Aac(encoder), config)) = &audio
+            && job.output.audio_sample_rate == 48_000
+            && cfg!(feature = "pcm-cache")
+        {
+            Some(AacPlan::new(config, movie_ts, i64::from(encoder.priming_samples()))?)
+        } else {
+            None
+        };
         let track = match audio {
             Some((encoder, config)) => Some((encoder, mux.add_track(config).map_err(mux_err)?)),
             None => None,
@@ -1533,6 +1594,7 @@ impl MovieTracks {
         Ok((
             vt,
             MovieAudio {
+                plan,
                 #[cfg(feature = "pcm-cache")]
                 receipt: matches!(track, Some((Audio::Aac(_), _)))
                     .then(|| pcm_receipt::Receipt::new(job.settings.span(comp).0.to_units_floor(i64::from(job.output.audio_sample_rate)))),
@@ -1558,7 +1620,7 @@ impl MovieAudio {
             let aac_worker::Done { encoder, packets, elapsed } = worker.receive()?;
             _job.audio_work(elapsed);
             *audio = Audio::Aac(encoder);
-            write_audio(_job, _mux.audio()?, *track, &packets)?;
+            write_audio(_job, _mux.audio()?, *track, self.plan.as_mut(), &packets)?;
         }
         Ok(())
     }
@@ -1569,7 +1631,7 @@ impl MovieAudio {
         check_movie_stop(job)?;
         // Each write is timed before its error is passed on: a failed export's line keeps the time.
         if let Some((Audio::Aac(e), at)) = self.track.as_mut() {
-            audio_step(job, mux.audio()?, *at, || {
+            audio_step(job, mux.audio()?, *at, self.plan.as_mut(), || {
                 let tail = e.flush();
                 let expected = (samples + u64::from(e.priming_samples())).div_ceil(u64::from(AAC_FRAME));
                 if e.stats().frames != expected {
@@ -1584,6 +1646,9 @@ impl MovieAudio {
                     "pcm-cache rate={} channels={} samples={samples} blocks={blocks} child_hits={hits} priming={} aac_frames={}",
                     self.sr, self.chans, e.priming_samples(), e.stats().frames);
             }
+        }
+        if let Some(plan) = self.plan {
+            plan.finish(samples)?;
         }
         Ok(())
     }
@@ -1607,7 +1672,12 @@ impl MovieAudio {
         #[cfg(feature = "pcm-cache")]
         let buf = job.timed(Stage::Audio, || -> Result<_> {
             let Some(receipt) = &mut self.receipt else { return Ok(mix(job, start, n, sr)) };
-            let (buf, hits) = if job.expr.is_none() {
+            let (buf, hits) = if self.plan.is_some()
+                && let Some(caches) = job.options.caches
+            {
+                let (stereo, hits) = effectcraft_render::audio::mix_queue_pcm(&job.project, job.footage, job.expr, caches.cpu, job.comp, start, n);
+                (if chans == 1 { mono(&stereo).collect() } else { stereo }, hits)
+            } else if job.expr.is_none() {
                 let (stereo, hits) = effectcraft_render::audio::mix_comp_cached(&job.project, job.footage, job.comp, start, n, sr);
                 (if chans == 1 { mono(&stereo).collect() } else { stereo }, hits)
             } else {
@@ -1626,7 +1696,7 @@ impl MovieAudio {
             };
             return worker.submit(encoder, buf);
         }
-        audio_step(job, mux.audio()?, *at, || match a {
+        audio_step(job, mux.audio()?, *at, self.plan.as_mut(), || match a {
             Audio::Aac(e) => Ok(encode_aac(e, &buf, chans as usize)),
             Audio::Pcm => Ok(vec![(pcm_bytes(&buf, afmt, false), n as u32)]),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2610,9 +2680,10 @@ async fn write_movie_stream<'a>(
         } else if ready.is_empty()
             && let Some(source) = streaming()
         {
-            // A one-picture handoff releases each CPU copy as soon as the encoder
-            // accepts it. Dropping either endpoint releases its blocked peer.
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            // With a planner, rendezvous at the conversion grant. The GPU can
+            // prepare another picture, but cannot queue it behind a stalled mux.
+            let planned = cfg!(all(feature = "pipeline-planner", not(target_arch = "wasm32")));
+            let (tx, rx) = std::sync::mpsc::sync_channel(usize::from(!planned));
             let held = &held;
             let produce = async move {
                 let frames = (i..end).collect::<Vec<_>>();
@@ -2620,23 +2691,40 @@ async fn write_movie_stream<'a>(
                     plane_runs::send(indices, coalesce, |run| tx.send((run, Arc::clone(picture))).is_ok())
                 })
             };
+            // Borrow the existing reservation across the entire scoped join.
+            // On error dropping rx wakes a blocked producer before the window retires.
+            #[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+            let mut plan = crate::credits::pipeline::Planner::packed(&window, i..end, window.next_end(i, total).filter(|_| with_audio));
             let (encoded_end, rendered) = job
                 .beside(beside, produce, || -> Result<u64> {
-                    let mut next = i;
-                    for (run, picture) in rx {
-                        if !plane_runs::in_sequence(&run, next, end) {
-                            return Err(enc("out-of-order packed frame"));
+                    let mut submit = |k, picture: &Arc<Pixels>| {
+                        if coalesce {
+                            check_movie_stop(job)?;
                         }
-                        for k in run {
-                            if coalesce {
-                                check_movie_stop(job)?;
-                            }
-                            let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
-                            next += 1;
-                            write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
-                        }
+                        job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), picture, k))
+                    };
+                    #[cfg(all(feature = "pipeline-planner", not(target_arch = "wasm32")))]
+                    {
+                        plane_runs::drain(&mut plan, rx.into_iter(), end, &mut submit, |k, packets, boundary| {
+                            write_video(&mut audio, &mut mux, Video::Encoded(&packets, k + 1), &mut capture)?;
+                            boundary.map(|at| audio_after(&mut audio, &mut mux, at, &mut cursor)).transpose()
+                        })
                     }
-                    Ok(next)
+                    #[cfg(any(not(feature = "pipeline-planner"), target_arch = "wasm32"))]
+                    {
+                        let mut next = i;
+                        for (run, picture) in rx {
+                            if !plane_runs::in_sequence(&run, next, end) {
+                                return Err(enc("out-of-order packed frame"));
+                            }
+                            for k in run {
+                                let packets = submit(k, &picture)?;
+                                next += 1;
+                                write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
+                            }
+                        }
+                        Ok(next)
+                    }
                 })
                 .await?;
             let written = encoded_end?;
@@ -2644,6 +2732,7 @@ async fn write_movie_stream<'a>(
             if written != end {
                 return Err(enc("incomplete packed frame batch"));
             }
+            #[cfg(any(not(feature = "pipeline-planner"), target_arch = "wasm32"))]
             audio_after(&mut audio, &mut mux, end, &mut cursor)?;
             st.advance(end - i)?;
         } else {
@@ -2702,6 +2791,46 @@ mod tests {
             let output = OutputModule { audio_sample_rate: sr, audio_channels: channels, ..Default::default() };
             assert!(matches!(prepare_audio(Brand::Mp4, &output, 1, sr), Err(ExportError::Unsupported(_))));
         }
+    }
+
+    #[test]
+    fn aac_ntsc_windows_share_one_48k_edit_and_one_priming_interval() {
+        let rate = FrameRate::FPS_29_97;
+        let sr = 48_000;
+        let output = OutputModule { audio_sample_rate: sr, audio_channels: 2, ..Default::default() };
+        let clock = movie_clock(rate, Some(sr)).unwrap();
+        let boundary = |i| rate.tick_of(i).to_units_floor(i64::from(sr)) as usize;
+        // A nonzero start exposes the carry lost by rounding each block separately.
+        let count = boundary(8) - boundary(1);
+        let open = || prepare_audio(Brand::Mp4, &output, count as u64, clock).unwrap();
+        let (Audio::Aac(mut stream), track) = open() else { panic!() };
+        let (Audio::Aac(mut reference), _) = open() else { panic!() };
+        let pcm: Vec<_> = (0..2 * count).map(|i| (i % 113) as f32 / 128.0 - 0.5).collect();
+        let mut packets = Vec::new();
+        for i in 1..8 {
+            let at = |k| 2 * (boundary(k) - boundary(1));
+            packets.extend(encode_aac(&mut stream, &pcm[at(i)..at(i + 1)], 2));
+        }
+        packets.extend(stream.flush().into_iter().map(|au| (au, AAC_FRAME)));
+        let mut whole = encode_aac(&mut reference, &pcm, 2);
+        whole.extend(reference.flush().into_iter().map(|au| (au, AAC_FRAME)));
+        assert!(packets == whole);
+        let [edit] = track.edits.as_slice() else { panic!() };
+        assert_eq!(edit.media_time, i64::from(stream.priming_samples()));
+        assert_eq!(edit.segment_duration * u64::from(sr), count as u64 * u64::from(clock));
+        let plan = || AacPlan::new(&track, clock, i64::from(stream.priming_samples())).unwrap();
+        let mut short = plan();
+        short.submit(&packets[1..]).unwrap();
+        assert!(short.finish(count as u64).is_err());
+        let mut shifted = plan();
+        shifted.submit(&packets).unwrap();
+        assert!(shifted.finish(count as u64 + 1).is_err());
+        let mut exact = plan();
+        for batch in packets.chunks(3) {
+            exact.submit(batch).unwrap();
+        }
+        assert!(exact.submit(&packets[..1]).is_err());
+        exact.finish(count as u64).unwrap();
     }
 
     #[test]
@@ -3593,7 +3722,7 @@ mod tests {
             let track = mux.add_track(TrackConfig::new(SampleEntry::pcm(pcm), 48_000)).expect("audio track");
             slow.set(true);
             let started = Instant::now();
-            let result = audio_step(&cx, &mut mux, track, || Ok(vec![(vec![0; 4], 1)]));
+            let result = audio_step(&cx, &mut mux, track, None, || Ok(vec![(vec![0; 4], 1)]));
             let wall = started.elapsed().as_secs_f64();
 
             assert_eq!(result.is_err(), fails, "the refused write is passed on");
