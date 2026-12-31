@@ -1754,9 +1754,15 @@ impl<'a> Renderer<'a> {
         let reach = self.adjustment_reach(ctx, layer);
         #[cfg(test)]
         let reach = reach.filter(|_| !self.full_canvas_reference);
-        let seen = reach.map_or(whole, |[rx, ry]| {
+        let seen = reach.map_or(whole, |([rx, ry], from_origin)| {
             let (x1, y1) = (covered.x1.saturating_add(rx), covered.y1.saturating_add(ry));
-            color::PxRect { x0: covered.x0.saturating_sub(rx), y0: covered.y0.saturating_sub(ry), x1, y1 }.clamp_to(size.0, size.1)
+            // A box-pass blur's running sums start at each line's first pixel, so
+            // their rounding matches the full canvas only when the crop starts
+            // at the canvas origin. The right and bottom still crop at the reach:
+            // covered pixels read no further, and the sums that reach them have
+            // seen exactly the full canvas's inputs in the same order.
+            let (x0, y0) = if from_origin { (0, 0) } else { (covered.x0.saturating_sub(rx), covered.y0.saturating_sub(ry)) };
+            color::PxRect { x0, y0, x1, y1 }.clamp_to(size.0, size.1)
         });
         let (width, height) = (seen.x1 - seen.x0, seen.y1 - seen.y0);
         let (ox, oy) = self.out_offset();
@@ -1795,12 +1801,14 @@ impl<'a> Renderer<'a> {
     }
 
     /// How many pixels of the comp below, around each it changes, the adjustment layer's effects
-    /// read. `None`: any, or it matters where they are. (An accelerator's blurs have their own reach.)
-    pub(crate) fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<[u32; 2]> {
+    /// read, and whether the crop must start at the canvas origin for a box-pass blur's running
+    /// sums to round as the full canvas's do. `None`: any, or it matters where they are. (An
+    /// accelerator's blurs have their own reach.)
+    pub(crate) fn adjustment_reach(&self, ctx: &EvalCtx, layer: &Layer) -> Option<([u32; 2], bool)> {
         if cache::pointwise(layer) {
-            return Some([0; 2]);
+            return Some(([0; 2], false));
         }
-        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some([0; 2]) };
+        let Some(fx) = layer.effects().filter(|_| layer.switches.effects) else { return Some(([0; 2], false)) };
         if self.active_accel().is_some() || fx.any_prop(&mut |p| p.has_expression()) {
             return None;
         }
@@ -1812,7 +1820,7 @@ impl<'a> Renderer<'a> {
         });
         // Each effect reads what the one before it made. Noise needs the
         // canvas coordinates even though it reads no neighbouring pixels.
-        let (mut uses_origin, mut other_spatial) = (false, false);
+        let (mut uses_origin, mut other_spatial, mut box_pass) = (false, false, false);
         let reach = fx.groups().filter(|g| g.enabled).try_fold([0_u32; 2], |reach, g| {
             let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { return None };
             if cache::pointwise_effect(effect) || effectcraft_effects::audio_fx::is_audio_effect(effect) {
@@ -1832,12 +1840,13 @@ impl<'a> Renderer<'a> {
                 uses_origin = true;
             } else {
                 other_spatial |= x != 0 || y != 0;
+                box_pass |= effectcraft_effects::blur_is_box_pass(effect, &params, self.opts.scale);
             }
             Some([reach[0].checked_add(x)?, reach[1].checked_add(y)?])
         })?;
         // Keep the full-canvas running-sum start when combined with
         // a previously unbounded origin-dependent effect.
-        (!(uses_origin && other_spatial)).then_some(reach)
+        (!(uses_origin && other_spatial)).then_some((reach, box_pass))
     }
 
     /// Does the adjustment layer cover every canvas pixel fully? The usual one does: a solid of

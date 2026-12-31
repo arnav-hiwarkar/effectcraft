@@ -59,6 +59,9 @@ fn scene(depth: BitDepth, size: (u32, u32), change: impl Fn(&mut Footage, &mut L
     };
     let mut f = clip("top.mp4", size);
     let mut cover = build::layer(&mut p, &comp, "Top", LayerSource::Null, size, None);
+    // A null's anchor is its own centre (50, 50), not the footage's: without this
+    // the picture sits at x 50..250 and never fills the frame it is meant to hide.
+    cover.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([f64::from(size.0) / 2.0, f64::from(size.1) / 2.0, 0.0]);
     change(&mut f, &mut cover);
     let top = p.add_item("Top", Label::Aqua, None, ItemKind::Footage(f));
     cover.source = LayerSource::Footage { item: top };

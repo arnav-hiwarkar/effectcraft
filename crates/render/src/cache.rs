@@ -1739,7 +1739,12 @@ mod shared_insert_tests {
                     cache.insert(key, buf, Default::default())
                 })
             };
-            // Each batch shares one moving picture and touches the same still.
+            // Each batch shares one moving picture and touches the same still. Each is
+            // asked for twice in a row, so it counts as reused before the next new
+            // picture arrives: interleaving the first asks would evict each other
+            // under the one-picture unused limit and trip the loop back-off (the
+            // limit doubles when a dropped picture is asked for again), which is
+            // the behaviour exercised separately below.
             for batch in 1..=3 {
                 cache.next_batch();
                 if batch == 3 {
@@ -1747,6 +1752,8 @@ mod shared_insert_tests {
                 }
                 for _ in 0..2 {
                     draw(0);
+                }
+                for _ in 0..2 {
                     draw(batch);
                 }
             }
