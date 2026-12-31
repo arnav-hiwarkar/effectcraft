@@ -101,7 +101,7 @@ fn nested_matte_tracks_replacement_media_edits() {
         if edit == "proxy" {
             replacement.proxy.as_mut().unwrap().enabled = true;
         } else {
-            let ItemKind::Footage(f) = &mut replacement.kind else { unreachable!() };
+            let ItemKind::Footage(f) = &mut replacement.kind else { panic!("expected footage for proxy replacement") };
             f.path = "proxy".into();
         }
         let cold = render(&changed, None);

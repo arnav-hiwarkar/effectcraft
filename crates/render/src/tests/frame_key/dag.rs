@@ -156,7 +156,7 @@ fn replay_nested_edit_histories() {
                 "ripple" => edit(&mut b, &nodes, (8, 0, 1)),
                 "in" => edit(&mut b, &nodes, (9, 0, 4)),
                 "tick" => layer(&mut b, nodes[0], 0).in_point = Tick(1),
-                _ => unreachable!(),
+                _ => panic!("unknown edit {op}"),
             }
             let mut sample = |project: &Project, step: &str| {
                 let r = Renderer::new(project, &NoFootage, RenderOpts::default());

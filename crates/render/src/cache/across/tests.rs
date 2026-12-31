@@ -58,7 +58,7 @@ fn repeat_export_invalidates_static_spans_after_edits() {
                 let card = &mut revision.comp_mut(id).unwrap().layers[0];
                 match edit {
                     "colour" => {
-                        let ItemKind::Solid(s) = &mut revision.items.get_mut(&item).unwrap().kind else { unreachable!() };
+                        let ItemKind::Solid(s) = &mut revision.items.get_mut(&item).unwrap().kind else { panic!("expected a solid card") };
                         s.color = [0.0, 1.0, 0.0];
                     }
                     "opacity" => card.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(40.0),
