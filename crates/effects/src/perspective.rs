@@ -139,7 +139,7 @@ fn radial_shadow(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let c = [color[0] + (sc[0] - color[0]) * influence, color[1] + (sc[1] - color[1]) * influence, color[2] + (sc[2] - color[2]) * influence];
             let shadow = premul(c, a);
             // Only a blur needs the uncomposited shadow as an intermediate.
-            *px = if only || blur { shadow } else { over(src.data[y as usize * src.width as usize + x], shadow) };
+            *px = if only || blur { shadow } else { over(src.data[y * src.width as usize + x], shadow) };
         }
     });
     if blur {
