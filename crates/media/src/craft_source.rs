@@ -6427,29 +6427,31 @@ mod tests {
                 parallel.feed_video_packet(state, track, 190, false).unwrap();
             }
         }
-        assert!(matches!(role(71, 128 << 20), CursorRole::Auxiliary(2)));
+        let check_auxiliary = |index, budget| assert!(matches!(role(index, budget), CursorRole::Auxiliary(2)), "expected auxiliary at frame {index}");
+        let check_primary = |index, budget| assert!(matches!(role(index, budget), CursorRole::Primary(2)), "expected primary at frame {index}");
+        check_auxiliary(71, 128 << 20);
         let before = reads();
         // Looking back at a cached picture must not rewind the position
         // from which this cursor resumes after visiting the other GOP.
-        assert!(matches!(role(70, 128 << 20), CursorRole::Auxiliary(2)));
-        assert!(matches!(role(191, 128 << 20), CursorRole::Primary(2)));
+        check_auxiliary(70, 128 << 20);
+        check_primary(191, 128 << 20);
         assert_eq!(reads(), before, "resuming the parallel cursor reconstructed its prefix");
         // A consecutive cache hit advances the parked position too.
-        assert!(matches!(role(192, 128 << 20), CursorRole::Primary(2)));
+        check_primary(192, 128 << 20);
         let before = reads();
-        assert!(matches!(role(72, 128 << 20), CursorRole::Auxiliary(2)));
+        check_auxiliary(72, 128 << 20);
         assert_eq!(reads(), before, "resuming the auxiliary cursor reconstructed its prefix");
         let before = reads();
-        assert!(matches!(role(193, 128 << 20), CursorRole::Primary(2)));
+        check_primary(193, 128 << 20);
         assert_eq!(reads(), before, "resuming after a cache hit reconstructed its prefix");
         // Skipping forward within the emitted batch advances the cursor too.
-        assert!(matches!(role(195, 128 << 20), CursorRole::Primary(2)));
-        assert!(matches!(role(73, 128 << 20), CursorRole::Auxiliary(2)));
-        assert!(matches!(role(196, 128 << 20), CursorRole::Primary(2)));
-        assert!(matches!(role(74, 128 << 20), CursorRole::Auxiliary(2)));
+        check_primary(195, 128 << 20);
+        check_auxiliary(73, 128 << 20);
+        check_primary(196, 128 << 20);
+        check_auxiliary(74, 128 << 20);
         assert_eq!(reads(), before, "skipping a cached picture reconstructed a prefix");
-        assert!(matches!(role(75, 0), CursorRole::Auxiliary(2)));
-        assert!(matches!(role(190, 0), CursorRole::Primary(2)));
+        check_auxiliary(75, 0);
+        check_primary(190, 0);
     }
 
     #[test]
