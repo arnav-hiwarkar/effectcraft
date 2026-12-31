@@ -25,6 +25,15 @@ class StockProof(unittest.TestCase):
     def blockers(self):
         return proof.screen(self.rows, [self.case], self.hashes, False)[0]["blockers"]
 
+    def test_switches_outside_the_reviewed_trials_are_listed(self):
+        reads = {"head": ["GOP_RAM", "TESSERA", "OLD"], proof.RELEASE: ["OLD"]}
+
+        def grep(*args):
+            return "\n".join(f'var("EFFECTCRAFT_{name}")' for name in reads[args[3]])
+
+        with patch.object(proof, "git", grep):
+            self.assertEqual(proof.unreviewed("head"), ["EFFECTCRAFT_TESSERA"])
+
     def test_stock_capture_schedule(self):
         # The runner starts the next case with the opposite arm.
         second = run.SMOKE[1]
