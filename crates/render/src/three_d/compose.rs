@@ -22,8 +22,8 @@ mod shadows;
 use matte::{ScreenMatte, matte_for};
 use penumbra::FlatMap;
 use shadows::Shadows;
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
@@ -310,19 +310,61 @@ fn unproject(g: &Geo, sx: f64, sy: f64) -> Option<(f64, f64, f64)> {
     Some((u, v, z))
 }
 
+fn frame_plan_enabled() -> bool {
+    std::env::var_os("EFFECTCRAFT_CLASSIC3D_PLAN").is_some_and(|v| v == "1")
+}
+
+// The lookup belongs to one immutable comp draw. Share across runs and Rayon
+// workers, never across frames. A shutter can cross a camera cut.
+#[derive(Default)]
+pub(crate) struct FrameCameras {
+    samples: Mutex<HashMap<(Tick, Option<LayerId>), CameraState>>,
+}
+
+impl FrameCameras {
+    fn sample(&self, time: Tick, camera: Option<LayerId>, evaluate: impl FnOnce() -> CameraState) -> CameraState {
+        let Ok(mut samples) = self.samples.lock() else { return evaluate() };
+        if let Some(state) = samples.get(&(time, camera)) {
+            return *state;
+        }
+        // One centre and up to 64 shutter samples. Other requests stay exact.
+        if samples.len() >= 65 {
+            drop(samples);
+            return evaluate();
+        }
+        let state = evaluate();
+        samples.insert((time, camera), state);
+        state
+    }
+}
+
 /// The camera a renderer uses at a context time (view override only for the top-level comp).
 pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     // Collapsed precomps see through the parent's camera.
     if let Some(c) = r.collapse3d {
         return c.cam;
     }
-    match r.opts.view {
-        Some(v) if r.depth == 0 => v,
-        _ => match r.opts.camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera() && r.depth == 0) {
-            Some(l) => layer_camera(ctx, l),
-            None => active_camera(ctx),
-        },
+    if r.depth == 0
+        && let Some(view) = r.opts.view
+    {
+        return view;
     }
+    let camera = if r.depth == 0 { r.opts.camera } else { None };
+    let evaluate = || match camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera()) {
+        Some(l) => layer_camera(ctx, l),
+        None => active_camera(ctx),
+    };
+    if super::adv::active(r, ctx) || !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() {
+        return evaluate();
+    }
+    let Some(frame) = r.lookup_for(ctx) else { return evaluate() };
+    // Never hold the lock across an expression callback (including a parent
+    // transform). Re-evaluation can have observable reads or errors.
+    let cameras = frame
+        .classic_cameras
+        .get_or_init(|| (frame_plan_enabled() && !ctx.comp.layers.iter().any(|l| crate::cache::has_expression(&l.props))).then(Box::default));
+    let Some(cameras) = cameras else { return evaluate() };
+    cameras.sample(ctx.time, camera, evaluate)
 }
 
 /// The size of the comp the camera looks through: a collapsed precomp's layers are projected
@@ -1469,6 +1511,56 @@ pub(crate) fn draw_sky(r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut 
 #[cfg(test)]
 mod coverage_tests {
     use super::{FRAGMENT_SPAN, index_row};
+
+    #[test]
+    fn workers_share_one_camera_evaluation_per_sample() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cameras = super::FrameCameras::default();
+        let evaluations = AtomicUsize::new(0);
+        let sample = || {
+            cameras.sample(super::Tick::ZERO, None, || {
+                evaluations.fetch_add(1, Ordering::Relaxed);
+                crate::three_d::default_camera(100.0, 50.0)
+            })
+        };
+        let (a, b) = rayon::join(sample, sample);
+        assert_eq!(a, b);
+        assert_eq!(evaluations.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn frame_camera_preserves_cuts_picks_and_instance_overrides() {
+        use super::{Renderer, Tick, camera_for};
+        use crate::three_d::tests::{set, setup_sized};
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::{LayerSource, build};
+
+        let (mut p, cid, comp) = setup_sized(100, 50);
+        let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (100, 50), None);
+        let cut = comp.frame_duration();
+        cam.in_point = cut;
+        set(&mut cam, "cameraOptions/zoom", Value::Scalar(777.0));
+        let id = cam.id;
+        let prop = cam.props.prop("cameraOptions/zoom").unwrap().uid;
+        p.comp_mut(cid).unwrap().layers.push(cam);
+        let comp = p.comp(cid).unwrap();
+        let lookup = crate::eval::FrameLookup::new(comp);
+        lookup.classic_cameras.get_or_init(|| Some(Box::default()));
+        let mut r = Renderer { frame_lookup: Some(&lookup), ..Renderer::new(&p, &crate::NoFootage, Default::default()) };
+        let before = r.ctx(cid, comp, Tick::ZERO);
+        let after = before.at(cut);
+        let first = camera_for(&r, &before);
+        let second = camera_for(&r, &after);
+        assert_ne!(first, second);
+        assert_eq!(second, super::active_camera(&after));
+        let overrides = [crate::PropertyOverride { layer: id, prop, value: Value::Scalar(999.0), keys: vec![], font: false }];
+        let instance = crate::EvalCtx { property_overrides: &overrides, ..after };
+        assert_ne!(camera_for(&r, &instance), second);
+        assert_eq!(camera_for(&r, &after), second);
+        r.opts.camera = Some(id);
+        assert_eq!(camera_for(&r, &before), second);
+    }
 
     #[test]
     fn held_geometry_preserves_camera_cuts_and_dropped_samples() {
