@@ -63,8 +63,10 @@ fn seal(key: &Hash, before: &Hash, after: &Hash) -> Hash {
     Sha256::new().chain_update(key).chain_update(before).chain_update(after).finalize().into()
 }
 
-// An incomplete temporary file never acquires the ready name.
-fn prepare(record: &Path, key: &Hash, before: &Hash, data: &[u8]) -> io::Result<()> {
+// An incomplete temporary file never acquires the ready name. With `replace`,
+// the synced replacement atomically takes the pending record's name, so a
+// crash mid-supersede keeps either the old or the new recoverable save.
+fn prepare(record: &Path, key: &Hash, before: &Hash, data: &[u8], replace: bool) -> io::Result<()> {
     let dir = record.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let after: Hash = Sha256::digest(data).into();
@@ -73,7 +75,11 @@ fn prepare(record: &Path, key: &Hash, before: &Hash, data: &[u8]) -> io::Result<
     tmp.write_all(&seal(key, before, &after))?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(record)?;
+    if replace {
+        tmp.persist(record).map_err(|e| e.error)?;
+    } else {
+        tmp.persist_noclobber(record)?;
+    }
     sync_dir(dir)
 }
 
@@ -117,12 +123,12 @@ pub(super) fn publish(root: &Path, path: &str, data: Option<&[u8]>) -> io::Resul
         // Explicit saves supersede even unreadable records. Only consult the
         // header to avoid replacing a file already installed by this save.
         let installed = header(&record, &key).is_ok_and(|(_, _, after)| after == before && after == Hash::from(Sha256::digest(bytes)));
-        finish()?;
         if installed {
+            finish()?;
             return Ok(true);
         }
     }
-    prepare(&record, &key, &before, bytes)?;
+    prepare(&record, &key, &before, bytes, pending)?;
     install(path, before, |out| out.write_all(bytes))?;
     finish()?;
     Ok(true)
@@ -197,7 +203,7 @@ mod tests {
 
     fn interrupted(root: &Path, path: &str, bytes: &[u8]) -> PathBuf {
         let (_, _, record, key) = entry(root, Path::new(path)).unwrap();
-        prepare(&record, &key, &current(Path::new(path)).unwrap(), bytes).unwrap();
+        prepare(&record, &key, &current(Path::new(path)).unwrap(), bytes, false).unwrap();
         record
     }
 
