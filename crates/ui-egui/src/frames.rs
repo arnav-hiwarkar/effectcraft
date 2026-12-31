@@ -550,12 +550,19 @@ impl Cache {
     /// Swarm-preview (flag-off, upstream #5150's idea reimplemented):
     /// release every series whose newest frame is older than the grace
     /// period and that nothing live touches. Live means: the playing
-    /// preview's series, a frame a side pane waits for, a series in
-    /// `live`, or a content in `inflight_contents` (queued/rendering).
+    /// preview's series, a frame a side pane waits for, the requested or
+    /// displayed series, or a content in `inflight_contents` (queued/rendering).
     /// Disk copies stay, so a released series returns from disk or
     /// renders again. Throttled to the configured scan interval; returns
     /// the counters for this scan (all zero when throttled/disabled).
-    fn release_stale(&mut self, now_us: u64, live: &[FrameKey], inflight_contents: &HashSet<u64>, cfg: &SwarmPreviewConfig) -> SwarmCounters {
+    fn release_stale(
+        &mut self,
+        now_us: u64,
+        wanted: &FrameKey,
+        displayed: Option<&FrameKey>,
+        inflight_contents: &HashSet<u64>,
+        cfg: &SwarmPreviewConfig,
+    ) -> SwarmCounters {
         let mut counters = SwarmCounters::default();
         if !cfg.enabled || now_us.saturating_sub(self.swarm_last_scan_us) < cfg.scan_ms.saturating_mul(1_000) {
             return counters;
@@ -577,8 +584,8 @@ impl Cache {
         candidates.extend(newest);
         candidates.sort_unstable_by_key(|(_, used)| *used);
         let mut gone: HashSet<(u64, u64, u32, u64, u64)> = HashSet::new();
-        for (series, used) in candidates {
-            let shown = live.iter().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series)
+        for &(series, used) in &candidates {
+            let shown = std::iter::once(wanted).chain(displayed).any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series)
                 || self.playhead.is_some_and(|p| (p.series.content, p.series.comp, p.series.scale, p.series.view, p.series.opts) == series)
                 || self.panes.iter().chain(&self.landed).flatten().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series);
             let queued = inflight_contents.contains(&series.0);
@@ -807,7 +814,7 @@ fn put_disk_frame(dc: &DiskCache, dk: u128, img: &FrameImage, files: &ReadFiles,
     }
     match img {
         // (one copy; the disk cache's writer thread compresses it)
-        FrameImage::Cpu(img) => dc.put_frame_owned(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw().to_vec(), files, virtual_id, since),
+        FrameImage::Cpu(img) => dc.put_frame(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw(), files, virtual_id, since),
         FrameImage::CpuF16(f) => dc.put_frame_f16(dk, f.width, f.height, f.bits(), files, virtual_id, since),
         FrameImage::Gpu(_) => false,
     }
@@ -1006,6 +1013,9 @@ pub struct Frames {
     batch_disk_probes: bool,
     /// Skip starting a local render if the request was cancelled during cache lookup.
     skip_cancelled_renders: bool,
+    /// Opt in to stopping a software render between layers, effects and samples once its request
+    /// is cancelled.
+    stop_cancelled_renders: bool,
 }
 
 /// An edit's kept frames, to find on disk under the comp's new content key: those of `comp` in
@@ -1171,6 +1181,7 @@ impl Frames {
             disk_series: Arc::default(),
             batch_disk_probes: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TIMELINE_DISK_BATCH").is_some_and(|v| v == "1"),
             skip_cancelled_renders: std::env::var("EFFECTCRAFT_SKIP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
+            stop_cancelled_renders: std::env::var("EFFECTCRAFT_STOP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -1386,6 +1397,7 @@ impl Frames {
     }
 
     pub(crate) fn viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<ViewerFrame> {
+        self.release_stale_series(wanted, shown);
         let mut c = self.cache.lock().ok()?;
         let key = if c.map.contains_key(wanted) {
             *wanted
@@ -1983,7 +1995,7 @@ impl Frames {
     /// identity whose last frame left and nothing is rendering, so the
     /// project snapshot does not outlive its frames. Lock order matches
     /// [`Frames::content_of`]: keepers, then inflight, then cache.
-    pub fn release_stale_series(&self, live: &[FrameKey]) -> SwarmCounters {
+    fn release_stale_series(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> SwarmCounters {
         let cfg = SwarmPreviewConfig::from_env();
         if !cfg.enabled {
             return SwarmCounters::default();
@@ -1992,10 +2004,10 @@ impl Frames {
         let Ok(mut keepers) = self.keepers.lock() else { return SwarmCounters::default() };
         let inflight_contents: HashSet<u64> = self.inflight.lock().map(|s| s.iter().map(|f| f.content).collect()).unwrap_or_default();
         let Ok(mut cache) = self.cache.lock() else { return SwarmCounters::default() };
-        let counters = cache.release_stale(now_us, live, &inflight_contents, cfg);
+        let counters = cache.release_stale(now_us, wanted, shown, &inflight_contents, cfg);
         if counters.stale_series_released > 0 {
             let cached: HashSet<u64> = cache.map.keys().map(|f| f.content).collect();
-            keepers.1.retain(|id, _| cached.contains(id) || inflight_contents.contains(id));
+            keepers.1.retain(|id, _| *id == wanted.content || shown.is_some_and(|k| k.content == *id) || cached.contains(id) || inflight_contents.contains(id));
             effectcraft_engine::project::swarm_preview::record(cfg, &counters);
             if let Some(receipt) = counters.receipt(cfg) {
                 log::info!("swarm-preview stale release: {receipt}");
@@ -2008,11 +2020,6 @@ impl Frames {
     /// frame for any other position. A position the layout hides, the active one, or one of a
     /// viewer no longer drawn would never draw the frame it asked for, so never release it.
     pub fn retain_panes(&self, side: &[usize]) {
-        // Viewer passes are the app's heartbeat: scan for stale series
-        // here (throttled inside, no-op flag-off). Shown frames are
-        // touched on draw and the playhead/panes are protected, so only
-        // series nobody has used for the grace period can leave.
-        self.release_stale_series(&[]);
         let Ok(mut cache) = self.cache.lock() else { return };
         let c = &mut *cache;
         let mut released = false;
@@ -2321,6 +2328,7 @@ impl Frames {
             content_keys: self.content_keys.clone(),
             virtual_id: self.virtual_id.clone(),
             skip_cancelled_renders: self.skip_cancelled_renders,
+            stop_cancelled_renders: self.stop_cancelled_renders,
             gpu_retired: self.gpu_retired.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             closing: self.closing.clone(),
@@ -2481,6 +2489,7 @@ struct Worker {
     content_keys: ContentKeys,
     virtual_id: Option<Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync>>,
     skip_cancelled_renders: bool,
+    stop_cancelled_renders: bool,
     gpu_retired: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     closing: Arc<AtomicBool>,
@@ -2889,6 +2898,8 @@ impl Worker {
         r.cache = gpu_allowed.then_some(job.src.layer_cache.as_ref());
         let gpu = job.src.gpu.as_ref().filter(|_| gpu_allowed);
         r.accel = gpu.map(|g| g as &dyn effectcraft_engine::render::Accelerator);
+        // `run_next` discards the unfinished frame: a job's cancellation is never withdrawn.
+        r.stop_when_called_off = self.stop_cancelled_renders && gpu.is_none();
         // Only a fresh software render can certify the original pixels. A disk
         // hit, GPU readback or Auto frame with accelerated effects cannot.
         if let Some(previews) = job.src.disk.as_ref().and_then(|dc| dc.previews.as_ref())

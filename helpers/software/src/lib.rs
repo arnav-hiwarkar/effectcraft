@@ -8,10 +8,12 @@ mod process;
 mod provider;
 mod ring;
 mod scene;
+mod svt;
 
 pub use packets::{Av1Grid, read_reordered_ivf};
 pub use ring::{CapabilityReceipt, PlanesMut, RingUsage, encode_into, probe};
 pub use scene::SceneNoise;
+pub use svt::{SVT_VERSION, SvtColor, SvtTier};
 
 use std::fs::File;
 use std::io;
@@ -25,6 +27,12 @@ pub enum Provider {
     /// Explicit quality-only pipe. Hidden references require a separate
     /// full Export trial and a stateful sample validator.
     SvtAv1Offline(u8),
+    /// Explicit offline trial. Budget is available RAM reserved for this encoder.
+    SvtAv1Tier {
+        tier: SvtTier,
+        color: SvtColor,
+        ram_bytes: u64,
+    },
     /// Request palette and intra block copy search for a graphics span.
     SvtAv1P10Screen,
     /// Experimental denoise and decoder-side grain synthesis on noisy footage.
@@ -165,11 +173,12 @@ impl Request {
         match self.provider.surface_depth() {
             Some(10) => [2 * n, n, 0],
             Some(_) => [n, n / 2, 0],
+            None if matches!(self.provider, Provider::SvtAv1Tier { color, .. } if color != SvtColor::Rec709) => [2 * n, n / 2, n / 2],
             None => [n, self.chroma_samples(), self.chroma_samples()],
         }
     }
 
-    /// Only progressive, opaque, limited-range BT.709 4:2:0 is representable.
+    /// Progressive opaque limited-range 4:2:0. Only tiered SVT can select BT.2020.
     pub fn validate(self) -> io::Result<()> {
         self.validate_with_layout().map(|_| ())
     }
@@ -191,7 +200,10 @@ impl Request {
         if !(1..=10_000_000).contains(&self.frames) {
             return Err(invalid("expected 1..10000000 frames"));
         }
-        if let Provider::SvtAv1Offline(crf) = self.provider {
+        if let Some((_, crf)) = self.offline_svt() {
+            if self.svt_ram_limit() == 0 {
+                return Err(invalid("insufficient RAM budget for tiered SVT"));
+            }
             if !(1..=63).contains(&crf) || self.target_kbps != 0 || self.frames < 33 || self.keyint < 33 {
                 return Err(invalid("offline SVT requires CRF 1..63, no bitrate, and at least 33 frames per trial"));
             }
@@ -430,7 +442,7 @@ impl DrainReceipt {
     fn validate(&self, request: Request, pin: [u8; 32]) -> io::Result<()> {
         let frames = request.frames;
         let bytes = request.plane_bytes().into_iter().sum::<usize>() as u64;
-        let offline = matches!(request.provider, Provider::SvtAv1Offline(_));
+        let offline = request.offline_svt().is_some();
         let limit = if offline { process::WINDOW - 1 } else { process::WINDOW };
         let ring_ok = self.ring.as_ref().is_none_or(|ring| {
             let slots = frames.min(2);

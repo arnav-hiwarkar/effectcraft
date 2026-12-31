@@ -1,6 +1,6 @@
 # Swarm preview/memory/GPU-ROI/camera-once (flag-off)
 
-Base: fork `10wh/all` a9b99e32. Drafts #371 (epoch cancel), #373
+Base: fork `10wh/all` 49a013dd65. Drafts #371 (epoch cancel), #373
 (governor), #370 (GPU HDR) are siblings, not duplicated here.
 Upstream read-only: storytold/effectcraft #5764 preview-cache reorder,
 #5150 stale preview release, #4135 GPU ROI, #4180 camera-once.
@@ -14,7 +14,7 @@ counters/receipts (see `crates/project/src/swarm_preview.rs`):
 
 - `..._STALE_GRACE_MS` (3000), `..._SCAN_MS` (1000)
 - `..._ROI_MIN_SAVING_PERMILLE` (0..1000)
-- `..._CAMERA_MEMO_ENTRIES` (8, 0 = memo off)
+- `..._CAMERA_MEMO_ENTRIES` (standalone experiment only)
 - `..._RECEIPT=off|kv|json`, `..._RECEIPT_FIELDS=a,b,c` (stable names,
   unknown ignored, order honoured)
 
@@ -35,18 +35,16 @@ counters/receipts (see `crates/project/src/swarm_preview.rs`):
    economics — decline to CPU when saving < configured permille.
    Counters: accepted/declined, pixels saved. Layer culling/effect-stack
    cropping from #4135 not ported (needs physical-GPU parity proof).
-4. Camera-once (`render/three_d/camera.rs`): bounded per-thread memo
-   keyed on project/comp/camera-layer addresses + comp id + time + expr
-   host; overrides/no-expr bypass. Counters: hits/misses/evictions.
+4. Camera reuse stays in the base per-draw FrameCameras cache.
+   Expression callbacks bypass it. The standalone memo and its counters
+   are experimental only and have no effect on rendering.
 
 ## Evidence / limits
 
 Labels: **unmeasured**. No speed/RSS claim; counters exist for
 Mac/AnayPC measurement. Kill criterion: any frame differing from
 flag-off, or a counter firing outside its guard. Known limits:
-stale release only scans on viewer passes; camera memo trusts snapshot
-address identity (edit replaces Arc → miss; in-place mutation of a live
-snapshot would be a wrong hit — flag-off until proven); ROI decline
+stale release scans on viewer frame lookups. ROI decline
 falls back to today's CPU path, never to a wrong frame.
 
 ## Neon pipeline incorporated (research-final/gemini-neon-pipeline.md)
@@ -60,7 +58,7 @@ stale release is bounded-credit (`..._STALE_MAX_PER_SCAN`, oldest
 first, excess counted as `stale_series_deferred`, never a viewer-pass
 stall); playhead/inflight series are protected (frontier/offline never
 dropped); GPU ROI decline is residency economics (a low-saving ROI
-does not pay its setup/copy); camera memo is a bounded pool. Async-IO /
+does not pay its setup/copy). Async-IO /
 front-moov / encoder-pool items belong to export lanes, not this one.
 
 ## Neon micro incorporated (research-final/gemini-neon-micro.md)
@@ -69,8 +67,7 @@ Modelled: unfused RGBA32F CPU 426 B/px / 47 ms DRAM floor at 4K vs
 18 B/px / 1.99 ms with L2 tiling+fusion. Applied here: dirty-interval
 culling is the reorder window comparison, now allocation-free
 (iterator equality, no per-window `Vec`); stale scans reuse a pooled
-scratch slab (`Cache::swarm_scratch`) instead of allocating per scan;
-camera memo is a bounded pool. Zero-copy P010, pyramid blur, RGBA16F
+scratch slab (`Cache::swarm_scratch`) instead of allocating per scan. Zero-copy P010, pyramid blur, RGBA16F
 storage, SIMD FTZ/DAZ, tetrahedral LUT, macro-tile rayon and GPU
 register pressure belong to render/GPU lanes, not this one.
 

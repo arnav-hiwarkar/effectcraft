@@ -159,10 +159,19 @@ pub(crate) fn render_with_tail<'a>(
     if r.depth() == 0
         && let Some((lin, mode, enc)) = out.output_hdr()
     {
-        on_cpu(e, &mut canvas, Canvas::Hdr, |img| {
-            effectcraft_render::color::output_hdr(img, lin, mode, enc);
-            pipe.quantize(img);
-        })?;
+        if e.g.hdr_output
+            && let Some(img) = ops::output_hdr(e, &canvas, lin, mode, enc)
+        {
+            canvas = match pipe.levels {
+                Some(l) => ops::quantize(e, &img, l),
+                None => img,
+            };
+        } else {
+            on_cpu(e, &mut canvas, Canvas::Hdr, |img| {
+                effectcraft_render::color::output_hdr(img, lin, mode, enc);
+                pipe.quantize(img);
+            })?;
+        }
     }
     Some(canvas)
 }

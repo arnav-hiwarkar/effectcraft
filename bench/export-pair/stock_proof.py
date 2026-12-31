@@ -101,6 +101,16 @@ def inventory(head):
     return rows
 
 
+def unreviewed(head):
+    """Switches production code gained since the release that no reviewed trial covers."""
+    pattern = r"""var(_os)?\("EFFECTCRAFT_[A-Z0-9_]+"\)"""
+    head_names, release_names = (
+        set(re.findall("EFFECTCRAFT_[A-Z0-9_]+", git("grep", "-hoE", pattern, revision, "--", *PRODUCTION)))
+        for revision in (head, RELEASE)
+    )
+    return sorted(head_names - release_names - {f"EFFECTCRAFT_{name}" for name in TRIALS.values()})
+
+
 def inventory_counts(rows):
     controls = {row["control"] for row in rows}
     return dict(trials=len(rows), distinct_controls=len(controls),
@@ -184,6 +194,7 @@ def main():
     controls = inventory(head)
     report = dict(expected_sources={"base": RELEASE, "stock": head}, reviewed=REVIEWED,
                   controls=controls, inventory_counts=inventory_counts(controls),
+                  unreviewed_switches=unreviewed(head),
                   evidence="static guard review")
     if not args.run:
         print(json.dumps(report, indent=2))

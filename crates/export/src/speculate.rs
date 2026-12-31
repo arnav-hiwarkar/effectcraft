@@ -4,10 +4,13 @@
 //! immutable job snapshot. Increment the shared counter on edits and reloads,
 //! without recycling values. Call [Speculator::prepare] or [Speculator::prepare_ahead] on an idle worker,
 //! then [Speculator::export] on click or [Speculator::discard] on invalidation.
-//! Ordinary exports never search for speculative work.
+//! With EFFECTCRAFT_PRERENDER=1 ordinary continuous exports also check
+//! their own [JobOptions::idle] handoff. No process-wide ticket search.
+
+mod idle;
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -20,6 +23,8 @@ use crate::kept::{Stream, StreamPlan};
 use crate::render_queue::{AudioOutput, CodecProfile, OutputFormat, RateControlMode, RenderLog, RenderSettings, TimeSpan};
 use crate::{Cx, ExportError, Job, JobOptions, Progress, Report, Result};
 
+pub mod admission;
+
 const SPOOL: u64 = 64 << 20;
 const MOVIE: u64 = 16 << 20;
 const MAX_GROUPS: usize = 16;
@@ -29,17 +34,59 @@ const MAX_GROUP_FRAMES: u64 = 240;
 const WINDOW_PIXELS: u64 = 8 << 20;
 const MAX_AGE: Duration = Duration::from_secs(120);
 
-#[derive(Clone)]
-pub struct Revision {
-    /// One counter per edit journal, shared with the host.
-    pub clock: Arc<AtomicU64>,
-    /// Read when the snapshot was taken, never inferred from a later clock.
-    pub expected: u64,
+pub use idle::Revision;
+
+fn enabled() -> bool {
+    std::env::var_os("EFFECTCRAFT_PRERENDER").is_some_and(|v| v == "1")
 }
 
-impl Revision {
-    pub(crate) fn current(&self) -> bool {
-        self.clock.load(Ordering::Acquire) == self.expected
+struct Opening {
+    comp: crate::ItemId,
+    settings: RenderSettings,
+    output: crate::render_queue::OutputModule,
+    ticket: Prepared,
+}
+
+/// Share one handoff between an idle worker and its intended foreground job.
+/// Drop or invalidate on edits, reloads, or changes of output intent.
+#[derive(Default)]
+pub struct IdleExport(idle::Handoff<Opening>);
+
+impl IdleExport {
+    /// Call on a background tick with elapsed time since last activity.
+    /// Predict the opening group only. The caller owns the immutable snapshot
+    /// and advances the revision clock before exposing an edit.
+    pub fn tick(&self, job: &Job<'_>, quiet: Duration, revision: Revision, mut sample: impl FnMut() -> Conditions) -> Result<bool> {
+        self.0.prepare(
+            enabled(),
+            quiet,
+            || revision.current(),
+            |current| {
+                let mut worker = Speculator::default();
+                worker.prepare_ahead(job, 0, 1, revision.clone(), false, || if current() { sample() } else { Conditions::default() })?;
+                Ok(worker.ready.map(|ticket| Opening { comp: job.comp, settings: job.settings.clone(), output: job.output.clone(), ticket }))
+            },
+        )
+    }
+
+    /// Also notify foreground preview demand, even if it ends between samples.
+    pub fn invalidate(&self) {
+        drop(self.0.take());
+    }
+
+    pub(crate) fn claim(&self, job: &Job<'_>) -> Option<Prepared> {
+        if !enabled() {
+            return None;
+        }
+        let opening = self.0.take()?;
+        // Unlike explicit speculative joins, this prediction is for one
+        // specific range. Never remap it onto a trim or a different comp.
+        if opening.comp != job.comp || &opening.settings != job.settings || &opening.output != job.output {
+            return None;
+        }
+        let ticket = opening.ticket;
+        let comp = job.project.comp(job.comp)?;
+        (ticket.first_frame == job.settings.first_frame(comp) && ticket.valid(job)).then_some(ticket)
     }
 }
 
@@ -83,13 +130,27 @@ pub(crate) fn render_window((w, h): (u32, u32), total: u64, requested: u64) -> u
 struct Plan {
     groups: usize,
     pixels: u64,
+    /// Start no further group that is unlikely to finish within this time.
+    until: Duration,
 }
 
 impl Plan {
-    const ONE: Self = Self { groups: 1, pixels: WINDOW_PIXELS };
+    const ONE: Self = Self { groups: 1, pixels: WINDOW_PIXELS, until: Duration::MAX };
 
     fn ahead(groups: usize) -> Self {
-        Self { groups: groups.min(MAX_GROUPS), pixels: WINDOW_PIXELS * MAX_GROUPS as u64 }
+        Self { groups: groups.min(MAX_GROUPS), pixels: WINDOW_PIXELS * MAX_GROUPS as u64, until: Duration::MAX }
+    }
+
+    // No total pixel allowance: 128 Mi pixels end after one two-second HD
+    // group and before any UHD group. Work stays bounded by group count and
+    // length, spool space and per-frame preemption. Expiry retires the whole
+    // ticket, so stop early enough to leave half its life for the click.
+    fn whole(groups: usize) -> Self {
+        Self { groups: groups.min(MAX_GROUPS), pixels: u64::MAX, until: MAX_AGE / 2 }
+    }
+
+    fn admits_another(&self, elapsed: Duration, slowest: Duration) -> bool {
+        elapsed.saturating_add(slowest) <= self.until
     }
 
     // The horizon bounds work across all groups. A partial final group
@@ -264,7 +325,7 @@ impl Drop for Spool {
     }
 }
 
-struct Prepared {
+pub(crate) struct Prepared {
     first_frame: i64,
     format: OutputFormat,
     profile: CodecProfile,
@@ -274,6 +335,14 @@ struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn cache(&self) -> &DiskCache {
+        &self.spool.cache
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.session.current()
+    }
+
     fn valid(&self, job: &Job<'_>) -> bool {
         if !self.session.current() || self.started.elapsed() > MAX_AGE {
             return false;
@@ -336,6 +405,7 @@ pub struct Speculator {
     receipt: Receipt,
     waste_guard: bool,
     payload_guard: bool,
+    whole_groups: bool,
 }
 
 impl Speculator {
@@ -357,6 +427,13 @@ impl Speculator {
         self.payload_guard = enabled;
     }
 
+    /// Let prepare_ahead continue past its total pixel allowance, so UHD
+    /// groups and more than one HD group can be sealed. Every other limit
+    /// and the exact replay checks are unchanged. Off by default.
+    pub fn set_whole_groups(&mut self, enabled: bool) {
+        self.whole_groups = enabled;
+    }
+
     pub fn receipt(&self) -> Receipt {
         self.receipt
     }
@@ -375,8 +452,39 @@ impl Speculator {
         self.try_prepare(job, start, Plan::ONE, revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
+    /// Opt in with EFFECTCRAFT_CUT_CACHE=1 and automatic keyframes (two
+    /// seconds). Supply a half-open edit in output frames and the maximum
+    /// temporal dependency on either side, also in frames. On moved cuts
+    /// include both old and new extents. Advance the revision on every edit
+    /// as usual: this hint only selects work, never authorizes reuse.
+    ///
+    /// Like prepare_ahead, may seal only a bounded prefix of the request.
+    pub fn prepare_dirty(
+        &mut self,
+        job: &Job<'_>,
+        dirty: Range<u64>,
+        radius: u64,
+        revision: Revision,
+        allow_battery: bool,
+        sample: impl FnMut() -> Conditions,
+    ) -> Result<bool> {
+        if job.output.keyframe_interval != 0 || !revision.current() {
+            return Ok(false);
+        }
+        let comp = job.project.comp(job.comp).ok_or(ExportError::NoComp)?;
+        let total = job.settings.frame_count(comp);
+        let Some(cuts) = crate::kept::anchors::Anchors::partition(job, comp, total) else { return Ok(false) };
+        let interval = u64::from(job.output.keyint(job.settings.rate(comp).as_f64()));
+        let Some(span) = cuts.dirty_span(dirty, radius, interval) else { return Ok(false) };
+        // Count only the bounded prefix the worker can visit. A short shot
+        // still consumes one group, even when several fit in two seconds.
+        let groups = std::iter::successors(Some(span.start), |&start| cuts.end(start, interval)).take_while(|&start| start < span.end).take(MAX_GROUPS).count();
+        self.prepare_ahead(job, span.start, groups, revision, allow_battery, sample)
+    }
+
     /// Visit at most `groups` consecutive aligned groups (capped at 16).
-    /// The total allowance is 128 Mi pixels across all visits. Groups
+    /// The total allowance is 128 Mi pixels across all visits unless
+    /// [Self::set_whole_groups] is enabled. Groups
     /// larger than the single-call allowance use one-frame render batches.
     /// Returns true if any verified work is ready, even if the next group
     /// was preempted. A revision change, stop or error retires the whole
@@ -390,7 +498,8 @@ impl Speculator {
         allow_battery: bool,
         sample: impl FnMut() -> Conditions,
     ) -> Result<bool> {
-        self.try_prepare(job, start, Plan::ahead(groups), revision, &credits::SHARED, grants(allow_battery, sample))
+        let plan = if self.whole_groups { Plan::whole(groups) } else { Plan::ahead(groups) };
+        self.try_prepare(job, start, plan, revision, &credits::SHARED, grants(allow_battery, sample))
     }
 
     fn admit(&mut self, mut plan: Plan) -> Plan {
@@ -505,7 +614,8 @@ impl Batch {
         pool: &'static Pool,
         permitted: &mut dyn FnMut(bool) -> bool,
     ) -> Result<Option<Spool>> {
-        let mut began = Instant::now();
+        let opened = Instant::now();
+        let mut began = opened;
         if plan.groups == 0 || !permitted(true) {
             return Ok(None);
         }
@@ -532,7 +642,8 @@ impl Batch {
                     break;
                 }
                 if i != 0 {
-                    if !permitted(true) {
+                    let slowest = self.groups.iter().map(|g| g.cost).max().unwrap_or_default();
+                    if !plan.admits_another(opened.elapsed(), slowest) || !permitted(true) {
                         break;
                     }
                     began = Instant::now();

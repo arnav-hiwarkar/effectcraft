@@ -417,60 +417,11 @@ pub fn layer_camera(ctx: &EvalCtx, cam: &Layer) -> CameraState {
 }
 
 /// The comp's active camera at the context time (topmost active camera layer, else the default).
-///
-/// Swarm-preview (flag-off, upstream #4180's idea reimplemented): with
-/// `EFFECTCRAFT_SWARM_PREVIEW=1`, an expression-driven camera is worked
-/// out once per (snapshot, comp, camera layer, time, host) on each
-/// thread instead of once per 3D layer/sub-sample/overlay. The key holds
-/// the addresses of the immutable project/comp/camera layer, so an edit
-/// that replaces any of them misses; Essential-Property overrides and a
-/// missing expression host bypass the memo entirely. Kill criterion: any
-/// frame differing from the flag-off render.
 pub fn active_camera(ctx: &EvalCtx) -> CameraState {
-    let compute = || match ctx.comp.active_camera(ctx.time) {
+    match ctx.comp.active_camera(ctx.time) {
         Some(cam) => layer_camera(ctx, cam),
         None => default_camera(ctx.comp.width as f64, ctx.comp.height as f64),
-    };
-    let cfg = effectcraft_project::swarm_preview::SwarmPreviewConfig::from_env();
-    if !cfg.enabled || cfg.camera_memo_entries == 0 || ctx.expr.is_none() || !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() {
-        return compute();
     }
-    let Some(cam) = ctx.comp.active_camera(ctx.time) else { return compute() };
-    // (project, comp, camera layer, comp id, time ticks, expr host)
-    type Key = (usize, usize, usize, u64, i64, usize);
-    let key: Key = (
-        ctx.project as *const _ as usize,
-        ctx.comp as *const _ as usize,
-        cam as *const _ as usize,
-        ctx.comp_id.0,
-        ctx.time.0,
-        ctx.expr.map_or(0, |e| e as *const dyn crate::ExprHost as *const () as usize),
-    );
-    thread_local! {
-        static MEMO: std::cell::RefCell<effectcraft_project::swarm_preview::CameraMemo<Key, CameraState>> =
-            std::cell::RefCell::new(effectcraft_project::swarm_preview::CameraMemo::new(8));
-    }
-    MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        if memo.capacity() != cfg.camera_memo_entries {
-            *memo = effectcraft_project::swarm_preview::CameraMemo::new(cfg.camera_memo_entries);
-        }
-        let before = memo.counters;
-        let state = memo.get_or_compute(key, compute);
-        let mut delta = memo.counters;
-        delta.camera_memo_hits -= before.camera_memo_hits;
-        delta.camera_memo_misses -= before.camera_memo_misses;
-        delta.camera_memo_evictions -= before.camera_memo_evictions;
-        // Only the three camera fields move; zero the rest for the merge.
-        let local = effectcraft_project::swarm_preview::Counters {
-            camera_memo_hits: delta.camera_memo_hits,
-            camera_memo_misses: delta.camera_memo_misses,
-            camera_memo_evictions: delta.camera_memo_evictions,
-            ..Default::default()
-        };
-        effectcraft_project::swarm_preview::record(cfg, &local);
-        state
-    })
 }
 
 /// The viewer's 3D views (View ▸ Switch 3D View).
