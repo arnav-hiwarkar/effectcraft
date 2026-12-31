@@ -5570,3 +5570,38 @@ fn foreground_reserve_completes_cache_first_while_export_stays_paused() {
     app.session.poll_render();
     assert_eq!(std::fs::read(path).unwrap(), std::fs::read(control).unwrap());
 }
+
+#[test]
+fn swarm_preview_stale_scan_protects_live_and_inflight_series() {
+    let f = Frames::default();
+    f.set_budget(1024);
+    let live = key(1, 0, 0);
+    let sibling = FrameKey { frame: 1, ..live };
+    let busy = FrameKey { content: live.content + 1, ..live };
+    let stale = FrameKey { view: live.view + 1, ..live };
+    for k in [live, sibling, busy, stale] {
+        insert(&f, k);
+    }
+    let cfg = SwarmPreviewConfig { enabled: true, stale_grace_ms: 0, ..Default::default() };
+    let mut cache = f.cache.lock().unwrap();
+    cache.release_stale(u64::MAX, &[live], &HashSet::from([busy.content]), &cfg);
+    assert!(!cache.map.contains_key(&stale));
+    assert!([live, sibling, busy].iter().all(|k| cache.map.contains_key(k)));
+}
+
+#[test]
+fn stale_scan_keeps_displayed_and_requested_series_across_edits() {
+    let f = Frames::default();
+    let displayed = key(1, 0, 0);
+    let wanted = key(2, 0, 0);
+    let stale = key(3, 0, 0);
+    for k in [displayed, wanted, stale] {
+        insert(&f, k);
+    }
+    let cfg = SwarmPreviewConfig { enabled: true, ..Default::default() };
+    let mut cache = f.cache.lock().unwrap();
+    cache.release_stale(u64::MAX, &[wanted, displayed], &HashSet::new(), &cfg);
+    assert!(cache.map.contains_key(&displayed));
+    assert!(cache.map.contains_key(&wanted));
+    assert!(!cache.map.contains_key(&stale));
+}
