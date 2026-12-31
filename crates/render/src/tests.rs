@@ -10,6 +10,7 @@ mod adjustment_reach;
 mod audio_fx;
 mod auto;
 mod aux_channels;
+mod called_off;
 mod collapse;
 mod color;
 mod crop_frame;
