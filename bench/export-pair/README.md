@@ -653,7 +653,10 @@ withhold all medians. Five alternating
 pairs per smoke case include fresh process and whole export clocks,
 CPU, peak RSS, size and platform counters. Peak KiB and file bytes must
 be positive integers. A file match requires one byte count across all
-repetitions of both arms, even if stock is smaller. Even when both arms
+repetitions of both arms, even if stock is smaller. Invalid CPU, RSS or
+size samples and contradictory lengths for a file match withhold all
+case medians. Valid regressions retain their measurements and blockers.
+Even when both arms
 agree, the screen rechecks the recorded stream against the case geometry,
 codec, Main10 depth and alpha requirements before reporting medians.
 Main10 requires 10-bit 4:2:0 samples (yuv420p10le, yuv420p10be, p010le or
