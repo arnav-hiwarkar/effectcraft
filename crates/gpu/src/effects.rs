@@ -832,6 +832,7 @@ enum GradeDecline {
     Size,
     Alpha,
     Blend,
+    Color,
 }
 
 #[derive(Clone, Copy)]
@@ -860,6 +861,10 @@ fn grade_candidate(step: &FxStep, expected_layer_size: Option<[f64; 2]>) -> Resu
             "ec.color.tint" if !valid("amount") => return Err(GradeDecline::Blend),
             "ec.channel.invert" if !valid("blend") => return Err(GradeDecline::Blend),
             _ => {}
+        }
+        // A finite HDR color can overflow when narrowed to the shader's f32 vectors.
+        if grade.f[..2].iter().flatten().any(|v| !v.is_finite()) {
+            return Err(GradeDecline::Color);
         }
     }
     Ok(grade)
@@ -1061,6 +1066,24 @@ mod grade_tests {
             let pair = [step("ec.color.tint", &values), step(id, &bad)];
             assert_eq!(plan_grades(&pair, None, Some(SURFACE)).unwrap_err(), reason);
             assert!(plan_grades(&pair, None, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn grade_guards_stop_before_nonfinite_packed_colors() {
+        let values = Values::default();
+        let tint = || step("ec.color.tint", &values);
+        for (id, key, component) in
+            [("ec.color.tint", "black", f64::NAN), ("ec.color.tint", "white", f64::MAX), ("ec.generate.fill", "color", f64::NEG_INFINITY)]
+        {
+            let mut bad = Values::default();
+            bad.values.insert(key.into(), Value::Color([0.0, 0.0, component, 1.0]));
+            let steps = [tint(), tint(), step(id, &bad), tint()];
+            let (count, packed) = plan_grades(&steps, None, Some(SURFACE)).unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(packed.u[0][0] as usize, count);
+            assert_eq!(plan_grades(&steps[1..], None, Some(SURFACE)).unwrap_err(), GradeDecline::Color);
+            assert_eq!(plan_grades(&steps, None, None).unwrap().0, steps.len());
         }
     }
 
