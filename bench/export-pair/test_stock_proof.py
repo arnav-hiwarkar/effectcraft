@@ -129,6 +129,23 @@ class StockProof(unittest.TestCase):
             row["size"] = 499.5
         self.assertIn("invalid size", self.blockers())
 
+    def test_one_invalid_sample_withholds_all_case_metrics(self):
+        row = self.rows[-1]
+        for fault in (dict(cpu_s=None), dict(size=0), dict(max_rss_kib=99.5),
+                      dict(size=499), dict(size=501)):
+            with self.subTest(fault=fault), patch.dict(row, fault):
+                result, = proof.screen(self.rows, [self.case], self.hashes, False)
+                self.assertTrue(result["blockers"])
+                self.assertFalse(result["medians_base_stock"])
+                self.assertEqual(result["evidence"], "no reportable pairs")
+
+        # A real regression remains measurable even when it blocks the screen.
+        row["max_rss_kib"] += 1
+        result, = proof.screen(self.rows, [self.case], self.hashes, False)
+        self.assertIn("increased max_rss_kib", result["blockers"])
+        self.assertIn("process_s", result["medians_base_stock"])
+        self.assertEqual(result["evidence"], "measured CPU pairs")
+
     def test_one_export_outlasting_its_process_blocks_the_case(self):
         # Parallel CPU time can exceed process elapsed time on a valid run.
         self.assertFalse(self.blockers())
