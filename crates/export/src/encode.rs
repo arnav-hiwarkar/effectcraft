@@ -1701,7 +1701,7 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
     let channels = job.output.channels;
     let codes = output_codes(&job.project.settings, channels);
 
-    let window = crate::admission::admit(job, comp, total);
+    let window = crate::admission::admit(job, comp, total)?;
     static SERIAL: Beside = Beside::SERIAL;
     let MuxSetup { tracks, window, span_end, cursor, samples } = prepare_mux(job, comp, w, h, total, window)?;
     let brand = tracks.brand;
@@ -2072,7 +2072,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         && let Some(link) = job.source_link.as_deref()
         && let Some((entry, delay)) = link.complete_track(st.total)
     {
-        let window = crate::admission::admit_remux(job, comp, st.total);
+        let window = crate::admission::admit_remux(job, comp, st.total)?;
         let setup = prepare_mux(job, comp, w, h, st.total, window)?;
         let mut packets = link.packets();
         let report = write_ready_avc(job, comp, st, setup, entry, delay, |_| {
