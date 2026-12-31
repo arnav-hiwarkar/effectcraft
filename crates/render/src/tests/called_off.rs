@@ -90,7 +90,7 @@ fn a_render_stopped_anywhere_leaves_the_layer_cache_fit_for_the_next() {
     grade.switches.adjustment = true;
     add_effect_200(&mut p, &mut grade, "ec.color.tint", &[("white", Value::Color([0.2, 0.9, 0.4, 1.0]))]);
     let c = p.comp_mut(cid).unwrap();
-    c.motion_blur = true;
+    c.enable_motion_blur = true;
     c.layers.iter_mut().for_each(|l| l.switches.motion_blur = true);
     c.layers.insert(0, grade);
 

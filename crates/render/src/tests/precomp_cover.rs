@@ -132,3 +132,21 @@ fn a_precomp_hides_no_missing_movie_from_a_strict_export() {
         assert_eq!((image, why), strict(false), "{place}");
     }
 }
+
+#[test]
+fn one_pixel_one_alpha_step_short_of_opaque_keeps_the_backdrop() {
+    let (mut p, id, gap) = scene(BitDepth::Bpc16);
+    let LayerSource::Comp { item } = p.comp(id).unwrap().layers[1].source else { panic!("a precomp") };
+    let inner = p.comp(item).unwrap().clone();
+    // Fill the gap except for its last pixel, then back that pixel with almost opaque black.
+    let mut strip = solid(&mut p, &inner, [0.0; 3], 1, 99);
+    strip.props.prop_mut("transform/position").unwrap().value = Value::Vec3([0.5, 49.5, 0.0]);
+    let mut backing = solid(&mut p, &inner, [0.0; 3], 200, 100);
+    let alpha = 1.0 - 1.0 / BitDepth::Bpc16.levels().unwrap();
+    backing.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(f64::from(alpha) * 100.0);
+    p.comp_mut(item).unwrap().layers.extend([strip, backing]);
+    let frame = draw(&p, item, gap, false).0;
+    assert_eq!(frame.get(0, 99)[3], alpha);
+    assert_eq!(frame.data.iter().filter(|px| px[3] != 1.0).count(), 1);
+    assert_eq!(saved(&p, id, gap), 0);
+}
