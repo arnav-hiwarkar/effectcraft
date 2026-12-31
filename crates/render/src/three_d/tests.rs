@@ -454,7 +454,7 @@ fn shadow_diffusion_is_a_soft_ramp_not_copies() {
 
 // ---------------------------------------------------------------- cameras
 
-fn camera(p: &mut Project, comp: &Comp) -> Layer {
+pub(super) fn camera(p: &mut Project, comp: &Comp) -> Layer {
     build::layer(p, comp, "Camera", LayerSource::Camera, (comp.width, comp.height), None)
 }
 

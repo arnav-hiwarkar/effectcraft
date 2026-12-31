@@ -26,6 +26,7 @@ precompute first-click ~10× / session ~1.1× vs 0.27.1.
 - [factory/WAVE3-SYNTHESIS.md](factory/WAVE3-SYNTHESIS.md) — deep follow-up round
 - [factory/PR-IDEAS-VERDICT.md](factory/PR-IDEAS-VERDICT.md) — open-PR idea takes
 - [factory/h-precompute-before-button.md](factory/h-precompute-before-button.md) — precompute/live-encoder
+- [Precompute and repeat qualification](PRECOMPUTE-REPEAT.md) — eligibility, identity checks and worker handoff
 
 ## Phases
 

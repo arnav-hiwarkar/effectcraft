@@ -15,15 +15,17 @@
 
 #[cfg(test)]
 mod backdrop;
+pub(crate) mod census;
 mod matte;
 mod penumbra;
 mod shadows;
 
+use census::{Stages, timed};
 use matte::{ScreenMatte, matte_for};
 use penumbra::FlatMap;
 use shadows::Shadows;
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use effectcraft_color::{BlendMode, blend_pixel};
 use effectcraft_effects::Buf;
@@ -310,19 +312,61 @@ fn unproject(g: &Geo, sx: f64, sy: f64) -> Option<(f64, f64, f64)> {
     Some((u, v, z))
 }
 
+fn frame_plan_enabled() -> bool {
+    std::env::var_os("EFFECTCRAFT_CLASSIC3D_PLAN").is_some_and(|v| v == "1")
+}
+
+// The lookup belongs to one immutable comp draw. Share across runs and Rayon
+// workers, never across frames. A shutter can cross a camera cut.
+#[derive(Default)]
+pub(crate) struct FrameCameras {
+    samples: Mutex<HashMap<(Tick, Option<LayerId>), CameraState>>,
+}
+
+impl FrameCameras {
+    fn sample(&self, time: Tick, camera: Option<LayerId>, evaluate: impl FnOnce() -> CameraState) -> CameraState {
+        let Ok(mut samples) = self.samples.lock() else { return evaluate() };
+        if let Some(state) = samples.get(&(time, camera)) {
+            return *state;
+        }
+        // One centre and up to 64 shutter samples. Other requests stay exact.
+        if samples.len() >= 65 {
+            drop(samples);
+            return evaluate();
+        }
+        let state = evaluate();
+        samples.insert((time, camera), state);
+        state
+    }
+}
+
 /// The camera a renderer uses at a context time (view override only for the top-level comp).
 pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     // Collapsed precomps see through the parent's camera.
     if let Some(c) = r.collapse3d {
         return c.cam;
     }
-    match r.opts.view {
-        Some(v) if r.depth == 0 => v,
-        _ => match r.opts.camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera() && r.depth == 0) {
-            Some(l) => layer_camera(ctx, l),
-            None => active_camera(ctx),
-        },
+    if r.depth == 0
+        && let Some(view) = r.opts.view
+    {
+        return view;
     }
+    let camera = if r.depth == 0 { r.opts.camera } else { None };
+    let evaluate = || match camera.and_then(|id| ctx.comp.layer(id)).filter(|l| l.is_camera()) {
+        Some(l) => layer_camera(ctx, l),
+        None => active_camera(ctx),
+    };
+    if super::adv::active(r, ctx) || !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() {
+        return evaluate();
+    }
+    let Some(frame) = r.lookup_for(ctx) else { return evaluate() };
+    // Never hold the lock across an expression callback (including a parent
+    // transform). Re-evaluation can have observable reads or errors.
+    let cameras = frame
+        .classic_cameras
+        .get_or_init(|| (frame_plan_enabled() && !ctx.comp.layers.iter().any(|l| crate::cache::has_expression(&l.props))).then(Box::default));
+    let Some(cameras) = cameras else { return evaluate() };
+    cameras.sample(ctx.time, camera, evaluate)
 }
 
 /// The size of the comp the camera looks through: a collapsed precomp's layers are projected
@@ -395,12 +439,12 @@ fn prepare_all<'a>(
 ) -> Vec<Item<'a>> {
     let prepare = |buf, local| prepare_with(r, ctx, layer, order, out, in_run, PlaneInput { buf, local, fixed_cam });
     if crate::text::per_char_3d(ctx, layer) {
-        return crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache_to_keep())
+        return timed(r.census, |s| &s.source, || crate::text::cached_planes(&r.with_reads(ctx), layer, r.opts.scale, r.cache_to_keep()))
             .into_iter()
             .filter_map(|(buf, m)| prepare(r.to_blend(buf, None, &Arc::default()), m))
             .collect();
     }
-    r.blend_layer_buf(ctx, layer).and_then(|buf| prepare(buf, Mat4::IDENTITY)).into_iter().collect()
+    timed(r.census, |s| &s.source, || r.blend_layer_buf(ctx, layer)).and_then(|buf| prepare(buf, Mat4::IDENTITY)).into_iter().collect()
 }
 
 /// A processed plane and its mapping into the layer's coordinate system.
@@ -418,9 +462,13 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
     }
     let comp = view_size(r, ctx);
     let s = r.opts.scale;
-    let cam = fixed_cam.copied().unwrap_or_else(|| camera_for(r, ctx));
+    // A collapsed precomp reuses its parent's camera, so only the others evaluate one.
+    let cameras = r.census.filter(|_| fixed_cam.is_none() && r.collapse3d.is_none());
+    let camera_at = |ctx: &EvalCtx| fixed_cam.copied().unwrap_or_else(|| timed(cameras, |s| &s.camera, || camera_for(r, ctx)));
+    let cam = camera_at(ctx);
     let outer = r.collapse3d.map_or(Mat4::IDENTITY, |c| c.world);
-    let world = outer * r.world_matrix(ctx, layer) * local;
+    let world_at = |ctx: &EvalCtx| timed(r.census, |s| &s.world, || outer * r.world_matrix(ctx, layer) * local);
+    let world = world_at(ctx);
     // Depth of field: a bokeh blur by each buffer pixel's circle of confusion (constant for a
     // layer facing the camera, progressive for a tilted one).
     let mut plane_dof = None;
@@ -433,13 +481,17 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
                 bounds = padded_bounds;
             }
         } else {
-            buf = dof_blur(&cam, &dof, world, buf);
+            buf = timed(r.census, |s| &s.dof, || dof_blur(&cam, &dof, world, buf));
             bounds = buf_bounds(&buf);
         }
     }
     let n = if in_run { mb_samples(r, ctx, layer) } else { 1 };
+    if let Some(stages) = cameras {
+        stages.needs_cameras(n);
+    }
+    let project = |c, m| timed(r.census, |s| &s.project, || geo(&c, m, bounds, comp, s, out, r.out_offset()));
     let geos: Vec<Geo> = if n <= 1 {
-        geo(&cam, world, bounds, comp, s, out, r.out_offset()).into_iter().collect()
+        project(cam, world).into_iter().collect()
     } else {
         let fd = ctx.comp.frame_duration().seconds();
         let angle = ctx.comp.shutter_angle / 360.0;
@@ -447,10 +499,8 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         let poses = (0..n).map(|i| {
             let f = phase + angle * i as f64 / (n - 1) as f64;
             let sub = ctx.at(ctx.time + Tick::from_seconds_f64(f * fd));
-            let c = fixed_cam.copied().unwrap_or_else(|| camera_for(r, &sub));
-            (c, outer * r.world_matrix(&sub, layer) * local)
+            (camera_at(&sub), world_at(&sub))
         });
-        let project = |c, m| geo(&c, m, bounds, comp, s, out, r.out_offset());
         if r.defer_dof { poses.filter_map(|(c, m)| project(c, m)).collect() } else { shutter_geometry(poses, project) }
     };
     if geos.is_empty() && in_run {
@@ -639,12 +689,21 @@ pub(crate) fn draw_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], canvas: &mut
         return;
     }
     let out = (canvas.width, canvas.height);
+    let stages = census::enabled().then(Stages::default);
+    let counted = Renderer { census: stages.as_ref(), ..*r };
+    let r = &counted;
+    let t0 = stages.as_ref().map(|_| web_time::Instant::now());
     let mut g = gather(r, ctx, run, out, true);
+    let gathered = t0.map(|t| t.elapsed());
     if g.items.iter().any(|it| it.matte.is_some()) && std::env::var_os("EFFECTCRAFT_EARLY_MATTE").is_some_and(|v| v == "1") {
         matte::enable_early_mattes(&mut g.items, &g.lights);
     }
     let casters: Vec<&Item> = g.items.iter().chain(g.extra.iter()).filter(|i| r.opts.shadows() && i.mat.casts_shadows != 0 && !i.geos.is_empty()).collect();
+    let t0 = stages.as_ref().map(|_| web_time::Instant::now());
     composite(canvas, &g.items, &g.lights, &casters, run[0].id.0 as u32);
+    if let (Some(stages), Some(gathered), Some(t0)) = (&stages, gathered, t0) {
+        census::emit(stages, &g.items, casters.len(), g.lights.len(), gathered, t0.elapsed());
+    }
     for l in run.iter().filter(|l| r.quality(l) == effectcraft_project::Quality::Wireframe) {
         r.draw_layer(ctx, l, canvas, false);
     }
@@ -832,6 +891,11 @@ fn composite_pixels<P: Copy + Send>(
     #[cfg(test)] demand: Option<&backdrop::Demand>,
 ) {
     let shadows = Shadows::new(lights, casters);
+    let ordered = if std::env::var_os("EFFECTCRAFT_CLASSIC_FLAT_ORDER").is_some_and(|v| v == "1") {
+        flat_depth_order(items.iter().filter(|it| it.draw).map(|it| (it.geos.as_slice(), it.samples, it.order, it)))
+    } else {
+        None
+    };
     let Surface { data, area, stride } = target;
     let w = (area.x1 - area.x0) as usize;
     let left = i64::from(area.x0);
@@ -841,7 +905,12 @@ fn composite_pixels<P: Copy + Send>(
             let y = area.y0 as usize + y;
             let yi = y as i64;
             active.clear();
-            active.extend(items.iter().filter(|it| it.draw && yi >= it.bbox[1] && yi < it.bbox[3]));
+            let covers = |it: &Item| yi >= it.bbox[1] && yi < it.bbox[3];
+            if let Some(ordered) = &ordered {
+                active.extend(ordered.iter().copied().filter(|it| covers(it)));
+            } else {
+                active.extend(items.iter().filter(|it| it.draw && covers(it)));
+            }
             if active.is_empty() {
                 return;
             }
@@ -882,11 +951,13 @@ fn composite_pixels<P: Copy + Send>(
                         continue;
                     }
                     // Far → near; (near-)coplanar fragments in stack order (lower layer first).
-                    for i in 1..frags.len() {
-                        let mut j = i;
-                        while j > 0 && before(&frags[j], &frags[j - 1]) {
-                            frags.swap(j, j - 1);
-                            j -= 1;
+                    if ordered.is_none() {
+                        for i in 1..frags.len() {
+                            let mut j = i;
+                            while j > 0 && before(&frags[j], &frags[j - 1]) {
+                                frags.swap(j, j - 1);
+                                j -= 1;
+                            }
                         }
                     }
                     let mut d = read(*pixel);
@@ -912,10 +983,40 @@ fn composite_pixels<P: Copy + Send>(
     );
 }
 
+/// A single order works for every visible subset of these planes. Rebuild it
+/// per composite and fall back on camera cuts or varying sample depths.
+fn flat_depth_order<'a, T>(planes: impl Iterator<Item = (&'a [Geo], usize, usize, T)>) -> Option<Vec<T>> {
+    let mut camera = None;
+    let mut keys = Vec::new();
+    for (geos, samples, order, plane) in planes {
+        // Clipping can leave just one geometry from a multi-sample shutter.
+        let (1, [g]) = (samples, geos) else { return None };
+        let [du, dv, z] = g.depth;
+        if du != 0.0 || dv != 0.0 || !z.is_finite() || *camera.get_or_insert(&g.cam) != &g.cam {
+            return None;
+        }
+        // Signed zeros are coplanar. Stable sorting retains input order when
+        // several planes also share a stack position.
+        keys.push((if z == 0.0 { 0.0 } else { z }, order, plane));
+    }
+    keys.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Pairwise tolerance can form cycles across three close depths. Only
+    // collapse exact ties. Adjacent distinct depths must clear the tolerance.
+    if keys.windows(2).any(|pair| pair[0].0 != pair[1].0 && coplanar(pair[0].0, pair[1].0)) {
+        return None;
+    }
+    Some(keys.into_iter().map(|(_, _, plane)| plane).collect())
+}
+
+#[inline]
+fn coplanar(a: f64, b: f64) -> bool {
+    let tol = 1e-6 * a.abs().max(b.abs()).max(1.0);
+    (a - b).abs() <= tol
+}
+
 #[inline]
 fn before(a: &(f64, usize, Px, usize), b: &(f64, usize, Px, usize)) -> bool {
-    let tol = 1e-6 * a.0.abs().max(b.0.abs()).max(1.0);
-    if (a.0 - b.0).abs() <= tol { a.1 < b.1 } else { a.0 > b.0 }
+    if coplanar(a.0, b.0) { a.1 < b.1 } else { a.0 > b.0 }
 }
 
 /// Shaded premultiplied fragment of a plane at an output pixel centre, with its depth.
@@ -1467,8 +1568,164 @@ pub(crate) fn draw_sky(r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut 
 }
 
 #[cfg(test)]
+mod census_tests {
+    use super::census::{Shutter, Stages};
+    use super::{Renderer, Tick, gather};
+    use crate::three_d::tests::{camera, set, setup_sized, solid3};
+    use effectcraft_keyframe::{Keyframe, Value};
+
+    /// What the census says of two blurred planes, one of them moving, under a camera that is
+    /// held or moving during the shutter.
+    fn census(camera_moves: bool) -> (Shutter, usize) {
+        let (mut p, cid, comp) = setup_sized(65, 33);
+        let mut cam = camera(&mut p, &comp);
+        let glide = |from: [f64; 3], by: f64| {
+            vec![Keyframe::new(Tick::ZERO, Value::Vec3(from)), Keyframe::new(comp.frame_duration(), Value::Vec3([from[0] + by, from[1], from[2]]))]
+        };
+        if camera_moves {
+            cam.props.prop_mut("transform/position").unwrap().keys = glide([32.5, 16.5, -90.0], 9.0);
+        }
+        let mut still = solid3(&mut p, &comp, [1.0; 3], 20, 12, [30.0, 16.0, 0.0]);
+        let mut moving = solid3(&mut p, &comp, [1.0; 3], 20, 12, [30.0, 16.0, 5.0]);
+        set(&mut still, "transform/rotationY", Value::Scalar(20.0));
+        moving.props.prop_mut("transform/position").unwrap().keys = glide([30.0, 16.0, 5.0], 8.0);
+        for l in [&mut still, &mut moving] {
+            l.switches.motion_blur = true;
+        }
+        for l in [cam, still, moving] {
+            p.comp_mut(cid).unwrap().layers.push(l);
+        }
+        let stages = Stages::default();
+        let r = Renderer { census: Some(&stages), ..Renderer::new(&p, &crate::NoFootage, Default::default()) };
+        let ctx = r.ctx(cid, p.comp(cid).unwrap(), Tick::ZERO);
+        let scene = gather(&r, &ctx, &[&ctx.comp.layers[1], &ctx.comp.layers[2]], (65, 33), true);
+        (Shutter::of(&scene.items), stages.camera_repeats())
+    }
+
+    #[test]
+    fn a_moving_camera_leaves_no_still_plane_and_every_plane_repeats_the_camera() {
+        let (held, repeats) = census(false);
+        assert_eq!((held.planes, held.blurred, held.still), (2, 2, 1), "{held:?}");
+        assert!(held.lookups < held.samples && held.lookup_px < held.sample_px, "{held:?}");
+        // Two planes read the same camera at the same times, so one of them repeats it all.
+        assert_eq!(repeats, held.samples / 2 + 1);
+
+        let (moving, moving_repeats) = census(true);
+        assert_eq!((moving.blurred, moving.still), (2, 0), "{moving:?}");
+        assert!(moving.lookups > held.lookups, "{moving:?}");
+        assert_eq!(moving_repeats, repeats);
+    }
+}
+
+#[cfg(test)]
 mod coverage_tests {
     use super::{FRAGMENT_SPAN, index_row};
+
+    fn flat_plane(z: f64) -> super::Geo {
+        let mut cam = crate::three_d::default_camera(64.0, 32.0);
+        cam.ortho = true;
+        cam.zoom = 1.0;
+        let mut g = super::geo(&cam, super::Mat4::IDENTITY, [0.0, 0.0, 16.0, 16.0], (64.0, 32.0), 1.0, (64, 32), (0.0, 0.0)).unwrap();
+        g.depth = [0.0, 0.0, z];
+        g
+    }
+
+    #[test]
+    fn flat_order_preserves_stack_and_input_ties_across_visible_subsets() {
+        let planes = [(0.0, 2), (8.0, 4), (-0.0, 1), (0.0, 1), (-8.0, 0)].map(|(z, order)| (flat_plane(z), order));
+        let plan = |mask: usize| {
+            let visible = planes.iter().enumerate().filter(|(i, _)| mask & (1 << *i) != 0);
+            super::flat_depth_order(visible.map(|(i, (g, order))| (std::slice::from_ref(g), 1, *order, i))).unwrap()
+        };
+        let all = plan(31);
+        assert_eq!(all, [1, 2, 3, 0, 4]);
+        for mask in 0..32 {
+            assert_eq!(plan(mask), all.iter().copied().filter(|i| mask & (1 << *i) != 0).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn flat_order_falls_back_at_the_inclusive_tolerance_boundary() {
+        // Each adjacent pair ties by stack, but the endpoints sort by depth.
+        let plan = |step: f64| {
+            let planes = [flat_plane(0.0), flat_plane(step), flat_plane(2.0 * step)];
+            super::flat_depth_order(planes.iter().enumerate().map(|(order, g)| (std::slice::from_ref(g), 1, order, order)))
+        };
+        let step = 1e-6_f64;
+        assert!(plan(step).is_none());
+        assert_eq!(plan(step.next_up()).unwrap(), [2, 1, 0]);
+    }
+
+    #[test]
+    fn flat_order_rejects_ambiguous_depths_and_camera_cuts() {
+        let a = flat_plane(10.0);
+        let mut b = flat_plane(20.0);
+        let eligible =
+            |other: &[super::Geo], samples| super::flat_depth_order([(std::slice::from_ref(&a), 1, 0, ()), (other, samples, 1, ())].into_iter()).is_some();
+        assert!(eligible(&[b], 1));
+        assert!(!eligible(&[b], 2));
+        assert!(!eligible(&[b, a], 2));
+        assert!(!eligible(&[b, a], 1));
+        assert!(!eligible(&[flat_plane(10.0 + 1e-6)], 1));
+        for z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!eligible(&[flat_plane(z)], 1));
+        }
+        b.depth[1] = 0.01;
+        assert!(!eligible(&[b], 1));
+        b.depth[1] = 0.0;
+        b.cam.zoom *= 2.0;
+        assert!(!eligible(&[b], 1));
+    }
+
+    #[test]
+    fn workers_share_one_camera_evaluation_per_sample() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cameras = super::FrameCameras::default();
+        let evaluations = AtomicUsize::new(0);
+        let sample = || {
+            cameras.sample(super::Tick::ZERO, None, || {
+                evaluations.fetch_add(1, Ordering::Relaxed);
+                crate::three_d::default_camera(100.0, 50.0)
+            })
+        };
+        let (a, b) = rayon::join(sample, sample);
+        assert_eq!(a, b);
+        assert_eq!(evaluations.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn frame_camera_preserves_cuts_picks_and_instance_overrides() {
+        use super::{Renderer, Tick, camera_for};
+        use crate::three_d::tests::{set, setup_sized};
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::{LayerSource, build};
+
+        let (mut p, cid, comp) = setup_sized(100, 50);
+        let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (100, 50), None);
+        let cut = comp.frame_duration();
+        cam.in_point = cut;
+        set(&mut cam, "cameraOptions/zoom", Value::Scalar(777.0));
+        let id = cam.id;
+        let prop = cam.props.prop("cameraOptions/zoom").unwrap().uid;
+        p.comp_mut(cid).unwrap().layers.push(cam);
+        let comp = p.comp(cid).unwrap();
+        let lookup = crate::eval::FrameLookup::new(comp);
+        lookup.classic_cameras.get_or_init(|| Some(Box::default()));
+        let mut r = Renderer { frame_lookup: Some(&lookup), ..Renderer::new(&p, &crate::NoFootage, Default::default()) };
+        let before = r.ctx(cid, comp, Tick::ZERO);
+        let after = before.at(cut);
+        let first = camera_for(&r, &before);
+        let second = camera_for(&r, &after);
+        assert_ne!(first, second);
+        assert_eq!(second, super::active_camera(&after));
+        let overrides = [crate::PropertyOverride { layer: id, prop, value: Value::Scalar(999.0), keys: vec![], font: false }];
+        let instance = crate::EvalCtx { property_overrides: &overrides, ..after };
+        assert_ne!(camera_for(&r, &instance), second);
+        assert_eq!(camera_for(&r, &after), second);
+        r.opts.camera = Some(id);
+        assert_eq!(camera_for(&r, &before), second);
+    }
 
     #[test]
     fn held_geometry_preserves_camera_cuts_and_dropped_samples() {

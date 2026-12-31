@@ -116,6 +116,30 @@ The ordinary free-memory ceiling still applies.
 With screen mode off, a narrower window may reduce overlap for the whole
 export even if the caches empty soon after.
 
+### Strict windows on guarded Linux exports
+
+Set `EFFECTCRAFT_EXPORT_STRICT_WINDOW=1` only with the
+[Linux peak guard](mimalloc-guard.md) and VP9 screen mode disabled.
+This experiment defaults off. On Linux it takes precedence over
+`EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR` and fails admission if either
+prerequisite is missing. Other platforms keep the existing policy.
+
+Before dispatch, the exporter samples the process high-water mark and
+tries smaller batches until the full stage estimate fits both the shared
+window budget and the stage pool. Each ledger covers the same window.
+Adding their live counts would charge its storage twice. A finite session
+budget also covers registered cache holders. Reuse holders check published
+windows after registration, and the window checks holders again after
+reservation. A refusal at width one, including pool contention or a remux
+that cannot fit, returns an export error without a progress exception.
+The original movie group still determines audio and mux boundaries.
+
+A grant lasts for the window's lifetime. Subsequent RSS samples can close
+future grants or stop export through the existing guard. They cannot revoke
+buffers already in use. Codec allocations and later cache growth can still
+push RSS over the limit. Compare output bytes and measured peak RSS against
+the same export with this flag unset before drawing performance conclusions.
+
 ### Stage estimates
 
 The window splits the float estimate between source and composition,
