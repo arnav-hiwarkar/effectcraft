@@ -29,6 +29,7 @@ mod nested;
 mod paint;
 mod placement;
 mod plugin_params;
+mod precomp_cover;
 mod proxy_cache;
 mod raster_clip;
 mod remap;

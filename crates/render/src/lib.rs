@@ -118,6 +118,9 @@ pub struct Renderer<'a> {
     pub gpu_cover_union: bool,
     /// Recheck keyed solid panels over a shape at each CPU export sample.
     animated_panel_cover: bool,
+    /// Draw a precomp that may hide the layers below it first in a CPU export, and leave them out
+    /// once all its pixels turn out opaque.
+    precomp_cover: bool,
     /// Enable channel fusion on a retained CPU damage window.
     pub fuse_window_grades: bool,
     /// The part of the frame to draw ([`Renderer::comp_region`]).
