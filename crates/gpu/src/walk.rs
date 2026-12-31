@@ -85,7 +85,37 @@ pub(crate) fn render_with_tail<'a>(
     }
     let ctx = r.eval_ctx(comp_id, t)?;
     let full = effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale);
-    let (w, h) = if r.opts.roi.is_some() { roi_size(r, &ctx, full)? } else { full };
+    let (w, h) = if r.opts.roi.is_some() {
+        let size = roi_size(r, &ctx, full)?;
+        // Swarm-preview (flag-off, upstream #4135's ROI economics):
+        // decline a GPU ROI that saves too little of the frame to pay for
+        // its own setup; the caller falls back to the CPU ROI path.
+        // Counters/receipts are customizable via EFFECTCRAFT_SWARM_PREVIEW_*.
+        let cfg = effectcraft_project::swarm_preview::SwarmPreviewConfig::from_env();
+        if cfg.enabled {
+            let mut counters = effectcraft_project::swarm_preview::Counters::default();
+            match effectcraft_project::swarm_preview::roi_decision(u64::from(full.0) * u64::from(full.1), u64::from(size.0) * u64::from(size.1), cfg) {
+                effectcraft_project::swarm_preview::RoiDecision::Accept { saved_pixels, .. } => {
+                    counters.roi_accepted = 1;
+                    counters.roi_pixels_saved = saved_pixels;
+                    effectcraft_project::swarm_preview::record(cfg, &counters);
+                }
+                effectcraft_project::swarm_preview::RoiDecision::Decline { .. } => {
+                    counters.roi_declined = 1;
+                    effectcraft_project::swarm_preview::record(cfg, &counters);
+                    if let Some(receipt) = counters.receipt(cfg) {
+                        log::info!("swarm-preview gpu roi declined: {receipt}");
+                    } else {
+                        log::info!("swarm-preview declined GPU ROI under the configured savings policy");
+                    }
+                    return None;
+                }
+            }
+        }
+        size
+    } else {
+        full
+    };
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
