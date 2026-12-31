@@ -1,6 +1,7 @@
 //! The wasmi-backed [`EffectPlugin`] (WebAssembly ABI v1 and v2, see the crate docs).
 
 mod census;
+mod pool;
 
 use std::sync::Mutex;
 
@@ -36,6 +37,7 @@ struct Inst {
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
     render: Renderer,
+    last_request: usize,
 }
 
 /// An instance whose ABI version (and so its render export) is not selected yet.
@@ -59,7 +61,7 @@ impl Pending {
             2 => Renderer::V2(self.instance.get_typed_func::<_, i32>(&self.store, "ec_render2").map_err(|_| missing("ec_render2"))?),
             v => return Err(unsupported(v as i32)),
         };
-        Ok(Inst { store: self.store, memory: self.memory, alloc: self.alloc, render })
+        Ok(Inst { store: self.store, memory: self.memory, alloc: self.alloc, render, last_request: 0 })
     }
 }
 
@@ -132,6 +134,7 @@ pub struct WasmPlugin {
     module: Module,
     /// Idle instances.
     pool: Mutex<Vec<Inst>>,
+    bounded_pool: bool,
     census: Option<Box<census::Census>>,
 }
 
@@ -162,20 +165,34 @@ impl WasmPlugin {
         }
         let inst = pending.finish(abi)?;
         let census = std::env::var_os("EFFECTCRAFT_WASM_JIT_CENSUS").is_some_and(|v| v == "1").then(|| Box::new(census::Census::new(abi)));
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), census })
+        let bounded_pool = std::env::var_os("EFFECTCRAFT_WASM_BUFFER_POOL").is_some_and(|v| v == "1");
+        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), bounded_pool, census })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
-    fn take(&self) -> Result<Inst, String> {
-        if let Some(i) = self.pool.lock().ok().and_then(|mut p| p.pop()) {
+    fn take(&self, bytes: usize) -> Result<Inst, String> {
+        if let Some(i) = self.pool.lock().ok().and_then(|mut p| {
+            if !self.bounded_pool {
+                return p.pop();
+            }
+            let index = pool::select(p.iter().map(|i| i.last_request), bytes)?;
+            Some(p.remove(index))
+        }) {
             return Ok(i);
         }
         instantiate(&self.engine, &self.module, self.abi)
     }
 
     /// Return a working instance to the pool.
-    fn give_back(&self, inst: Inst) {
+    fn give_back(&self, mut inst: Inst, bytes: usize) {
         if let Ok(mut p) = self.pool.lock() {
+            if self.bounded_pool {
+                let idle = p.iter().map(|i| i.memory.data(&i.store).len());
+                if !pool::fits(idle, inst.memory.data(&inst.store).len()) {
+                    return;
+                }
+                inst.last_request = bytes;
+            }
             p.push(inst);
         }
     }
@@ -189,7 +206,7 @@ impl WasmPlugin {
         if total > i32::MAX as usize {
             return Err("frame too large for a 32-bit plug-in".into());
         }
-        let mut inst = self.take()?;
+        let mut inst = self.take(total)?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
         // Parameters, then pixels (little-endian, as WebAssembly memory is).
@@ -217,7 +234,7 @@ impl WasmPlugin {
             Err(e) => Err(e),
         };
         if r.is_ok() {
-            self.give_back(inst);
+            self.give_back(inst, total);
             if let Some(a) = attempt {
                 a.success();
             }
@@ -248,7 +265,7 @@ impl WasmPlugin {
         let next_px = next.map(|(t, img)| (t, img.on_grid(frame.width, frame.height, frame.origin, frame.scale)));
         let prev = prev_px.as_ref().filter(|(_, px)| px.len() == n);
         let next = next_px.as_ref().filter(|(_, px)| px.len() == n);
-        let mut inst = self.take()?;
+        let mut inst = self.take(total)?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * (n as u64 * 3)).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
         let mut buf: Vec<u8> = Vec::with_capacity(total);
@@ -299,7 +316,7 @@ impl WasmPlugin {
             Err(e) => Err(e),
         };
         if r.is_ok() {
-            self.give_back(inst);
+            self.give_back(inst, total);
             if let Some(a) = attempt {
                 a.success();
             }
