@@ -639,3 +639,83 @@ gemini-neon-svtav1,gemini-neon-gpu,gemini-neon-reuse}.md` — external
 numbers are labelled MEASURED-EXTERNAL/MODELLED above and are not
 fork results. In-repo companions: `docs/render-engine-plan/README.md`,
 `MASTER-PLAN-4301.md`, `FACTORY-NEXT.md`, `gpu-placement.md`.
+
+---
+
+## Research+design swarm update 2026-12-31 ~10:36 IST
+
+Head verified live before this update: `5c8932061c` (moves; re-verify).
+Open PRs then included #387 SVT tiers, #388 text-vector, #386 preview/memory/ROI,
+#385 export windows, #383 coverage/fusion, #380 packed GPU handoff, #378 rect-culling,
+#377 wasm+classic3d, plus HOLD drafts #369-375, #364/#365/#368, #361, #338.
+Held #177/#178/#183 untouched. Storytold untouched, CI off.
+
+### Cloud researchers launched (Codex Cloud, orchestration local)
+6 `codex exec --cloud` design lanes, no edits, thread IDs in
+`factory-next/research-design-cloud/*.jsonl` on the orchestration VM:
+arch, gpu-cpu, encode, preview, memory-proof, draw-text-wasm.
+Their output feeds the coding orchestrator via SHARED-BOARD.md; treat any
+number they return as MODELLED until paired measurement.
+
+### Neon research synthesis (all labelled, none is a product claim)
+- GPU: bandwidth-bound; 4K RGBA16F 66MB/pass, 7.96GB/s@60 MODELLED;
+  wgpu Metal hazard 2.3MiB/pass MEASURED-EXTERNAL, coalesce <=12 passes,
+  flush 24-32; fusion 5 passes 39.8->7.96GB/s MODELLED; zero-copy
+  VT/IOSurface; CPU wins passthrough/thumbs/static, GPU >=~360x360 resident.
+- HW encode: probe silicon not encoder list; no silent fallback; receipt
+  requested vs actual. BD-rate MEASURED-EXTERNAL vs x264med: NVENC HEVC
+  -30% AV1 -40%, QSV AV1 -38%, AMF AV1 -33%; HW 4-8x faster within
+  ~1.2 VMAF high bitrate, SW saves 20-40% tight bitrate. Temporal AQ
+  MEASURED VMAF -0.17..-4.73: disable.
+- SVT-AV1: tiers Draft p10/9 CRF38/40, Fast p8 32/34, Balanced p6 28/30,
+  Quality p4 24/26, Archival p2 18/20 MODELLED, tune0, closed keyint ~5s.
+  External M3Ultra VMAF95 MEASURED-EXTERNAL p6 -23.3% at 4.9x vs x265slow.
+  RAM/lp caps mandatory (4K OOM 15-25GB reported). Licence BSD-3-Clear+AOM,
+  Sisvel residual = counsel decision, do not stall coding.
+- Reuse/pre-render: 2s closed-GOP segment MODELLED knee, shot-anchored
+  phase2; BLAKE3-256 CAS canonical key all inputs; stitchable flags
+  x264/x265/SVT irefresh2 scd0; PCM splice + monolithic AAC, never splice
+  AAC; 12 splice gates + differential fuzz. 158x 1%-dirty MODELLED only.
+- Pipeline: stage DAG bounded credit queues, never drop offline (block),
+  audio paced to video frontier; MODELLED 3-layer 4K60 HDR PCIe
+  10.03GB/s copy vs 0.053 zero-copy; fused convert; front-moov;
+  governor L0-L4 degradation.
+- Preview: EditGen+SeekEpoch freshness, audio clock master, Mailbox
+  latency1, scrub 28.7ms@60Hz MODELLED; proxy AssetId switch <=1 frame,
+  export locked to originals; scopes fused compute <=0.5ms MODELLED;
+  demand DAG Merkle dirty interval, JIT crossover 0.75 frame budget.
+- Micro: unfused RGBA32F 426B/px 47ms DRAM floor 4K vs 18B/px 1.99ms
+  L2 tiling+fusion MODELLED; pyramid blur sigma>4, pooled slabs+bump
+  arena 0 steady allocs, RGBA16F storage/f32 math, SIMD FTZ/DAZ,
+  dirty/occlusion culling, tetrahedral LUT.
+- Broad (27 additions): zero-copy+Vulkan Video, tiled DAG ROI fusion,
+  sandboxed decoder workers, CAS node cache, ACES2/OCIO HDR, audio
+  clock/flicks, deterministic golden CI+fuzz, thermal scheduler,
+  event-sourced persistence/resumable export, transcript/paper-edit,
+  OpenFX/Wasmtime, RAW, local AI, proxies, CRDT, cloud burst, QC,
+  observability, motion graphics, OTIO, EXR/AOV, C2PA, HDR10+, MCP,
+  WebGPU parity, spatial. Phase after spine/proof, not before.
+
+### Gaps fed to coding orchestrator (ranked, acceptance = paired proof)
+1. Opacity witness / hidden-work elimination (#369) — Kinahan >85% frame
+   MEASURED diagnostic; regime 5.6-12.5x MODELLED.
+2. Text/vector symbolic retention + census (#374/#383/#388); upstream
+   rect-culling 4.7x text MEASURED-EXTERNAL take-first.
+3. WASM compiled + in-place (#372/#377); upstream #5842/#5807/#5808.
+4. Classic3D census then residency (#375/#377); upstream #4235.
+5. Preview epoch-cancel (#371) + cache precision upstream #5764/#5150.
+6. Governor store registry (#373) — 5+ stores unregistered.
+7. HW/SW encode calibration+receipts at matched quality (#338 HOLD
+   false-completion must clear first); SVT tiers #387.
+8. GPU residency parity on physical adapter; packed handoff #380.
+9. Reuse identity proof before any promotion; 36.9x HELD 7/15 wrong.
+10. Audio/mux weakest area: PCM splice + monolithic AAC proof.
+
+### Predicted gains vs v0.27.1 (never quote without regime)
+Demo whole export 1.50-1.55x MEASURED; best cold PNG 5.92x MEASURED
+byte-identical; title PNG 6.2-7.9x MODELLED; demo H264 2.0-3.1x MODELLED;
+graded/FX 1.8-2.5x MODELLED (aggressive 2.5-4.5x); preview p95
+1.25-2.5x MODELLED; repeat partial 2-10x / near-total 10-30x MODELLED,
+36.9x HELD; memory demo 3876->1121MB MEASURED. No universal cold 10x.
+Promotion gate: Mac/AnayPC paired receipts, frame parity, matched-quality
+encode, counters valid. Until then flag-off/opt-in only.
