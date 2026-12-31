@@ -639,9 +639,13 @@ impl PlacedGlyph {
     }
     /// Whether [`Self::bold`] grows the outline as evenly in layer space as in character space:
     /// no bold, or a matrix that only rotates and scales uniformly.
-    fn bold_is_even(&self) -> bool {
+    fn bold_is_even(&self, guard: bool) -> bool {
         let [[a, b, _], [c, d, _], _] = self.m2().0;
         let n = a * a + b * b + c * c + d * d;
+        // An overflowing norm would turn the relative tolerance into infinity.
+        if guard && !n.is_finite() {
+            return false;
+        }
         self.bold == 0.0 || ((a * a + c * c - b * b - d * d).abs() <= 1e-9 * n && (a * b + c * d).abs() <= 1e-9 * n)
     }
 }
@@ -1223,11 +1227,13 @@ fn passes(geom: &TextGeom) -> Vec<Pass> {
     v
 }
 
+const MIN_GROWTH: f64 = 1e-9;
+
 /// Coverage of the outline grown by `d` on every side (shrunk when `d` is negative): the fill
 /// merged with, or cut by, a round stroke `2|d|` wide, which keeps the edges anti-aliased.
 fn grown_coverage(paths: &[BezPath], mm: &Mat3, w: u32, h: u32, d: f64) -> Mask {
     let mut cov = effectcraft_path::fill_coverage(paths, mm, w, h, FillRule::NonZero);
-    if d.abs() < 1e-9 {
+    if d.abs() < MIN_GROWTH {
         return cov;
     }
     let st = StrokeStyle { width: 2.0 * d.abs(), join: effectcraft_path::Join::Round, ..Default::default() };
@@ -1289,6 +1295,22 @@ fn blit(dst: &mut Image, src: &Image, at: [i64; 2], mode: BlendMode) {
     }
 }
 
+// A singleton grows in character space, a run in layer space. Keep both on the
+// same side of grown_coverage's cutoff, even under very small character scales.
+fn compatible_radii(q: &PlacedGlyph, g: &PlacedGlyph, guard: bool) -> bool {
+    let (a, b) = (q.bold_in_layer(), g.bold_in_layer());
+    let valid = |glyph: &PlacedGlyph, radius: f64| {
+        glyph.xf.opacity.is_finite()
+            && glyph.fill.into_iter().all(f32::is_finite)
+            && glyph.stroke_width.is_finite()
+            && glyph.bold >= 0.0
+            && (2.0 * glyph.bold).is_finite()
+            && (2.0 * radius).is_finite()
+            && (glyph.bold >= MIN_GROWTH) == (radius >= MIN_GROWTH)
+    };
+    (a - b).abs() < 1e-6 && (!guard || ((q.bold == 0.0) == (g.bold == 0.0) && (a >= MIN_GROWTH) == (b >= MIN_GROWTH) && valid(q, a) && valid(g, b)))
+}
+
 /// An opaque, unblurred fill pass: where such fills of one colour touch or overlap, compositing
 /// them one by one would let their anti-aliased edges show the background through.
 fn solid_fill(g: &PlacedGlyph, stroke: bool) -> bool {
@@ -1300,6 +1322,11 @@ fn solid_fill(g: &PlacedGlyph, stroke: bool) -> bool {
 /// crossbars of "ff") or overlap join without a seam (#415). Under an Inter-Character Blending
 /// mode other than Normal every character is still composited onto the others on its own.
 fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
+    static GUARD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GUARD_FILL_RUNS").is_some_and(|v| v == "1"));
+    runs_with_guard(geom, *GUARD)
+}
+
+fn runs_with_guard(geom: &TextGeom, guard: bool) -> Vec<(Vec<usize>, bool)> {
     let mut out: Vec<(Vec<usize>, bool)> = vec![];
     for (gi, stroke) in passes(geom) {
         let g = &geom.glyphs[gi];
@@ -1310,11 +1337,13 @@ fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
         // its own space only when the bold stays round there.
         if geom.blend == BlendMode::Normal
             && solid_fill(g, stroke)
-            && g.bold_is_even()
+            && g.bold_is_even(guard)
             && let Some((run, false)) = out.last_mut()
-            && run.last().is_some_and(|&p| {
+            // All passes share this layer's clip. The raster uses the first glyph's
+            // radius, so comparing only neighbours can accumulate error along a run.
+            && (if guard { run.first() } else { run.last() }).is_some_and(|&p| {
                 let q = &geom.glyphs[p];
-                solid_fill(q, false) && q.fill == g.fill && q.bold_is_even() && (q.bold_in_layer() - g.bold_in_layer()).abs() < 1e-6
+                solid_fill(q, false) && q.fill == g.fill && q.bold_is_even(guard) && compatible_radii(q, g, guard)
             })
         {
             run.push(gi);
