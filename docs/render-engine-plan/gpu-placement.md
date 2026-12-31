@@ -16,6 +16,14 @@ analysis with no CPU callback. Read bytes include unsuccessful attempts and
 are already in the transfer totals. The canvas counters count attempts to
 cross to the CPU for 3D, adjustment or HDR, even if the download fails.
 
+Particle simulation runs on a separate encoder. `particle_state_copies` and
+`particle_state_bytes` count submitted GPU-to-host buffer copies before map
+completion, including every birth, even dead particles. They are separate
+from texture transfer totals. A deferred replay reuses the copy.
+`particle_declines` counts simulation calls returning no result, including
+invalid producer histories and failed reads. A failed read can therefore
+contribute to both counts. An empty successful result is not a decline.
+
 These are placement observations. They exclude CPU-origin chains, work on
 other encoders within a stack, and final delivery. A resident stack alone
 cannot establish full-frame residency or a hardware encode.
