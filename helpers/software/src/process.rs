@@ -67,6 +67,12 @@ fn write_picture(out: &mut impl Write, frame: &impl InputPicture, request: Reque
     // Validate the exact slices being written, even for an external owner.
     let view = frame.view()?;
     view.validate(request, index)?;
+    if matches!(request.provider, crate::Provider::SvtAv1Tier { color, .. } if color != crate::SvtColor::Rec709)
+        && view.planes.iter().any(|plane| plane.as_chunks::<2>().0.iter().any(|word| word[1] > 3))
+    {
+        return Err(crate::invalid("expected low-aligned ten-bit SVT samples"));
+    }
+
     // A packet may arrive before write_all returns. A frame still being
     // filled or parked in the channel never grants output credit.
     started.fetch_add(1, Ordering::Release);
@@ -103,10 +109,7 @@ pub(super) fn stream<F: InputPicture>(
     // Keep the descriptor alive until the child has exited, including on
     // cancellation. The trial and live encoder get independent tables.
     let _table = grain::attach(receipt)?;
-    let offline = match request.provider {
-        crate::Provider::SvtAv1Offline(crf) => Some(crf),
-        _ => None,
-    };
+    let offline = request.offline_svt();
     let mut child = Encoder(
         Command::new(format!("/proc/self/fd/{}", binary.as_raw_fd()))
             .args(&receipt.argv)
@@ -125,9 +128,10 @@ pub(super) fn stream<F: InputPicture>(
         // Drop the process guard *inside* the scope. On any error, close
         // channels and kill the child before waiting for blocked pipe I/O.
         let mut child = child;
-        let settings = if let Some(crf) = offline {
+        let settings = if let Some((preset, crf)) = offline {
             let stderr = child.0.stderr.take().ok_or_else(|| io::Error::other("missing SVT settings stream"))?;
-            Some(thread::Builder::new().spawn_scoped(scope, move || svt::read(stderr, crf))?)
+            let tiered = matches!(request.provider, crate::Provider::SvtAv1Tier { .. });
+            Some(thread::Builder::new().spawn_scoped(scope, move || svt::read(stderr, preset, crf, tiered))?)
         } else {
             None
         };
@@ -205,7 +209,7 @@ fn pump<F: InputPicture>(
             })?;
             sent += 1;
             receipt.peak_outstanding = receipt.peak_outstanding.max(sent - receipt.packets);
-            if matches!(request.provider, crate::Provider::SvtAv1Offline(_)) && receipt.peak_outstanding >= WINDOW {
+            if request.offline_svt().is_some() && receipt.peak_outstanding >= WINDOW {
                 return Err(io::Error::other("offline SVT reached the 32-picture pipe window"));
             }
             if let Some(ring) = &mut receipt.ring

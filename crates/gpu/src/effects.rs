@@ -1,6 +1,8 @@
 //! GPU effects: the same steps as the CPU effects in `effectcraft-effects` (padding, blur
 //! radii, parameter conversions), with the pixel loops as compute kernels.
 
+mod pass_batch;
+
 use std::borrow::Borrow;
 
 use effectcraft_effects::{Buf, EffectCtx};
@@ -824,31 +826,37 @@ fn grade_params(id: &str, ctx: &EffectCtx) -> Option<Params> {
     Some(p)
 }
 
-/// Up to five grades in one uniform block. Each pixel keeps the intermediate
-/// premultiplied result in registers, including the depth rounding at every
-/// boundary. Other modes and unavailable pipelines use the normal dispatch.
+/// Keep intermediate results in registers, rounding at every boundary.
+/// Only the opt-in path can spill grade parameters beyond the uniform block.
 fn grade_chain(e: &mut Enc, steps: &[FxStep], src: &GpuImage, levels: Option<f32>) -> Option<(usize, GpuImage)> {
     if steps.len() < 2 {
         return None;
     }
     let mut p = Params::default();
-    let mut count = 0;
-    for (i, step) in steps.iter().take(5).enumerate() {
-        let Some(grade) = grade_params(step.spec.id, &step.ctx) else { break };
-        if !effectcraft_effects::catalog::gpu_supported(step.spec.id, &step.ctx) {
-            break;
-        }
-        p.u[1 + i / 4][i % 4] = grade.u[0][0] | (grade.u[0][1] << 8);
-        p.f[2 * i] = grade.f[0];
-        p.f[2 * i + 1] = grade.f[1];
-        count += 1;
-    }
+    let grades = steps.iter().map(|step| {
+        let grade = grade_params(step.spec.id, &step.ctx)?;
+        effectcraft_effects::catalog::gpu_supported(step.spec.id, &step.ctx).then_some((grade.u[0][0] | (grade.u[0][1] << 8), [grade.f[0], grade.f[1]]))
+    });
+    let batch = pass_batch::plan(e.g.pass_batch, grades, &mut p.u, &mut p.f);
+    let count = batch.count;
     if count < 2 || !e.g.has_kernel("grade_chain") {
         return None;
     }
     p.u[0][0] = count as u32;
     p.f[10] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
-    let mut out = kernel(e, "grade_chain", &p, src, None, None);
+    let tail = (!batch.tail.is_empty()).then(|| e.data(&batch.tail));
+    let mut out = kernel(e, "grade_chain", &p, src, None, tail.as_ref());
+    if e.g.pass_batch {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = &e.g.transfers;
+        t.batch_passes.fetch_add(count as u64, Relaxed);
+        let flush = match batch.flush {
+            pass_batch::Flush::Hazard => &t.batch_hazards,
+            pass_batch::Flush::Capacity => &t.batch_capacity,
+            pass_batch::Flush::End => &t.batch_ends,
+        };
+        flush.fetch_add(1, Relaxed);
+    }
     out.levels = levels;
     Some((count, out))
 }

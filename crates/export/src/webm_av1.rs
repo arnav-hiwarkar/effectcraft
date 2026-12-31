@@ -81,7 +81,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         audio.until_mixed(job, until, finish, mix, |ms, data, discard_ns| blocks.push(Block { ms, track: 2, key: true, data, discard_ns }))
     };
 
-    let window = crate::admission::admit(job, comp, st.total);
+    let window = crate::admission::admit(job, comp, st.total)?;
     let flush_blocks = |blocks: &mut Vec<Block>, file: &mut crate::out::Out, seg_len: &mut u64| -> Result<()> {
         if !blocks.is_empty() {
             write_clusters(file, seg_len, blocks, Block::packet)?;

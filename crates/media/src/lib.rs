@@ -19,6 +19,8 @@
 mod aac;
 mod convert;
 mod craft_source;
+#[cfg(feature = "ingest")]
+pub use craft_source::ingest;
 pub mod downmix;
 mod dpx;
 pub mod exr_channels;
