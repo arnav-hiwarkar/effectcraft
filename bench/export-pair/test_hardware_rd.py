@@ -91,7 +91,7 @@ class DeferredEvidence(unittest.TestCase):
         from hardware_rd import verify_pair
 
         args = Namespace(frames=30, size=[640, 360], codec="h264", adapter="vt-probe")
-        plan = '{"codec":"h264","profile":"high","bit_depth":8,"bitrate_kbps":500,"width":640,"height":360,"rate":[30,1]}'
+        plan = '{"codec":"h264","profile":"high","bit_depth":8,"bitrate_kbps":500,"width":640,"height":360,"rate":[30,1],"keyint":30}'
 
         def check(payload):
             label = ("H.264, 500 kbps, hardware encoder: VideoToolbox "
@@ -101,7 +101,12 @@ class DeferredEvidence(unittest.TestCase):
             verify_pair(row, "head", 1, args, "cpu", 500, None)
 
         check(plan)
-        for bad in ("{}", "null", plan[:-1], plan.replace("h264", "hevc"), plan.replace("high", "main"),
+        invalid_intervals = (plan.replace('"keyint":30', f'"keyint":{value}')
+                             for value in ("0", "-1", "true", "30.0", '"30"', "2147483648"))
+        for bad in (plan.replace(',"keyint":30', ''), *invalid_intervals,
+                    plan[:-1] + ',"max_kbps":1}', plan[:-1] + ',"frames":31,"match_video_bytes":2000}',
+                    plan[:-1] + ',"vt_quality_permille":500}', "{}", "null", plan[:-1],
+                    plan.replace("h264", "hevc"), plan.replace("high", "main"),
                     plan.replace(":8", ":10"), plan.replace(":8", ":8.0"), plan.replace(":500", ":501"),
                     plan.replace(":640", ":1280"), plan.replace(":360", ":720"),
                     plan.replace("[30,1]", "[60,1]"), plan.replace("[30,1]", "[30,true]"),
@@ -140,7 +145,8 @@ class DeferredEvidence(unittest.TestCase):
             label = f"HEVC, profile Main, {command[-1]} kbps, " + (
                 "built-in software encoder (not a hardware encoder)" if control else
                 'hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared '
-                + json.dumps(dict(codec="hevc", profile="main", bit_depth=8, width=2, height=2, rate=[30, 1], bitrate_kbps=int(command[-1]))) + ")")
+                + json.dumps(dict(codec="hevc", profile="main", bit_depth=8, width=2, height=2, rate=[30, 1],
+                                  keyint=keyint, bitrate_kbps=int(command[-1]))) + ")")
             identity = label if control else label + ", VT helper reported auto depth cap 4"
             report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2, submit 123 ns, host slot waits 2 (18 ns)"
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=identity, encoder_report=report,
@@ -156,6 +162,14 @@ class DeferredEvidence(unittest.TestCase):
                                       comp="Comp", project=source, reference=source, hardware=source,
                                       software=source, probe=f"vt-probe={source}")
             with patch("hardware_rd.subprocess.check_output", fake_export):
+                failed = root / "invalid"
+                failed.mkdir()
+                keyint = 0
+                with self.assertRaisesRegex(ValueError, "VT plan"):
+                    capture(args, failed)
+                for line in (failed / "capture.jsonl").read_text().splitlines():
+                    self.assertNotIn("captured", json.loads(line))
+                keyint = 30
                 capture(args, root)
             _, records, samples = read_capture(root, source)
             self.assertEqual(len(samples), 8)

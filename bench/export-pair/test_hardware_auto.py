@@ -151,7 +151,7 @@ class AutoReplay(unittest.TestCase):
                         dict(row, movie_sha256="same"), self.key, "same", "qsv", 500)
 
         vt = ("HEVC, profile Main, 500 kbps, hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared "
-              '{"codec":"hevc","profile":"main","bit_depth":8,"bitrate_kbps":500,"width":640,"height":360,"rate":[30,1]}), '
+              '{"codec":"hevc","profile":"main","bit_depth":8,"bitrate_kbps":500,"width":640,"height":360,"rate":[30,1],"keyint":30}), '
               "VT rate and timing read back at open") + marker
         row = dict(self.hw, choice="PreparedSettingsAccepted", probe=dict(pair_key=16, checked_packets=None),
                    encoder=vt + ", VT helper reported auto depth cap 4",
@@ -230,7 +230,13 @@ class AutoReplay(unittest.TestCase):
         with self.assertRaises(ValueError):
             calibration_coverage(job, records, [dict(key=self.key), dict(key="0000000000000011")])
 
+    def test_installed_vt_requires_the_scored_bitrate_plan(self):
+        self.check_discovery("VideoToolbox")
+
     def test_normal_discovery_and_conflicting_generation_are_separate_processes(self):
+        self.check_discovery("nvenc")
+
+    def check_discovery(self, api):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             folder = root / "demo/capture"
@@ -241,13 +247,27 @@ class AutoReplay(unittest.TestCase):
             exe.touch()
             project = root / "project"
             project.touch()
-            identity = dict(api="nvenc", generation="tested", binaries=dict(helper="bridge", hardware=digest(exe)))
+            identity = dict(api=api, generation="tested", binaries=dict(helper="bridge", hardware=digest(exe)))
             index = root / "cohort.json"
             index.write_text(json.dumps(dict(identity=identity, size=[640, 360], captures=dict(demo=digest(manifest)))))
             table = root / "candidate.json"
-            table.write_text(json.dumps([dict(api="nvenc", generation="tested", quality=[dict(key=self.key)])]))
+            table.write_text(json.dumps([dict(api=api, generation="tested", quality=[dict(key=self.key)])]))
             job = Namespace(calibration=identity, sha256=dict(hardware=digest(exe), project=digest(project)),
                             comp="Comp", codec="hevc", size=[640, 360], frames=30)
+            if api == "VideoToolbox":
+                plan = dict(codec="hevc", profile="main", bit_depth=8, bitrate_kbps=500,
+                            width=640, height=360, rate=[30, 1], keyint=30)
+
+                def prepared(settings):
+                    return ("HEVC, profile Main, 500 kbps, hardware encoder: VideoToolbox "
+                            f"(VT rate v1 plan requested, prepared {json.dumps(settings)}), "
+                            "VT rate and timing read back at open")
+
+                self.hw.update(choice="PreparedSettingsAccepted", probe=dict(pair_key=16, checked_packets=None),
+                               encoder=prepared(plan), encoder_report=prepared(plan))
+                refusal = self.stale["encoder"].replace("NVENC no matching hardware quality calibration",
+                    "VideoToolbox VT rate v1 probe or prepared settings unconfirmed (no matching hardware quality calibration)")
+                self.stale.update(encoder=refusal, encoder_report=refusal)
             records = [{}]
             for arm, row in (("base", self.cpu), ("head", self.hw)):
                 movie = root / arm
@@ -283,6 +303,29 @@ class AutoReplay(unittest.TestCase):
                 with (patch("hardware_auto.read_capture", return_value=(job, records, [])),
                       patch("hardware_auto.subprocess.check_output", launch)):
                     audit(args)
+
+            if api == "VideoToolbox":
+                args.calibration_receipt = True
+                marker = ", automatic selection with installed BD-rate calibration"
+                automatic = prepared(plan) + marker
+                run_audit()
+                self.assertTrue(json.loads(args.receipt.read_text().splitlines()[-1])["route_verified"])
+                missing = plan.copy()
+                del missing["keyint"]
+                for i, bad in enumerate((missing, dict(plan, keyint=60), dict(plan, keyint=0),
+                                         dict(plan, keyint=True), dict(plan, keyint=30.0),
+                                         dict(plan, max_kbps=1), dict(plan, frames=31, match_video_bytes=2000),
+                                         dict(plan, quality_first=False))):
+                    with self.subTest(plan=bad):
+                        args.receipt = root / f"wrong-vt-{i}"
+                        automatic = prepared(bad) + marker
+                        with self.assertRaisesRegex(ValueError, "settings"):
+                            run_audit()
+                        rows = [json.loads(line) for line in args.receipt.read_text().splitlines()]
+                        self.assertEqual(rows[-1]["run"]["encoder_report"], automatic)
+                        for entry in rows:
+                            self.assertFalse({"complete", "route_verified", "calibration_receipt"} & entry.keys())
+                return
 
             run_audit()
             self.assertEqual(calls, [("--control", False), ("--auto", False), ("--auto", True)])

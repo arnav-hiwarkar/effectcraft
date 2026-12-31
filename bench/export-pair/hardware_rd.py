@@ -326,12 +326,17 @@ def picture_settings(row, adapter, target):
     if adapter == "vt-probe":
         payload = label.partition(_VT_PREFIX)[2].partition(")")[0]
         plan = json.loads(payload, object_pairs_hook=_unique_settings)
-        if (not isinstance(plan, dict) or plan.get("codec") != codec or plan.get("profile") != profile
-                or any(type(plan.get(k)) is not int for k in ("bit_depth", "bitrate_kbps", "width", "height"))
+        # The live bitrate probe serializes only these Point fields. Optional
+        # peak, quality and size controls belong to other VT modes.
+        integers = {"bit_depth", "bitrate_kbps", "width", "height", "keyint"}
+        if (not isinstance(plan, dict) or plan.keys() != integers | {"codec", "profile", "rate"}
+                or plan["codec"] != codec or plan["profile"] != profile
+                or any(type(plan[k]) is not int for k in integers)
+                or not 1 <= plan["keyint"] <= 2**31 - 1
                 or plan["bit_depth"] != 8 or plan["bitrate_kbps"] != target
-                or plan.get("rate") != [30, 1] or any(type(v) is not int for v in plan["rate"])):
+                or plan["rate"] != [30, 1] or any(type(v) is not int for v in plan["rate"])):
             raise ValueError("VT plan differs from scored encoder settings")
-        return (plan["width"], plan["height"]), None
+        return (plan["width"], plan["height"]), plan["keyint"]
 
     live = label.partition(_BRIDGE)[2].partition("), ")[2]
     picture, _, request = live.partition(", ")
