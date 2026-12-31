@@ -17,8 +17,8 @@ GPU and Advanced 3D comps write nothing.
 | `*_ns` | Elapsed time of a stage, summed over threads |
 | `gather_wall_ns`, `composite_wall_ns` | Wall time to prepare the planes, and to shade and blend them |
 | `resident_planes`, `resident_cpu_no_effects`, `resident_cpu_excluded` | Drawn planes whose effect stack could stay on the GPU, those with no effects, and those excluded (collapsed precomp, track-matte source) |
-| `uploads_now`, `readbacks_now` | Plane-buffer transfers on the current CPU-prepared path, in whole buffers |
-| `uploads_resident`, `readbacks_resident` | The same if every eligible plane stayed resident |
+| `uploads_now`, `readbacks_now` | Modelled GPU transfers with CPU-prepared planes, in whole buffers (`transfers=modelled`). The CPU census does not observe GPU transfers. |
+| `uploads_resident`, `readbacks_resident` | Modelled transfers if every eligible plane stayed resident |
 | `bytes_avoided_modelled` | Modelled transfer bytes the resident path would not move (16 bytes per buffer pixel, twice per resident plane); not measured |
 
 Reading it:

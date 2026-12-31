@@ -197,9 +197,25 @@ impl WasmPlugin {
         let compiled = guarded::Guard::new(guarded::Mode::from_env(), std::env::var_os("EFFECTCRAFT_WASM_COMPILED_APPROVED").is_some_and(|v| v == "1"));
         if compiled.mode() != guarded::Mode::Off {
             // Honest receipt, once per load: the mode was asked for, no engine exists yet.
-            eprintln!("wasm_compiled mode={} approved={} engine=unavailable fallback=interpreter", compiled.mode().name(), u8::from(compiled.approved()));
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "wasm_compiled mode={} approved={} engine=unavailable fallback=interpreter",
+                compiled.mode().name(),
+                u8::from(compiled.approved())
+            );
         }
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, reuse: cache.is_some(), module, pool: Mutex::new(vec![inst]), bounded_pool, in_place, census })
+        Ok(WasmPlugin {
+            manifest,
+            source: source.to_string(),
+            abi,
+            reuse: cache.is_some(),
+            module,
+            pool: Mutex::new(vec![inst]),
+            bounded_pool,
+            in_place,
+            census,
+        })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
@@ -542,7 +558,7 @@ mod tests {
         let idle = plugin.pool.lock().unwrap();
         assert_eq!(idle.len(), 1);
         assert_eq!(idle[0].last_request, small_request);
-}
+    }
 
     #[test]
     fn translation_hits_share_code_but_keep_guest_memory_private() {

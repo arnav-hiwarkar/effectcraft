@@ -141,7 +141,7 @@ pub(super) fn emit(stages: &Stages, items: &[Item], casters: usize, lights: usiz
          lookup_px={lookup_px} casters={casters} lights={lights} camera={camera} camera_repeats={} world={world} project={project} dof={dof} \
          source={source} camera_ns={camera_ns} world_ns={world_ns} project_ns={project_ns} dof_ns={dof_ns} source_ns={source_ns} \
          gather_wall_ns={} composite_wall_ns={} resident_planes={} resident_cpu_no_effects={} resident_cpu_excluded={} \
-         uploads_now={} readbacks_now={} uploads_resident={} readbacks_resident={} bytes_avoided_modelled={}",
+         transfers=modelled uploads_now={} readbacks_now={} uploads_resident={} readbacks_resident={} bytes_avoided_modelled={}",
         stages.camera_repeats(),
         gather.as_nanos(),
         composite.as_nanos(),
