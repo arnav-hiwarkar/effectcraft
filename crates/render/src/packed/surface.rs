@@ -224,6 +224,39 @@ mod tests {
     }
 
     #[test]
+    fn handoff_census_requires_exact_opt_in() {
+        const FLAG: &str = "EFFECTCRAFT_PACKED_HANDOFF_CENSUS";
+        const CHILD: &str = "EFFECTCRAFT_TEST_HANDOFF_EXPECT_ENABLED";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let enabled = expected == "yes";
+            let d = surface();
+            let census = |src: Descriptor| {
+                let target = Handoff { spec: src.spec, alpha: None, strides: src.pitches, row_alignment: 256 };
+                src.handoff_census(d.device, d.lease, target)
+            };
+            assert_eq!(census(d), enabled.then_some(Ok(())));
+            // Matching, aligned UV stride, but one step beyond the plane size limit.
+            let uv = u64::MAX / u64::from(d.spec.height / 2) + 1;
+            assert_eq!(census(Descriptor { pitches: [d.pitches[0], uv], ..d }), enabled.then_some(Err(HandoffDecline::Stride)));
+            eprintln!("checked handoff census");
+            return;
+        }
+
+        // Isolate the flag from concurrently running tests.
+        for value in [None, Some("0"), Some("true"), Some("1 "), Some("1")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "packed::surface::tests::handoff_census_requires_exact_opt_in", "--nocapture"]);
+            child.env(CHILD, if value == Some("1") { "yes" } else { "no" }).env_remove(FLAG);
+            if let Some(value) = value {
+                child.env(FLAG, value);
+            }
+            let output = child.output().unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && log.contains("checked handoff census"), "{value:?}: {log}");
+        }
+    }
+
+    #[test]
     fn handoff_requires_exact_strides_and_alignment_on_both_planes() {
         let d = surface();
         let target = Handoff { spec: d.spec, alpha: None, strides: d.pitches, row_alignment: 256 };
