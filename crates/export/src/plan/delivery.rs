@@ -125,7 +125,7 @@ fn negotiate(req: &ExportRequest, alpha: bool) -> Result<Currency, Refusal> {
         let alternatives: &[&str] = match depth {
             ..=10 if !alpha => &["HEVC", "AV1", "ProRes", "OpenEXR"],
             ..=12 => &["ProRes 4444", "OpenEXR"],
-            ..=32 => &["OpenEXR"],
+            13..=32 => &["OpenEXR"],
             _ => &[],
         };
         return Err(refusal(format, format!("{} cannot preserve {depth}-bit colour", format.label()), alternatives));

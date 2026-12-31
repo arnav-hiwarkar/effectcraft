@@ -438,7 +438,9 @@ fn map_spans<P: Copy>(mut pixels: &mut [P], get: impl Fn(P) -> Option<P>, fallba
         }
         // An odd stride avoids sampling just one column of a tiled pattern.
         let skip = pixels
-            .as_chunks::<SPAN>().0.iter()
+            .as_chunks::<SPAN>()
+            .0
+            .iter()
             .enumerate()
             .skip(1)
             .find(|(_, span)| span.iter().step_by(SPAN / 8 - 1).take(8).all(|p| get(*p).is_some()))

@@ -683,6 +683,67 @@ fn first_frame_number(job: &Job, comp: &Comp) -> i64 {
     job.settings.first_frame(comp)
 }
 
+fn sequence_parallel(fmt: OutputFormat, output_bits: u32) -> bool {
+    !cfg!(target_arch = "wasm32")
+        && (matches!(fmt, OutputFormat::ExrSequence | OutputFormat::TargaSequence) || (fmt == OutputFormat::PngSequence && output_bits == 8))
+        && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1")
+}
+
+/// Whether a lone PNG frame may seed the held-file slot (see `sequence`).
+fn single_png_eligible(cx: &Cx<'_>, fmt: OutputFormat, span: (u64, u64), reuse_none: bool) -> bool {
+    let (i, end) = span;
+    end == i + 1
+        && fmt == OutputFormat::PngSequence
+        && !cfg!(target_arch = "wasm32")
+        && cx.sink.is_none()
+        && cx.options.kept.is_none()
+        && reuse_none
+        && !cx.deferred()
+        && cx.sound()
+        && cx.choice().is_some_and(|c| c.renderer == JobRenderer::Cpu || cx.accel.is_some_and(|a| a.available()))
+}
+
+/// The census `parts`/`slot` labels for one sequence batch.
+fn sequence_census_labels(
+    cx: &Cx<'_>,
+    parts: bool,
+    streamed: bool,
+    reuse: bool,
+    proof: &'static str,
+    cycle: bool,
+    matte: bool,
+) -> (&'static str, &'static str) {
+    let parts = if parts {
+        "enabled"
+    } else if streamed {
+        "streamed"
+    } else if reuse {
+        "rgba_slot"
+    } else if proof != "eligible" {
+        proof
+    } else if cx.deferred() {
+        "deferred"
+    } else if cx.choice().is_some_and(|choice| choice.renderer == JobRenderer::Gpu) && cx.accel.is_some() {
+        "gpu"
+    } else if cx.project.settings.bit_depth != effectcraft_project::BitDepth::Bpc8 {
+        "project_depth"
+    } else if cx.output.resize.enabled {
+        "resize"
+    } else {
+        "crop_or_layout"
+    };
+    let slot = if cycle {
+        "period"
+    } else if reuse {
+        "rgba"
+    } else if matte {
+        "matte"
+    } else {
+        "none"
+    };
+    (parts, slot)
+}
+
 async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
     use rayon::prelude::*;
     let f0 = first_frame_number(cx, comp);
@@ -690,9 +751,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let channels = cx.output.channels;
     // PNG16 already packs rows in parallel. Overlapping its compression
     // with more renders regressed all five matched-size probe pairs.
-    let parallel = !cfg!(target_arch = "wasm32")
-        && (matches!(fmt, OutputFormat::ExrSequence | OutputFormat::TargaSequence) || (fmt == OutputFormat::PngSequence && cx.output.output_bits() == 8))
-        && std::env::var_os("EFFECTCRAFT_SEQUENCE_PARALLEL").is_some_and(|v| v == "1");
+    let parallel = sequence_parallel(fmt, cx.output.output_bits());
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
@@ -826,17 +885,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
         let first = runs.first().and_then(|(key, _)| *key);
         // A known key already requires strict footage, a settled renderer and no per-frame
         // log. A skipped singleton has no first key. Leave disk-cache read provenance alone.
-        let single = first.filter(|_| {
-            end == i + 1
-                && fmt == OutputFormat::PngSequence
-                && !cfg!(target_arch = "wasm32")
-                && cx.sink.is_none()
-                && cx.options.kept.is_none()
-                && reuse.is_none()
-                && !cx.deferred()
-                && cx.sound()
-                && cx.choice().is_some_and(|c| c.renderer == JobRenderer::Cpu || cx.accel.is_some_and(|a| a.available()))
-        });
+        let single = first.filter(|_| single_png_eligible(cx, fmt, (i, end), reuse.is_none()));
         // Try the first picture once. After a miss, wait for evidence of a hold before
         // keeping another file. Never look ahead of the next progress callback.
         let seed = single.is_some() && end < st.total && (i == 0 || single == previous_single);
@@ -880,34 +929,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
             // Keep the actual indices after cache hits and carry. Only the offline
             // decoder can tell which unkeyed representatives repeat a picture.
             c.unkeyed = runs.iter().filter(|(key, _)| key.is_none()).filter_map(|(_, run)| run.first().copied()).collect();
-            c.parts = if parts.is_some() {
-                "enabled"
-            } else if streamed {
-                "streamed"
-            } else if reuse.is_some() {
-                "rgba_slot"
-            } else if c.proof != "eligible" {
-                c.proof
-            } else if cx.deferred() {
-                "deferred"
-            } else if cx.choice().is_some_and(|choice| choice.renderer == JobRenderer::Gpu) && cx.accel.is_some() {
-                "gpu"
-            } else if cx.project.settings.bit_depth != effectcraft_project::BitDepth::Bpc8 {
-                "project_depth"
-            } else if cx.output.resize.enabled {
-                "resize"
-            } else {
-                "crop_or_layout"
-            };
-            c.slot = if cycle.is_some() {
-                "period"
-            } else if reuse.is_some() {
-                "rgba"
-            } else if matte.is_some() {
-                "matte"
-            } else {
-                "none"
-            };
+            (c.parts, c.slot) = sequence_census_labels(cx, parts.is_some(), streamed, reuse.is_some(), c.proof, cycle.is_some(), matte.is_some());
         }
         let compress = |_: u64, img: Image| {
             check_vector_draw(&cx.vector_failure)?;
