@@ -330,6 +330,7 @@ impl Canvas {
     }
 
     /// All that was drawn so far, if it is kept in bytes.
+    #[cfg(test)]
     pub fn bytes(&mut self) -> Option<&mut [[u8; 4]]> {
         self.expand_window();
         self.draw_waiting(None);
