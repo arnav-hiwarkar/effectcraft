@@ -5,7 +5,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use effectcraft_export::{ExportError, HardwarePacket, HardwareRequest};
-use effectcraft_software::{InputPicture, InputView, Install, Provider, Request, encode_pictures};
+use effectcraft_software::{InputPicture, InputView, Install, Provider, Request, SvtColor, SvtTier, encode_pictures};
 use sha2::{Digest, Sha256};
 
 use super::{Limits, Samples, Software};
@@ -24,6 +24,7 @@ pub enum ShotInput<'a> {
 pub struct PreparedShot<'a> {
     raw: &'a [u8],
     source: [u8; 32],
+    key: [u8; 32],
     request: Request,
     quality: Option<u8>,
     pin: [u8; 32],
@@ -58,7 +59,7 @@ impl<'a> PreparedShot<'a> {
 }
 
 struct Shot {
-    source: [u8; 32],
+    key: [u8; 32],
     packets: Vec<HardwarePacket>,
     charged: usize,
 }
@@ -116,6 +117,20 @@ impl HelperLinker {
         Ok(Self { software, pin, template, request, budget, used: 0, config: None, cache: VecDeque::new() })
     }
 
+    /// Opt in only on the pinned offline path. The existing shot validator
+    /// admits 8-bit Rec.709 only. Never silently replace a different CRF.
+    pub fn new_svt_tier(api: &str, program: &str, template: HardwareRequest, budget: usize, tier: SvtTier, ram_bytes: u64) -> Result<Self, String> {
+        let mut linker = Self::new(api, program, template, budget)?;
+        let color = SvtColor::Rec709;
+        let (_, crf) = tier.controls(template.width, template.height, color);
+        if linker.request.provider != Provider::SvtAv1Offline(crf) {
+            return Err("expected pinned offline SVT and quality matching the requested tier".into());
+        }
+        linker.request.provider = Provider::SvtAv1Tier { tier, color, ram_bytes };
+        linker.request.validate().map_err(|e| e.to_string())?;
+        Ok(linker)
+    }
+
     /// The caller supplies a complete editorial shot. Absolute placement
     /// never enters the encoder or the source hash. On error no samples
     /// escape and the caller retains its previous complete boundary.
@@ -138,9 +153,7 @@ impl HelperLinker {
         if !(1..=request.keyint).contains(&frames) || stride.checked_mul(frames as usize) != Some(raw.len()) {
             return Err(ExportError::Unsupported("incomplete shot or longer than the keyframe limit".into()));
         }
-        if matches!(request.provider, Provider::SvtAv1Offline(_))
-            && (frames < 33 || u64::from(frames) * u64::from(request.fps_den) < u64::from(request.fps_num))
-        {
+        if request.offline_svt().is_some() && (frames < 33 || u64::from(frames) * u64::from(request.fps_den) < u64::from(request.fps_num)) {
             return Err(ExportError::Unsupported("group short editorial shots before offline AV1 encoding".into()));
         }
         let mut hash = Sha256::new();
@@ -153,7 +166,11 @@ impl HelperLinker {
         }
         let source: [u8; 32] = hash.finalize().into();
         running(stop)?;
-        Ok(PreparedShot { raw, source, request, quality: self.template.quality, pin: self.pin })
+        let key = match request.svt_recipe_key(self.pin) {
+            Some(recipe) => Sha256::new().chain_update(recipe).chain_update(source).finalize().into(),
+            None => source,
+        };
+        Ok(PreparedShot { raw, source, key, request, quality: self.template.quality, pin: self.pin })
     }
 
     /// Accept only the original provider, executable and encoding parameters.
@@ -165,7 +182,7 @@ impl HelperLinker {
             return Err(ExportError::Unsupported("prepared shot belongs to different helper settings".into()));
         }
         let source = prepared.source;
-        let hit = self.cache.iter().position(|s| s.source == source && s.packets.len() == frames as usize);
+        let hit = self.cache.iter().position(|s| s.key == prepared.key && s.packets.len() == frames as usize);
         if let Some(index) = hit {
             if index != 0 {
                 let shot = self.cache.remove(index).ok_or_else(|| ExportError::Encode("missing cached shot".into()))?;
@@ -195,7 +212,6 @@ impl HelperLinker {
 
 fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<'_>, budget: usize, stop: &AtomicBool) -> Result<(Vec<u8>, Shot), ExportError> {
     let request = prepared.request;
-    let source = prepared.source;
     if request.frames as usize > budget / size_of::<HardwarePacket>() {
         return Err(ExportError::Unsupported("shot packet index exceeds budget".into()));
     }
@@ -203,7 +219,7 @@ fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<
     let mut charged = packets.capacity() * size_of::<HardwarePacket>();
     let mut samples = Samples::new(request.provider);
     let mut config = None;
-    let offline = matches!(request.provider, Provider::SvtAv1Offline(_));
+    let offline = request.offline_svt().is_some();
     let result = encode_pictures(
         request,
         install,
@@ -225,7 +241,7 @@ fn encode(prepared: &PreparedShot<'_>, movie: HardwareRequest, install: Install<
     result.map_err(|e| ExportError::Encode(e.to_string()))?;
     let config = config.ok_or_else(|| ExportError::Encode("missing first picture".into()))?;
     if offline { movie.offline_shot_entry(&config, &packets) } else { movie.closed_shot_entry(&config, &packets) }.map_err(ExportError::Encode)?;
-    Ok((config, Shot { source, packets, charged }))
+    Ok((config, Shot { key: prepared.key, packets, charged }))
 }
 
 #[cfg(test)]
@@ -266,6 +282,23 @@ mod tests {
     }
 
     #[test]
+    fn tiered_shots_cannot_cross_the_legacy_cache_boundary_even_at_equal_crf() {
+        let movie = HardwareRequest { codec: HardwareCodec::Av1, quality: Some(55), frames: 90, keyint: 60, ..template() };
+        let api = format!("svt-av1-offline@sha256:{}", "ab".repeat(32));
+        let open = |tier| HelperLinker::new_svt_tier(&api, "/opt/SvtAv1EncApp", movie, 1 << 20, tier, 8 << 30);
+        assert!(open(SvtTier::Fast).is_err());
+        let mut tiered = open(SvtTier::Balanced).unwrap();
+        let legacy = HelperLinker::new(&api, "/opt/SvtAv1EncApp", movie, 1 << 20).unwrap();
+        let raw = vec![128; 6144 * 33];
+        let stop = AtomicBool::new(false);
+        let prepared = legacy.prepare(33, ShotInput::I420(&raw), &stop).unwrap();
+        let trial = tiered.prepare(33, ShotInput::I420(&raw), &stop).unwrap();
+        assert_eq!(trial.source, prepared.source);
+        assert_ne!(trial.key, prepared.key);
+        assert!(matches!(tiered.link_prepared(&prepared, &stop), Err(ExportError::Unsupported(_))));
+    }
+
+    #[test]
     fn a_chroma_edit_cannot_hit_or_poison_a_drained_shot() {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("ffmpeg");
@@ -277,7 +310,7 @@ mod tests {
         // Synthetic cache state isolates lookup from the unavailable encoder.
         linker.config = Some(vec![1]);
         linker.cache.push_front(Shot {
-            source: Sha256::digest(&raw).into(),
+            key: Sha256::digest(&raw).into(),
             packets: vec![HardwarePacket { data: vec![1], key: true, pts: 0, dts: 0 }],
             charged: 1,
         });

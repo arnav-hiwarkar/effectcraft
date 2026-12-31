@@ -22,6 +22,9 @@ class Delivery(unittest.TestCase):
                "preset / tune / pred struct  : 8 / PSNR / random access\n"
                "BRC mode / target bitrate (kbps)  : VBR / 6000\n")
         self.assertEqual(svt_config(log, 6000)["tune"], "PSNR")
+        self.assertEqual(svt_config(log, 6000, "v4.0.0")["sdk"], "v4.0.0")
+        with self.assertRaisesRegex(ValueError, "expected SVT SDK v4.0.1, observed v4.0.0"):
+            svt_config(log, 6000, "v4.0.1")
         for changed in (log + log, log.replace("random access", "low delay"), log.replace("6000", "600")):
             with self.assertRaises(ValueError):
                 svt_config(changed, 6000)

@@ -94,7 +94,10 @@ fn eligible_history(cx: &Cx<'_>) -> bool {
 /// Keep the candidate private until the entire packet history is validated.
 /// A miss must leave the hardware attempt with no packet reader or writer.
 pub(crate) fn before_hardware<'a>(cx: &Cx<'a>, total: u64) -> Option<Kept<'a>> {
-    if !cx.options.hardware.is_some_and(|provider| provider.prefer_complete_history() && provider.fallback_history())
+    let provider = cx.options.hardware?;
+    if provider.requires_hardware_api()
+        || !provider.prefer_complete_history()
+        || !provider.fallback_history()
         || !eligible_history(cx)
         || cx.rate_reuse == RateReuse::Groups
         || cx.cut_groups.is_some()

@@ -138,6 +138,39 @@ fn composite_reads_the_original_adjustment_input_on_gpu() {
     }
 }
 
+#[test]
+fn pass_batch_matches_separate_dispatches_across_a_hazard() {
+    let Some(g) = gpu() else { return };
+    let separate = crate::Gpu::from_context(g.ctx.without_kernel("grade_chain"));
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let mut layer = s.footage(77, 43);
+        for i in 0..16 {
+            if i == 14 {
+                s.effect(&mut layer, "ec.color.brightnesscontrast", &[("brightness", n(11.0))]);
+            }
+            if i % 3 == 0 {
+                s.effect(&mut layer, "ec.color.tint", &[("white", c(0.6, 0.8, 0.9)), ("amount", n(29.0))]);
+            } else {
+                s.effect(&mut layer, "ec.channel.invert", &[("channel", Value::Enum(i % 4)), ("blend", n(17.0))]);
+            }
+        }
+        s.push(layer);
+        let mut device = g.ctx.test_context();
+        device.pass_batch = true;
+        let batched = crate::Gpu::from_context(device);
+        let r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&batched));
+        let ctx = r.eval_ctx(s.cid, Tick::ZERO).unwrap();
+        let layer = ctx.comp.layers.iter().next().unwrap();
+        let reference = r.with_accel(Some(&separate)).layer_input(&ctx, layer, usize::MAX).unwrap();
+        let got = r.layer_input(&ctx, layer, usize::MAX).unwrap();
+        assert_eq!(got.img, reference.img);
+        let stats = batched.ctx.transfer_stats();
+        assert_eq!(stats.batch_passes, 16);
+        assert_eq!((stats.batch_capacity, stats.batch_hazards, stats.batch_ends), (1, 1, 1));
+    }
+}
+
 /// An odd alpha image and enough operations to cross the uniform block
 /// boundary. Removing just the fused kernel exercises the original fallback.
 #[test]

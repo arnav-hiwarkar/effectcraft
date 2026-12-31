@@ -10,11 +10,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use craft_media::isobmff as mov;
     use effectcraft_export::{HardwareCodec, HardwareRequest};
     use effectcraft_host::hardware::{HelperLinker, ShotInput};
+    use effectcraft_software::{SvtColor, SvtTier};
 
     let [_, api, program, source, destination, width, height, num, den, count, kbps, gop, cuts]: [String; 13] = std::env::args()
         .collect::<Vec<_>>()
         .try_into()
-        .map_err(|_| "expected API@sha256:HEX PROGRAM INPUT OUTPUT W H NUM DEN FRAMES KBPS_OR_qQUALITY KEYINT CUTS_OR_DASH")?;
+        .map_err(|_| "expected API@sha256:HEX PROGRAM INPUT OUTPUT W H NUM DEN FRAMES KBPS_OR_qQUALITY_OR_--svt-tier=NAME:RAM_MIB KEYINT CUTS_OR_DASH")?;
     let (recipe, _) = api.split_once('@').ok_or("missing pin")?;
     let (codec, bit_depth) = match recipe {
         "ffmpeg-x265" | "kvazaar" => (HardwareCodec::Hevc, 8),
@@ -23,22 +24,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("unknown shot recipe".into()),
     };
     let count = count.parse::<u32>()?;
-    let quality = if recipe == "svt-av1-offline" { Some(kbps.strip_prefix('q').ok_or("offline AV1 expects q1 through q100")?.parse::<u8>()?) } else { None };
-    let movie = HardwareRequest {
+    let tier = kbps.strip_prefix("--svt-tier=");
+    let quality = if recipe == "svt-av1-offline" && tier.is_none() {
+        Some(kbps.strip_prefix('q').ok_or("offline AV1 expects q1 through q100")?.parse::<u8>()?)
+    } else {
+        None
+    };
+    let mut movie = HardwareRequest {
         codec,
         bit_depth,
         width: width.parse()?,
         height: height.parse()?,
         frames: u64::from(count),
         rate: [num.parse()?, den.parse()?],
-        bitrate_kbps: if quality.is_some() { 0 } else { kbps.parse()? },
+        bitrate_kbps: if quality.is_some() || tier.is_some() { 0 } else { kbps.parse()? },
         quality,
         keyint: gop.parse()?,
         primaries: 1,
         matrix: 1,
         transfer: 1,
     };
-    let mut linker = HelperLinker::new(&api, &program, movie, 128 << 20)?;
+    let mut linker = if let Some(spec) = tier {
+        if recipe != "svt-av1-offline" {
+            return Err("tiers require svt-av1-offline".into());
+        }
+        let (name, mib) = spec.split_once(':').ok_or("expected --svt-tier=NAME:RAM_MIB")?;
+        let tier = match name {
+            "draft" => SvtTier::Draft,
+            "fast" => SvtTier::Fast,
+            "balanced" => SvtTier::Balanced,
+            "quality" => SvtTier::Quality,
+            "archival" => SvtTier::Archival,
+            _ => return Err("unknown SVT tier".into()),
+        };
+        let ram = u64::from(mib.parse::<u32>()?) << 20;
+        let (_, crf) = tier.controls(movie.width, movie.height, SvtColor::Rec709);
+        movie.quality = (1..=100).find(|&q| HardwareRequest { quality: Some(q), ..movie }.offline_av1_crf() == Some(crf));
+        HelperLinker::new_svt_tier(&api, &program, movie, 128 << 20, tier, ram)?
+    } else {
+        HelperLinker::new(&api, &program, movie, 128 << 20)?
+    };
+    let quality = movie.quality;
     let mut ends = if cuts == "-" { Vec::new() } else { cuts.split(',').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>()? };
     if ends.len() >= 1024 || ends.last().is_some_and(|&end| end >= count) {
         return Err("expected interior cuts and at most 1024 shots".into());
@@ -114,6 +140,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(q) = quality {
         eprintln!("prediction=random-access rate_mode=crf cuts={cuts}");
         println!("{api} q{q} {}x{} b{bit_depth} frames={count} reused={reused}", movie.width, movie.height);
+        if let Some(spec) = tier {
+            eprintln!("svt_tier={spec}");
+        }
         return Ok(());
     }
     let mode = match recipe {

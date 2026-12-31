@@ -90,6 +90,10 @@ mod ops;
 mod particles;
 pub mod placement;
 mod readback;
+#[cfg(feature = "readback-counters")]
+pub mod readback_counters;
+#[cfg(feature = "roi-readback-plan")]
+pub mod roi_readback;
 mod upload;
 mod walk;
 mod yuv;
@@ -623,6 +627,10 @@ impl Accelerator for Gpu {
                 "synchronous float downloads so far, {} active bytes ({} top-level), {} mapped, {} logical copy bytes",
                 t.float_payload, t.frame_payload, t.float_map_bytes, 4 * u128::from(t.float_payload)
             );
+            if t.grain_inputs | t.grain_hits | t.grain_fallbacks | t.grain_declines != 0 {
+                log::debug!(target: "effectcraft_gpu", "Remove Grain samples so far, {} upload inputs, {} history hits, {} current fallbacks, {} declines",
+                    t.grain_inputs, t.grain_hits, t.grain_fallbacks, t.grain_declines);
+            }
             if let Some(stats) = self.ctx.placement_stats() {
                 log::debug!(target: "effectcraft_gpu", "GPU placement so far {stats:?}");
             }
@@ -701,8 +709,11 @@ impl Accelerator for Gpu {
 
 impl effectcraft_effects::psim::ParticleSim for Gpu {
     fn simulate(&self, req: &effectcraft_effects::psim::SimRequest) -> Option<Vec<effectcraft_effects::psim::SimParticle>> {
-        self.ctx.check_health().ok()?;
-        particles::simulate(&self.ctx, req)
+        let result = self.ctx.check_health().ok().and_then(|()| particles::simulate(&self.ctx, req));
+        if result.is_none() {
+            self.ctx.placement.particle_decline();
+        }
+        result
     }
 }
 

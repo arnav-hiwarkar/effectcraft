@@ -1450,6 +1450,7 @@ mod accel_tests {
             let staged = if direct { 0 } else { mapped };
             assert_eq!(after.staging_reads - cancelled.staging_reads, staged);
             assert_eq!(after.staging_writes - cancelled.staging_writes, staged);
+            eprintln!("Main10 readback direct={direct} mapped={mapped} active={active} staged={staged}");
         }
         exercise(g);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -1459,7 +1460,12 @@ mod accel_tests {
             let mut descriptor = crate::context::device_descriptor(wgpu::Limits::default());
             descriptor.required_features = feature;
             let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
-            exercise(&crate::Gpu::new(&adapter, device, queue).unwrap());
+            // Match headless exports. Shared-device startup also compiles unrelated 3D
+            // pipelines, which can time out on software adapters before the first map.
+            let ctx = crate::GpuContext::compositor(&adapter, device, queue).unwrap();
+            exercise(&crate::Gpu::from_context(ctx));
+        } else {
+            eprintln!("Skipping direct readback because the adapter lacks MAPPABLE_PRIMARY_BUFFERS");
         }
     }
 

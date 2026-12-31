@@ -23,6 +23,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::eval::EvalCtx;
+use crate::raster_census::{self, Kind};
 
 #[derive(Clone, Debug)]
 enum Paint {
@@ -660,10 +661,24 @@ fn paint(img: &mut Image, r: PxRect, cov: &Mask, opacity: f32, blend: BlendMode,
     }
 }
 
+/// The buffer matrix shifted so that the pixel rectangle starts at 0,0.
+fn patch_matrix(m: &Mat3, r: PxRect) -> Mat3 {
+    Mat3::translate(vec2(-(r.x0 as f64), -(r.y0 as f64))) * *m
+}
+
+/// Tell the opt-in raster census about a painted draw (hit tests are not counted). The colour
+/// is left out: it does not change the coverage.
+fn census(d: &Draw, paths: &[BezPath], m: &Mat3, r: PxRect) {
+    let (rule, stroke) = match &d.paint {
+        Paint::Fill { rule, .. } | Paint::Gradient { rule, stroke: None, .. } => (Some(rule), None),
+        Paint::Stroke { style, .. } | Paint::Gradient { stroke: Some(style), .. } => (None, Some((style, d.xf.mean_scale()))),
+    };
+    raster_census::record(Kind::Shape, &(paths, rule, stroke), &patch_matrix(m, r), &(), [r.w, r.h]);
+}
+
 /// Coverage of one draw inside its pixel rectangle.
 fn draw_coverage(d: &Draw, paths: &[BezPath], m: &Mat3, r: PxRect) -> Mask {
-    // Rasterise into a small mask: shift the buffer matrix so the rectangle starts at 0,0.
-    let sub = Mat3::translate(vec2(-(r.x0 as f64), -(r.y0 as f64))) * *m;
+    let sub = patch_matrix(m, r);
     let stroke = |style: &StrokeStyle| {
         // Strokes scale with their group transform.
         let mut st = style.clone();
@@ -818,7 +833,13 @@ impl crate::layers::content::Artwork for Resolved {
         bytes
     }
 
-    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64, _cache: Option<&crate::LayerCache>) -> Image {
+    fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64, cache: Option<&crate::LayerCache>) -> Image {
+        use crate::raster_census::Kind;
+        use crate::text::coverage::{Fill, RETAIN_FILLS};
+        enum Coverage {
+            Mask(Mask),
+            Solid(Fill, [f32; 4]),
+        }
         let m = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
         let px_rect = |r: kurbo::Rect| -> Option<PxRect> {
             let x0 = (r.x0 * s + offset[0]).floor().max(0.0);
@@ -838,8 +859,35 @@ impl crate::layers::content::Artwork for Resolved {
                 px += jobs[j].2.w as usize * jobs[j].2.h as usize;
                 j += 1;
             }
-            let covs: Vec<Mask> = jobs[i..j].par_iter().map(|(d, paths, r)| draw_coverage(d, paths, &m, *r)).collect();
+            let covs: Vec<_> = jobs[i..j]
+                .par_iter()
+                .map(|(d, paths, r)| {
+                    if *RETAIN_FILLS
+                        && d.blend == BlendMode::Normal
+                        && d.opacity.is_finite()
+                        && let Paint::Fill { color, rule } = &d.paint
+                        && color[3].is_finite()
+                        && u64::from(r.w) * u64::from(r.h) >= 4096
+                    {
+                        // The census records inside `Fill::new`'s draw, so a cache hit
+                        // is not counted as a raster (see docs/raster-census.md).
+                        return Coverage::Solid(Fill::new(paths, patch_matrix(&m, *r), [r.w, r.h], *rule, cache, Kind::Shape), *color);
+                    }
+                    census(d, paths, &m, *r);
+                    Coverage::Mask(draw_coverage(d, paths, &m, *r))
+                })
+                .collect();
             for ((d, _, r), cov) in jobs[i..j].iter().zip(&covs) {
+                let cov = match cov {
+                    Coverage::Mask(mask) => mask,
+                    Coverage::Solid(fill, col) => {
+                        fill.paint::<true>(&mut img, [r.x0 as usize, r.y0 as usize], |c| {
+                            let a = c * d.opacity * col[3];
+                            [col[0] * a, col[1] * a, col[2] * a, a]
+                        });
+                        continue;
+                    }
+                };
                 match &d.paint {
                     Paint::Fill { color, .. } | Paint::Stroke { color, .. } => paint(&mut img, *r, cov, d.opacity, d.blend, |_, _| *color),
                     Paint::Gradient { g, radial, start, end, highlight, .. } => {

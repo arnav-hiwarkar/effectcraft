@@ -308,21 +308,33 @@ pub enum FillRule {
 /// Anti-aliased coverage of `paths` (in local space) transformed by `m` into a `w × h` mask.
 pub fn fill_coverage(paths: &[BezPath], m: &Mat3, w: u32, h: u32, rule: FillRule) -> Mask {
     let mut out = Mask::new(w, h, 0.0);
-    let Some(mut mask) = tiny_skia::Mask::new(w.max(1), h.max(1)) else { return out };
+    if let Some(mask) = fill_mask(paths, m, w, h, rule) {
+        for (o, &v) in out.data.iter_mut().zip(mask.data()) {
+            *o = v as f32 / 255.0;
+        }
+    }
+    out
+}
+
+/// The native coverage samples before expansion to floats. Empty outlines
+/// and unsupported raster dimensions return None (transparent coverage).
+pub fn fill_samples(paths: &[BezPath], m: &Mat3, w: u32, h: u32, rule: FillRule) -> Option<Vec<u8>> {
+    Some(fill_mask(paths, m, w, h, rule)?.take())
+}
+
+fn fill_mask(paths: &[BezPath], m: &Mat3, w: u32, h: u32, rule: FillRule) -> Option<tiny_skia::Mask> {
+    let mut mask = tiny_skia::Mask::new(w.max(1), h.max(1))?;
     let mut all = BezPath::new();
     for p in paths {
         all.extend(p.elements().iter().copied());
     }
-    let Some(sp) = to_skia(&all) else { return out };
+    let sp = to_skia(&all)?;
     let fr = match rule {
         FillRule::NonZero => tiny_skia::FillRule::Winding,
         FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
     };
     mask.fill_path(&sp, fr, true, skia_transform(m));
-    for (o, &v) in out.data.iter_mut().zip(mask.data()) {
-        *o = v as f32 / 255.0;
-    }
-    out
+    Some(mask)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

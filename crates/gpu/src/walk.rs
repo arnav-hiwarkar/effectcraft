@@ -85,7 +85,37 @@ pub(crate) fn render_with_tail<'a>(
     }
     let ctx = r.eval_ctx(comp_id, t)?;
     let full = effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale);
-    let (w, h) = if r.opts.roi.is_some() { roi_size(r, &ctx, full)? } else { full };
+    let (w, h) = if r.opts.roi.is_some() {
+        let size = roi_size(r, &ctx, full)?;
+        // Swarm-preview (flag-off, upstream #4135's ROI economics):
+        // decline a GPU ROI that saves too little of the frame to pay for
+        // its own setup; the caller falls back to the CPU ROI path.
+        // Counters/receipts are customizable via EFFECTCRAFT_SWARM_PREVIEW_*.
+        let cfg = effectcraft_project::swarm_preview::SwarmPreviewConfig::from_env();
+        if cfg.enabled {
+            let mut counters = effectcraft_project::swarm_preview::Counters::default();
+            match effectcraft_project::swarm_preview::roi_decision(u64::from(full.0) * u64::from(full.1), u64::from(size.0) * u64::from(size.1), cfg) {
+                effectcraft_project::swarm_preview::RoiDecision::Accept { saved_pixels, .. } => {
+                    counters.roi_accepted = 1;
+                    counters.roi_pixels_saved = saved_pixels;
+                    effectcraft_project::swarm_preview::record(cfg, &counters);
+                }
+                effectcraft_project::swarm_preview::RoiDecision::Decline { .. } => {
+                    counters.roi_declined = 1;
+                    effectcraft_project::swarm_preview::record(cfg, &counters);
+                    if let Some(receipt) = counters.receipt(cfg) {
+                        log::info!("swarm-preview gpu roi declined: {receipt}");
+                    } else {
+                        log::info!("swarm-preview declined GPU ROI under the configured savings policy");
+                    }
+                    return None;
+                }
+            }
+        }
+        size
+    } else {
+        full
+    };
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
@@ -131,10 +161,19 @@ pub(crate) fn render_with_tail<'a>(
     if r.depth() == 0
         && let Some((lin, mode, enc)) = out.output_hdr()
     {
-        on_cpu(e, &mut canvas, Canvas::Hdr, |img| {
-            effectcraft_render::color::output_hdr(img, lin, mode, enc);
-            pipe.quantize(img);
-        })?;
+        if e.g.hdr_output
+            && let Some(img) = ops::output_hdr(e, &canvas, lin, mode, enc)
+        {
+            canvas = match pipe.levels {
+                Some(l) => ops::quantize(e, &img, l),
+                None => img,
+            };
+        } else {
+            on_cpu(e, &mut canvas, Canvas::Hdr, |img| {
+                effectcraft_render::color::output_hdr(img, lin, mode, enc);
+                pipe.quantize(img);
+            })?;
+        }
     }
     Some(canvas)
 }
@@ -514,7 +553,7 @@ pub(crate) fn resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Laye
     }
     // Share the footage picture with all layers that use the same frame and colour conversion.
     // For other inputs use the cached layer buffer.
-    let mut equalize_input = None;
+    let mut analysis_input = None;
     let (src, offset, scale) = if let Some((src, scale)) = byte_picture(e, r, ctx, layer) {
         let origin = ctx.effect_bounds(layer).1;
         (src, origin.map(|v| v * scale), scale)
@@ -533,15 +572,15 @@ pub(crate) fn resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Laye
         let grid = (src, input.offset, input.scale);
         // Only upload_buf preserves the exact host pixels. Shared footage can
         // undergo a colour conversion or unpacking on its way to the texture.
-        if e.g.equalize_input && e.g.can_wait() {
-            equalize_input = Some(input);
+        if (e.g.equalize_input || e.g.auto_grade_input || e.g.grain_input) && e.g.can_wait() {
+            analysis_input = Some(input);
         }
         grid
     };
     let pipe = r.pipe();
     // `layer_input` is in effect space: run the stack there, then back to layer space.
     let mut fx = crate::effects::GpuFx::new(e, src, offset, scale, pipe.levels);
-    fx.equalize_input = equalize_input;
+    fx.analysis_input = analysis_input;
     if isolated {
         fx.require_resident();
     }

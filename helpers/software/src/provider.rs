@@ -14,9 +14,12 @@ impl Provider {
     pub fn executable_name(self) -> &'static str {
         match self {
             Provider::FfmpegAomRealtime8 | Provider::FfmpegX265Nv12 | Provider::FfmpegX265P010 => "ffmpeg",
-            Provider::SvtAv1Offline(_) | Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => {
-                "SvtAv1EncApp"
-            }
+            Provider::SvtAv1Offline(_)
+            | Provider::SvtAv1Tier { .. }
+            | Provider::SvtAv1P10
+            | Provider::SvtAv1P10Screen
+            | Provider::SvtAv1P10Grain8
+            | Provider::SvtAv1SceneGrain(_) => "SvtAv1EncApp",
             Provider::AomAv1Realtime8
             | Provider::AomAv1LumaGrain
             | Provider::AomAv1Realtime10
@@ -75,7 +78,8 @@ impl Request {
     /// interprets --lp as a parallelism level, older builds as a CPU count.
     /// Neither interpretation guarantees a hard worker limit.
     pub fn svt_parallelism_level(self) -> u32 {
-        if self.threads >= 8 && self.width >= 1920 { 2 } else { 1 }
+        let level = if self.threads >= 8 && self.width >= 1920 { 2 } else { 1 };
+        level.min(self.svt_ram_limit())
     }
 
     pub(super) fn argv(self) -> Vec<String> {
@@ -159,31 +163,41 @@ impl Request {
                 args.insert(0, "-nostdin".into());
                 args.push("pipe:1".into());
             }
-            Provider::SvtAv1Offline(crf) => pairs(&[
-                ("-i", "stdin"),
-                ("-b", "/dev/stdout"),
-                ("--progress", "0"),
-                ("-w", &width.to_string()),
-                ("-h", &height.to_string()),
-                ("-n", &frames.to_string()),
-                ("--fps-num", &fps_num.to_string()),
-                ("--fps-denom", &fps_den.to_string()),
-                ("--input-depth", "8"),
-                ("--lp", &self.svt_parallelism_level().to_string()),
-                ("--preset", "10"),
-                ("--pred-struct", "2"),
-                ("--hierarchical-levels", "3"),
-                ("--lookahead", "0"),
-                ("--enable-overlays", "0"),
-                ("--rc", "0"),
-                ("--crf", &crf.to_string()),
-                ("--keyint", &keyint.to_string()),
-                ("--irefresh-type", "2"),
-                ("--color-primaries", "1"),
-                ("--transfer-characteristics", "1"),
-                ("--matrix-coefficients", "1"),
-                ("--color-range", "0"),
-            ]),
+            Provider::SvtAv1Offline(_) | Provider::SvtAv1Tier { .. } => {
+                let Some((preset, crf)) = self.offline_svt() else { return args };
+                let color = if let Provider::SvtAv1Tier { color, .. } = provider {
+                    pairs(&[("--tune", "0")]);
+                    color
+                } else {
+                    crate::SvtColor::Rec709
+                };
+                let [primaries, transfer, matrix] = color.codes();
+                pairs(&[
+                    ("-i", "stdin"),
+                    ("-b", "/dev/stdout"),
+                    ("--progress", "0"),
+                    ("-w", &width.to_string()),
+                    ("-h", &height.to_string()),
+                    ("-n", &frames.to_string()),
+                    ("--fps-num", &fps_num.to_string()),
+                    ("--fps-denom", &fps_den.to_string()),
+                    ("--input-depth", if color == crate::SvtColor::Rec709 { "8" } else { "10" }),
+                    ("--lp", &self.svt_parallelism_level().to_string()),
+                    ("--preset", &preset.to_string()),
+                    ("--pred-struct", "2"),
+                    ("--hierarchical-levels", "3"),
+                    ("--lookahead", "0"),
+                    ("--enable-overlays", "0"),
+                    ("--rc", "0"),
+                    ("--crf", &crf.to_string()),
+                    ("--keyint", &keyint.to_string()),
+                    ("--irefresh-type", "2"),
+                    ("--color-primaries", primaries),
+                    ("--transfer-characteristics", transfer),
+                    ("--matrix-coefficients", matrix),
+                    ("--color-range", "0"),
+                ]);
+            }
             Provider::SvtAv1P10 | Provider::SvtAv1P10Screen | Provider::SvtAv1P10Grain8 | Provider::SvtAv1SceneGrain(_) => pairs(&[
                 ("-i", "stdin"),
                 ("-b", "/dev/stdout"),

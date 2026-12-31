@@ -24,7 +24,21 @@ def timings(rows, arm):
     return [choose(us[i:i+2]) for i in range(0, 10, 2)]
 
 
-def prepare(directory, head, manifest, api, scene, case):
+def prepare(directory, head, manifest, api, cases):
+    rows = []
+    originals = {}
+    for scene, case in cases.items():
+        reference, points = _scene(directory, head, manifest, api, scene, case)
+        # Independent timings give identical pictures different capture hashes.
+        # Count each original only once, using the digest checked by read_capture.
+        if reference in originals:
+            raise ValueError(f"{scene} repeats the original frames of {originals[reference]}")
+        originals[reference] = scene
+        rows.extend(points)
+    return rows
+
+
+def _scene(directory, head, manifest, api, scene, case):
     if not re.fullmatch("[a-z0-9]+", scene):
         raise ValueError("invalid scene")
     root = directory / scene
@@ -88,7 +102,7 @@ def prepare(directory, head, manifest, api, scene, case):
         output.append("\t".join(map(str, fields)))
     if api == "VideoToolbox" and not paired:
         raise ValueError(f"{scene} has no same-target point meeting the hardware screen")
-    return output
+    return args.sha256["reference"], output
 
 
 def main():
@@ -100,9 +114,7 @@ def main():
     data = json.loads(args.manifest.read_text())
     if not re.fullmatch("[0-9a-f]{40}", data["head"]) or not data["scenes"]:
         parser.error("expected exact build head and scene evidence")
-    rows = []
-    for scene, case in data["scenes"].items():
-        rows.extend(prepare(args.manifest.resolve().parent, data["head"], manifest, data["api"], scene, case))
+    rows = prepare(args.manifest.resolve().parent, data["head"], manifest, data["api"], data["scenes"])
     pinned(args.manifest, manifest)
     with args.rows.open("x") as output:
         print(*rows, sep="\n", file=output)

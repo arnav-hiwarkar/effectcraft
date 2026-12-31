@@ -18,6 +18,7 @@ pub mod render_queue;
 pub mod render_templates;
 pub mod sequence;
 pub mod styles;
+pub mod swarm_preview;
 pub mod tracking;
 
 use std::collections::BTreeMap;

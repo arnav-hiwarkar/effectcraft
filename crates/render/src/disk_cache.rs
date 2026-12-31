@@ -37,6 +37,7 @@
 //!   entry; a missing or damaged file is just a miss. Writes run on a background thread with a
 //!   bounded queue (a full queue drops the write rather than stalling rendering).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -54,6 +55,7 @@ mod encoded_tests;
 mod encoded_writer;
 mod entry_files;
 pub(crate) use entry_files::{open_identity, read_identity};
+mod frame_budget;
 mod preview;
 pub use preview::{PreviewCache, PreviewFrame};
 #[cfg(not(target_arch = "wasm32"))]
@@ -391,8 +393,8 @@ enum Payload {
     /// A layer buffer and its source files.
     Layer(Arc<Buf>, EntryFiles),
     /// An 8-bit or half-float frame (width, height, pixels) and its source files.
-    Frame8(u32, u32, Vec<u8>, EntryFiles),
-    FrameF16(u32, u32, Vec<u16>, EntryFiles),
+    Frame8(u32, u32, Vec<u8>, EntryFiles, Option<frame_budget::Charge>),
+    FrameF16(u32, u32, Vec<u16>, EntryFiles, Option<frame_budget::Charge>),
     /// Decoded footage channels of width x height, each written as an entry of its own (key,
     /// name, plane), and their source file. The job owns its planes: what it holds is what it
     /// counts, and dropping it frees them.
@@ -433,8 +435,8 @@ impl Payload {
         };
         match self {
             Payload::Layer(buf, files) => one(key, &|| with_files(&files, encode_layer(&buf))),
-            Payload::Frame8(w, h, rgba, files) => one(key, &|| with_files(&files, encode_frame(w, h, &rgba))),
-            Payload::FrameF16(w, h, rgba, files) => one(key, &|| with_files(&files, encode_frame_f16(w, h, &rgba))),
+            Payload::Frame8(w, h, rgba, files, _charge) => one(key, &|| with_files(&files, encode_frame(w, h, &rgba))),
+            Payload::FrameF16(w, h, rgba, files, _charge) => one(key, &|| with_files(&files, encode_frame_f16(w, h, &rgba))),
             Payload::Planes(w, h, planes, files) => {
                 for (key, name, plane) in planes {
                     if cache.contains(kind, key) {
@@ -481,8 +483,8 @@ impl Payload {
     fn held(&self) -> usize {
         match self {
             Payload::Layer(buf, _) => buf.img.data.len().saturating_mul(16),
-            Payload::Frame8(_, _, p, _) => p.len(),
-            Payload::FrameF16(_, _, p, _) => p.len().saturating_mul(2),
+            Payload::Frame8(_, _, p, ..) => p.len(),
+            Payload::FrameF16(_, _, p, ..) => p.len().saturating_mul(2),
             Payload::Planes(_, _, planes, _) => planes.iter().map(|(_, _, p)| p.len().saturating_mul(4)).fold(0, usize::saturating_add),
             Payload::Encoded(unit, _) => unit.len(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2280,7 +2282,7 @@ impl DiskCache {
         virtual_id: Option<VirtualFileId<'_>>,
         since: u64,
     ) -> bool {
-        if rgba.len() as u64 != width as u64 * height as u64 * 4 {
+        if rgba.len() as u128 != width as u128 * height as u128 * 4 {
             return false;
         }
         let Some(files) = EntryFiles::of(files, virtual_id) else { return false };
@@ -2291,7 +2293,9 @@ impl DiskCache {
         if !self.accepts_writes() {
             return false;
         }
-        let payload = Payload::FrameF16(width, height, rgba.to_vec(), files.clone());
+        let raw = std::mem::size_of_val(rgba);
+        let Ok(charge) = frame_budget::reserve(raw, raw, true, &files) else { return false };
+        let payload = Payload::FrameF16(width, height, rgba.to_vec(), files.clone(), charge);
         self.enqueue_format(Kind::Frame, key, FORMAT_F16_FILES, payload, Some((&files, since)))
     }
 
@@ -2309,11 +2313,7 @@ impl DiskCache {
     /// render started at).
     #[allow(clippy::too_many_arguments)]
     pub fn put_frame(&self, key: u128, width: u32, height: u32, rgba: &[u8], files: &ReadFiles, virtual_id: Option<VirtualFileId<'_>>, since: u64) -> bool {
-        // (refused before the pixels are copied)
-        if rgba.len() as u64 != width as u64 * height as u64 * 4 || self.contains(Kind::Frame, key) || !self.accepts_writes() {
-            return self.contains(Kind::Frame, key);
-        }
-        self.put_frame_owned(key, width, height, rgba.to_vec(), files, virtual_id, since)
+        self.queue_frame(key, [width, height], Cow::Borrowed(rgba), files, virtual_id, since)
     }
 
     /// [`DiskCache::put_frame`] taking the pixels: they move to the writer thread, which converts
@@ -2329,7 +2329,19 @@ impl DiskCache {
         virtual_id: Option<VirtualFileId<'_>>,
         since: u64,
     ) -> bool {
-        if rgba.len() as u64 != width as u64 * height as u64 * 4 {
+        self.queue_frame(key, [width, height], Cow::Owned(rgba), files, virtual_id, since)
+    }
+
+    fn queue_frame(
+        &self,
+        key: u128,
+        [width, height]: [u32; 2],
+        rgba: Cow<'_, [u8]>,
+        files: &ReadFiles,
+        virtual_id: Option<VirtualFileId<'_>>,
+        since: u64,
+    ) -> bool {
+        if rgba.len() as u128 != width as u128 * height as u128 * 4 {
             return false;
         }
         let Some(files) = EntryFiles::of(files, virtual_id) else { return false };
@@ -2340,7 +2352,12 @@ impl DiskCache {
         if !self.accepts_writes() {
             return false;
         }
-        let payload = Payload::Frame8(width, height, rgba, files.clone());
+        let capacity = match &rgba {
+            Cow::Owned(v) => v.capacity(),
+            Cow::Borrowed(v) => v.len(),
+        };
+        let Ok(charge) = frame_budget::reserve(capacity, rgba.len(), false, &files) else { return false };
+        let payload = Payload::Frame8(width, height, rgba.into_owned(), files.clone(), charge);
         self.enqueue_format(Kind::Frame, key, FORMAT_RGBA8_FILES, payload, Some((&files, since)))
     }
 
@@ -2789,9 +2806,8 @@ fn unit_fits(unit: &EncodedUnit) -> bool {
     !unit.is_empty() && bytes <= MAX_ENTRY_BYTES
 }
 
-/// Size the source list, key and piece before staging the entry.
-fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> {
-    let list = files.files().iter().try_fold(4usize, |len, file| {
+fn file_list_len(files: &EntryFiles) -> Option<usize> {
+    files.files().iter().try_fold(4usize, |len, file| {
         // EntryFiles::encode writes a path length, the path, a tag and the stamp fields.
         let fields = match file.stamp {
             EntryStamp::Native { .. } => 8 + 1 + 16,
@@ -2801,7 +2817,12 @@ fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> 
             EntryStamp::Settled { .. } => 8 + 1 + 16 + 16 + 8 + 8,
         };
         len.checked_add(4 + 1 + fields)?.checked_add(file.path.len())
-    })?;
+    })
+}
+
+/// Size the source list, key and piece before staging the entry.
+fn encoded_payload_len(files: &EntryFiles, unit: &EncodedUnit) -> Option<usize> {
+    let list = file_list_len(files)?;
     let records = unit.packets.len().checked_mul(13)?;
     list.checked_add(16 + 4)?.checked_add(records)?.checked_add(unit.len())
 }
@@ -2850,7 +2871,8 @@ impl crate::memory::MemoryHolder for DiskCache {
     fn name(&self) -> &'static str {
         "disk write queue"
     }
-    /// The bytes only the queue holds (a layer buffer the RAM cache still holds counts there).
+    /// The bytes only the queue holds (a shared layer counts in RAM).
+    /// Frame writes register separately through `frame_budget` until the writer finishes.
     fn bytes(&self) -> usize {
         self.queue.0.lock().map(|q| q.unique_job_bytes()).unwrap_or(0)
     }
@@ -4035,7 +4057,7 @@ mod tests {
             let job = Payload::Planes(4, 2, planes(), files.clone());
             assert_eq!((job.held(), job.unique(), job.raw(), job.entries()), (69 * 8 * 4, 69 * 8 * 4, 32, 69));
             q.jobs.push_back(Job::Write(Kind::Plane, 1, FORMAT_PLANES_FILES, job));
-            q.frames.push_back(Job::Write(Kind::Frame, 2, FORMAT_RGBA8_FILES, Payload::Frame8(1, 1, vec![0; 4], files.clone())));
+            q.frames.push_back(Job::Write(Kind::Frame, 2, FORMAT_RGBA8_FILES, Payload::Frame8(1, 1, vec![0; 4], files.clone(), None)));
             assert_eq!(q.unique_job_bytes(), 69 * 8 * 4, "what the memory holder reports");
             assert_eq!(q.drop_newest_unique(), Some(69 * 8 * 4), "dropped as reported");
             assert_eq!(q.drop_newest_unique(), None, "frame writes are never dropped");

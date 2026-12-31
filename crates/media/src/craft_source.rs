@@ -56,6 +56,8 @@ use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
 use effectcraft_time::{FrameRate, Tick};
 use filmcraft_codecs::ColorCodes;
 
+#[cfg(feature = "ingest")]
+pub mod ingest;
 mod mpeg_seek;
 mod raw_avi;
 use raw_avi::RawAvi;
@@ -2184,12 +2186,17 @@ impl VideoState {
 
 impl PacketVideoState {
     fn fresh(decoder: TrackDecoder, role: CursorRole) -> Box<Self> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Process-local trace identity follows the decoder across cursor swaps.
+        static NEXT_CURSOR: AtomicUsize = AtomicUsize::new(0);
+        let trace_id = NEXT_CURSOR.fetch_add(1, Ordering::Relaxed);
         Box::new(Self {
+            trace_id,
             decoder,
             role,
             parked: None,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            hardware: hardware::Route::default(),
+            hardware: hardware::Route::for_cursor(trace_id),
             next_decode_idx: 0,
             gop_start_idx: 0,
             emitted_max_pts: None,
@@ -2200,6 +2207,8 @@ impl PacketVideoState {
             cached_bytes: 0,
             last_target: None,
             warm: WarmBlock::default(),
+            #[cfg(feature = "ingest")]
+            require_pts: false,
             bound_preroll: std::env::var("EFFECTCRAFT_BOUND_PREROLL").as_deref() == Ok("1"),
         })
     }
@@ -2219,6 +2228,7 @@ struct ParkedCursor {
 }
 
 struct PacketVideoState {
+    trace_id: usize,
     decoder: TrackDecoder,
     role: CursorRole,
     // At most one other live H.264 reference chain. The parked cursor never
@@ -2249,6 +2259,8 @@ struct PacketVideoState {
     warm: WarmBlock,
     // Opt in at open until tight-budget alternating seeks have whole-job evidence.
     bound_preroll: bool,
+    #[cfg(feature = "ingest")]
+    require_pts: bool,
 }
 
 impl PacketVideoState {
@@ -2564,6 +2576,7 @@ impl CraftMediaSource {
         let frames = decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(video_decode_error)?;
         stats::add_decode_time(started);
         stats::decoded(1);
+        log::trace!(target: "effectcraft_media::packet_decode", "cursor={} track={video_idx} packet={idx} pts={pts} target_pts={target_pts}", state.trace_id);
         state.next_decode_idx = idx + 1;
         push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)
     }
@@ -2698,74 +2711,17 @@ impl CraftMediaSource {
             Ok(frame)
         })
     }
-}
 
-impl MediaSource for CraftMediaSource {
-    fn info(&self) -> &MediaInfo {
-        &self.info
-    }
-
-    fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>> {
-        let budget = READ_AHEAD.take();
-        let (Some(video_idx), Some(video_mutex)) = (self.video_track_idx, &self.video) else {
-            return Err(MediaError::NoStream("video"));
-        };
-        if let Some(cache) = &self.apv_cache
-            && let ContainerFile::Isobmff(file) = &self.file
-            && let Some(track) = file.tracks.get(video_idx)
-        {
-            return self.apv_frame(track, video_idx, cache, req.time);
-        }
-        let (target_idx, target_pts) = self.file.target_sample(video_idx, req.time).ok_or_else(|| MediaError::Decode("no video samples".into()))?;
-
-        let mut state = video_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = match &mut *state {
-            VideoState::Packet(state) => state,
-            VideoState::RawAvi(raw) => {
-                let ContainerFile::Avi(file) = &self.file else { return Err(MediaError::NoStream("AVI video")) };
-                return raw.frame(file, &*self.source, video_idx, target_idx);
-            }
-        };
-        // Only these codecs change what they output in draft mode; the others would just
-        // reset and clear their cache for the same full-quality picture.
-        let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
-        let want_draft = req.scale < 0.99 && supports_draft;
-        state.age_cursor(if want_draft { 0 } else { budget });
-        // Release an over-budget warm block even on an active-cache hit, so a
-        // zero-budget request does not retain it until the next miss.
-        if state.warm.bytes > budget / 2 {
-            state.warm.clear("budget withdrawn");
-        }
-        if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
-            stats::hit();
-            return Ok(hit.frame.clone());
-        }
-        if !want_draft
-            && !state.warm.frames.is_empty()
-            && !cancelled()
-            && let Some(hit) = cached_picture(&state.warm.frames, target_pts, false)
-            && state.warm.previous.is_some_and(|(sync, _)| self.file.sync_sample_before(video_idx, target_idx) == sync)
-        {
-            if state.warm.future_only {
-                log::debug!("media: future picture hit");
-            }
-            stats::hit();
-            return Ok(hit.frame.clone());
-        }
-        // Hardware reads are independent IDR runs. Never put their output in the
-        // software feed window, where a later picture could terminate a seek early.
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if let ContainerFile::Isobmff(file) = &self.file {
-            let room = MAX_CACHED_BYTES.saturating_sub(state.cached_bytes).saturating_sub(state.warm.bytes);
-            let slots = MAX_CACHED_FRAMES.saturating_sub(state.decoded.len() + state.warm.frames.len());
-            if !want_draft && let Some(frame) = state.hardware.frame(file, &*self.source, video_idx, target_idx, room, slots)? {
-                // A device can conceal damage that software shows, and no key on disk names it.
-                crate::reads::note_unrepeatable();
-                return Ok(frame);
-            }
-            // Software can use its entire cache allowance again.
-            state.hardware.clear();
-        }
+    // Keep the original track PTS for identity checks before presentation-time rounding.
+    fn software_picture(
+        &self,
+        state: &mut Box<PacketVideoState>,
+        video_idx: usize,
+        target_idx: usize,
+        target_pts: i64,
+        want_draft: bool,
+        budget: usize,
+    ) -> Result<(Arc<VideoFrame>, i64)> {
         stats::miss();
 
         // A scan cannot identify AVI keyframes, but each nonempty ProRes chunk is
@@ -2844,7 +2800,7 @@ impl MediaSource for CraftMediaSource {
 
         if let Some(exact) = cached_picture(&state.decoded, target_pts, want_draft) {
             state.last_target = (budget > 0 && !want_draft).then_some(target_idx);
-            return Ok(exact.frame.clone());
+            return Ok((exact.frame.clone(), exact.pts));
         }
         // Fallback: latest decoded frame at or before target_pts, or earliest available.
         let best = state
@@ -2854,7 +2810,85 @@ impl MediaSource for CraftMediaSource {
             .max_by_key(|c| c.pts)
             .or_else(|| state.decoded.iter().find(|c| c.serves(want_draft)))
             .ok_or_else(|| MediaError::Decode("video decoder produced no frame".into()))?;
-        Ok(best.frame.clone())
+        Ok((best.frame.clone(), best.pts))
+    }
+}
+
+impl MediaSource for CraftMediaSource {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>> {
+        let budget = READ_AHEAD.take();
+        let (Some(video_idx), Some(video_mutex)) = (self.video_track_idx, &self.video) else {
+            return Err(MediaError::NoStream("video"));
+        };
+        if let Some(cache) = &self.apv_cache
+            && let ContainerFile::Isobmff(file) = &self.file
+            && let Some(track) = file.tracks.get(video_idx)
+        {
+            return self.apv_frame(track, video_idx, cache, req.time);
+        }
+        let (target_idx, target_pts) = self.file.target_sample(video_idx, req.time).ok_or_else(|| MediaError::Decode("no video samples".into()))?;
+
+        let mut state = video_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = match &mut *state {
+            VideoState::Packet(state) => state,
+            VideoState::RawAvi(raw) => {
+                let ContainerFile::Avi(file) = &self.file else { return Err(MediaError::NoStream("AVI video")) };
+                return raw.frame(file, &*self.source, video_idx, target_idx);
+            }
+        };
+        // Only these codecs change what they output in draft mode; the others would just
+        // reset and clear their cache for the same full-quality picture.
+        let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
+        let want_draft = req.scale < 0.99 && supports_draft;
+        state.age_cursor(if want_draft { 0 } else { budget });
+        // Release an over-budget warm block even on an active-cache hit, so a
+        // zero-budget request does not retain it until the next miss.
+        if state.warm.bytes > budget / 2 {
+            state.warm.clear("budget withdrawn");
+        }
+        if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
+            stats::hit();
+            return Ok(hit.frame.clone());
+        }
+        if !want_draft
+            && !state.warm.frames.is_empty()
+            && !cancelled()
+            && let Some(hit) = cached_picture(&state.warm.frames, target_pts, false)
+            && state.warm.previous.is_some_and(|(sync, _)| self.file.sync_sample_before(video_idx, target_idx) == sync)
+        {
+            if state.warm.future_only {
+                log::debug!("media: future picture hit");
+            }
+            stats::hit();
+            return Ok(hit.frame.clone());
+        }
+        // Hardware reads are independent IDR runs. Never put their output in the
+        // software feed window, where a later picture could terminate a seek early.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let ContainerFile::Isobmff(file) = &self.file {
+            let room = MAX_CACHED_BYTES.saturating_sub(state.cached_bytes).saturating_sub(state.warm.bytes);
+            let slots = MAX_CACHED_FRAMES.saturating_sub(state.decoded.len() + state.warm.frames.len());
+            if !want_draft && let Some(frame) = state.hardware.frame(file, &*self.source, video_idx, target_idx, room, slots)? {
+                // A device can conceal damage that software shows, and no key on disk names it.
+                crate::reads::note_unrepeatable();
+                return Ok(frame);
+            }
+            // Software can use its entire cache allowance again.
+            state.hardware.clear();
+        }
+        // A cursor switch can park the declining route during software decode.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let fallback = if want_draft { None } else { state.hardware.recovery() };
+        let result = self.software_picture(state, video_idx, target_idx, target_pts, want_draft, budget);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(recovery) = fallback {
+            return recovery.finish(video_idx, target_idx, target_pts, result);
+        }
+        result.map(|(frame, _)| frame)
     }
 
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer> {
@@ -3310,6 +3344,11 @@ fn push_decoded(
 ) -> Result<()> {
     for vf in frames {
         let picture_draft = vf.draft;
+        #[cfg(feature = "ingest")]
+        if state.require_pts && vf.pts.is_none() {
+            state.failed_pts = Some(target_pts);
+            return Err(MediaError::Decode("ingest picture has no timestamp".into()));
+        }
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
         let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick).inspect_err(|_| {

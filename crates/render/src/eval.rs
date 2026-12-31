@@ -17,12 +17,13 @@ use effectcraft_time::Tick;
 pub(crate) struct FrameLookup<'a> {
     comp: &'a Comp,
     indices: OnceLock<HashMap<LayerId, usize>>,
+    pub(crate) classic_cameras: OnceLock<Option<Box<crate::three_d::compose::FrameCameras>>>,
     pub(crate) reads_pixels: OnceLock<bool>,
 }
 
 impl<'a> FrameLookup<'a> {
     pub(crate) fn new(comp: &'a Comp) -> Self {
-        Self { comp, indices: OnceLock::new(), reads_pixels: OnceLock::new() }
+        Self { comp, indices: OnceLock::new(), classic_cameras: OnceLock::new(), reads_pixels: OnceLock::new() }
     }
 
     fn layer(&self, id: LayerId) -> Option<&'a Layer> {

@@ -37,6 +37,12 @@ pub enum RenderRead {
 
 /// Supplies decoded footage frames (implemented by the media layer).
 pub trait FootageSource: Send + Sync {
+    /// Independent decode cursor for a render reading only this movie. Decline
+    /// unless the new cursor can read the same source on the same clock.
+    fn movie_lane(&self, _movie: &Footage) -> Option<Box<dyn FootageSource>> {
+        None
+    }
+
     /// Confirm both the exact current movie contents and the original, unmodified
     /// interpretation of those bytes. Sources that cannot establish both decline.
     fn matches_movie(&self, _item: ItemId, _footage: &Footage, _movie: &Arc<[u8]>) -> bool {

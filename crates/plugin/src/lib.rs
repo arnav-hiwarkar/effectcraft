@@ -37,6 +37,15 @@ pub use effectcraft_effects::plugin::{
 #[cfg(feature = "wasm")]
 mod wasm;
 
+/// The guard a compiled WebAssembly engine must pass before it may replace the interpreter
+/// (see `docs/plugins.md`). No compiled engine ships yet; this is the reviewed policy seam
+/// one will plug into, exported so an adapter crate can be held to it.
+#[cfg(feature = "wasm")]
+pub use wasm::guarded::{
+    Diff as WasmFrameDiff, Disabled as WasmCompiledDisabled, Guard as WasmCompiledGuard, Mode as WasmCompiledMode, first_diff as wasm_first_diff,
+    run_guarded as run_wasm_guarded,
+};
+
 /// Whether this build can load WebAssembly plug-ins.
 pub fn wasm_available() -> bool {
     cfg!(feature = "wasm")

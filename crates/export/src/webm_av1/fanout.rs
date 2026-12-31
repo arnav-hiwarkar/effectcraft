@@ -608,7 +608,7 @@ mod tests {
             options: JobOptions { strict_footage: true, stop: Some(&stop), ..Default::default() },
         };
         let cx = Cx::new(&job);
-        let window = crate::admission::admit(&cx, cx.comp().unwrap(), 1);
+        let window = crate::admission::admit(&cx, cx.comp().unwrap(), 1).unwrap();
         run(&cx, &window, &mp4, &webm, &stop);
     }
 
@@ -703,7 +703,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("split.webm");
             let targets = [(webm, path.to_str().unwrap())];
-            let window = crate::admission::admit_remux(cx, cx.comp().unwrap(), 2);
+            let window = crate::admission::admit_remux(cx, cx.comp().unwrap(), 2).unwrap();
             let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 2);
             let mirrors = batch.start(cx, Some(&[1]));
             // Force the borrowed-packet path without allocating a full group.
@@ -728,7 +728,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("short.webm");
             let targets = [(webm, path.to_str().unwrap())];
-            let window = crate::admission::admit_remux(cx, cx.comp().unwrap(), 2);
+            let window = crate::admission::admit_remux(cx, cx.comp().unwrap(), 2).unwrap();
             let mut batch = Batch::new(&targets, Some(stop), FrameRate::FPS_30, 2);
             let mirrors = batch.start(cx, Some(&[1]));
             // Account against a private pool, independent of simultaneous

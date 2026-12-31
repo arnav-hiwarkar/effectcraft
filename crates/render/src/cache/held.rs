@@ -8,6 +8,7 @@
 //! frames of one job. Content that reads the clock in a way its values don't show folds the
 //! exact time in, so such a frame equals no other.
 
+use std::collections::HashMap;
 use std::hash::Hash;
 
 use effectcraft_keyframe::{Interp, Keyframe, Value};
@@ -157,7 +158,18 @@ impl Renderer<'_> {
     }
 }
 
-pub(super) struct Walk<'r, 'a> {
+// One renderer and immutable project per walk. Nested contexts are built
+// without overrides. Depth matters for the recursion guard, and blur can
+// be inherited through just one of two paths to the same child.
+type Sample = (ItemId, Tick, bool, usize);
+
+struct Subtree<K> {
+    key: K,
+    visits: usize,
+}
+
+pub(super) struct Walk<'r, 'a, H: KeyState> {
+    memo: Option<HashMap<Sample, Subtree<H::Key>>>,
     r: &'r Renderer<'a>,
     visits: usize,
     between_frames: bool,
@@ -165,14 +177,14 @@ pub(super) struct Walk<'r, 'a> {
     across: Option<Across<'r>>,
 }
 
-impl<'r, 'a> Walk<'r, 'a> {
+impl<'r, 'a, H: KeyState> Walk<'r, 'a, H> {
     pub fn new(r: &'r Renderer<'a>) -> Self {
-        Walk { r, visits: MAX_VISITS, between_frames: false, across: None }
+        Walk { r, memo: None, visits: MAX_VISITS, between_frames: false, across: None }
     }
 
     /// For keys that also hold after an edit ([`Renderer::frame_key`]).
     pub fn across(r: &'r Renderer<'a>, keys: &'r FrameKeys) -> Self {
-        Walk { across: Some(Across::new(keys)), ..Walk::new(r) }
+        Walk { memo: keys.dag_memo.then(HashMap::new), across: Some(Across::new(keys)), ..Walk::new(r) }
     }
 
     /// Whether what was walked depends on other times than the one it was walked at.
@@ -188,7 +200,9 @@ impl<'r, 'a> Walk<'r, 'a> {
             a.other_times = true;
         }
     }
+}
 
+impl<'r, 'a> Walk<'r, 'a, KeyHasher> {
     /// For comparing a frame with one drawn some time ago. A file read now for both does not tell
     /// what the earlier one was made of, so a layer with a LUT file is not known.
     pub fn between_frames(r: &'r Renderer<'a>) -> Self {
@@ -224,18 +238,36 @@ impl<'r, 'a> Walk<'r, 'a> {
         }
         Some(h.key())
     }
+}
 
+impl<'r, 'a, H: KeyState> Walk<'r, 'a, H> {
     /// The comp at the context time. `blurred`: Enable Motion Blur is on here or in a comp around
     /// it. A comp with motion-blurred layers also shows the times around this one: unless nothing
     /// can move there, its picture is this time's alone.
-    pub fn comp<H: KeyState>(&mut self, h: &mut H, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<()> {
-        let now = self.layers::<H>(ctx, blurred, depth)?;
+    pub fn comp(&mut self, h: &mut H, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<()> {
+        let now = if depth > 0 && self.memo.is_some() { self.nested_layers(ctx, blurred, depth)? } else { self.layers(ctx, blurred, depth)? };
         now.hash(h);
         let blur = self.r.key_uses_shutter(ctx.comp, blurred);
-        if blur && (depth > 0 || !self.still_around::<H>(ctx, now, blurred)?) {
+        if blur && (depth > 0 || !self.still_around(ctx, now, blurred)?) {
             self.reads_times(h, ctx.time);
         }
         Some(())
+    }
+
+    // Only successful subtrees enter the memo. Their other_times flag is
+    // monotone within this walk. Charge the full logical cost on every hit
+    // so the same graphs still refuse a key at MAX_VISITS. The caller
+    // hashes each occurrence in order and still applies the shutter rule.
+    fn nested_layers(&mut self, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<H::Key> {
+        let sample = (ctx.comp_id, ctx.time, blurred, depth);
+        if let Some(hit) = self.memo.as_ref()?.get(&sample) {
+            self.visits = self.visits.checked_sub(hit.visits)?;
+            return Some(hit.key);
+        }
+        let before = self.visits;
+        let key = self.layers(ctx, blurred, depth)?;
+        self.memo.as_mut()?.insert(sample, Subtree { key, visits: before - self.visits });
+        Some(key)
     }
 
     /// Does nothing in the (outermost) comp move within its shutter's reach of the context time,
@@ -243,7 +275,7 @@ impl<'r, 'a> Walk<'r, 'a> {
     /// looked at is the same throughout; keyframes and layer ends inside the reach, expressions
     /// and nested comps (whose times the shutter reaches through their own mapping) count as
     /// moving.
-    fn still_around<H: KeyState>(&mut self, ctx: &EvalCtx<'a>, now: H::Key, blurred: bool) -> Option<bool> {
+    fn still_around(&mut self, ctx: &EvalCtx<'a>, now: H::Key, blurred: bool) -> Option<bool> {
         let frame = ctx.comp.frame_rate.frame_duration().0;
         let (from, to) = (Tick(ctx.time.0 - SHUTTER_REACH * frame), Tick(ctx.time.0 + SHUTTER_REACH * frame));
         let inside = |t: Tick| t >= from && t <= to;
@@ -276,7 +308,7 @@ impl<'r, 'a> Walk<'r, 'a> {
         }
         for i in 1..=SHUTTER_REACH * SHUTTER_STEPS {
             for d in [-i, i] {
-                if self.layers::<H>(&ctx.at(Tick(ctx.time.0 + d * frame / SHUTTER_STEPS)), blurred, 0)? != now {
+                if self.layers(&ctx.at(Tick(ctx.time.0 + d * frame / SHUTTER_STEPS)), blurred, 0)? != now {
                     return Some(false);
                 }
             }
@@ -285,7 +317,7 @@ impl<'r, 'a> Walk<'r, 'a> {
     }
 
     /// What the comp's layers show at the context time, motion blur aside.
-    fn layers<H: KeyState>(&mut self, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<H::Key> {
+    fn layers(&mut self, ctx: &EvalCtx<'a>, blurred: bool, depth: usize) -> Option<H::Key> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -313,7 +345,7 @@ impl<'r, 'a> Walk<'r, 'a> {
         Some(h.key())
     }
 
-    fn layer<H: KeyState>(&mut self, h: &mut H, ctx: &EvalCtx<'a>, layer: &'a Layer, blurred: bool, depth: usize, read: bool) -> Option<()> {
+    fn layer(&mut self, h: &mut H, ctx: &EvalCtx<'a>, layer: &'a Layer, blurred: bool, depth: usize, read: bool) -> Option<()> {
         let on = layer.is_active_at(ctx.time);
         (on, read).hash(h);
         // Orients to its path: reads its positions around the time.

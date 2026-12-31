@@ -399,3 +399,56 @@ fn a_nested_file_parameter_requires_rechecking_the_planned_picture() {
     std::fs::File::create(path).unwrap();
     assert_ne!(planned, r.frame_key(outer, Tick::ZERO, &plan).unwrap());
 }
+
+fn shared_pair(p: &mut Project, item: ItemId) -> ItemId {
+    let mut c = Comp::new(80, 60, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    for _ in 0..2 {
+        let l = build::layer(p, &c, "Copy", LayerSource::Comp { item }, (80, 60), Some(c.duration));
+        c.layers.push(l);
+    }
+    p.add_item("Pair", Label::Red, None, ItemKind::Comp(c.into()))
+}
+
+#[test]
+fn shared_walk_keeps_local_times_and_edits_distinct() {
+    let (mut p, _, leaf) = nested();
+    let pair = shared_pair(&mut p, leaf);
+    let root = shared_pair(&mut p, pair);
+    let cut = FrameRate::FPS_30.tick_of(4);
+    p.comp_mut(leaf).unwrap().layers[0].out_point = cut;
+    p.comp_mut(root).unwrap().layers[1].start_time = Tick(1);
+    let mut pictures = HashMap::new();
+    for end in [cut, cut + Tick(1), cut] {
+        p.comp_mut(leaf).unwrap().layers[0].out_point = end;
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        let plain = FrameKeys::new(&r, root);
+        let mut shared = FrameKeys::new(&r, root);
+        shared.dag_memo = true;
+        for t in [cut + Tick(1), cut - Tick(1), cut] {
+            let key = r.frame_key(root, t, &shared).unwrap();
+            assert_eq!(Some(key), r.frame_key(root, t, &plain));
+            let image = r.comp_frame(root, t);
+            if let Some(prior) = pictures.insert(key, image.clone()) {
+                assert!(prior == image);
+            }
+        }
+    }
+    assert!(pictures.len() > 1);
+}
+
+#[test]
+fn shared_walk_still_refuses_an_over_budget_graph() {
+    let (mut p, _, mut root) = nested();
+    // Each level doubles the previous cost and adds two layer visits.
+    for depth in 1..=13 {
+        root = shared_pair(&mut p, root);
+        if depth >= 12 {
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let mut keys = FrameKeys::new(&r, root);
+            let plain = r.frame_key(root, Tick::ZERO, &keys);
+            keys.dag_memo = true;
+            assert_eq!(r.frame_key(root, Tick::ZERO, &keys), plain);
+            assert_eq!(plain.is_some(), depth == 12);
+        }
+    }
+}

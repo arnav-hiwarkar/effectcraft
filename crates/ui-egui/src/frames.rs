@@ -36,6 +36,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use effectcraft_engine::project::swarm_preview::{Counters as SwarmCounters, SwarmPreviewConfig};
 use effectcraft_engine::project::{Comp, Heard, ItemId, ItemKind, Node, Project, PropGroup};
 use effectcraft_engine::render::disk_cache::{self, DiskCache};
 use effectcraft_engine::render::reads::{ReadFiles, ReadLog};
@@ -147,6 +148,7 @@ const GPU_LANE_STEP: std::time::Duration = std::time::Duration::from_millis(500)
 const GPU_LANE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
 mod f16;
+mod preview_probe;
 pub use f16::{F16_PIXEL_BYTES, F16Frame};
 
 /// A rendered viewer frame: 8-bit CPU pixels, half-float CPU pixels (32 bpc) or a GPU texture.
@@ -337,6 +339,10 @@ struct Cache {
     /// The frame each side pane of the view layout asked for last (by layout position), until the
     /// pane has drawn it.
     panes: [Option<FrameKey>; 4],
+    /// Last swarm-preview stale-series scan (memory tick, microseconds).
+    swarm_last_scan_us: u64,
+    /// Pooled scratch for stale scans (Neon micro: zero-alloc hot path).
+    swarm_scratch: Vec<((u64, u64, u32, u64, u64), u64)>,
     /// For each position, the newest earlier revision of that frame that has landed: the pane
     /// shows it while the frame it asked for renders (a drag in the active pane).
     landed: [Option<FrameKey>; 4],
@@ -541,6 +547,68 @@ impl Cache {
             }
         }
     }
+    /// Swarm-preview (flag-off, upstream #5150's idea reimplemented):
+    /// release every series whose newest frame is older than the grace
+    /// period and that nothing live touches. Live means: the playing
+    /// preview's series, a frame a side pane waits for, a series in
+    /// `live`, or a content in `inflight_contents` (queued/rendering).
+    /// Disk copies stay, so a released series returns from disk or
+    /// renders again. Throttled to the configured scan interval; returns
+    /// the counters for this scan (all zero when throttled/disabled).
+    fn release_stale(&mut self, now_us: u64, live: &[FrameKey], inflight_contents: &HashSet<u64>, cfg: &SwarmPreviewConfig) -> SwarmCounters {
+        let mut counters = SwarmCounters::default();
+        if !cfg.enabled || now_us.saturating_sub(self.swarm_last_scan_us) < cfg.scan_ms.saturating_mul(1_000) {
+            return counters;
+        }
+        self.swarm_last_scan_us = now_us;
+        // Newest use per series (content, comp, scale, view, opts).
+        let mut newest: HashMap<(u64, u64, u32, u64, u64), u64> = HashMap::new();
+        for (k, c) in &self.map {
+            let slot = newest.entry((k.content, k.comp, k.scale, k.view, k.opts)).or_insert(0);
+            *slot = (*slot).max(c.used);
+        }
+        // Oldest first, so a bounded scan (Neon pipeline: bounded credit,
+        // never stall the foreground) releases the stalest series and
+        // defers the rest to the next scan, counted, never dropped
+        // silently. The playing preview (audio-paced frontier) and
+        // inflight/offline work are protected above the cap.
+        let mut candidates = std::mem::take(&mut self.swarm_scratch);
+        candidates.clear();
+        candidates.extend(newest);
+        candidates.sort_unstable_by_key(|(_, used)| *used);
+        let mut gone: HashSet<(u64, u64, u32, u64, u64)> = HashSet::new();
+        for &(series, used) in &candidates {
+            let shown = live.iter().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series)
+                || self.playhead.is_some_and(|p| (p.series.content, p.series.comp, p.series.scale, p.series.view, p.series.opts) == series)
+                || self.panes.iter().chain(&self.landed).flatten().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series);
+            let queued = inflight_contents.contains(&series.0);
+            if effectcraft_engine::project::swarm_preview::stale_series_release(used, now_us, shown, queued, cfg) {
+                if cfg.stale_max_per_scan > 0 && gone.len() >= cfg.stale_max_per_scan {
+                    counters.stale_series_deferred += 1;
+                } else {
+                    gone.insert(series);
+                    counters.stale_series_released += 1;
+                }
+            } else {
+                counters.stale_series_kept += 1;
+            }
+        }
+        if !gone.is_empty() {
+            let keys: Vec<FrameKey> =
+                self.map.keys().filter(|k| gone.contains(&(k.content, k.comp, k.scale, k.view, k.opts)) && !self.waited_for(k)).copied().collect();
+            for k in &keys {
+                if let Some(c) = self.map.get(k) {
+                    counters.stale_bytes_released = counters.stale_bytes_released.saturating_add(c.img.bytes() as u64);
+                }
+                self.remove(k);
+            }
+            self.order.retain(|k| self.map.contains_key(k));
+        }
+        candidates.clear();
+        self.swarm_scratch = candidates;
+        counters
+    }
+
     fn evict_to_budget(&mut self) {
         while self.bytes.saturating_sub(self.waited_bytes(false)) > self.budget {
             let Some(old) = self.victim().and_then(|i| self.order.remove(i)) else { break };
@@ -739,7 +807,7 @@ fn put_disk_frame(dc: &DiskCache, dk: u128, img: &FrameImage, files: &ReadFiles,
     }
     match img {
         // (one copy; the disk cache's writer thread compresses it)
-        FrameImage::Cpu(img) => dc.put_frame_owned(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw().to_vec(), files, virtual_id, since),
+        FrameImage::Cpu(img) => dc.put_frame(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw(), files, virtual_id, since),
         FrameImage::CpuF16(f) => dc.put_frame_f16(dk, f.width, f.height, f.bits(), files, virtual_id, since),
         FrameImage::Gpu(_) => false,
     }
@@ -863,6 +931,9 @@ pub enum Admission {
 pub struct Frames {
     /// Opt in to charging prefetch slots by admission while testing fill and first-frame latency.
     pub(crate) prefetch_admissions: bool,
+    /// Opt in to seek and revision freshness checks for the active viewer.
+    pub(crate) preview_policy: bool,
+    cancel_preview_probe: bool,
     /// Opt in to withdrawing unstarted side-pane renders when the layout hides them.
     prune_hidden_panes: bool,
     cache: Arc<Mutex<Cache>>,
@@ -935,6 +1006,11 @@ pub struct Frames {
     disk_series: Arc<Mutex<HashMap<u64, Vec<(u32, u64)>>>>,
     /// Opt in until wide-view paint and concurrent writer latency are verified.
     batch_disk_probes: bool,
+    /// Skip starting a local render if the request was cancelled during cache lookup.
+    skip_cancelled_renders: bool,
+    /// Opt in to stopping a software render between layers, effects and samples once its request
+    /// is cancelled.
+    stop_cancelled_renders: bool,
 }
 
 /// An edit's kept frames, to find on disk under the comp's new content key: those of `comp` in
@@ -1045,11 +1121,15 @@ impl Frames {
             scale: None,
             panes: [None; 4],
             landed: [None; 4],
+            swarm_last_scan_us: 0,
+            swarm_scratch: Vec::new(),
         }));
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
         Frames {
+            preview_policy: std::env::var("EFFECTCRAFT_PREVIEW_POLICY").is_ok_and(|v| v == "1"),
             prefetch_admissions: std::env::var("EFFECTCRAFT_PREFETCH_ADMISSIONS").is_ok_and(|v| v == "1"),
+            cancel_preview_probe: std::env::var("EFFECTCRAFT_CANCEL_PREVIEW_PROBE").is_ok_and(|v| v == "1"),
             prune_hidden_panes: std::env::var("EFFECTCRAFT_PRUNE_HIDDEN_PANES").is_ok_and(|v| v == "1"),
             cache,
             _memory: memory,
@@ -1096,6 +1176,8 @@ impl Frames {
             #[cfg(not(target_arch = "wasm32"))]
             disk_series: Arc::default(),
             batch_disk_probes: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TIMELINE_DISK_BATCH").is_some_and(|v| v == "1"),
+            skip_cancelled_renders: std::env::var("EFFECTCRAFT_SKIP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
+            stop_cancelled_renders: std::env::var("EFFECTCRAFT_STOP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -1307,15 +1389,21 @@ impl Frames {
     /// or view while scrubbing or switching comps. The exact content lookup above also means an
     /// undo can immediately reuse an old cache entry, regardless of its original revision.
     pub fn get_for_viewer(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<(FrameKey, FrameImage)> {
-        self.viewer_frame(wanted, shown).map(|frame| (frame.key, frame.image))
+        self.lookup_viewer_frame(wanted, shown, true).map(|frame| (frame.key, frame.image))
     }
 
     pub(crate) fn viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<ViewerFrame> {
+        // Only the active viewer owns the seek epoch. Passive panes retain their fallback.
+        self.lookup_viewer_frame(wanted, shown, !self.preview_policy)
+    }
+
+    fn lookup_viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>, allow_fallback: bool) -> Option<ViewerFrame> {
+        self.release_stale_series(&[*wanted, shown.copied().unwrap_or(*wanted)]);
         let mut c = self.cache.lock().ok()?;
         let key = if c.map.contains_key(wanted) {
             *wanted
         } else {
-            let shown = shown?;
+            let shown = shown.filter(|_| allow_fallback)?;
             if shown.comp != wanted.comp || shown.frame != wanted.frame || shown.view != wanted.view || shown.revision >= wanted.revision {
                 return None;
             }
@@ -1903,6 +1991,41 @@ impl Frames {
         c.evict_gpu();
     }
 
+    /// Swarm-preview stale-series release (flag-off): see
+    /// [`Cache::release_stale`]. Also drops the `keepers` snapshot of an
+    /// identity whose last frame left and nothing is rendering, so the
+    /// project snapshot does not outlive its frames. Lock order matches
+    /// [`Frames::content_of`]: keepers, then inflight, then cache.
+    fn release_stale_series(&self, live: &[FrameKey]) -> SwarmCounters {
+        let cfg = SwarmPreviewConfig::from_env();
+        if !cfg.enabled {
+            return SwarmCounters::default();
+        }
+        let now_us = effectcraft_engine::render::memory::tick();
+        if self.cache.lock().is_ok_and(|c| now_us.saturating_sub(c.swarm_last_scan_us) < cfg.scan_ms.saturating_mul(1_000)) {
+            return SwarmCounters::default();
+        }
+        let Ok(mut keepers) = self.keepers.lock() else { return SwarmCounters::default() };
+        let Ok(inflight) = self.inflight.lock() else { return SwarmCounters::default() };
+        let inflight_contents: HashSet<u64> = inflight.iter().map(|f| f.content).collect();
+        drop(inflight);
+        let Ok(mut cache) = self.cache.lock() else { return SwarmCounters::default() };
+        if now_us.saturating_sub(cache.swarm_last_scan_us) < cfg.scan_ms.saturating_mul(1_000) {
+            return SwarmCounters::default();
+        }
+        let prior: HashSet<u64> = cache.map.keys().map(|f| f.content).collect();
+        let counters = cache.release_stale(now_us, live, &inflight_contents, cfg);
+        effectcraft_engine::project::swarm_preview::record(cfg, &counters);
+        if counters.stale_series_released > 0 {
+            let cached: HashSet<u64> = cache.map.keys().map(|f| f.content).collect();
+            keepers.1.retain(|id, _| !prior.contains(id) || cached.contains(id) || inflight_contents.contains(id));
+            if let Some(receipt) = counters.receipt(cfg) {
+                log::info!("swarm-preview stale release: {receipt}");
+            }
+        }
+        counters
+    }
+
     /// Side panes show at layout positions `side` only (this viewer pass): the cache keeps no
     /// frame for any other position. A position the layout hides, the active one, or one of a
     /// viewer no longer drawn would never draw the frame it asked for, so never release it.
@@ -1981,6 +2104,14 @@ impl Frames {
         // it while it stores its frame (`finish_key`): a frame rendering for a side pane that
         // this request claims either lands claimed or is found here.
         let Ok(mut q) = self.queue.lock() else { return Admission::Refused };
+        // Even a cache hit moves the viewer. Invalidate before the early return so a
+        // late A cannot satisfy A -> cached B -> A. Leave speculative work reusable.
+        if urgent && self.preview_policy && !q.viewer.is_some_and(|v| v.matches(key)) {
+            let Ok(mut inf) = self.inflight.lock() else { return Admission::Refused };
+            q.viewer = Some(ViewerTarget::next(q.viewer, key));
+            drop_jobs(&mut q, &mut inf, |j| j.urgent, |r| r.urgent);
+        }
+        let seek_epoch = q.viewer.map_or(0, |v| v.seek_epoch);
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
         let cached = self
@@ -2098,6 +2229,13 @@ impl Frames {
             for j in q.jobs.iter_mut() {
                 j.urgent = j.key == key;
                 if j.key == key {
+                    // FrameKey equality ignores revision: a queued job promoted
+                    // after a same-content edit must publish as the new revision,
+                    // not be freshness-rejected with no replacement queued.
+                    if self.preview_policy {
+                        j.key.revision = key.revision;
+                    }
+                    j.seek_epoch = seek_epoch;
                     // The viewer waits for it now: it is no longer background work.
                     j.background = false;
                 }
@@ -2113,8 +2251,7 @@ impl Frames {
                     // sound during playback, and an urgent record would be called off when the
                     // shown frame moves on, throwing the look-ahead render away. A record
                     // already called off (its comp was inactive) is not reused: the request
-                    // queues a replacement once it finishes (see below). A remote render can't
-                    // be called off: its result is the frame.
+                    // queues a replacement once it finishes (see below).
                     if r.background && (r.remote || !r.cancel.load(Ordering::Relaxed)) {
                         r.urgent = true;
                         r.background = false;
@@ -2128,19 +2265,24 @@ impl Frames {
             for (k, j) in &mut q.requeue {
                 j.urgent = *k == key;
                 if *k == key {
+                    if self.preview_policy {
+                        j.key.revision = key.revision;
+                    }
+                    j.seek_epoch = seek_epoch;
                     j.background = false;
                 }
             }
         }
+        let make_job =
+            |seq| Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, seek_epoch, cancel: Arc::default() };
         if !inf.insert(key) {
             // A running render called off because its comp was inactive can't be reused: it may
             // have read only part of its footage. Queue a replacement for when it finishes.
-            if q.running_cancels.iter().any(|r| r.key == key && !r.remote && r.cancel.load(Ordering::Relaxed)) {
+            if q.running_cancels.iter().any(|r| r.key == key && (!r.remote || self.preview_policy) && r.cancel.load(Ordering::Relaxed)) {
                 if q.requeue.get(&key).is_none_or(|j| urgent || (j.background && want == Want::Prefetch)) {
                     q.seq += 1;
                     let seq = q.seq;
-                    let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, cancel: Arc::default() };
-                    q.requeue.insert(key, job);
+                    q.requeue.insert(key, make_job(seq));
                 }
                 drop(inf);
                 drop(q);
@@ -2175,8 +2317,7 @@ impl Frames {
             return Admission::Joined;
         }
         q.seq += 1;
-        let seq = q.seq;
-        let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, cancel: Arc::default() };
+        let job = make_job(q.seq);
         // A lane's frame: a busy lane takes the next job when it is done, an idle one starts now.
         #[cfg(not(target_arch = "wasm32"))]
         let on_lane = q.on_lane(&job);
@@ -2206,6 +2347,8 @@ impl Frames {
     /// A render worker sharing this cache's queue, cache and in-flight set.
     fn worker(&self) -> Worker {
         Worker {
+            preview_policy: self.preview_policy,
+            cancel_preview_probe: self.cancel_preview_probe,
             queue: self.queue.clone(),
             cache: self.cache.clone(),
             inflight: self.inflight.clone(),
@@ -2213,6 +2356,8 @@ impl Frames {
             last: self.last_ms.clone(),
             content_keys: self.content_keys.clone(),
             virtual_id: self.virtual_id.clone(),
+            skip_cancelled_renders: self.skip_cancelled_renders,
+            stop_cancelled_renders: self.stop_cancelled_renders,
             gpu_retired: self.gpu_retired.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             closing: self.closing.clone(),
@@ -2302,14 +2447,13 @@ impl Frames {
             if let Ok(mut b) = self.remote_busy.lock() {
                 *b += 1;
             }
-            // The viewer may ask for this frame while it renders: its record promotes it, and
-            // `urgent_pending` sees it (a remote render can't be called off, so the token is
-            // never read).
+            // A remote render cannot be interrupted. Its token can still mark a
+            // superseded viewer request so a return seek queues a replacement.
             if let Ok(mut q) = self.queue.lock() {
                 q.running_cancels.push(RunningCancel { key: job.key, cancel: Arc::default(), urgent: job.urgent, background: job.background, remote: true });
             }
             started += 1;
-            let (key, urgent, pane) = (job.key, job.urgent, job.pane.is_some());
+            let (key, viewer_epoch, pane) = (job.key, job.urgent.then_some(job.seek_epoch), job.pane.is_some());
             let fw = self.worker();
             let busy = self.remote_busy.clone();
             let t0 = web_time::Instant::now();
@@ -2324,11 +2468,13 @@ impl Frames {
                         *b = b.saturating_sub(1);
                     }
                     match r {
-                        Ok(f) => fw.finish_key(key, urgent, pane, f.into_image(encoding), None, None, t0),
+                        Ok(f) => {
+                            fw.finish_key(key, viewer_epoch, pane, f.into_image(encoding), None, None, t0);
+                        }
                         Err(e) => {
                             // Not rendered (a stale revision, a lost worker): the viewer asks again.
                             log::debug!("remote frame: {e}");
-                            fw.release(key, urgent, false);
+                            fw.release(key, viewer_epoch.is_some(), false);
                         }
                     }
                 }),
@@ -2364,6 +2510,8 @@ impl Frames {
 /// Renders queued jobs (on a pool thread, or the UI thread on wasm32).
 #[derive(Clone)]
 struct Worker {
+    preview_policy: bool,
+    cancel_preview_probe: bool,
     queue: Arc<Mutex<Queue>>,
     cache: Arc<Mutex<Cache>>,
     inflight: Arc<Mutex<HashSet<FrameKey>>>,
@@ -2371,6 +2519,8 @@ struct Worker {
     last: Arc<Mutex<f64>>,
     content_keys: ContentKeys,
     virtual_id: Option<Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync>>,
+    skip_cancelled_renders: bool,
+    stop_cancelled_renders: bool,
     gpu_retired: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     closing: Arc<AtomicBool>,
@@ -2506,7 +2656,16 @@ impl Worker {
         // makes what it read from a reloaded file stale)
         let disk =
             job.src.disk.as_ref().map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts)), dc.drop_generation()));
-        let from_disk = disk.as_ref().and_then(|(dc, k, _)| self.disk_frame(dc, *k, &job));
+        let from_disk = match &disk {
+            Some((dc, k, _)) => match preview_probe::probe(self.cancel_preview_probe, &job.cancel, || self.disk_frame(dc, *k, &job)) {
+                Ok(frame) => frame,
+                Err(preview_probe::Cancelled) => {
+                    self.release(job.key, job.urgent, false);
+                    return true;
+                }
+            },
+            None => None,
+        };
         let disk_hit = from_disk.is_some();
         if disk_hit {
             // Nothing for the GPU to do: another lane may composite meanwhile.
@@ -2537,11 +2696,11 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        let accepted = self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
-        if !disk_hit
+        if accepted && !disk_hit
             && let Some((dc, k, since)) = &disk
             // (only a frame that costs more to render again than to read back, #3301)
             && dc.pays_off(ci.bytes(), took_us)
@@ -2573,8 +2732,8 @@ impl Worker {
 
     /// Store a finished frame (with the source files it was made of, when known) and release its
     /// job.
-    fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) {
-        self.finish_key(job.key, job.urgent, job.pane.is_some(), img, files, since, t0);
+    fn finish(&self, job: &Job, img: FrameImage, files: Option<Arc<ReadFiles>>, since: Option<DiskSince>, t0: web_time::Instant) -> bool {
+        self.finish_key(job.key, job.urgent.then_some(job.seek_epoch), job.pane.is_some(), img, files, since, t0)
     }
 
     /// Stores a finished frame in the cache with its read files (`pane`: a side pane's frame),
@@ -2583,14 +2742,18 @@ impl Worker {
     fn finish_key(
         &self,
         key: FrameKey,
-        urgent: bool,
+        viewer_epoch: Option<u64>,
         pane: bool,
         img: FrameImage,
         files: Option<Arc<ReadFiles>>,
         since: Option<DiskSince>,
         t0: web_time::Instant,
-    ) {
-        if urgent && let Ok(mut l) = self.last.lock() {
+    ) -> bool {
+        let urgent = viewer_epoch.is_some();
+        if urgent
+            && !self.preview_policy
+            && let Ok(mut l) = self.last.lock()
+        {
             *l = t0.elapsed().as_secs_f64() * 1000.0;
         }
         let ram = if img.is_gpu() { 0 } else { img.bytes() };
@@ -2600,6 +2763,25 @@ impl Worker {
             // queue stays locked until the frame is stored: `request_with` holds it from its cache
             // check to its claim, so a request either claims the frame first or finds it stored.
             let q = self.queue.lock().ok();
+            // Include remote replies and disk hits that raced cancellation. A
+            // background job promoted mid-render has only its cancellation token.
+            if self.preview_policy
+                && let Some(queue) = q.as_deref()
+                && queue.viewer.is_some_and(|v| match viewer_epoch {
+                    Some(epoch) => v.seek_epoch != epoch || !v.matches(key),
+                    None => queue.running_cancels.iter().any(|r| r.urgent && r.key == key && r.cancel.load(Ordering::Relaxed)),
+                })
+            {
+                drop(q);
+                self.release(key, urgent, false);
+                return false;
+            }
+            if urgent
+                && self.preview_policy
+                && let Ok(mut l) = self.last.lock()
+            {
+                *l = t0.elapsed().as_secs_f64() * 1000.0;
+            }
             let pane = pane && !q.as_ref().is_some_and(|q| q.claimed.contains(&key));
             if let Ok(mut c) = self.cache.lock()
                 && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
@@ -2611,6 +2793,8 @@ impl Worker {
         // (with the locks released: the accountant asks every cache for its bytes)
         effectcraft_engine::render::memory::Accountant::global().note_growth(ram);
         self.release(key, urgent, published);
+        // Only freshness rejection vetoes persistence. RAM admission is independent.
+        true
     }
 
     /// The job of `key` is no longer queued or running (rendered or dropped). `published`: the
@@ -2669,8 +2853,14 @@ impl Worker {
     }
 
     /// [`Worker::render_job`], again on the CPU if it panicked (the panic hook has logged it);
-    /// `None` if that panicked too. With the source files the frame was made of.
+    /// `None` if cancelled before starting or both attempts failed. Includes the files read.
     fn render_guarded(&self, job: &Job) -> Option<(FrameImage, ReadFiles)> {
+        // A disk hit can still satisfy a replacement. On a miss, avoid starting work
+        // that run_next would discard. Its post-render check covers later cancellations.
+        if self.skip_cancelled_renders && job.cancel.load(Ordering::Relaxed) {
+            log::debug!("skipped cancelled preview render for comp {} frame {}", job.key.comp, job.key.frame);
+            return None;
+        }
         let attempt = |gpu: bool| {
             let files = ReadLog::new();
             let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render_job(job, gpu, &files))).ok()?;
@@ -2764,6 +2954,8 @@ impl Worker {
         r.cache = gpu_allowed.then_some(job.src.layer_cache.as_ref());
         let gpu = job.src.gpu.as_ref().filter(|_| gpu_allowed);
         r.accel = gpu.map(|g| g as &dyn effectcraft_engine::render::Accelerator);
+        // `run_next` discards the unfinished frame: a job's cancellation is never withdrawn.
+        r.stop_when_called_off = self.stop_cancelled_renders && gpu.is_none();
         // Only a fresh software render can certify the original pixels. A disk
         // hit, GPU readback or Auto frame with accelerated effects cannot.
         if let Some(previews) = job.src.disk.as_ref().and_then(|dc| dc.previews.as_ref())
@@ -2885,6 +3077,7 @@ struct Job {
     /// The side pane that asked for it (see [`Frames::request_pane`]).
     pane: Option<u8>,
     seq: u64,
+    seek_epoch: u64,
     /// Set when the viewer no longer waits for this frame (see [`Frames::request_urgent`]).
     cancel: Arc<AtomicBool>,
 }
@@ -2902,13 +3095,32 @@ struct RunningCancel {
     cancel: Arc<AtomicBool>,
     urgent: bool,
     background: bool,
-    /// Rendering elsewhere ([`Frames::dispatch_remote`]): it has no cancellation of its own, so
-    /// its record only tracks promotion and [`Frames::urgent_pending`]; the frame it renders is
-    /// never called off.
+    /// Rendering elsewhere ([`Frames::dispatch_remote`]). A remote job cannot
+    /// be interrupted, but its reply can be rejected at publication.
     remote: bool,
 }
 
+/// Request freshness is separate from the content-addressed FrameKey. Revision
+/// is the edit generation (deliberately ignored by FrameKey equality).
+#[derive(Clone, Copy)]
+struct ViewerTarget {
+    key: FrameKey,
+    seek_epoch: u64,
+}
+
+impl ViewerTarget {
+    fn next(previous: Option<Self>, key: FrameKey) -> Self {
+        let seek_epoch = previous.map_or(0, |v| v.seek_epoch.wrapping_add(u64::from(!v.key.same_frame(&key))));
+        Self { key, seek_epoch }
+    }
+
+    fn matches(self, key: FrameKey) -> bool {
+        self.key.revision == key.revision && self.key == key
+    }
+}
+
 struct Queue {
+    viewer: Option<ViewerTarget>,
     jobs: Vec<Job>,
     /// Frames whose running render was called off, moved to `jobs` once it finishes (see
     /// [`Frames::request_urgent`]): a called-off render may have read only part of its footage.
@@ -2963,6 +3175,7 @@ struct Queue {
 impl Default for Queue {
     fn default() -> Self {
         Queue {
+            viewer: None,
             jobs: Vec::new(),
             requeue: HashMap::new(),
             background_suspended: false,

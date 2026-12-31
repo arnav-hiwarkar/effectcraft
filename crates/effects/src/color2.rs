@@ -187,6 +187,22 @@ fn ev(c: &Option<Curve>, v: f32) -> f32 {
     c.as_ref().map(|c| c.eval(v)).unwrap_or(v)
 }
 
+/// Alpha a Curves instance gives a fully transparent pixel (identity curve: 0). Exact: the
+/// same natural-spline parse and evaluation the render path uses.
+pub(crate) fn curves_alpha_at_zero(params: &crate::Params) -> f32 {
+    ev(&Curve::parse_natural(params.s("alpha")), 0.0)
+}
+
+/// Alpha a Levels (Individual Controls) instance gives a fully transparent pixel, under both
+/// clip settings (the clip popups resolve differently at 32 bpc, which the cover decision
+/// does not know): the larger of the two, so `<= 0` is safe at either depth.
+pub(crate) fn levels_ic_alpha_at_zero(params: &crate::Params) -> f32 {
+    let ids = LV_IDS[4];
+    let lv =
+        Lv { ib: params.f(ids[0]) as f32, iw: params.f(ids[1]) as f32, g: params.f(ids[2]) as f32, ob: params.f(ids[3]) as f32, ow: params.f(ids[4]) as f32 };
+    lv.apply(0.0, (true, true)).max(lv.apply(0.0, (false, false)))
+}
+
 /// Curves. Each channel's curve is a hidden string parameter (`rgb`, `red`, `green`, `blue`,
 /// `alpha`) holding control points as `"x,y x,y …"` in 0..1 (whitespace or `;` separated,
 /// sorted on load); the default `"0,0 1,1"` is the identity. Colour channels go through the

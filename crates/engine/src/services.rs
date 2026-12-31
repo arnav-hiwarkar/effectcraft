@@ -1,3 +1,6 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod journal;
+
 use super::config;
 use sha2::{Digest, Sha256};
 
@@ -198,6 +201,9 @@ impl Services for FsServices {
     /// Refuses what isn't a regular file: a project can name `/dev/zero` or a FIFO, and reading
     /// those never ends (#2134).
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        // A conflicting or damaged journal must not hide the current file.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.recover_write(path);
         read_regular_file(path, None)
     }
     /// Checks the size before reserving the buffer, and stops reading a file that grows past
@@ -226,6 +232,10 @@ impl Services for FsServices {
         Ok(bytes)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(root) = journal::root() {
+            return journal::publish(&root, path, Some(data)).map(|_| ());
+        }
         config::atomic_write(std::path::Path::new(path), data)
     }
 }

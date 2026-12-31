@@ -255,6 +255,7 @@ impl VideoAdapter {
             VideoError::DeviceBlocked => "device blocked after repeated helper failures, retry in Settings".into(),
             VideoError::CachedUnsupported => "recent probe refused the same settings (Unsupported)".into(),
             VideoError::CachedTimeout => "recent probe timed out with the same settings, retry in Settings".into(),
+            VideoError::ProbeDenied => "video probe denied by operator policy".into(),
             VideoError::Helper(_) => "blocked, stopped or invalid reply".into(),
             VideoError::Request(_) => "could not start or reserve exchange space".into(),
         };
@@ -673,7 +674,11 @@ impl VideoHelperEncoder {
         let requirement = self.requirement.check(job.uses_hardware_api(), job.on_hardware()).map_err(|why| HardwareRefusal::Declined(why.into()))?;
         job.description.push_str(requirement);
         if adapter.calibration.is_some() {
-            job.description.push_str(", automatic selection with installed BD-rate calibration");
+            job.description.push_str(if self.requirement.allows_fallback() {
+                ", automatic selection with installed BD-rate calibration"
+            } else {
+                ", required installed BD-rate calibration"
+            });
         }
         job.description.push_str(earlier);
         job.helper.dedicate_to_export(job.opened.job);

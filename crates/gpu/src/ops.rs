@@ -3,7 +3,7 @@
 
 use effectcraft_color::{BlendMode, Conversion};
 use effectcraft_geom::{Mat3, Rect};
-use effectcraft_project::MatteKind;
+use effectcraft_project::{HdrMode, MatteKind};
 use effectcraft_raster::Sampling;
 
 use crate::context::{Enc, GpuImage, Params};
@@ -461,7 +461,31 @@ pub(crate) fn curve_id(s: Option<effectcraft_color::ColorSpace>) -> u32 {
 
 /// Colour conversion on straight colour (`render::color::convert`).
 pub fn convert(e: &mut Enc, img: &GpuImage, c: &Conversion) -> GpuImage {
+    convert_with(e, img, c, HdrMode::Clip)
+}
+
+/// `render::color::output_hdr` in one pass: to linear output primaries, the HDR curve, then the
+/// output's encoding. `None` when the two conversions don't meet in linear light (the CPU then
+/// draws the step).
+pub fn output_hdr(e: &mut Enc, img: &GpuImage, to_linear: Option<Conversion>, mode: HdrMode, encode: Conversion) -> Option<GpuImage> {
+    if encode.decode.is_some() || encode.hlg_ootf.is_some() || encode.matrix.is_some() {
+        return None;
+    }
+    let joined = match to_linear {
+        Some(c) if c.encode.is_some() => return None,
+        Some(c) => Conversion { encode: encode.encode, ..c },
+        None => encode,
+    };
+    Some(convert_with(e, img, &joined, mode))
+}
+
+fn convert_with(e: &mut Enc, img: &GpuImage, c: &Conversion, hdr: HdrMode) -> GpuImage {
     let mut p = Params::default();
+    p.u[1][0] = match hdr {
+        HdrMode::Clip => 0,
+        HdrMode::Compand => 1,
+        HdrMode::ToneMap => 2,
+    };
     p.u[0] = [curve_id(c.decode), c.matrix.is_some() as u32, curve_id(c.encode), c.hlg_ootf.is_some() as u32];
     if let Some(m) = c.matrix {
         for i in 0..3 {
