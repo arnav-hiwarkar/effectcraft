@@ -119,6 +119,9 @@ pub struct Renderer<'a> {
     pub gpu_cover_union: bool,
     /// Recheck keyed solid panels over a shape at each CPU export sample.
     animated_panel_cover: bool,
+    /// Draw a precomp that may hide the layers below it first in a CPU export, and leave them out
+    /// once all its pixels turn out opaque.
+    precomp_cover: bool,
     /// Stop drawing at the next layer, effect, shutter sample or adjustment band once the
     /// footage reads are called off ([`FootageSource::called_off`]). The frame is then unfinished:
     /// the caller must discard it. Only for software renders: an accelerator's own caches and the

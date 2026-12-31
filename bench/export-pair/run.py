@@ -93,12 +93,28 @@ def validate_stream(info, geometry, codec, alpha):
     return pix
 
 
-def decode(path, geometry, codec, alpha):
+def decode(path, geometry, codec, alpha, *, silent=False):
+    # A shared audio track can pass both movie-byte and picture comparisons.
+    selection = [] if silent else ["-select_streams", "v:0"]
+    fields = "width,height,pix_fmt,codec_name" + (",codec_type" if silent else "")
     probe = subprocess.check_output([
-        "ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
-        "-show_entries", "stream=width,height,pix_fmt,codec_name", path,
+        "ffprobe", "-v", "error", *selection, "-of", "json",
+        "-show_entries", f"stream={fields}", path,
     ], timeout=90)
-    info, = json.loads(probe)["streams"]
+    streams = json.loads(probe).get("streams")
+    if silent:
+        if not isinstance(streams, list) or not streams:
+            raise ValueError(f"{path.stem}: missing stream inventory")
+        for stream in streams:
+            if not isinstance(stream, dict) or stream.get("codec_type") not in (
+                    "video", "audio", "subtitle", "data", "attachment"):
+                raise ValueError(f"{path.stem}: missing or unknown stream type")
+            if stream["codec_type"] == "audio":
+                raise ValueError(f"{path.stem}: unexpected audio stream")
+        streams = [s for s in streams if s["codec_type"] == "video"][:1]
+        if not streams:
+            raise ValueError(f"{path.stem}: missing video stream")
+    info, = streams
     pix = validate_stream(info, geometry, codec, alpha)
     # Preserve native depth and alpha, and require every decoded frame.
     out = subprocess.check_output([

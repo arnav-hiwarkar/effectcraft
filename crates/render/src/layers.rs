@@ -2,6 +2,7 @@ pub(crate) mod content;
 mod stencil;
 mod style_crop;
 mod unseen;
+pub(super) use unseen::PrecompCover;
 
 use std::cell::RefCell;
 
