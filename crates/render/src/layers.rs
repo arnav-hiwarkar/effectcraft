@@ -2610,13 +2610,13 @@ fn inverse_edge_stripes_match_expanded_coverage_and_trim_before_mixing() {
             if let Some(a) = residual {
                 let i = if x == 0 { w - 1 } else { 0 };
                 let j = if y == 0 { h - 1 } else { 0 };
-                provider.set(i.into(), j.into(), [a; 4]);
+                provider.set(i, j, [a; 4]);
             }
             let mut full = Image::filled(size.0, size.1, [1.0; 4]);
             for j in 0..h {
                 for i in 0..w {
                     let q = provider.get(i.into(), j.into());
-                    full.set((x + i).into(), (y + j).into(), [1.0 - q[3]; 4]);
+                    full.set(x + i, y + j, [1.0 - q[3]; 4]);
                 }
             }
             let expected = Coverage::placed(full, 0, 0).trimmed();

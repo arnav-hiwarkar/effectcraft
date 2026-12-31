@@ -204,11 +204,13 @@ mod tests {
     fn submit(color: &mut Lane, alpha: &mut Option<Lane>, px: &Pixels, k: u64) -> Result<Frame> {
         let (p, a) = match px {
             Pixels::Held420(held) => {
-                let Frame420::Bits8(p) = held.as_ref() else { unreachable!() };
+                let Frame420::Bits8(p) = held.as_ref() else {
+                    return Err(crate::ExportError::Encode("expected 8-bit planes in test fixture".into()));
+                };
                 (p, None)
             }
             Pixels::Vp9Alpha(p, a) => (p, Some(a)),
-            _ => unreachable!(),
+            _ => return Err(crate::ExportError::Encode("unexpected pixel layout in test fixture".into())),
         };
         let c = color.encode(&p.y, &p.u, &p.v)?;
         let matte = a.map(|a| alpha.as_mut().unwrap().encode(a, &[128; 45], &[128; 45]).unwrap());
@@ -252,7 +254,7 @@ mod tests {
         for k in 0..24 {
             if k == 6 {
                 assert_eq!(Arc::strong_count(&source), 1);
-                let Frame420::Bits8(p) = Arc::make_mut(&mut source) else { unreachable!() };
+                let Frame420::Bits8(p) = Arc::make_mut(&mut source) else { panic!("expected 8-bit planes") };
                 p.v[44] = 244;
             }
             let px = Pixels::Held420(Arc::clone(&source));

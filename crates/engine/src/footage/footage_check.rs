@@ -402,7 +402,7 @@ pub(crate) fn run_paths(s: &Session, items: Option<Vec<ItemId>>) -> Vec<String> 
         .into_iter()
         .filter(|j| items.as_ref().is_none_or(|v| v.contains(&j.id)))
         .map(|j| j.footage)
-        .filter(|f| f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && !(f.kind == FootageKind::Sequence && !f.sequence.is_empty()))
+        .filter(|f| f.width == 0 && f.height == 0 && f.kind != FootageKind::Audio && (f.kind != FootageKind::Sequence || f.sequence.is_empty()))
         .filter(|f| s.stored_paths.check(f).is_ok() && s.stored_paths.exists(s.services.as_ref(), &f.path))
         .map(|f| f.path)
         .collect()

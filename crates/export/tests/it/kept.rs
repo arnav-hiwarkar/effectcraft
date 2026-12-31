@@ -48,7 +48,7 @@ fn project(dir: &Path) -> (Project, ItemId) {
     write_tone(&dir.join("tone.wav"), FRAMES as f64 / 10.0);
     picture(dir, 40);
     for name in ["tone.wav", "back.png"] {
-        let f = effectcraft_media::probe(&dir.join(name)).unwrap();
+        let f = effectcraft_media::probe(dir.join(name)).unwrap();
         let size = (f.width, f.height);
         let item = p.add_item(name, Label::SeaFoam, None, ItemKind::Footage(f));
         let l = build::layer(&mut p, &comp, name, LayerSource::Footage { item }, size, None);
@@ -437,7 +437,7 @@ fn h264_groups_that_start_at_a_cut_are_found_again() {
     assert!(run(dir, (&p, comp), &om, Some(&cache)) == (first.0, FRAMES));
     let changed = edited(&p, comp);
     let (part, reused) = run(dir, (&changed, comp), &om, Some(&cache));
-    assert!(reused >= FRAMES - 17 && reused < FRAMES, "{reused}");
+    assert!((FRAMES - 17..FRAMES).contains(&reused), "{reused}");
     same_pictures("cut", dir, &run(dir, (&changed, comp), &om, None).0[0], &part[0]);
 }
 

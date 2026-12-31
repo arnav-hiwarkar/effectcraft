@@ -917,6 +917,52 @@ mod tests {
         }
     }
 
+    fn mf_session(r: &serde_json::Value) -> Opened {
+        Opened {
+            bridge: Some(serde_json::from_value(r.clone()).unwrap()),
+            job: 1,
+            surface: true,
+            codec_config: vec![],
+            delay: 8,
+            reorder: 0,
+            hardware: true,
+            vt_quality_permille: None,
+        }
+    }
+
+    fn check_compact_mf_readback(params: &EncodeParams, mut receipt: serde_json::Value) {
+        assert!(mf_session(&receipt).confirmed_compact_mf(params).is_none());
+        receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
+        assert!(mf_session(&receipt).confirmed_compact_mf(params).is_some());
+        assert!(mf_session(&receipt).confirmed_held_mf(params, 40).is_none());
+        assert!(!mf_session(&receipt).held_mf_surface());
+        let mut held = receipt.clone();
+        held["mf_compact"]["hold_frames"] = json!(40);
+        assert!(mf_session(&held).confirmed_held_mf(params, 40).is_some());
+        assert!(mf_session(&held).held_mf_surface());
+        let planar = Opened { surface: false, ..mf_session(&held) };
+        assert!(!planar.held_mf_surface());
+        assert!(mf_session(&held).confirmed_held_mf(params, 39).is_none());
+        assert!(mf_session(&held).confirmed_compact_mf(params).is_none());
+        assert!(mf_session(&held).confirmed_probe("MF", params, 8).is_none());
+        held["mf_compact"]["hold_frames"] = json!(null);
+        assert!(serde_json::from_value::<super::super::BridgeReceipt>(held).is_err());
+        for malformed in [json!([4, [480, 270]]), json!(null)] {
+            let mut bad = receipt.clone();
+            bad["mf_compact"] = malformed;
+            assert!(serde_json::from_value::<super::super::BridgeReceipt>(bad).is_err());
+        }
+        let mut conflicting = receipt.clone();
+        conflicting["probe_inputs"] = json!(1);
+        assert!(mf_session(&conflicting).confirmed_compact_mf(params).is_none());
+        assert!(mf_session(&receipt).confirmed_probe("MF", params, 8).is_none());
+        for (field, value) in [("inputs", json!(3)), ("readback", json!([478, 270])), ("readback", json!([1918, 1078]))] {
+            let mut stale = receipt.clone();
+            stale["mf_compact"][field] = value;
+            assert!(mf_session(&stale).confirmed_compact_mf(params).is_none());
+        }
+    }
+
     #[test]
     fn reduced_mf_readback_must_match_the_opt_in_and_the_movie_extent() {
         let params = EncodeParams {
@@ -931,22 +977,12 @@ mod tests {
             keyint: 60,
             colour: Colour { primaries: 1, transfer: 1, matrix: 1, range: ColourRange::Limited },
         };
-        let mut receipt = json!({
+        let receipt = json!({
             "job":1,"provider":"mf","profile":"high","bit_depth":8,"probe_frames":11,"d3d11va_verified_frames":3,
             "requested_rate":{"mode":"vbr","average_kbps":4000,"peak_kbps":8000,"buffer_kbits":8000,"driver_readback":false},
             "live_probe":{"kind":"forced_idr","codec":"h264","width":1918,"height":1078,"rate":[30000,1001],"keyint":60,"checked_packets":3}
         });
-        let session = |r: &serde_json::Value| Opened {
-            bridge: Some(serde_json::from_value(r.clone()).unwrap()),
-            job: 1,
-            surface: true,
-            codec_config: vec![],
-            delay: 8,
-            reorder: 0,
-            hardware: true,
-            vt_quality_permille: None,
-        };
-        let mut full = session(&receipt);
+        let mut full = mf_session(&receipt);
         assert!(full.matches_bridge_rate(None, &params, 8));
         assert!(!full.matches_bridge_rate(Some("cbr".as_ref()), &params, 8));
         assert!(full.confirmed_probe("MF", &params, 8).is_some());
@@ -957,7 +993,7 @@ mod tests {
         paired["probe_inputs"] = json!(12);
         paired["live_probe"]["checked_packets"] = json!(4);
         paired["d3d11va_verified_frames"] = json!(4);
-        let reordered = |value: &serde_json::Value| Opened { reorder: 1, ..session(value) };
+        let reordered = |value: &serde_json::Value| Opened { reorder: 1, ..mf_session(value) };
         assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
         paired["b1_probe"] = json!([[0, -1, "AQ=="], [2, 0, "Ag=="], [1, 1, "Aw=="], [3, 2, "BA=="]]);
         let mut opened = reordered(&paired);
@@ -984,36 +1020,7 @@ mod tests {
         assert!(reordered(&paired).matches_bridge_rate(Some("cbr".as_ref()), &params, 8));
         assert!(!reordered(&paired).matches_bridge_rate(None, &params, 8));
         assert!(reordered(&paired).take_mf_b1_probe(&params).is_none());
-        assert!(session(&receipt).confirmed_compact_mf(&params).is_none());
-        receipt["mf_compact"] = json!({"inputs":4,"readback":[480,270]});
-        assert!(session(&receipt).confirmed_compact_mf(&params).is_some());
-        assert!(session(&receipt).confirmed_held_mf(&params, 40).is_none());
-        assert!(!session(&receipt).held_mf_surface());
-        let mut held = receipt.clone();
-        held["mf_compact"]["hold_frames"] = json!(40);
-        assert!(session(&held).confirmed_held_mf(&params, 40).is_some());
-        assert!(session(&held).held_mf_surface());
-        let planar = Opened { surface: false, ..session(&held) };
-        assert!(!planar.held_mf_surface());
-        assert!(session(&held).confirmed_held_mf(&params, 39).is_none());
-        assert!(session(&held).confirmed_compact_mf(&params).is_none());
-        assert!(session(&held).confirmed_probe("MF", &params, 8).is_none());
-        held["mf_compact"]["hold_frames"] = json!(null);
-        assert!(serde_json::from_value::<super::super::BridgeReceipt>(held).is_err());
-        for malformed in [json!([4, [480, 270]]), json!(null)] {
-            let mut bad = receipt.clone();
-            bad["mf_compact"] = malformed;
-            assert!(serde_json::from_value::<super::super::BridgeReceipt>(bad).is_err());
-        }
-        let mut conflicting = receipt.clone();
-        conflicting["probe_inputs"] = json!(1);
-        assert!(session(&conflicting).confirmed_compact_mf(&params).is_none());
-        assert!(session(&receipt).confirmed_probe("MF", &params, 8).is_none());
-        for (field, value) in [("inputs", json!(3)), ("readback", json!([478, 270])), ("readback", json!([1918, 1078]))] {
-            let mut stale = receipt.clone();
-            stale["mf_compact"][field] = value;
-            assert!(session(&stale).confirmed_compact_mf(&params).is_none());
-        }
+        check_compact_mf_readback(&params, receipt);
     }
 
     #[test]

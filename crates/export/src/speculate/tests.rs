@@ -163,15 +163,9 @@ fn trimming_the_only_recorded_occurrence_keeps_an_identical_later_group() {
     assert_eq!(std::fs::read(&path).unwrap(), reference);
 }
 
-#[test]
-fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_handoff() {
+fn lookahead_project(rate: FrameRate) -> (Project, effectcraft_project::ItemId) {
     use effectcraft_project::{Keyframe, LayerSource, Solid, Value, build};
 
-    let _idle = IDLE.lock().unwrap();
-    static POOL: Pool = Pool::new(MOVIE as usize);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("groups.mp4");
-    let rate = FrameRate::FPS_25;
     let mut project = Project::default();
     let mut comp = Comp::new(64, 48, rate, rate.tick_of(5));
     let solid = Solid { width: 8, height: 8, color: [0.0, 1.0, 0.0], pixel_aspect: 1.0 };
@@ -181,127 +175,322 @@ fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_hando
         [(0, 8.0), (4, 56.0)].into_iter().map(|(k, x)| Keyframe::new(rate.tick_of(k), Value::Vec3([x, 24.0, 0.0]))).collect();
     comp.layers.push(card);
     let id = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
-    let mut output = OutputModule::for_format(OutputFormat::Hevc);
-    output.codec.rate_control = RateControlMode::Quality;
-    output.keyframe_interval = 3;
-    output.audio = AudioOutput::Off;
-    let job = || Job {
-        project: &project,
+    (project, id)
+}
+
+fn lookahead_job<'a>(
+    project: &'a Project,
+    id: effectcraft_project::ItemId,
+    settings: &'a RenderSettings,
+    output: &'a OutputModule,
+    path: &'a std::path::Path,
+) -> Job<'a> {
+    Job {
+        project,
         footage: &effectcraft_render::NoFootage,
         expr: None,
         accel: None,
         comp: id,
-        settings: &settings,
-        output: &output,
+        settings,
+        output,
         path: path.to_str().unwrap(),
         sink: None,
         nested_switches: true,
         options: JobOptions { strict_footage: true, ..Default::default() },
+    }
+}
+
+static LOOKAHEAD_POOL: Pool = Pool::new(MOVIE as usize);
+
+struct LookaheadCase {
+    worker: Speculator,
+    project: Project,
+    id: effectcraft_project::ItemId,
+    settings: RenderSettings,
+    output: OutputModule,
+    path: std::path::PathBuf,
+    rate: FrameRate,
+    revision: Revision,
+    partial_frames: u64,
+    partial_reused: u64,
+    sealed_bytes: u64,
+    full_frames: u64,
+}
+
+impl LookaheadCase {
+    fn interrupted_write(&mut self) {
+        let held = LOOKAHEAD_POOL.acquire(&[(Stage::Write, 1)], usize::MAX).unwrap();
+        assert!(
+            !self
+                .worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        assert_eq!(LOOKAHEAD_POOL.receipt().live, held.bytes(Stage::Write));
+        drop(held);
+
+        // Withdraw permission as soon as both entries reach the private index.
+        let mut interrupted = false;
+        let grant = |_| {
+            let cache = SLOT.lock().unwrap().as_ref().and_then(|(owner, _)| owner.upgrade());
+            interrupted |= cache.is_some_and(|c| c.keys(effectcraft_render::disk_cache::Kind::Encoded).len() > 1);
+            !interrupted
+        };
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    grant
+                )
+                .unwrap()
+        );
+        assert!(interrupted && !self.path.exists());
+        assert_eq!(LOOKAHEAD_POOL.receipt().live, 0);
+        let partial = self.worker.export(lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path), &mut |_| true).unwrap();
+        assert_eq!(partial.timing.reused_frames, u64::from(self.output.keyframe_interval));
+        assert!(partial.timing.reused_frames < partial.frames);
+        self.partial_frames = partial.frames;
+        self.partial_reused = partial.timing.reused_frames;
+    }
+
+    fn shorter_and_waste_guard(&mut self) {
+        // A shorter export consumes just the first group. Only the unused
+        // tail should count as waste, even though publication succeeds.
+        let waste = self.worker.receipt().wasted_frames;
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        let short = RenderSettings { time_span: TimeSpan::Custom { start: self.rate.tick_of(0), end: self.rate.tick_of(3) }, ..self.settings.clone() };
+        let clipped = self
+            .worker
+            .export(Job { settings: &short, ..lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path) }, &mut |_| true)
+            .unwrap();
+        assert_eq!(clipped.timing.reused_frames, clipped.frames);
+        assert_eq!(self.worker.receipt().wasted_frames - waste, self.partial_frames - clipped.frames);
+
+        // The unused tail limits the next prediction. The rest must still
+        // export normally, then a fully consumed ticket restores lookahead.
+        let before = self.worker.receipt();
+        self.sealed_bytes = before.last_sealed_bytes;
+        assert_eq!(before.last_unused_frames, before.last_sealed_frames - clipped.frames);
+        assert!(before.last_unused_bytes > before.last_unused_frames && before.last_unused_bytes < before.last_sealed_bytes);
+        crate::export(&lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path), &mut |_| true).unwrap();
+        let fresh = std::fs::read(&self.path).unwrap();
+        self.worker.set_waste_guard(true);
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        assert_eq!(self.worker.receipt().limited_lookaheads, before.limited_lookaheads + 1);
+        assert_eq!(self.worker.receipt().prepared, before.prepared + 1);
+        let guarded = self.worker.export(lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path), &mut |_| true).unwrap();
+        assert_eq!(guarded.timing.reused_frames, clipped.frames);
+        assert_eq!(self.worker.receipt().last_sealed_bytes, before.last_sealed_bytes - before.last_unused_bytes);
+        assert_eq!(self.worker.receipt().last_unused_bytes, 0);
+        assert_eq!(std::fs::read(&self.path).unwrap(), fresh);
+    }
+
+    fn suffix_moved_and_fragment(&mut self) {
+        // Trim away the original first group. The complete tail now starts at
+        // output zero. Its exact action must still match an independent export.
+        let suffix = RenderSettings { time_span: TimeSpan::Custom { start: self.rate.tick_of(3), end: self.rate.tick_of(5) }, ..self.settings.clone() };
+        let cold = crate::export(&Job { settings: &suffix, ..lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path) }, &mut |_| true)
+            .unwrap();
+        let reference = std::fs::read(&self.path).unwrap();
+        let before_tail = self.worker.receipt();
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        let linked = self
+            .worker
+            .export(Job { settings: &suffix, ..lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path) }, &mut |_| true)
+            .unwrap();
+        assert_eq!(linked.timing.reused_frames, cold.frames);
+        assert_eq!(std::fs::read(&self.path).unwrap(), reference);
+        assert_eq!(self.worker.receipt().wasted_frames - before_tail.wasted_frames, self.partial_frames - cold.frames);
+        self.worker.set_waste_guard(false);
+
+        // The tail has the same length at output zero, but the moving card
+        // occupies different positions. A length match cannot authorize it.
+        let head = RenderSettings { time_span: TimeSpan::Custom { start: self.rate.tick_of(0), end: self.rate.tick_of(2) }, ..self.settings.clone() };
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    3,
+                    Plan::ONE,
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        let moved = self
+            .worker
+            .export(Job { settings: &head, ..lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path) }, &mut |_| true)
+            .unwrap();
+        assert_eq!(moved.timing.reused_frames, 0);
+
+        // A strict subrange cannot borrow a prefix of the same sealed entry.
+        let fragment = RenderSettings { time_span: TimeSpan::Custom { start: self.rate.tick_of(3), end: self.rate.tick_of(4) }, ..self.settings.clone() };
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        let miss = self
+            .worker
+            .export(Job { settings: &fragment, ..lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path) }, &mut |_| true)
+            .unwrap();
+        assert_eq!(miss.timing.reused_frames, 0);
+    }
+
+    fn full_and_replace(&mut self) {
+        let prior = self.worker.receipt();
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        let full = self.worker.export(lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path), &mut |_| true).unwrap();
+        assert_eq!(full.timing.reused_frames, full.frames);
+        assert!(full.timing.reused_frames > self.partial_reused);
+        self.full_frames = full.frames;
+        assert_eq!(self.worker.receipt().wasted_frames, prior.wasted_frames);
+        assert_eq!(LOOKAHEAD_POOL.receipt().live, 0);
+
+        // Replacing an unconsumed prediction must charge it before admission.
+        self.worker.set_waste_guard(true);
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        let pending = self.worker.receipt();
+        self.worker.score_next(IdleForecast { hit_per_mille: 500, saved_ms_on_hit: 1, wasted_ms_on_miss: 1 });
+        assert!(
+            !self
+                .worker
+                .prepare(&lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path), 0, self.revision.clone(), false, || panic!(
+                    "refused before sampling"
+                ))
+                .unwrap()
+        );
+        assert_eq!(self.worker.receipt().score_refusals, 1);
+        assert_eq!(self.worker.receipt().abandoned_tickets, pending.abandoned_tickets);
+        assert!(
+            self.worker
+                .try_prepare(
+                    &lookahead_job(&self.project, self.id, &self.settings, &self.output, &self.path),
+                    0,
+                    Plan::ahead(2),
+                    self.revision.clone(),
+                    &LOOKAHEAD_POOL,
+                    |_| true
+                )
+                .unwrap()
+        );
+        assert_eq!(self.worker.receipt().last_unused_frames, self.full_frames);
+        assert_eq!(self.worker.receipt().last_unused_bytes, self.sealed_bytes);
+        assert_eq!(self.worker.receipt().prepared, pending.prepared + 1);
+        assert_eq!(self.worker.receipt().abandoned_tickets, pending.abandoned_tickets + 1);
+        assert_eq!(self.worker.receipt().abandoned_groups, pending.abandoned_groups + 2);
+
+        // Discard the one remaining capture. Its payload alone must limit
+        // the next request even after the frame guard is switched off.
+        self.worker.set_waste_guard(false);
+        self.worker.set_payload_guard(true);
+        assert_eq!(self.worker.admit(Plan::ahead(2)).groups, 1);
+        assert_eq!(self.worker.receipt().last_unused_bytes, self.worker.receipt().last_sealed_bytes);
+    }
+}
+
+#[test]
+fn lookahead_keeps_verified_groups_and_excludes_a_write_interrupted_before_handoff() {
+    let _idle = IDLE.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let rate = FrameRate::FPS_25;
+    let (project, id) = lookahead_project(rate);
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.keyframe_interval = 3;
+    output.audio = AudioOutput::Off;
+    let mut case = LookaheadCase {
+        worker: Speculator::default(),
+        project,
+        id,
+        settings: RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() },
+        output,
+        path: dir.path().join("groups.mp4"),
+        rate,
+        revision: Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 },
+        partial_frames: 0,
+        partial_reused: 0,
+        sealed_bytes: 0,
+        full_frames: 0,
     };
-    let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
-    let mut worker = Speculator::default();
-    let held = POOL.acquire(&[(Stage::Write, 1)], usize::MAX).unwrap();
-    assert!(!worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
-    assert_eq!(POOL.receipt().live, held.bytes(Stage::Write));
-    drop(held);
-
-    // Withdraw permission as soon as both entries reach the private index.
-    let mut interrupted = false;
-    let grant = |_| {
-        let cache = SLOT.lock().unwrap().as_ref().and_then(|(owner, _)| owner.upgrade());
-        interrupted |= cache.is_some_and(|c| c.keys(effectcraft_render::disk_cache::Kind::Encoded).len() > 1);
-        !interrupted
-    };
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, grant).unwrap());
-    assert!(interrupted && !path.exists());
-    assert_eq!(POOL.receipt().live, 0);
-    let partial = worker.export(job(), &mut |_| true).unwrap();
-    assert_eq!(partial.timing.reused_frames, u64::from(output.keyframe_interval));
-    assert!(partial.timing.reused_frames < partial.frames);
-
-    // A shorter export consumes just the first group. Only the unused
-    // tail should count as waste, even though publication succeeds.
-    let waste = worker.receipt().wasted_frames;
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
-    let short = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(3) }, ..settings.clone() };
-    let clipped = worker.export(Job { settings: &short, ..job() }, &mut |_| true).unwrap();
-    assert_eq!(clipped.timing.reused_frames, clipped.frames);
-    assert_eq!(worker.receipt().wasted_frames - waste, partial.frames - clipped.frames);
-
-    // The unused tail limits the next prediction. The rest must still
-    // export normally, then a fully consumed ticket restores lookahead.
-    let before = worker.receipt();
-    assert_eq!(before.last_unused_frames, before.last_sealed_frames - clipped.frames);
-    assert!(before.last_unused_bytes > before.last_unused_frames && before.last_unused_bytes < before.last_sealed_bytes);
-    crate::export(&job(), &mut |_| true).unwrap();
-    let fresh = std::fs::read(&path).unwrap();
-    worker.set_waste_guard(true);
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
-    assert_eq!(worker.receipt().limited_lookaheads, before.limited_lookaheads + 1);
-    assert_eq!(worker.receipt().prepared, before.prepared + 1);
-    let guarded = worker.export(job(), &mut |_| true).unwrap();
-    assert_eq!(guarded.timing.reused_frames, clipped.frames);
-    assert_eq!(worker.receipt().last_sealed_bytes, before.last_sealed_bytes - before.last_unused_bytes);
-    assert_eq!(worker.receipt().last_unused_bytes, 0);
-    assert_eq!(std::fs::read(&path).unwrap(), fresh);
-
-    // Trim away the original first group. The complete tail now starts at
-    // output zero. Its exact action must still match an independent export.
-    let suffix = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(5) }, ..settings.clone() };
-    let tail = || Job { settings: &suffix, ..job() };
-    let cold = crate::export(&tail(), &mut |_| true).unwrap();
-    let reference = std::fs::read(&path).unwrap();
-    let before_tail = worker.receipt();
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
-    let linked = worker.export(tail(), &mut |_| true).unwrap();
-    assert_eq!(linked.timing.reused_frames, cold.frames);
-    assert_eq!(std::fs::read(&path).unwrap(), reference);
-    assert_eq!(worker.receipt().wasted_frames - before_tail.wasted_frames, partial.frames - cold.frames);
-    worker.set_waste_guard(false);
-
-    // The tail has the same length at output zero, but the moving card
-    // occupies different positions. A length match cannot authorize it.
-    let head = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(0), end: rate.tick_of(2) }, ..settings.clone() };
-    assert!(worker.try_prepare(&job(), 3, Plan::ONE, revision.clone(), &POOL, |_| true).unwrap());
-    let moved = worker.export(Job { settings: &head, ..job() }, &mut |_| true).unwrap();
-    assert_eq!(moved.timing.reused_frames, 0);
-
-    // A strict subrange cannot borrow a prefix of the same sealed entry.
-    let fragment = RenderSettings { time_span: TimeSpan::Custom { start: rate.tick_of(3), end: rate.tick_of(4) }, ..settings.clone() };
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
-    let miss = worker.export(Job { settings: &fragment, ..job() }, &mut |_| true).unwrap();
-    assert_eq!(miss.timing.reused_frames, 0);
-
-    let prior = worker.receipt();
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
-    let full = worker.export(job(), &mut |_| true).unwrap();
-    assert_eq!(full.timing.reused_frames, full.frames);
-    assert!(full.timing.reused_frames > partial.timing.reused_frames);
-    assert_eq!(worker.receipt().wasted_frames, prior.wasted_frames);
-    assert_eq!(POOL.receipt().live, 0);
-
-    // Replacing an unconsumed prediction must charge it before admission.
-    worker.set_waste_guard(true);
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision.clone(), &POOL, |_| true).unwrap());
-    let pending = worker.receipt();
-    worker.score_next(IdleForecast { hit_per_mille: 500, saved_ms_on_hit: 1, wasted_ms_on_miss: 1 });
-    assert!(!worker.prepare(&job(), 0, revision.clone(), false, || panic!("refused before sampling")).unwrap());
-    assert_eq!(worker.receipt().score_refusals, 1);
-    assert_eq!(worker.receipt().abandoned_tickets, pending.abandoned_tickets);
-    assert!(worker.try_prepare(&job(), 0, Plan::ahead(2), revision, &POOL, |_| true).unwrap());
-    assert_eq!(worker.receipt().last_unused_frames, full.frames);
-    assert_eq!(worker.receipt().last_unused_bytes, before.last_sealed_bytes);
-    assert_eq!(worker.receipt().prepared, pending.prepared + 1);
-    assert_eq!(worker.receipt().abandoned_tickets, pending.abandoned_tickets + 1);
-    assert_eq!(worker.receipt().abandoned_groups, pending.abandoned_groups + 2);
-
-    // Discard the one remaining capture. Its payload alone must limit
-    // the next request even after the frame guard is switched off.
-    worker.set_waste_guard(false);
-    worker.set_payload_guard(true);
-    assert_eq!(worker.admit(Plan::ahead(2)).groups, 1);
-    assert_eq!(worker.receipt().last_unused_bytes, worker.receipt().last_sealed_bytes);
+    case.interrupted_write();
+    case.shorter_and_waste_guard();
+    case.suffix_moved_and_fragment();
+    case.full_and_replace();
 }
 
 #[test]

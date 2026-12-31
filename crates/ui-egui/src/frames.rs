@@ -2102,6 +2102,123 @@ impl Frames {
         }
     }
 
+    fn claim_cached(&self, q: &mut Queue, key: FrameKey, urgent: bool, pane: Option<u8>) -> bool {
+        let Ok(mut c) = self.cache.lock() else { return false };
+        let c = &mut *c;
+        if urgent {
+            c.scale = Some(key.scale);
+        }
+        match pane.map(usize::from).and_then(|p| c.panes.get_mut(p).zip(c.landed.get_mut(p))) {
+            Some((slot, landed)) => {
+                // Another frame (not a later revision of it): its earlier revision is no
+                // use to the pane any more.
+                if landed.is_some_and(|l| !l.same_frame(&key)) {
+                    *landed = None;
+                }
+                *slot = Some(key);
+            }
+            // A frame someone else asks for is no side pane's frame any more; one still
+            // rendering lands as theirs (see `finish_key`).
+            None => match c.map.get_mut(&key) {
+                Some(e) => e.pane = false,
+                None => {
+                    if q.running.contains(&key) {
+                        q.claimed.insert(key);
+                    }
+                }
+            },
+        }
+        c.map.contains_key(&key)
+    }
+
+    fn playback_refused(&self, q: &Queue, key: &FrameKey, want: Want) -> bool {
+        if want != Want::Playback {
+            return true;
+        }
+        let refusal = if !self.playback_reserve {
+            Some("disabled")
+        } else if !q.playhead.is_some_and(|p| p.reaches(key)) {
+            Some("outside playback")
+        } else if self.remote.is_some() || q.lanes == 0 {
+            Some("no local lane")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            log::trace!("export playback frame={} refused={reason}", key.frame);
+            return true;
+        }
+        false
+    }
+
+    fn supersede_for_viewer(&self, q: &mut Queue, inf: &mut HashSet<FrameKey>, key: FrameKey, seek_epoch: u64) {
+        // Only the newest viewer frame is urgent. The comp's earlier viewer frames that
+        // haven't started are dropped (scrubbing: rendering every frame the pointer passed
+        // would hold the workers the frame under it needs); frames already rendering finish
+        // into the cache. During edits the viewer advances through compatible completed
+        // revisions; scrubbing holds its last frame until the requested time is in (#284).
+        // Other comps' viewer frames become prefetch (queued ones are dropped with
+        // Only Cache Active Composition on).
+        // With only the active comp caching, the active comp's viewer frame drops another
+        // comp's viewer frame still queued (the tab the viewer left): it would only render
+        // later as inactive prefetch.
+        let suspended = q.background_suspended;
+        let only_active = q.only_cache_active_comp && q.active_comp == Some(key.comp);
+        q.jobs.retain(|j| {
+            let superseded = j.key != key && ((j.urgent && (j.key.comp == key.comp || only_active)) || suspended);
+            if superseded {
+                inf.remove(&j.key);
+            }
+            !superseded
+        });
+        for j in q.jobs.iter_mut() {
+            j.urgent = j.key == key;
+            if j.key == key {
+                // FrameKey equality ignores revision: a queued job promoted
+                // after a same-content edit must publish as the new revision,
+                // not be freshness-rejected with no replacement queued.
+                if self.preview_policy {
+                    j.key.revision = key.revision;
+                }
+                j.seek_epoch = seek_epoch;
+                // The viewer waits for it now: it is no longer background work.
+                j.background = false;
+            }
+        }
+        // The comp's viewer frames of other times that are rendering are called off too: a
+        // movie seeking for each of them held the decoder the frame under the pointer
+        // waited for, so it came seconds after the pointer stopped (#329). Another revision
+        // of the same frame (a live edit) finishes, as the viewer shows it meanwhile.
+        for r in &mut q.running_cancels {
+            if r.key == key {
+                // Already rendering as background work: keep it from being called off as
+                // such. Prefetch stays prefetch: the viewer asks for the frame under the
+                // sound during playback, and an urgent record would be called off when the
+                // shown frame moves on, throwing the look-ahead render away. A record
+                // already called off (its comp was inactive) is not reused: the request
+                // queues a replacement once it finishes (see below).
+                if r.background && (r.remote || !r.cancel.load(Ordering::Relaxed)) {
+                    r.urgent = true;
+                    r.background = false;
+                }
+            } else if r.urgent && r.key.comp == key.comp && r.key.frame != key.frame {
+                r.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        // Pending replacements follow the same rule: only the newest viewer frame is urgent.
+        drop_superseded_requeues(q, inf, key, suspended);
+        for (k, j) in &mut q.requeue {
+            j.urgent = *k == key;
+            if *k == key {
+                if self.preview_policy {
+                    j.key.revision = key.revision;
+                }
+                j.seek_epoch = seek_epoch;
+                j.background = false;
+            }
+        }
+    }
+
     fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) -> Admission {
         let urgent = want == Want::Viewer;
         let pane = match want {
@@ -2122,58 +2239,13 @@ impl Frames {
         let seek_epoch = q.viewer.map_or(0, |v| v.seek_epoch);
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
         // another zoom must not evict the active viewer's frames.
-        let cached = self
-            .cache
-            .lock()
-            .map(|mut c| {
-                let c = &mut *c;
-                if urgent {
-                    c.scale = Some(key.scale);
-                }
-                match pane.map(usize::from).and_then(|p| c.panes.get_mut(p).zip(c.landed.get_mut(p))) {
-                    Some((slot, landed)) => {
-                        // Another frame (not a later revision of it): its earlier revision is no
-                        // use to the pane any more.
-                        if landed.is_some_and(|l| !l.same_frame(&key)) {
-                            *landed = None;
-                        }
-                        *slot = Some(key);
-                    }
-                    // A frame someone else asks for is no side pane's frame any more; one still
-                    // rendering lands as theirs (see `finish_key`).
-                    None => match c.map.get_mut(&key) {
-                        Some(e) => e.pane = false,
-                        None => {
-                            if q.running.contains(&key) {
-                                q.claimed.insert(key);
-                            }
-                        }
-                    },
-                }
-                c.map.contains_key(&key)
-            })
-            .unwrap_or(false);
+        let cached = self.claim_cached(&mut q, key, urgent, pane);
         if cached {
             return Admission::Cached;
         }
         let reserved = q.background_suspended && !urgent;
-        if reserved {
-            if want != Want::Playback {
-                return Admission::Refused;
-            }
-            let refusal = if !self.playback_reserve {
-                Some("disabled")
-            } else if !q.playhead.is_some_and(|p| p.reaches(&key)) {
-                Some("outside playback")
-            } else if self.remote.is_some() || q.lanes == 0 {
-                Some("no local lane")
-            } else {
-                None
-            };
-            if let Some(reason) = refusal {
-                log::trace!("export playback frame={} refused={reason}", key.frame);
-                return Admission::Refused;
-            }
+        if reserved && self.playback_refused(&q, &key, want) {
+            return Admission::Refused;
         }
         let Ok(mut inf) = self.inflight.lock() else { return Admission::Refused };
         // The in-flight set spans queueing through cache publication or
@@ -2215,71 +2287,7 @@ impl Frames {
             }
         }
         if urgent {
-            // Only the newest viewer frame is urgent. The comp's earlier viewer frames that
-            // haven't started are dropped (scrubbing: rendering every frame the pointer passed
-            // would hold the workers the frame under it needs); frames already rendering finish
-            // into the cache. During edits the viewer advances through compatible completed
-            // revisions; scrubbing holds its last frame until the requested time is in (#284).
-            // Other comps' viewer frames become prefetch (queued ones are dropped with
-            // Only Cache Active Composition on).
-            // With only the active comp caching, the active comp's viewer frame drops another
-            // comp's viewer frame still queued (the tab the viewer left): it would only render
-            // later as inactive prefetch.
-            let suspended = q.background_suspended;
-            let only_active = q.only_cache_active_comp && q.active_comp == Some(key.comp);
-            q.jobs.retain(|j| {
-                let superseded = j.key != key && ((j.urgent && (j.key.comp == key.comp || only_active)) || suspended);
-                if superseded {
-                    inf.remove(&j.key);
-                }
-                !superseded
-            });
-            for j in q.jobs.iter_mut() {
-                j.urgent = j.key == key;
-                if j.key == key {
-                    // FrameKey equality ignores revision: a queued job promoted
-                    // after a same-content edit must publish as the new revision,
-                    // not be freshness-rejected with no replacement queued.
-                    if self.preview_policy {
-                        j.key.revision = key.revision;
-                    }
-                    j.seek_epoch = seek_epoch;
-                    // The viewer waits for it now: it is no longer background work.
-                    j.background = false;
-                }
-            }
-            // The comp's viewer frames of other times that are rendering are called off too: a
-            // movie seeking for each of them held the decoder the frame under the pointer
-            // waited for, so it came seconds after the pointer stopped (#329). Another revision
-            // of the same frame (a live edit) finishes, as the viewer shows it meanwhile.
-            for r in &mut q.running_cancels {
-                if r.key == key {
-                    // Already rendering as background work: keep it from being called off as
-                    // such. Prefetch stays prefetch: the viewer asks for the frame under the
-                    // sound during playback, and an urgent record would be called off when the
-                    // shown frame moves on, throwing the look-ahead render away. A record
-                    // already called off (its comp was inactive) is not reused: the request
-                    // queues a replacement once it finishes (see below).
-                    if r.background && (r.remote || !r.cancel.load(Ordering::Relaxed)) {
-                        r.urgent = true;
-                        r.background = false;
-                    }
-                } else if r.urgent && r.key.comp == key.comp && r.key.frame != key.frame {
-                    r.cancel.store(true, Ordering::Relaxed);
-                }
-            }
-            // Pending replacements follow the same rule: only the newest viewer frame is urgent.
-            drop_superseded_requeues(&mut q, &mut inf, key, suspended);
-            for (k, j) in &mut q.requeue {
-                j.urgent = *k == key;
-                if *k == key {
-                    if self.preview_policy {
-                        j.key.revision = key.revision;
-                    }
-                    j.seek_epoch = seek_epoch;
-                    j.background = false;
-                }
-            }
+            self.supersede_for_viewer(&mut q, &mut inf, key, seek_epoch);
         }
         let make_job =
             |seq| Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, pane, seq, seek_epoch, cancel: Arc::default() };

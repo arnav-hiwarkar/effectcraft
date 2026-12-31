@@ -4,7 +4,12 @@ use effectcraft_helper_host::video::wire::ErrorCode;
 use effectcraft_project::render_queue::RenderSettings;
 use effectcraft_project::{Comp, FootageKind, ItemKind, LayerSource, Project};
 
-use super::*;
+#[cfg(target_os = "linux")]
+use super::software;
+use super::{
+    AtomicBool, Duration, ExportJob, HardwareCodec, HardwareJob, HardwareRefusal, HardwareRequest, HardwareVideo, Instant, VideoAdapter, VideoError,
+    VideoHelperEncoder,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Launch {

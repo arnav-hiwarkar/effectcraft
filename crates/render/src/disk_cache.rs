@@ -3729,7 +3729,7 @@ mod tests {
         write(&path, b"old");
         let name = path.to_string_lossy().to_string();
         let files: ReadFiles = [ReadFile::new(name.as_str(), FileStamp::native(&name).unwrap())].into_iter().collect();
-        let dc = DiskCache::open(&dir.path().join("cache"), 1 << 30).unwrap();
+        let dc = DiskCache::open(dir.path().join("cache"), 1 << 30).unwrap();
         let unit = EncodedUnit { packets: vec![EncodedPacket { data: vec![7; 30], key: true, offset: 0, after: 1 }] };
         let put = |started| dc.put_encoded(1, unit.clone(), &files, dc.drop_generation(), started);
         assert!(!put(std::time::UNIX_EPOCH), "changed since the export started");

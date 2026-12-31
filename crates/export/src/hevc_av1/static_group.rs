@@ -196,6 +196,7 @@ mod tests {
     use effectcraft_project::render_queue::{CodecProfile, OutputFormat, OutputModule, RateControlMode};
     use effectcraft_time::FrameRate;
 
+    #[allow(clippy::unwrap_used)]
     fn encoder(profile: CodecProfile, keyint: u32, rate: RateControlMode) -> Av1<'static> {
         let mut output = OutputModule::for_format(OutputFormat::Av1);
         output.codec.profile = profile;
@@ -205,6 +206,7 @@ mod tests {
         Av1::new(17, 15, FrameRate::FPS_25, &output, codes).unwrap()
     }
 
+    #[allow(clippy::unwrap_used)]
     fn input(profile: CodecProfile, edit: Option<usize>) -> Pixels {
         let mut p = Planes { y: vec![96u8; 17 * 15], u: vec![110; 9 * 8], v: vec![150; 9 * 8] };
         if let Some(i) = edit {
@@ -321,8 +323,8 @@ mod tests {
         let mut pixels = input(profile, None);
         for i in 0..4 {
             if i == 3 {
-                let Pixels::Held420(frame) = &mut pixels else { unreachable!() };
-                let Frame420::Bits8(p) = Arc::make_mut(frame) else { unreachable!() };
+                let Pixels::Held420(frame) = &mut pixels else { panic!("expected held 4:2:0 pixels") };
+                let Frame420::Bits8(p) = Arc::make_mut(frame) else { panic!("expected 8-bit planes") };
                 p.v.fill(32);
             }
             let a = cached.encode(&pixels, i).unwrap().pop().unwrap();
@@ -330,7 +332,7 @@ mod tests {
             assert_eq!(a.data, b.data);
         }
         assert_eq!(cached.replay.as_ref().unwrap().hits, 1);
-        let Pixels::Held420(frame) = pixels else { unreachable!() };
+        let Pixels::Held420(frame) = pixels else { panic!("expected held 4:2:0 pixels") };
         let serial = Arc::new(Pixels::Yuv420(effectcraft_raster::yuv::Codes420::Eight.into(), (*frame).clone()));
         let observer = Arc::downgrade(&serial);
         for i in 4..7 {
@@ -353,7 +355,7 @@ mod tests {
         let pixels = input(profile, None);
         fresh.encode(&pixels, 0).unwrap();
         let inter = fresh.encode(&pixels, 1).unwrap().pop().unwrap();
-        let Pixels::Held420(frame) = pixels else { unreachable!() };
+        let Pixels::Held420(frame) = pixels else { panic!("expected held 4:2:0 pixels") };
         replay.observe(&frame, &Packet { data: inter.data, keyframe: true });
         assert!(replay.seed.is_none());
     }

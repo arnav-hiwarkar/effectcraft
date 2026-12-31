@@ -479,82 +479,107 @@ fn resident_shadow_highlight_reads_only_the_adjusted_image_for_clipping() {
     }
 }
 
-fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
+struct HistogramRun<'a> {
+    depth: BitDepth,
+    edited: bool,
+    isolated: bool,
+    solid: bool,
+    shadows: bool,
+    before: &'a crate::context::TransferStats,
+    after: &'a crate::context::TransferStats,
+    baseline: &'a crate::placement::PlacementStats,
+    trial: &'a crate::placement::PlacementStats,
+}
+
+fn check_histogram_stats(g: &crate::Gpu, params: &[(&str, Value)], run: HistogramRun<'_>) {
+    let HistogramRun { depth, edited, isolated, solid, shadows, before, after, baseline, trial } = run;
+    // Unquantized footage uses the shared picture path, bypassing upload_buf.
+    if edited || (depth == BitDepth::Bpc32 && !solid) || (shadows && isolated) {
+        assert_eq!(trial, baseline);
+        assert_eq!(after, before);
+    } else if !g.ctx.has_kernel("fxt_point") {
+        assert_eq!(trial.declined_stacks, baseline.declined_stacks);
+        assert_eq!(trial.cpu_callbacks, baseline.cpu_callbacks);
+        assert!(after.readbacks <= before.readbacks);
+    } else if shadows {
+        let clipped = params.iter().any(|(key, v)| matches!(*key, "moreOptions/blackClip" | "moreOptions/whiteClip") && v.as_f64() > 0.0);
+        assert_eq!(before.readbacks, after.readbacks + 1);
+        assert_eq!(after.readbacks, 1 + u64::from(clipped), "final frame plus adjusted texture only when clipped");
+        assert_eq!(trial.readback_stacks, u64::from(clipped));
+        assert_eq!(trial.resident_stacks, u64::from(!clipped));
+        assert_eq!(trial.declined_stacks, 0);
+    } else {
+        assert_eq!(baseline.declined_stacks, u64::from(isolated));
+        assert_eq!(baseline.readback_stacks, u64::from(!isolated));
+        assert_eq!(trial.declined_stacks, 0);
+        assert_eq!(trial.resident_stacks, 1);
+        assert_eq!(trial.stack_readback_bytes, 0);
+        assert!(after.readbacks < before.readbacks);
+    }
+}
+
+fn check_histogram_case(g: &crate::Gpu, id: &str, params: &[(&str, Value)], depth: BitDepth, solid: bool, isolated: bool, edited: bool) {
     use effectcraft_render::{Backend, Renderer};
+    let mut s = Scene::new(depth);
+    let bg = s.solid([0.2, 0.4, 0.6], 97, 61);
+    s.push(bg);
+    let mut layer = if solid { s.solid([0.7, 0.3, 0.1], 71, 45) } else { s.footage(71, 45) };
+    layer.preserve_transparency = isolated;
+    if edited {
+        s.effect(&mut layer, "ec.channel.invert", &[]);
+    }
+    s.effect(&mut layer, id, params);
+    s.push(layer);
+    let render = |flags| {
+        let mut ctx = g.ctx.without_kernel("grade_chain");
+        if let Some((equalize, auto_grade)) = flags {
+            ctx.equalize_input = equalize;
+            ctx.auto_grade_input = auto_grade;
+        }
+        ctx.placement = crate::placement::Placement::from_flags(Some(std::ffi::OsStr::new("1")), None);
+        let device = crate::Gpu::from_context(ctx);
+        let r = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
+        let image = device.render(&r, s.cid, Tick::ZERO).unwrap();
+        (image, device.ctx.transfer_stats(), device.ctx.placement_stats().unwrap())
+    };
+    let equalize = id == "ec.color.equalize";
+    let (reference, before, baseline) = render(Some((false, false)));
+    if !edited && !isolated {
+        let (control, transfers, placement) = render(Some((!equalize, equalize)));
+        assert_eq!(control, reference);
+        assert_eq!(transfers, before);
+        assert_eq!(placement, baseline);
+    }
+    let (observed, after, trial) = render(Some((equalize, !equalize)));
+    assert_eq!(observed, reference);
+    let shadows = id == "ec.color.shadowhighlight";
+    if shadows {
+        let cpu = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+        let mut d = super::diff(&cpu, &observed, super::tolerance(depth));
+        d.quantized = depth != BitDepth::Bpc32;
+        check(id, Some(d), 0.0);
+    }
+    // Exercise device creation and context cloning without overriding either switch.
+    if !edited && depth == BitDepth::Bpc16 {
+        let key = if equalize { "EFFECTCRAFT_GPU_EQUALIZE_INPUT" } else { "EFFECTCRAFT_GPU_AUTO_GRADE_INPUT" };
+        let enabled = std::env::var_os(key).is_some_and(|v| v == "1");
+        let (actual, transfers, placement) = render(None);
+        assert_eq!(actual, reference);
+        assert_eq!((&transfers, &placement), if enabled { (&after, &trial) } else { (&before, &baseline) });
+    }
+    check_histogram_stats(
+        g,
+        params,
+        HistogramRun { depth, edited, isolated, solid, shadows, before: &before, after: &after, baseline: &baseline, trial: &trial },
+    );
+}
+
+fn check_histogram_upload(id: &str, params: &[(&str, Value)]) {
     let Some(g) = super::gpu() else { return };
     for (depth, solid) in [(BitDepth::Bpc8, false), (BitDepth::Bpc16, false), (BitDepth::Bpc32, false), (BitDepth::Bpc32, true)] {
         for isolated in [false, true] {
             for edited in [false, true] {
-                let mut s = Scene::new(depth);
-                let bg = s.solid([0.2, 0.4, 0.6], 97, 61);
-                s.push(bg);
-                let mut layer = if solid { s.solid([0.7, 0.3, 0.1], 71, 45) } else { s.footage(71, 45) };
-                layer.preserve_transparency = isolated;
-                if edited {
-                    s.effect(&mut layer, "ec.channel.invert", &[]);
-                }
-                s.effect(&mut layer, id, params);
-                s.push(layer);
-                let render = |flags| {
-                    let mut ctx = g.ctx.without_kernel("grade_chain");
-                    if let Some((equalize, auto_grade)) = flags {
-                        ctx.equalize_input = equalize;
-                        ctx.auto_grade_input = auto_grade;
-                    }
-                    ctx.placement = crate::placement::Placement::from_flags(Some(std::ffi::OsStr::new("1")), None);
-                    let device = crate::Gpu::from_context(ctx);
-                    let r = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Gpu, ..opts() }).with_accel(Some(&device));
-                    let image = device.render(&r, s.cid, Tick::ZERO).unwrap();
-                    (image, device.ctx.transfer_stats(), device.ctx.placement_stats().unwrap())
-                };
-                let equalize = id == "ec.color.equalize";
-                let (reference, before, baseline) = render(Some((false, false)));
-                if !edited && !isolated {
-                    let (control, transfers, placement) = render(Some((!equalize, equalize)));
-                    assert_eq!(control, reference);
-                    assert_eq!(transfers, before);
-                    assert_eq!(placement, baseline);
-                }
-                let (observed, after, trial) = render(Some((equalize, !equalize)));
-                assert_eq!(observed, reference);
-                let shadows = id == "ec.color.shadowhighlight";
-                if shadows {
-                    let cpu = Renderer::new(&s.p, &super::Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
-                    let mut d = super::diff(&cpu, &observed, super::tolerance(depth));
-                    d.quantized = depth != BitDepth::Bpc32;
-                    check(id, Some(d), 0.0);
-                }
-                // Exercise device creation and context cloning without overriding either switch.
-                if !edited && depth == BitDepth::Bpc16 {
-                    let key = if equalize { "EFFECTCRAFT_GPU_EQUALIZE_INPUT" } else { "EFFECTCRAFT_GPU_AUTO_GRADE_INPUT" };
-                    let enabled = std::env::var_os(key).is_some_and(|v| v == "1");
-                    let (actual, transfers, placement) = render(None);
-                    assert_eq!(actual, reference);
-                    assert_eq!((&transfers, &placement), if enabled { (&after, &trial) } else { (&before, &baseline) });
-                }
-                // Unquantized footage uses the shared picture path, bypassing upload_buf.
-                if edited || (depth == BitDepth::Bpc32 && !solid) || (shadows && isolated) {
-                    assert_eq!(trial, baseline);
-                    assert_eq!(after, before);
-                } else if !g.ctx.has_kernel("fxt_point") {
-                    assert_eq!(trial.declined_stacks, baseline.declined_stacks);
-                    assert_eq!(trial.cpu_callbacks, baseline.cpu_callbacks);
-                    assert!(after.readbacks <= before.readbacks);
-                } else if shadows {
-                    let clipped = params.iter().any(|(key, v)| matches!(*key, "moreOptions/blackClip" | "moreOptions/whiteClip") && v.as_f64() > 0.0);
-                    assert_eq!(before.readbacks, after.readbacks + 1);
-                    assert_eq!(after.readbacks, 1 + u64::from(clipped), "final frame plus adjusted texture only when clipped");
-                    assert_eq!(trial.readback_stacks, u64::from(clipped));
-                    assert_eq!(trial.resident_stacks, u64::from(!clipped));
-                    assert_eq!(trial.declined_stacks, 0);
-                } else {
-                    assert_eq!(baseline.declined_stacks, u64::from(isolated));
-                    assert_eq!(baseline.readback_stacks, u64::from(!isolated));
-                    assert_eq!(trial.declined_stacks, 0);
-                    assert_eq!(trial.resident_stacks, 1);
-                    assert_eq!(trial.stack_readback_bytes, 0);
-                    assert!(after.readbacks < before.readbacks);
-                }
+                check_histogram_case(g, id, params, depth, solid, isolated, edited);
             }
         }
     }

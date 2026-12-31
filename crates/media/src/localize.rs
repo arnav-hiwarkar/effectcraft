@@ -555,11 +555,8 @@ fn worker() {
             }
             // (made under an earlier setting: thrown away, unless the folder's adoption took it
             // as the current copy meanwhile)
-            Some((local, _, _)) => {
-                if !st.copies.get(&job).is_some_and(|c| c.local == local) {
-                    gone.push(local);
-                }
-            }
+            Some((local, _, _)) if st.copies.get(&job).is_none_or(|c| c.local != local) => gone.push(local),
+            Some((_, _, _)) => {}
             // (only under the setting it was asked for under: a new one asks again)
             None if st.epoch == epoch => {
                 st.skipped.insert(job);

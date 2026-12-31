@@ -1,11 +1,14 @@
 //! A socket peer with real AV1 packets and all output delayed to drain.
 //! No external encoder required. This exercises host replay, not SVT rate control.
 
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 
 use craft_video::av1::{self, EncoderConfig, decode::Decoder};
 use effectcraft_software::Provider;
 
+use super::super::STALL;
 use super::*;
 
 const Y: [u8; 4096] = [90; 4096];

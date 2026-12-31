@@ -1964,6 +1964,65 @@ fn deadline_reports_a_usable_proxy_on_failure_and_reserves_success_for_delivery(
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn check_video_route(cli: &std::path::Path, root: &std::path::Path, p: &str, helper: &str, mode: &str) {
+    let out = root.join(format!("{mode}.mp4"));
+    let mut args = vec!["render", "--project", p, "--format", "h264", "--audio", "off", "--out", out.to_str().unwrap()];
+    match mode {
+        "implicit" => {}
+        "helper" => args.extend(["--video-helper", helper]),
+        _ => args.extend(["--video-encoder", mode]),
+    }
+    let mut command = Command::new(cli);
+    command
+        .env("CRAFT_FLAGS", "-AI-MCP")
+        .env("EFFECTCRAFT_AUTO_HARDWARE", "1")
+        .env("EFFECTCRAFT_ENCODER_TRACE", "1")
+        .env("EFFECTCRAFT_FALLBACK_HISTORY", "1")
+        .env_remove("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE")
+        .env_remove("EFFECTCRAFT_TESSERA_EVEN_GROUPS");
+    if mode == "hardware" {
+        args.extend(["--video-helper", helper]);
+        let (code, error) = run_json_with(command, &args);
+        assert_eq!(code, 1, "{error}");
+        assert!(error["error"].as_str().unwrap().contains("hardware encoding required"), "{error}");
+        assert!(!out.exists());
+        return;
+    }
+    let (code, result) = run_json_with(command, &args);
+    assert_eq!(code, 0, "{result}");
+    let item = &result["rendered"][0];
+    if mode == "implicit" {
+        assert!(item.is_object() && item.get("encoderOutputs").is_none());
+        assert!(out.metadata().unwrap().len() > 0);
+        return;
+    }
+    if mode != "helper" {
+        assert_eq!(result["requestedVideoEncoder"], mode);
+    }
+    let outputs = item["encoderOutputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1);
+    let output = &outputs[0];
+    assert_eq!(output["module"], 1);
+    assert_eq!(output["segment"], 1);
+    assert_eq!(output["bytes"], out.metadata().unwrap().len());
+    assert_eq!(output["frames"], item["timing"]["frames"]);
+    assert_eq!(output["encoder"], item["timing"]["encoder"]);
+    assert_eq!(output["movie"], item["timing"]["movie"]);
+    let encoder = output["encoder"].as_str().unwrap();
+    assert!(encoder.contains("H.264") && encoder.contains("built-in software"), "{encoder}");
+    assert_eq!(encoder.contains("no valid bundled quality calibration"), mode == "auto", "{mode}: {encoder}");
+    if mode == "helper" {
+        assert_eq!(output["movie"]["choice"], "OpenDeclined");
+        assert_eq!(output["movie"]["encoder_attempt"]["evidence"], "Declined");
+        assert!(output["movie"]["probe"].is_null());
+        return;
+    }
+    assert_eq!(output["movie"]["choice"], "BuiltInDefault");
+    assert!(output["movie"]["encoder_attempt"].is_null());
+    assert!(output["movie"]["probe"].is_null());
+    std::fs::remove_file(out).unwrap();
+}
+
 #[test]
 fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishes() {
     let root = tmp("video-routes");
@@ -2013,62 +2072,7 @@ fn explicit_video_routes_report_delivery_and_forced_probe_failure_never_publishe
     // must fail without publication when hardware is required below.
     let helper = format!("vt-probe={}", root.join("absent-vt-helper").display());
     for mode in ["implicit", "helper", "software", "auto", "hardware"] {
-        let out = root.join(format!("{mode}.mp4"));
-        let mut args = vec!["render", "--project", p, "--format", "h264", "--audio", "off", "--out", out.to_str().unwrap()];
-        match mode {
-            "implicit" => {}
-            "helper" => args.extend(["--video-helper", helper.as_str()]),
-            _ => args.extend(["--video-encoder", mode]),
-        }
-        let mut command = Command::new(&cli);
-        command
-            .env("CRAFT_FLAGS", "-AI-MCP")
-            .env("EFFECTCRAFT_AUTO_HARDWARE", "1")
-            .env("EFFECTCRAFT_ENCODER_TRACE", "1")
-            .env("EFFECTCRAFT_FALLBACK_HISTORY", "1")
-            .env_remove("EFFECTCRAFT_HW_REQUIRE_DEVICE_SURFACE")
-            .env_remove("EFFECTCRAFT_TESSERA_EVEN_GROUPS");
-        if mode == "hardware" {
-            args.extend(["--video-helper", &helper]);
-            let (code, error) = run_json_with(command, &args);
-            assert_eq!(code, 1, "{error}");
-            assert!(error["error"].as_str().unwrap().contains("hardware encoding required"), "{error}");
-            assert!(!out.exists());
-            continue;
-        }
-        let (code, result) = run_json_with(command, &args);
-        assert_eq!(code, 0, "{result}");
-        let item = &result["rendered"][0];
-        if mode == "implicit" {
-            assert!(item.is_object() && item.get("encoderOutputs").is_none());
-            assert!(out.metadata().unwrap().len() > 0);
-            continue;
-        }
-        if mode != "helper" {
-            assert_eq!(result["requestedVideoEncoder"], mode);
-        }
-        let outputs = item["encoderOutputs"].as_array().unwrap();
-        assert_eq!(outputs.len(), 1);
-        let output = &outputs[0];
-        assert_eq!(output["module"], 1);
-        assert_eq!(output["segment"], 1);
-        assert_eq!(output["bytes"], out.metadata().unwrap().len());
-        assert_eq!(output["frames"], item["timing"]["frames"]);
-        assert_eq!(output["encoder"], item["timing"]["encoder"]);
-        assert_eq!(output["movie"], item["timing"]["movie"]);
-        let encoder = output["encoder"].as_str().unwrap();
-        assert!(encoder.contains("H.264") && encoder.contains("built-in software"), "{encoder}");
-        assert_eq!(encoder.contains("no valid bundled quality calibration"), mode == "auto", "{mode}: {encoder}");
-        if mode == "helper" {
-            assert_eq!(output["movie"]["choice"], "OpenDeclined");
-            assert_eq!(output["movie"]["encoder_attempt"]["evidence"], "Declined");
-            assert!(output["movie"]["probe"].is_null());
-            continue;
-        }
-        assert_eq!(output["movie"]["choice"], "BuiltInDefault");
-        assert!(output["movie"]["encoder_attempt"].is_null());
-        assert!(output["movie"]["probe"].is_null());
-        std::fs::remove_file(out).unwrap();
+        check_video_route(&cli, &root, p, &helper, mode);
     }
     std::fs::remove_dir_all(root).unwrap();
 }

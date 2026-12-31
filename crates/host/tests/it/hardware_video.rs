@@ -1410,7 +1410,7 @@ fn live_probe_rejects_false_evidence_and_never_certifies_software_packets_as_har
 #[test]
 fn contradictory_live_claims_block_only_the_offending_device_until_retry() {
     alone("contradictory_live_claims_block_only_the_offending_device_until_retry", None, || {
-        let (dir, path) = earlier();
+        let (_dir, path) = earlier();
         let om = module(OutputFormat::Hevc);
         let run = |candidates| {
             let encoder = VideoHelperEncoder::from_adapters(candidates).expect("probe candidates");

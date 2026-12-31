@@ -144,7 +144,7 @@ mod tests {
         assert_eq!(submitted, [4]);
 
         let failed = || Err::<(), _>(ExportError::Cancelled);
-        let mut future = Box::pin(alongside(failed, std::future::pending::<Result<()>>()));
+        let mut future = std::pin::pin!(alongside(failed, std::future::pending::<Result<()>>()));
         assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(Err(ExportError::Cancelled))));
     }
 }

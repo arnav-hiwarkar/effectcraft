@@ -107,7 +107,8 @@ mod tests {
     fn forward_only_once_and_no_extra_plane_copy() {
         let batch = batch();
         let picture = output::read(batch, &[1, 2, 3, 4, 5, 6][..]).unwrap().frames.pop().unwrap();
-        let mut route = Route { frames: vec![Arc::new(picture.clone()); 4], forward: true, used: 1, ..Route::default() };
+        let frame = Arc::new(picture.clone());
+        let mut route = Route { frames: (0..4).map(|_| Arc::clone(&frame)).collect(), forward: true, used: 1, ..Route::default() };
         assert!(!route.record_hit(0));
         assert!(!route.record_hit(1));
         assert!(route.record_hit(2));

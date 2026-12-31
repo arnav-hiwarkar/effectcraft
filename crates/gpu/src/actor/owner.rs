@@ -48,7 +48,7 @@ struct Owner<'g> {
 }
 
 enum Phase<'g> {
-    Computing(PackedSubmission<'g>),
+    Computing(Box<PackedSubmission<'g>>),
     Mapping(Receiver<Result<Vec<u8>, String>>),
 }
 
@@ -106,7 +106,7 @@ impl<'g> Owner<'g> {
                 if self.source.footage.called_off() {
                     request.credit.cancelled.store(true, Ordering::Release);
                 }
-                pending.push(Pending { request, phase: Phase::Computing(ticket), queue_delay, submitted_after });
+                pending.push(Pending { request, phase: Phase::Computing(Box::new(ticket)), queue_delay, submitted_after });
             }
             Err(error @ (PackedError::Unsupported | PackedError::Busy)) => {
                 // The walk may have flushed a partial command batch before
