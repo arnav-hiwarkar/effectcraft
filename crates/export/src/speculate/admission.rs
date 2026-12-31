@@ -59,6 +59,20 @@ mod tests {
     }
 
     #[test]
+    fn last_tick_overlap_uses_the_full_width_forecast() {
+        let end = Tick(i64::MAX);
+        let last = Tick(i64::MAX - 1);
+        let edit = [(last, end)];
+        let plan = |hit_per_mille| {
+            let forecast = IdleForecast { hit_per_mille, saved_ms_on_hit: u64::MAX, wasted_ms_on_miss: u64::MAX };
+            decide(Tick(i64::MIN)..end, Some(&edit), forecast, u64::MAX, u64::MAX)
+        };
+        assert_eq!(plan(501), Decision::Prepare);
+        assert_eq!(plan(499), Decision::Skip);
+        assert_eq!(decide(end..last, Some(&[]), GOOD, 1, 1), Decision::Skip);
+    }
+
+    #[test]
     fn fresh_work_needs_positive_benefit_and_a_known_cost_within_budget() {
         let fresh = |forecast, cost| decide(Tick(0)..Tick(1), None, forecast, cost, 4);
         assert_eq!(fresh(GOOD, 4), Decision::Prepare);
