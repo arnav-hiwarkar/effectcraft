@@ -9,7 +9,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+linear-working-f16 = ["dep:craft-color"]
+
 [dependencies]
+craft-color = { workspace = true, optional = true }
 effectcraft-time = { workspace = true }
 effectcraft-geom = { workspace = true }
 effectcraft-color = { workspace = true }
