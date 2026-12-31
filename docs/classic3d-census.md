@@ -16,6 +16,10 @@ GPU and Advanced 3D comps write nothing.
 | `world`, `project`, `dof`, `source` | Calls of each stage |
 | `*_ns` | Elapsed time of a stage, summed over threads |
 | `gather_wall_ns`, `composite_wall_ns` | Wall time to prepare the planes, and to shade and blend them |
+| `resident_planes`, `resident_cpu_no_effects`, `resident_cpu_excluded` | Drawn planes whose effect stack could stay on the GPU, those with no effects, and those excluded (collapsed precomp, track-matte source) |
+| `uploads_now`, `readbacks_now` | Plane-buffer transfers on the current CPU-prepared path, in whole buffers |
+| `uploads_resident`, `readbacks_resident` | The same if every eligible plane stayed resident |
+| `bytes_avoided_modelled` | Modelled transfer bytes the resident path would not move (16 bytes per buffer pixel, twice per resident plane); not measured |
 
 Reading it:
 
@@ -28,3 +32,11 @@ Reading it:
 - `project` can be lower than `samples`: repeated poses are already reused.
 - Track mattes that are 3D layers count in the stages, not in `planes`.
 - Lines from frames rendered at the same time interleave and carry no frame number.
+- `camera_repeats` assumes every plane shares the same shutter sample times. Planes with
+  different shutter phases need more distinct camera times than the count allows for, so
+  read it as an upper bound on repeated work, not an exact count.
+- The residency fields are a plan, not a path: nothing stays resident yet. Eligibility is
+  an upper bound — layer styles and per-character 3D text also exclude a plane, and the
+  census cannot see them. Use the eligible share and `bytes_avoided_modelled` to decide
+  whether keeping effect stacks resident is worth building for a project; the finished
+  frame's single readback happens either way and is not counted.

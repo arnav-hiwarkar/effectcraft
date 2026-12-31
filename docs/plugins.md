@@ -205,6 +205,22 @@ failed calls included. Set `EFFECTCRAFT_WASM_IN_PLACE=1` before loading a module
 decode frames directly in guest memory instead of through a host buffer, which halves that
 count. It is off by default, and its effect on render time has not been measured.
 
+### Compiled execution (guarded, not shipped)
+
+No compiled WebAssembly engine ships yet: wasmi renders every frame. Setting
+`EFFECTCRAFT_WASM_COMPILED=verify` or `=fast` before loading a module records the mode a
+future engine would run in and writes one `wasm_compiled ... engine=unavailable
+fallback=interpreter` line per load; it changes no pixels. The policy that engine will be
+held to is already in the tree and unit-tested (`wasm::guarded`): `verify` runs both engines
+on one input snapshot, compares every RGBA float bit (signed zeros and NaN payloads count)
+and returns the interpreter's pixels; `fast` additionally requires an approved module
+(`EFFECTCRAFT_WASM_COMPILED_APPROVED=1` is the diagnostic stand-in for a digest check) and a
+first-frame bit match, after which comparisons are skipped — so a first match cannot
+guarantee equivalence on untested inputs. A compile failure, trap, non-finite output or
+mismatch disables the compiled path for that load, and the interpreter retries from the
+original input. Admitting a compiler dependency (size, licence, sandbox surface) is a
+separate decision; nothing here pre-approves one.
+
 ### The manifest
 
 Every plug-in describes itself with a JSON manifest:

@@ -18,6 +18,7 @@ mod backdrop;
 pub(crate) mod census;
 mod matte;
 mod penumbra;
+mod resident;
 mod shadows;
 
 use census::{Stages, timed};

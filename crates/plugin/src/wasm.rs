@@ -1,6 +1,7 @@
 //! The wasmi-backed [`EffectPlugin`] (WebAssembly ABI v1 and v2, see the crate docs).
 
 mod census;
+pub(crate) mod guarded;
 
 use std::sync::Mutex;
 
@@ -141,6 +142,9 @@ pub struct WasmPlugin {
     pool: Mutex<Vec<Inst>>,
     /// Encode and decode frames directly in guest memory instead of through a host buffer.
     in_place: bool,
+    /// Compiled-engine guard. No compiled engine ships yet, so this only records the mode a
+    /// future engine would run in; wasmi renders every frame either way.
+    compiled: guarded::Guard,
     census: Option<Box<census::Census>>,
 }
 
@@ -172,7 +176,12 @@ impl WasmPlugin {
         let inst = pending.finish(abi)?;
         let census = std::env::var_os("EFFECTCRAFT_WASM_JIT_CENSUS").is_some_and(|v| v == "1").then(|| Box::new(census::Census::new(abi)));
         let in_place = std::env::var_os("EFFECTCRAFT_WASM_IN_PLACE").is_some_and(|v| v == "1");
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), in_place, census })
+        let compiled = guarded::Guard::new(guarded::Mode::from_env(), std::env::var_os("EFFECTCRAFT_WASM_COMPILED_APPROVED").is_some_and(|v| v == "1"));
+        if compiled.mode() != guarded::Mode::Off {
+            // Honest receipt, once per load: the mode was asked for, no engine exists yet.
+            eprintln!("wasm_compiled mode={} approved={} engine=unavailable fallback=interpreter", compiled.mode().name(), u8::from(compiled.approved()));
+        }
+        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), in_place, compiled, census })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.

@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use super::resident::{PlaneFacts, plan};
 use super::{Item, Repeat};
 
 /// Elapsed time and calls of one stage, summed over the threads that ran it.
@@ -109,8 +110,27 @@ impl Shutter {
     }
 }
 
+/// The residency plan of the drawn planes: how many could keep their effect stack on the
+/// GPU, and the transfers that would not move. An upper bound (see `resident`).
+fn residency(items: &[Item]) -> super::resident::Plan {
+    let matte_sources: Vec<_> = items.iter().filter_map(|it| it.layer.track_matte.as_ref().map(|m| m.layer)).collect();
+    let facts: Vec<PlaneFacts> = items
+        .iter()
+        .filter(|it| it.draw)
+        .map(|it| PlaneFacts {
+            has_effects: it.layer.switches.effects && it.layer.effects().is_some_and(|fx| fx.groups().any(|g| g.enabled)),
+            collapsed_precomp: it.layer.switches.collapse,
+            matte_source: matte_sources.contains(&it.layer.id),
+            pixels: u64::from(it.buf.img.width) * u64::from(it.buf.img.height),
+            ..PlaneFacts::default()
+        })
+        .collect();
+    plan(&facts)
+}
+
 /// Write the line of one finished run.
 pub(super) fn emit(stages: &Stages, items: &[Item], casters: usize, lights: usize, gather: Duration, composite: Duration) {
+    let residency = residency(items);
     let Shutter { planes, blurred, still, samples, lookups, sample_px, lookup_px } = Shutter::of(items);
     let [(camera_ns, camera), (world_ns, world), (project_ns, project), (dof_ns, dof), (source_ns, source)] =
         [&stages.camera, &stages.world, &stages.project, &stages.dof, &stages.source].map(Stage::read);
@@ -120,9 +140,19 @@ pub(super) fn emit(stages: &Stages, items: &[Item], casters: usize, lights: usiz
         "classic3d_census planes={planes} blurred={blurred} still={still} samples={samples} lookups={lookups} sample_px={sample_px} \
          lookup_px={lookup_px} casters={casters} lights={lights} camera={camera} camera_repeats={} world={world} project={project} dof={dof} \
          source={source} camera_ns={camera_ns} world_ns={world_ns} project_ns={project_ns} dof_ns={dof_ns} source_ns={source_ns} \
-         gather_wall_ns={} composite_wall_ns={}",
+         gather_wall_ns={} composite_wall_ns={} resident_planes={} resident_cpu_no_effects={} resident_cpu_excluded={} \
+         uploads_now={} readbacks_now={} uploads_resident={} readbacks_resident={} bytes_avoided_modelled={}",
         stages.camera_repeats(),
         gather.as_nanos(),
         composite.as_nanos(),
+        residency.resident,
+        residency.cpu_no_effects,
+        residency.cpu_excluded,
+        residency.uploads_now,
+        residency.readbacks_now,
+        residency.uploads_resident,
+        residency.readbacks_resident,
+        residency.bytes_avoided_modelled,
     );
+    debug_assert_eq!(residency.planes, planes);
 }
