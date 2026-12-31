@@ -1,6 +1,7 @@
 use super::item::{ItemId, LayerId};
-use super::layer::{Layer, LayerSource};
+use super::layer::{Layer, LayerSource, reads_other_frames};
 use super::settings::{Marker, yes};
+use super::swarm_preview::{Counters, SwarmPreviewConfig};
 use super::{Deserialize, FrameRate, Node, Project, PropGroup, Serialize, Tick, essential, styles};
 
 /// The identities of the compositions of one project state.
@@ -444,6 +445,30 @@ impl Comp {
         elsewhere: bool,
         touched: &[LayerId],
     ) -> Option<Vec<(Tick, Tick)>> {
+        self.changed_spans_cfg(o, with_markers, heard, elsewhere, touched, SwarmPreviewConfig::from_env(), &[])
+    }
+
+    /// [`Self::changed_spans`] with an explicit swarm-preview config and
+    /// layers the caller knows an edit reaches over their whole span
+    /// (`extra_reached`: expression layers whose index shifted, computed on
+    /// the unfiltered comp by `dirty.rs`). With the config enabled, a layer
+    /// reorder no longer invalidates every frame (upstream #5764's idea,
+    /// reimplemented): every layer's in/out becomes a cut and the ordered
+    /// active-layer comparison below dirties only the windows where the
+    /// stacking order of active layers actually differs. Expression layers
+    /// and layers whose effects read other times are reached over their
+    /// whole span on a reorder, since they can observe the new order at
+    /// times/indices the window comparison cannot see.
+    pub(crate) fn changed_spans_cfg(
+        &self,
+        o: &Comp,
+        with_markers: bool,
+        heard: &dyn Fn(LayerId) -> bool,
+        elsewhere: bool,
+        touched: &[LayerId],
+        cfg: &SwarmPreviewConfig,
+        extra_reached: &[LayerId],
+    ) -> Option<Vec<(Tick, Tick)>> {
         // An expression that may read outside its own layer: it names another comp, layer,
         // footage, the project or its precomp's source, or its layer's `index` (a layer added or
         // removed above shifts it). Its parent and the layers it picks in an effect are read
@@ -474,7 +499,10 @@ impl Comp {
         let old = o.layer_indices();
         let new_common = self.layers.iter().map(|l| l.id).filter(|id| old.contains_key(id));
         let old_common = o.layers.iter().map(|l| l.id).filter(|id| new.contains_key(id));
-        if new_common.ne(old_common) {
+        let reordered = new_common.ne(old_common);
+        // An environment layer lights the whole comp from wherever it sits:
+        // a reorder can reach any frame, swarm-preview or not.
+        if reordered && (!cfg.enabled || self.layers.iter().chain(&o.layers).any(|l| l.environment || l.environment_background)) {
             return None;
         }
         // Changed, added or removed layers (each from both sides: its old and its new span), and
@@ -484,6 +512,13 @@ impl Comp {
         let mut respanned = Vec::new();
         let mut keyed = Vec::new();
         let mut cuts = Vec::new();
+        if reordered {
+            // Every window between consecutive in/out points has a constant
+            // ordered active set, so the comparison at the end is exact.
+            for l in self.layers.iter().chain(&o.layers) {
+                cuts.extend([l.in_point, l.out_point]);
+            }
+        }
         let from_new = self.layers.iter().map(|l| (l, old.get(&l.id).and_then(|&i| o.layers.get(i))));
         let from_old = o.layers.iter().map(|l| (l, new.get(&l.id).and_then(|&i| self.layers.get(i))));
         for (l, other) in from_new.chain(from_old) {
@@ -515,8 +550,27 @@ impl Comp {
         // The layers the change reaches besides: expressions, then whatever reads a reached layer.
         let both = || self.layers.iter().chain(&o.layers);
         let mut reached: Vec<LayerId> = Vec::new();
-        if !changed.is_empty() || elsewhere || !touched.is_empty() {
+        if !changed.is_empty() || elsewhere || !touched.is_empty() || reordered {
             reached.extend(both().filter(|l| reads_outside(&l.props)).map(|l| l.id));
+        }
+        if cfg.enabled {
+            reached.extend(extra_reached.iter().copied());
+            if reordered {
+                // An expression can look a layer up by number through a
+                // computed name its text does not show, and wiggle()/random()
+                // seed from the layer index: every expression layer is
+                // reached whole. So is a layer whose effects read it at
+                // other times (Echo, time effects): it shows what the
+                // reorder changed at those times.
+                let reads_other = |l: &Layer| {
+                    l.props.group("effects").is_some_and(|e| {
+                        e.children
+                            .iter()
+                            .any(|c| matches!(c, Node::Group(f) if matches!(&f.kind, super::GroupKind::Effect { effect } if reads_other_frames(effect))))
+                    })
+                };
+                reached.extend(both().filter(|l| any_expression(&l.props) || reads_other(l)).map(|l| l.id));
+            }
         }
         // (each pass adds a layer or stops: at most one pass per layer)
         loop {
@@ -543,16 +597,30 @@ impl Comp {
         cuts.sort_unstable();
         cuts.dedup();
         let draws_same = |l: &Layer| (!changed.contains(&l.id) || respanned.contains(&l.id)) && !reached.contains(&l.id);
-        let spans = cuts
+        let mut local = Counters::default();
+        let spans: Vec<(Tick, Tick)> = cuts
             .windows(2)
             .filter_map(|w| {
                 let (&s, &e) = (w.first()?, w.last()?);
-                let active = |c: &Comp| c.layers.iter().filter(|l| l.is_active_at(s)).map(|l| l.id).collect::<Vec<_>>();
-                let same = active(self) == active(o) && self.layers.iter().filter(|l| l.is_active_at(s)).all(draws_same);
+                // Allocation-free ordered comparison (Neon micro: pooled/
+                // zero-alloc hot paths; a reorder adds a window per cut).
+                let active = |c: &Comp| c.layers.iter().filter(move |l| l.is_active_at(s)).map(|l| l.id);
+                let same = active(self).eq(active(o)) && self.layers.iter().filter(|l| l.is_active_at(s)).all(draws_same);
+                if reordered {
+                    if same {
+                        local.reorder_kept_windows += 1;
+                    } else {
+                        local.reorder_dirty_windows += 1;
+                    }
+                }
                 (!same).then(|| (s - before, e + after))
             })
             .chain(keyed.into_iter().map(|(s, e)| (s - before, e + after)))
             .collect();
+        if reordered {
+            local.reorder_full_invalidations_avoided = 1;
+            super::swarm_preview::record(cfg, &local);
+        }
         Some(spans)
     }
 

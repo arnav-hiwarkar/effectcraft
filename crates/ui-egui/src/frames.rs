@@ -36,6 +36,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use effectcraft_engine::project::swarm_preview::{Counters as SwarmCounters, SwarmPreviewConfig};
 use effectcraft_engine::project::{Comp, Heard, ItemId, ItemKind, Node, Project, PropGroup};
 use effectcraft_engine::render::disk_cache::{self, DiskCache};
 use effectcraft_engine::render::reads::{ReadFiles, ReadLog};
@@ -338,6 +339,10 @@ struct Cache {
     /// The frame each side pane of the view layout asked for last (by layout position), until the
     /// pane has drawn it.
     panes: [Option<FrameKey>; 4],
+    /// Last swarm-preview stale-series scan (memory tick, microseconds).
+    swarm_last_scan_us: u64,
+    /// Pooled scratch for stale scans (Neon micro: zero-alloc hot path).
+    swarm_scratch: Vec<((u64, u64, u32, u64, u64), u64)>,
     /// For each position, the newest earlier revision of that frame that has landed: the pane
     /// shows it while the frame it asked for renders (a drag in the active pane).
     landed: [Option<FrameKey>; 4],
@@ -542,6 +547,68 @@ impl Cache {
             }
         }
     }
+    /// Swarm-preview (flag-off, upstream #5150's idea reimplemented):
+    /// release every series whose newest frame is older than the grace
+    /// period and that nothing live touches. Live means: the playing
+    /// preview's series, a frame a side pane waits for, a series in
+    /// `live`, or a content in `inflight_contents` (queued/rendering).
+    /// Disk copies stay, so a released series returns from disk or
+    /// renders again. Throttled to the configured scan interval; returns
+    /// the counters for this scan (all zero when throttled/disabled).
+    fn release_stale(&mut self, now_us: u64, live: &[FrameKey], inflight_contents: &HashSet<u64>, cfg: &SwarmPreviewConfig) -> SwarmCounters {
+        let mut counters = SwarmCounters::default();
+        if !cfg.enabled || now_us.saturating_sub(self.swarm_last_scan_us) < cfg.scan_ms.saturating_mul(1_000) {
+            return counters;
+        }
+        self.swarm_last_scan_us = now_us;
+        // Newest use per series (content, comp, scale, view, opts).
+        let mut newest: HashMap<(u64, u64, u32, u64, u64), u64> = HashMap::new();
+        for (k, c) in &self.map {
+            let slot = newest.entry((k.content, k.comp, k.scale, k.view, k.opts)).or_insert(0);
+            *slot = (*slot).max(c.used);
+        }
+        // Oldest first, so a bounded scan (Neon pipeline: bounded credit,
+        // never stall the foreground) releases the stalest series and
+        // defers the rest to the next scan, counted, never dropped
+        // silently. The playing preview (audio-paced frontier) and
+        // inflight/offline work are protected above the cap.
+        let mut candidates = std::mem::take(&mut self.swarm_scratch);
+        candidates.clear();
+        candidates.extend(newest);
+        candidates.sort_unstable_by_key(|(_, used)| *used);
+        let mut gone: HashSet<(u64, u64, u32, u64, u64)> = HashSet::new();
+        for (series, used) in candidates {
+            let shown = live.iter().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series)
+                || self.playhead.is_some_and(|p| (p.series.content, p.series.comp, p.series.scale, p.series.view, p.series.opts) == series)
+                || self.panes.iter().chain(&self.landed).flatten().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series);
+            let queued = inflight_contents.contains(&series.0);
+            if effectcraft_engine::project::swarm_preview::stale_series_release(used, now_us, shown, queued, cfg) {
+                if cfg.stale_max_per_scan > 0 && gone.len() >= cfg.stale_max_per_scan {
+                    counters.stale_series_deferred += 1;
+                } else {
+                    gone.insert(series);
+                    counters.stale_series_released += 1;
+                }
+            } else {
+                counters.stale_series_kept += 1;
+            }
+        }
+        if !gone.is_empty() {
+            let keys: Vec<FrameKey> =
+                self.map.keys().filter(|k| gone.contains(&(k.content, k.comp, k.scale, k.view, k.opts)) && !self.waited_for(k)).copied().collect();
+            for k in &keys {
+                if let Some(c) = self.map.get(k) {
+                    counters.stale_bytes_released = counters.stale_bytes_released.saturating_add(c.img.bytes() as u64);
+                }
+                self.remove(k);
+            }
+            self.order.retain(|k| self.map.contains_key(k));
+        }
+        candidates.clear();
+        self.swarm_scratch = candidates;
+        counters
+    }
+
     fn evict_to_budget(&mut self) {
         while self.bytes.saturating_sub(self.waited_bytes(false)) > self.budget {
             let Some(old) = self.victim().and_then(|i| self.order.remove(i)) else { break };
@@ -1049,6 +1116,8 @@ impl Frames {
             scale: None,
             panes: [None; 4],
             landed: [None; 4],
+            swarm_last_scan_us: 0,
+            swarm_scratch: Vec::new(),
         }));
         let memory: Arc<dyn effectcraft_engine::render::memory::MemoryHolder> = Arc::new(PreviewMemory(cache.clone()));
         effectcraft_engine::render::memory::Accountant::global().register(&memory);
@@ -1909,10 +1978,41 @@ impl Frames {
         c.evict_gpu();
     }
 
+    /// Swarm-preview stale-series release (flag-off): see
+    /// [`Cache::release_stale`]. Also drops the `keepers` snapshot of an
+    /// identity whose last frame left and nothing is rendering, so the
+    /// project snapshot does not outlive its frames. Lock order matches
+    /// [`Frames::content_of`]: keepers, then inflight, then cache.
+    pub fn release_stale_series(&self, live: &[FrameKey]) -> SwarmCounters {
+        let cfg = SwarmPreviewConfig::from_env();
+        if !cfg.enabled {
+            return SwarmCounters::default();
+        }
+        let now_us = effectcraft_engine::render::memory::tick();
+        let Ok(mut keepers) = self.keepers.lock() else { return SwarmCounters::default() };
+        let inflight_contents: HashSet<u64> = self.inflight.lock().map(|s| s.iter().map(|f| f.content).collect()).unwrap_or_default();
+        let Ok(mut cache) = self.cache.lock() else { return SwarmCounters::default() };
+        let counters = cache.release_stale(now_us, live, &inflight_contents, cfg);
+        if counters.stale_series_released > 0 {
+            let cached: HashSet<u64> = cache.map.keys().map(|f| f.content).collect();
+            keepers.1.retain(|id, _| cached.contains(id) || inflight_contents.contains(id));
+            effectcraft_engine::project::swarm_preview::record(cfg, &counters);
+            if let Some(receipt) = counters.receipt(cfg) {
+                log::info!("swarm-preview stale release: {receipt}");
+            }
+        }
+        counters
+    }
+
     /// Side panes show at layout positions `side` only (this viewer pass): the cache keeps no
     /// frame for any other position. A position the layout hides, the active one, or one of a
     /// viewer no longer drawn would never draw the frame it asked for, so never release it.
     pub fn retain_panes(&self, side: &[usize]) {
+        // Viewer passes are the app's heartbeat: scan for stale series
+        // here (throttled inside, no-op flag-off). Shown frames are
+        // touched on draw and the playhead/panes are protected, so only
+        // series nobody has used for the grace period can leave.
+        self.release_stale_series(&[]);
         let Ok(mut cache) = self.cache.lock() else { return };
         let c = &mut *cache;
         let mut released = false;
