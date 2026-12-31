@@ -110,7 +110,7 @@ impl Picture {
                 file.read_exact_at(raw, offset)?;
                 let same = if plan.bit_depth == 10 {
                     let at = component * 2;
-                    raw.chunks_exact(2)
+                    raw.as_chunks::<2>().0.iter()
                         .zip(part.chunks_exact(2 * lanes))
                         .all(|(src, dst)| u16::from_le_bytes([src[0], src[1]]) == u16::from_le_bytes([dst[at], dst[at + 1]]) >> 6)
                 } else if lanes == 1 {
@@ -164,7 +164,7 @@ impl Picture {
                 for &[lo, hi] in spans {
                     let dst = self.bytes.get_mut(lo as usize..hi as usize).ok_or_else(|| invalid("surface patch exceeds picture"))?;
                     file.read_exact_at(dst, slot.input.offset + u64::from(lo))?;
-                    if plan.bit_depth == 10 && dst.chunks_exact(2).any(|word| word[0] & 0x3f != 0) {
+                    if plan.bit_depth == 10 && dst.as_chunks::<2>().0.iter().any(|word| word[0] & 0x3f != 0) {
                         return Err(invalid("surface patch has nonzero P010LE padding"));
                     }
                 }
@@ -194,7 +194,7 @@ impl Picture {
                 file.read_exact_at(&mut self.bytes, slot.input.offset)?;
                 if layout == Surface::P010le {
                     // Reduce the low bytes across Y and UV without rewriting any samples.
-                    let low = self.bytes.chunks_exact(2).fold(0, |bits, word| bits | word[0]);
+                    let low = self.bytes.as_chunks::<2>().0.iter().fold(0, |bits, word| bits | word[0]);
                     if low & 0x3f != 0 {
                         return Err(invalid("expected high-aligned P010LE samples"));
                     }
@@ -217,16 +217,16 @@ fn p010(word: &[u8]) -> Result<[u8; 2]> {
 fn pack(y: &mut [u8], chroma: &[u8], uv: &mut [u8], ten: bool) -> Result<()> {
     let (u, v) = chroma.split_at(chroma.len() / 2);
     if ten {
-        for word in y.chunks_exact_mut(2) {
+        for word in y.as_chunks_mut::<2>().0.iter_mut() {
             let shifted = p010(word)?;
             word.copy_from_slice(&shifted);
         }
-        for ((dst, u), v) in uv.chunks_exact_mut(4).zip(u.chunks_exact(2)).zip(v.chunks_exact(2)) {
+        for ((dst, u), v) in uv.as_chunks_mut::<4>().0.iter_mut().zip(u.as_chunks::<2>().0.iter()).zip(v.as_chunks::<2>().0.iter()) {
             dst[..2].copy_from_slice(&p010(u)?);
             dst[2..].copy_from_slice(&p010(v)?);
         }
     } else {
-        for ((dst, &u), &v) in uv.chunks_exact_mut(2).zip(u).zip(v) {
+        for ((dst, &u), &v) in uv.as_chunks_mut::<2>().0.iter_mut().zip(u).zip(v) {
             dst.copy_from_slice(&[u, v]);
         }
     }

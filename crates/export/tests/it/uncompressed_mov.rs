@@ -192,7 +192,7 @@ fn moving_alpha_matte_with_shutter_samples_matches_the_png_sequence() {
     let actual = stored_frames(&path, true);
     let expected = reference_frames(&p, cid, &NoFootage, &output, dir.path());
     assert!(expected.windows(2).all(|pair| pair[0] != pair[1]));
-    assert!(expected.iter().any(|f| f.chunks_exact(4).any(|px| (1..255).contains(&px[3]))));
+    assert!(expected.iter().any(|f| f.as_chunks::<4>().0.iter().any(|px| (1..255).contains(&px[3]))));
     assert_eq!(actual, expected);
 }
 

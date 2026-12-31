@@ -97,7 +97,7 @@ fn constant_runs_preserve_both_rows_interior_alpha_edits_and_fractional_dither()
     let mut img = crate::Image::new(320, 5);
     let bg = [1.0, 0.0, 0.0];
     let colours = [[166.0 / 255.0, 168.0 / 255.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4], [0.5, 0.5, 0.5, 1.0], [0.0, 1.0, 0.0, 1.0]];
-    for (row, colour) in img.data.chunks_exact_mut(320).zip(colours) {
+    for (row, colour) in img.data.as_chunks_mut::<320>().0.iter_mut().zip(colours) {
         row.fill(colour);
     }
     // Both endpoints still match. The edit affects only alpha on the lower
@@ -124,7 +124,7 @@ fn flat_uhd_rows_need_less_than_a_tenth_of_the_quantizations_of_edited_rows() {
         calls.into_inner()
     };
     let flat = count(&img);
-    for run in img.data.chunks_exact_mut(128) {
+    for run in img.data.as_chunks_mut::<128>().0.iter_mut() {
         run[83][0] = 1.0;
     }
     assert!(10 * flat < count(&img));

@@ -24,7 +24,7 @@ pub(super) fn paint(bytes: &mut [u8], frame: u64, reorder: bool) {
     let [luma, u, v] = markers.get(frame as usize).copied().unwrap_or([16, 128, 128]);
     let (y, uv) = bytes.split_at_mut(bytes.len() / 3 * 2);
     y.fill(luma);
-    for pair in uv.chunks_exact_mut(2) {
+    for pair in uv.as_chunks_mut::<2>().0.iter_mut() {
         pair.copy_from_slice(&[u, v]);
     }
 }
@@ -162,7 +162,7 @@ mod tests {
         assert!(check(&wrong[..], len, false, false).is_err());
         wrong.copy_within(0..len, len);
         assert!(check(&wrong[..frames.len()], len, false, false).is_err());
-        for pair in frames[len * 2 / 3..len].chunks_exact_mut(2) {
+        for pair in frames[len * 2 / 3..len].as_chunks_mut::<2>().0.iter_mut() {
             pair.swap(0, 1);
         }
         assert!(check(&frames[..], len, false, false).is_err());

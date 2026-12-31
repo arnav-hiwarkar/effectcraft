@@ -222,7 +222,7 @@ mod tests {
                 let gray = image::load_from_memory(&packed)?.into_luma8();
                 assert_eq!(gray.dimensions(), size);
                 assert_eq!(&gray.as_raw()[..2], &[255, 0]);
-                assert!(gray.as_raw().iter().zip(px.chunks_exact(4)).all(|(&v, p)| v == p[0]));
+                assert!(gray.as_raw().iter().zip(px.as_chunks::<4>().0.iter()).all(|(&v, p)| v == p[0]));
             }
             if format == OutputFormat::TargaSequence && channels == Channels::Alpha {
                 let decoded = image::load_from_memory_with_format(&packed, image::ImageFormat::Tga)?.into_luma8();

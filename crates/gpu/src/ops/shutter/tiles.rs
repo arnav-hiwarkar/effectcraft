@@ -129,7 +129,7 @@ mod tests {
         let mut history = vec![Vec::new(); (cols * rows) as usize];
         for (i, pair) in lists.iter().enumerate() {
             for (target, list) in pair.iter().enumerate() {
-                for xy in list.chunks_exact(2) {
+                for xy in list.as_chunks::<2>().0.iter() {
                     let tile = (xy[1] as u32 / SIDE) * cols + xy[0] as u32 / SIDE;
                     history[tile as usize].push((i, target));
                 }

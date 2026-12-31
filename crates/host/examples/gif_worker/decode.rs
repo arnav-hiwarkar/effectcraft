@@ -9,7 +9,7 @@ fn verify_square(pixels: &[u8], frame: usize, divisor: usize) -> Result<(), Stri
     let offset = frame * 68 / divisor;
     let left = 8 / divisor + offset / 15;
     let edge = (offset % 15) as u8 * 17;
-    for (i, rgba) in pixels.chunks_exact(4).enumerate() {
+    for (i, rgba) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let x = i % width;
         let red = if !(156 / divisor..204 / divisor).contains(&(i / width)) {
             0
@@ -22,7 +22,7 @@ fn verify_square(pixels: &[u8], frame: usize, divisor: usize) -> Result<(), Stri
         } else {
             0
         };
-        if rgba != [red, 0, 0, 255] {
+        if *rgba != [red, 0, 0, 255] {
             return Err(format!("wrong pixel at scene frame {frame}, x={x}, y={}", i / width));
         }
     }
@@ -74,7 +74,7 @@ mod tests {
             for (i, &delay) in delays.iter().enumerate() {
                 let left = 8.0 + if frozen { 0.0 } else { i as f64 * 544.0 / 120.0 };
                 let mut pixels = vec![0; 640 * 360];
-                for row in pixels.chunks_exact_mut(640).skip(156).take(48) {
+                for row in pixels.as_chunks_mut::<640>().0.iter_mut().skip(156).take(48) {
                     for (x, value) in row.iter_mut().enumerate() {
                         let coverage = (left + 48.0).min(x as f64 + 1.0) - left.max(x as f64);
                         *value = (coverage.max(0.0) * 15.0).round() as u8;

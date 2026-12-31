@@ -183,7 +183,7 @@ fn unpaired_p010_row_averages_only_the_two_real_pixels() -> Result<(), WriteErro
 fn p010_repeated_gradient_keeps_a_sub_byte_edit_on_the_second_row() -> Result<(), WriteError> {
     const W: usize = 1025;
     let mut image = Image::new(W as u32, 3);
-    for row in image.data.chunks_exact_mut(W) {
+    for row in image.data.as_chunks_mut::<W>().0.iter_mut() {
         for (x, p) in row.iter_mut().enumerate() {
             let v = x as f32 / (W - 1) as f32;
             *p = [v, v, v, 1.0];

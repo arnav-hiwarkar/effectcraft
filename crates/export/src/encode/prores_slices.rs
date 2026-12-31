@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn dense_and_short_horizontal_slices_decline() {
         let mut dense = vec![0; ROW_BYTES * HEIGHT * 32];
-        for (id, slice) in dense.chunks_exact_mut(ROW_BYTES * HEIGHT).enumerate() {
+        for (id, slice) in dense.as_chunks_mut::<{ ROW_BYTES * HEIGHT }>().0.iter_mut().enumerate() {
             slice[ROW_BYTES * 15 + 3] = id as u8;
         }
         assert!(column(&dense, WIDTH, 32 * HEIGHT).is_none());

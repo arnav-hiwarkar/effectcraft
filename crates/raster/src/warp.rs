@@ -2134,16 +2134,16 @@ mod tests {
         draw_warps_bytes(&mut got, 160, &later[..3], None);
         draw_warps_bytes(&mut got, 160, &later[3..], None);
         assert!(got.iter().map(|p| crate::expand_u8(*p)).eq(want.data.iter().copied()));
-        for (y, row) in got.chunks_exact(160).enumerate() {
+        for (y, row) in got.as_chunks::<160>().0.iter().enumerate() {
             let mut span = [[0; 4]; 57];
             draw_byte_span_over(&later, y, 39, &mut span);
             assert_eq!(span.as_slice(), &row[39..96]);
         }
         let mut scratch = Vec::new();
-        for (pair, expected) in got.chunks_exact(320).enumerate() {
+        for (pair, expected) in got.as_chunks::<320>().0.iter().enumerate() {
             let cols = draw_byte_pair(&later, pair * 2, &mut scratch);
             let mut pair_pixels = [[0; 4]; 320];
-            for (dst, src) in pair_pixels.chunks_exact_mut(160).zip(scratch.chunks_exact(cols.len().max(1))) {
+            for (dst, src) in pair_pixels.as_chunks_mut::<160>().0.iter_mut().zip(scratch.chunks_exact(cols.len().max(1))) {
                 dst[cols.clone()].copy_from_slice(src);
             }
             assert_eq!(pair_pixels.as_slice(), expected);
@@ -2179,7 +2179,7 @@ mod tests {
             for populated in [false, true] {
                 let mut base = vec![fill; 512 * 319];
                 if populated {
-                    for row in base.chunks_exact_mut(512) {
+                    for row in base.as_chunks_mut::<512>().0.iter_mut() {
                         row[103][1] += 1;
                     }
                 }
@@ -2193,7 +2193,7 @@ mod tests {
                 // The synthetic last row is clear padding for the odd canvas.
                 base.resize(512 * 320, fill);
                 expected.resize(512 * 320, fill);
-                for (i, pair) in base.chunks_exact(1024).enumerate().rev() {
+                for (i, pair) in base.as_chunks::<1024>().0.iter().enumerate().rev() {
                     let cols = draw_sparse_byte_pair_over(&layers, 2 * i, pair, fill, &mut scratch);
                     assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
                     assert_eq!(scratch.len(), 2 * cols.len());
@@ -2201,7 +2201,7 @@ mod tests {
                         assert!(!cols.is_empty() && cols.len() * 10 < layers[0].cols.len());
                     }
                     let mut rebuilt = [fill; 1024];
-                    for (dst, row) in rebuilt.chunks_exact_mut(512).zip(scratch.chunks_exact(cols.len().max(1))) {
+                    for (dst, row) in rebuilt.as_chunks_mut::<512>().0.iter_mut().zip(scratch.chunks_exact(cols.len().max(1))) {
                         dst[cols.clone()].copy_from_slice(row);
                     }
                     assert!(rebuilt.as_slice() == &expected[i * 1024..][..1024], "pair {i}, {sampling:?}, base {populated}");
@@ -2232,7 +2232,7 @@ mod tests {
         let mut rebuilt = [[0; 4]; 1028];
         for (cols, pixels) in [(a, left), (b, right)] {
             assert!(pixels.iter().any(|p| p[3] != 0));
-            for (dst, row) in rebuilt.chunks_exact_mut(514).zip(pixels.chunks_exact(cols.len())) {
+            for (dst, row) in rebuilt.as_chunks_mut::<514>().0.iter_mut().zip(pixels.chunks_exact(cols.len())) {
                 dst[cols.clone()].copy_from_slice(row);
             }
         }
@@ -2259,7 +2259,7 @@ mod tests {
             let mut reference = vec![[0; 4]; 514 * 32];
             draw_warps_bytes(&mut reference, 514, &layers, None);
             let mut separated = false;
-            for (pair, expected) in reference.chunks_exact(1028).enumerate() {
+            for (pair, expected) in reference.as_chunks::<1028>().0.iter().enumerate() {
                 let [a, b] = draw_byte_pair_runs(&layers, 2 * pair, 514, &mut scratch);
                 if !b.is_empty() {
                     assert!(a.end < b.start);
@@ -2269,7 +2269,7 @@ mod tests {
                 let mut restored = [[0; 4]; 1028];
                 for (cols, pixels) in [(a, left), (b, right)] {
                     assert_eq!(pixels.len(), 2 * cols.len());
-                    for (dst, row) in restored.chunks_exact_mut(514).zip(pixels.chunks_exact(cols.len().max(1))) {
+                    for (dst, row) in restored.as_chunks_mut::<514>().0.iter_mut().zip(pixels.chunks_exact(cols.len().max(1))) {
                         dst[cols.clone()].copy_from_slice(row);
                     }
                 }
@@ -2299,26 +2299,26 @@ mod tests {
         // The raw interior alternately encloses the warps or lies inside
         // them. Reconstruct in reverse to catch stale scratch on a narrower pair.
         let mut prior = vec![base; 160 * 32];
-        for (i, row) in prior.chunks_exact_mut(160).enumerate() {
+        for (i, row) in prior.as_chunks_mut::<160>().0.iter_mut().enumerate() {
             let x = [36, 116, 64, 67][i % 4];
             row[x][0] += 1;
         }
         let mut expected = prior.clone();
         draw_warps_bytes(&mut expected, 160, &layers, None);
         let mut compact = Vec::new();
-        for (pair, (pixels, expected)) in prior.chunks_exact(320).zip(expected.chunks_exact(320)).enumerate().rev() {
+        for (pair, (pixels, expected)) in prior.as_chunks::<320>().0.iter().zip(expected.as_chunks::<320>().0.iter()).enumerate().rev() {
             let cols = draw_sparse_byte_pair_over(&layers, pair * 2, pixels, base, &mut compact);
             assert_eq!(compact.len(), 2 * cols.len());
             assert!(cols.len() < 160);
             let mut restored = [base; 320];
             if !cols.is_empty() {
-                for (row, src) in restored.chunks_exact_mut(160).zip(compact.chunks_exact(cols.len())) {
+                for (row, src) in restored.as_chunks_mut::<160>().0.iter_mut().zip(compact.chunks_exact(cols.len())) {
                     row[cols.clone()].copy_from_slice(src);
                 }
             }
             assert_eq!(restored.as_slice(), expected);
         }
-        for (y, row) in over.chunks_exact(160).enumerate() {
+        for (y, row) in over.as_chunks::<160>().0.iter().enumerate() {
             for cols in [0..10, 53..79, 77..82, 86..131, 139..160] {
                 let mut span = vec![base; cols.len()];
                 draw_byte_span_over(&layers, y, cols.start, &mut span);
@@ -2326,17 +2326,17 @@ mod tests {
             }
         }
         let mut scratch = Vec::new();
-        for (pair, rows) in over.chunks_exact(320).enumerate() {
+        for (pair, rows) in over.as_chunks::<320>().0.iter().enumerate() {
             let cols = draw_byte_pair_on(&layers, pair * 2, base, &mut scratch);
             let mut rebuilt = [base; 320];
-            for (dst, src) in rebuilt.chunks_exact_mut(160).zip(scratch.chunks_exact(cols.len().max(1))) {
+            for (dst, src) in rebuilt.as_chunks_mut::<160>().0.iter_mut().zip(scratch.chunks_exact(cols.len().max(1))) {
                 dst[cols.clone()].copy_from_slice(src);
             }
             assert_eq!(rebuilt.as_slice(), rows);
         }
         let mut reference = vec![[0; 4]; 160 * 32];
         draw_warps_bytes(&mut reference, 160, &layers, None);
-        for (pair, rows) in reference.chunks_exact(320).enumerate() {
+        for (pair, rows) in reference.as_chunks::<320>().0.iter().enumerate() {
             let cols = draw_byte_pair(&layers, pair * 2, &mut scratch);
             assert_eq!(scratch.len(), 2 * cols.len());
             if cols.is_empty() {
@@ -2345,7 +2345,7 @@ mod tests {
             }
             assert!(cols.start > 0 && cols.end < 160);
             assert!(cols.start.is_multiple_of(2) && cols.end.is_multiple_of(2));
-            for (row, got) in rows.chunks_exact(160).zip(scratch.chunks_exact(cols.len())) {
+            for (row, got) in rows.as_chunks::<160>().0.iter().zip(scratch.chunks_exact(cols.len())) {
                 assert_eq!(got, &row[cols.clone()]);
                 assert!(row[..cols.start].iter().chain(&row[cols.end..]).all(|px| *px == [0; 4]));
             }
@@ -2547,9 +2547,9 @@ mod tests {
         let layers = [*warp];
         let mut bytes = vec![fill; 194 * 96];
         let mut scratch = Vec::new();
-        for (i, pair) in bytes.chunks_exact_mut(388).enumerate().rev() {
+        for (i, pair) in bytes.as_chunks_mut::<388>().0.iter_mut().enumerate().rev() {
             let cols = draw_byte_pair_on(&layers, i * 2, fill, &mut scratch);
-            for (dst, row) in pair.chunks_exact_mut(194).zip(scratch.chunks_exact(cols.len().max(1))) {
+            for (dst, row) in pair.as_chunks_mut::<194>().0.iter_mut().zip(scratch.chunks_exact(cols.len().max(1))) {
                 dst[cols.clone()].copy_from_slice(row);
             }
         }

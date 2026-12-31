@@ -1005,7 +1005,7 @@ mod tests {
         CHILD_MIXES.set(0);
         let mixed = mix_comp(&p, &Dc, None, root, Tick::ZERO, 8000, 8000);
         assert!(mixed[..3200 * 2].iter().all(|&s| s == 0.0));
-        assert!(mixed[3200 * 2..4000 * 2].chunks_exact(2).all(|f| f[0] > 0.0 && f[1] < 0.0));
+        assert!(mixed[3200 * 2..4000 * 2].as_chunks::<2>().0.iter().all(|f| f[0] > 0.0 && f[1] < 0.0));
         assert!(mixed[4000 * 2..].iter().all(|&s| s == 0.0));
         assert_eq!(CHILD_MIXES.get(), 1);
     }

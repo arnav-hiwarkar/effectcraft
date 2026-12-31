@@ -115,7 +115,7 @@ impl Screen<'_> {
         let mut files = BTreeSet::from([Path::new(cpu_path).canonicalize()?]);
         let mut best: Option<Trial> = None;
         let mut trial_us = 0_u64;
-        for point in trials.chunks_exact(3) {
+        for point in trials.as_chunks::<3>().0.iter() {
             let [recipe, micros, path] = point else { return Err("incomplete VT trial".into()) };
             if recipe.is_empty() || !recipes.insert(*recipe) || !files.insert(Path::new(path).canonicalize()?) {
                 return Err("empty or repeated recipe, or reused movie".into());

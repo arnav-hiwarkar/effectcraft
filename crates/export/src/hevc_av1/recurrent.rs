@@ -87,7 +87,7 @@ mod tests {
         let flat = Planes { y: vec![96u16; 2048], u: vec![128; 512], v: vec![128; 512] };
         let candidate = |q: &Planes<u16>| possible([&bytes.y, &bytes.u, &bytes.v], [&q.y, &q.u, &q.v]);
         let mut changed = flat.clone();
-        for row in changed.v.chunks_exact_mut(32).skip(3).take(10) {
+        for row in changed.v.as_chunks_mut::<32>().0.iter_mut().skip(3).take(10) {
             row[4..28].fill(384);
         }
         assert!(!candidate(&changed));

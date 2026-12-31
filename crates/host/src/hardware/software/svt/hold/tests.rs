@@ -65,7 +65,7 @@ fn fav1_static_delivery_stops_commands_after_one_group_and_closes_retry_on_first
     drop(hold);
     let mut commands = Vec::new();
     wire.read_to_end(&mut commands)?;
-    let words: Vec<_> = commands.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+    let words: Vec<_> = commands.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
     assert_eq!(commands.len(), 3 * 28);
     assert_eq!(&words[..7], &[0, 0, 4096, 0, 1024, 0, 1024]);
     assert_eq!(&words[7..14], &[1, 0, 4096, 0, 1024, 0, 1024]);
@@ -102,7 +102,7 @@ fn only_one_group_crosses_the_wire_and_each_copy_decodes_from_its_key() -> io::R
     assert_eq!(commands, (0u32..3).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
     assert_eq!(packets.len(), 9);
     let mut continuous = Decoder::with_threads(1);
-    for (group, samples) in packets.chunks_exact(3).enumerate() {
+    for (group, samples) in packets.as_chunks::<3>().0.iter().enumerate() {
         let mut seek = Decoder::with_threads(1);
         for (i, packet) in samples.iter().enumerate() {
             let time = (group * 3 + i) as i64 * 1001;
