@@ -2,6 +2,8 @@
 //! completed images waiting for conversion or the next batch beside the encoder.
 
 mod governor;
+#[cfg(target_os = "linux")]
+mod strict;
 
 use std::sync::{Mutex, PoisonError};
 
@@ -35,6 +37,10 @@ pub(crate) struct Window<'a> {
     unfunded: Option<credits::Unfunded>,
 }
 
+pub(crate) fn next_group_end(start: u64, total: u64, group: u64) -> Option<u64> {
+    (start < total).then(|| start.saturating_add(group - start % group).min(total))
+}
+
 impl Window<'_> {
     // Prior windows may already exceed this job's ceiling. Only a forced
     // single frame can add excess, and stage credits cannot shrink it further.
@@ -55,7 +61,7 @@ impl Window<'_> {
 
     /// The next boundary after frame `start` ([`Window::ends_group`]); `None` at the end.
     pub fn next_end(&self, start: u64, total: u64) -> Option<u64> {
-        (start < total).then(|| ((start / self.group + 1) * self.group).min(total))
+        next_group_end(start, total, self.group)
     }
 
     /// Last complete mix boundary at or before `end`, including a short final group.
@@ -226,19 +232,24 @@ fn frame_cost<'a>(comp: &Comp, settings: &RenderSettings, output: &'a OutputModu
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn strict_enabled() -> bool {
+    std::env::var_os("EFFECTCRAFT_EXPORT_STRICT_WINDOW").is_some_and(|v| v == "1")
+}
+
 pub(crate) fn vp9_screen_enabled() -> bool {
     !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_VP9_SCREEN").is_some_and(|v| v == "1")
 }
 
-pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
+pub(crate) fn admit(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> crate::Result<Window<'static>> {
     admit_cost(job, comp, total, false)
 }
 
-pub(crate) fn admit_remux(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> Window<'static> {
+pub(crate) fn admit_remux(job: &crate::Cx<'_>, comp: &Comp, total: u64) -> crate::Result<Window<'static>> {
     admit_cost(job, comp, total, true)
 }
 
-fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Window<'static> {
+fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> crate::Result<Window<'static>> {
     let cost = FrameCost { remux, ..frame_cost(comp, job.settings, job.output) };
     let frame = cost.legacy();
     let requested = rayon::current_num_threads().clamp(2, 16) as u64;
@@ -251,8 +262,18 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     } else {
         requested
     };
-    // A system query can start a subprocess. A single frame must run anyway.
-    let free = if requested > 1 && !cost.remux { job.free_memory() } else { None };
+    #[cfg(target_os = "linux")]
+    let strict = strict_enabled();
+    #[cfg(target_os = "linux")]
+    if strict && (!crate::peak::installed() || vp9_screen_enabled()) {
+        return Err(crate::ExportError::Unsupported("Strict export windows require the Linux peak guard and VP9 screen mode disabled".into()));
+    }
+    // Legacy single-frame and remux jobs always progress. Strict jobs
+    // must check available memory even for their smallest reservation.
+    let query = requested > 1 && !cost.remux;
+    #[cfg(target_os = "linux")]
+    let query = query || strict;
+    let free = if query { job.free_memory() } else { None };
     // Free RAM already excludes resident caches. Leave half for their growth
     // and unmeasured allocations. Respect a smaller session budget too.
     let accountant = effectcraft_render::memory::Accountant::global();
@@ -260,7 +281,24 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     let available = free.map_or(crate::CACHE_BUDGET as u64, |n| n / 2);
     let limit = available.min(budget);
     #[cfg(target_os = "linux")]
+    if strict {
+        crate::peak::enforce_at(crate::peak::Checkpoint::Admission)?;
+    }
+    #[cfg(target_os = "linux")]
     let limit = crate::peak::batch_budget(limit);
+    #[cfg(target_os = "linux")]
+    if strict {
+        let session = if budget == usize::MAX as u64 { budget } else { budget.saturating_sub(accountant.total() as u64) };
+        let window = strict::reserve(&RESERVED, &credits::SHARED, &cost, requested, limit.min(session), limit as usize)
+            .ok_or_else(|| crate::ExportError::Unsupported("Strict export window could not reserve a complete frame before dispatch".into()))?;
+        // A reuse holder could have registered between census and grant.
+        // Check again after publishing our window, outside both locks.
+        if budget != usize::MAX as u64 && reserved_bytes() > u128::from(budget.saturating_sub(accountant.total() as u64)) {
+            return Err(crate::ExportError::Unsupported("Strict export window lost session headroom before dispatch".into()));
+        }
+        log::info!(target: "effectcraft_export", "{}: strict reservation {} bytes for {} of {requested} frames", job.options.label, window.bytes, window.frames);
+        return Ok(window);
+    }
     // Retained caches may already own stage credits. Debit only RESERVED,
     // sampling before its lock, and keep the original stage ceiling.
     let flag = (!cfg!(target_arch = "wasm32")).then(|| std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR")).flatten();
@@ -305,7 +343,7 @@ fn admit_cost(job: &crate::Cx<'_>, comp: &Comp, total: u64, remux: bool) -> Wind
     if !cost.remux && window.limited() {
         log::info!(target: "effectcraft_export", "{}: {} of {requested} frames per batch ({frame} estimated bytes/frame, {shared} shared bytes)", job.options.label, window.frames);
     }
-    window
+    Ok(window)
 }
 
 #[cfg(test)]

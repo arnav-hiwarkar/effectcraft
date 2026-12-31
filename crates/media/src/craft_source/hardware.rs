@@ -19,9 +19,10 @@ use craft_media::ByteSource;
 use craft_media::isobmff::{self, Brand, CodecConfig, FragmentedWriter, Mp4File, SampleEntry, Track, TrackConfig, WriteSample, WriterOptions};
 use craft_media_source::{MediaError, Result, cancel::cancelled};
 
-use super::{ISOBMFF_IDENTITY_MATRIX, stats, unescape_rbsp};
+use super::{ISOBMFF_IDENTITY_MATRIX, continuous_edit_mapping, stats, unescape_rbsp};
 
 const INPUT_LIMIT: usize = 16 << 20;
+const FRAGMENT_LIMIT: usize = INPUT_LIMIT + (1 << 20);
 const OUTPUT_LIMIT: usize = 384 << 20;
 const WINDOW_LIMIT: usize = 64 << 20;
 const INITIAL_FRAMES: usize = 16;
@@ -54,8 +55,9 @@ impl Format {
         let v = entry.video.as_ref()?;
         let (width, height) = (u32::from(v.width), u32::from(v.height));
         if file.fragmented
-            || !track.edits.is_empty()
-            || track.edit_offset != 0
+            // ffmpeg writes an edit list even when it presents the whole
+            // track from zero. Any other mapping keeps the software route.
+            || continuous_edit_mapping(track, file.timescale) != Some((0, 0))
             || !regular(track)
             || track.matrix != ISOBMFF_IDENTITY_MATRIX
             || (track.width, track.height) != (width, height)
@@ -166,43 +168,47 @@ fn hevc(c: &isobmff::HevcConfig, w: u32, h: u32) -> Option<bool> {
 
 // One VCL NAL per sample. Exclude configuration changes, auxiliary layers,
 // leading pictures, open GOPs and additional pictures hidden inside one sample.
-fn picture(codec: Codec, mut data: &[u8], sync: bool) -> bool {
-    let mut seen = false;
+// Returns that NAL with its length prefix. Delimiters and prefix SEI may come
+// first (x264 opens every file with one). Neither changes decoded samples, so
+// drop them instead of showing a device metadata nobody has checked.
+fn picture(codec: Codec, mut data: &[u8], sync: bool) -> Option<&[u8]> {
+    let mut coded = None;
     for _ in 0..32 {
         if data.is_empty() {
-            return seen;
+            return coded;
         }
-        let Some((len, tail)) = data.split_first_chunk::<4>() else { return false };
-        let Some((nal, rest)) = tail.split_at_checked(u32::from_be_bytes(*len) as usize) else { return false };
+        let (len, tail) = data.split_first_chunk::<4>()?;
+        let (nal, rest) = tail.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+        let unit = &data[..data.len() - rest.len()];
         data = rest;
         if nal.len() < 3 || nal[0] & 0x80 != 0 || nal.windows(3).any(|b| b == [0, 0, 1]) {
-            return false;
+            return None;
         }
         match codec {
             Codec::Avc => match nal[0] & 31 {
-                9 if !seen => continue,
+                6 | 9 if coded.is_none() => continue,
                 5 if sync && nal[0] & 0x60 != 0 => {}
                 1 if !sync => {}
-                _ => return false,
+                _ => return None,
             },
             Codec::Hevc if nal[0] & 1 == 0 && nal[1] == 1 => match nal[0] >> 1 {
-                35 if !seen => continue,
+                35 | 39 if coded.is_none() => continue,
                 19 | 20 if sync => {}
                 0 | 1 if !sync => {}
-                _ => return false,
+                _ => return None,
             },
-            Codec::Hevc => return false,
+            Codec::Hevc => return None,
         }
         let first = match codec {
             Codec::Avc => nal[1],
             Codec::Hevc => nal[2],
         };
-        if seen || first & 0x80 == 0 {
-            return false;
+        if coded.is_some() || first & 0x80 == 0 {
+            return None;
         }
-        seen = true;
+        coded = Some(unit);
     }
-    false
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -302,10 +308,7 @@ impl Batch {
             }
             let data = file.read_sample(source, index, i).ok()?;
             let is_sync = file.tracks[index].samples[i].is_sync;
-            if !picture(self.format.codec, &data, is_sync) {
-                return None;
-            }
-            each(&data, is_sync)?;
+            each(picture(self.format.codec, &data, is_sync)?, is_sync)?;
         }
         Some(())
     }
@@ -326,7 +329,7 @@ impl Batch {
             Some(())
         })?;
         let data = writer.finish().ok()?.into_inner();
-        (data.len() <= INPUT_LIMIT + (1 << 20)).then_some(data)
+        (data.len() <= FRAGMENT_LIMIT).then_some(data)
     }
 }
 
@@ -466,7 +469,7 @@ impl Route {
             if predict
                 && install.prefetch()
                 && let Some(batch) = self.prediction(format, track, room, slots)
-                && let Some(permit) = process::Permit::acquire()
+                && let Ok(permit) = process::Permit::acquire(batch)
                 && let Some(input) = install.input(batch, file, source, index)
             {
                 self.parked.clear();
@@ -507,7 +510,10 @@ impl Route {
             let Some(batch) = batch.or_else(|| if install.native { self.native_long_seek(format, track, target, room, slots) } else { None }) else {
                 return fallback(self, "no_batch");
             };
-            let Some(permit) = process::Permit::acquire() else { return fallback(self, "permit_busy") };
+            let permit = match process::Permit::acquire(batch) {
+                Ok(permit) => permit,
+                Err(reason) => return fallback(self, reason),
+            };
             let Some(input) = install.input(batch, file, source, index) else {
                 if cancelled() {
                     self.clear();
@@ -558,7 +564,7 @@ impl Route {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, Codec, Format, Transfer, WINDOW_LIMIT, colour, isobmff, picture, regular};
+    use super::{Batch, Codec, Format, Track, Transfer, WINDOW_LIMIT, colour, isobmff, picture, regular};
     use crate::craft_source::tests::generated_h264_movie;
 
     #[test]
@@ -691,13 +697,54 @@ mod tests {
         // Synthetic length-prefixed NAL prefixes, not decodable pictures.
         let avc = [0, 0, 0, 3, 0x41, 0x80, 0x7f];
         let hevc = [0, 0, 0, 3, 21 << 1, 1, 0x80];
-        assert!(picture(Codec::Avc, &avc, false));
-        assert!(!picture(Codec::Avc, &avc, true));
-        assert!(!picture(Codec::Hevc, &hevc, true));
-        assert!(!picture(Codec::Avc, &[avc, avc].concat(), false));
-        assert!(!picture(Codec::Avc, &avc[..6], false));
+        assert_eq!(picture(Codec::Avc, &avc, false), Some(&avc[..]));
+        assert!(picture(Codec::Avc, &avc, true).is_none());
+        assert!(picture(Codec::Hevc, &hevc, true).is_none());
+        assert!(picture(Codec::Avc, &[avc, avc].concat(), false).is_none());
+        assert!(picture(Codec::Avc, &avc[..6], false).is_none());
         assert!(colour(false, [1, 2, 1]));
         assert!(!colour(true, [1, 1, 1]));
         assert!(!colour(false, [1, 16, 1]));
+    }
+
+    #[test]
+    fn only_an_edit_that_presents_the_track_from_zero_is_admitted() {
+        let movie = generated_h264_movie(4, 4, 0);
+        let mut file = isobmff::open(movie.bytes.as_ref()).unwrap();
+        file.tracks[0].entries[0].video.as_mut().unwrap().color = Some(isobmff::ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false });
+        let track = file.tracks[0].clone();
+        assert!(Format::admit(&file, &track).is_some());
+        let whole = isobmff::Edit { segment_duration: 100, media_time: 0, media_rate: 0x0001_0000 };
+        let admitted = |edits: &[isobmff::Edit], edit_offset| {
+            let track = Track { edits: edits.to_vec(), edit_offset, ..track.clone() };
+            Format::admit(&file, &track).is_some()
+        };
+        assert!(admitted(&[whole], 0));
+        let late = isobmff::Edit { media_time: 1, ..whole };
+        let empty = isobmff::Edit { media_time: -1, ..whole };
+        let dwell = isobmff::Edit { media_rate: 0, ..whole };
+        for (edits, offset) in [(&[late][..], -1), (&[empty, whole], 1), (&[dwell], 0), (&[whole, whole], 0), (&[whole], 1)] {
+            assert!(!admitted(edits, offset));
+        }
+    }
+
+    #[test]
+    fn only_metadata_ahead_of_the_picture_is_dropped() {
+        // Synthetic length-prefixed NAL prefixes, not decodable pictures.
+        let cases: [(Codec, &[u8], &[u8], &[u8]); 2] = [
+            (Codec::Avc, &[0, 0, 0, 3, 9, 0x10, 0x80], &[0, 0, 0, 4, 6, 5, 0, 0x80], &[0, 0, 0, 3, 0x65, 0x80, 0x7f]),
+            (Codec::Hevc, &[0, 0, 0, 3, 35 << 1, 1, 0x50], &[0, 0, 0, 4, 39 << 1, 1, 5, 0x80], &[0, 0, 0, 3, 19 << 1, 1, 0x80]),
+        ];
+        for (codec, delimiter, sei, coded) in cases {
+            let unit = [delimiter, sei, sei, coded].concat();
+            assert_eq!(picture(codec, &unit, true), Some(coded));
+            // Metadata cannot stand in for a picture, trail one, hide a
+            // second one or excuse a wrong sync flag or a cut length.
+            assert!(picture(codec, sei, true).is_none());
+            assert!(picture(codec, &[coded, sei].concat(), true).is_none());
+            assert!(picture(codec, &[sei, coded, coded].concat(), true).is_none());
+            assert!(picture(codec, &unit, false).is_none());
+            assert!(picture(codec, &unit[..unit.len() - 1], true).is_none());
+        }
     }
 }

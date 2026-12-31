@@ -527,7 +527,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         loop_filter: true,
     };
     let lossless_alpha = alpha && std::env::var("EFFECTCRAFT_VP9_LOSSLESS_ALPHA").is_ok_and(|v| v == "1");
-    let window = crate::admission::admit(job, comp, st.total);
+    let window = crate::admission::admit(job, comp, st.total)?;
     let can_retain = !cfg!(target_arch = "wasm32") && !window.limited();
     let tracks = vp9::Tracks::new(cfg, alpha, lossless_alpha, can_retain && crate::admission::vp9_screen_enabled());
     let cfg = &tracks.color;

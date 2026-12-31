@@ -56,6 +56,8 @@ use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
 use effectcraft_time::{FrameRate, Tick};
 use filmcraft_codecs::ColorCodes;
 
+#[cfg(feature = "ingest")]
+pub mod ingest;
 mod mpeg_seek;
 mod raw_avi;
 use raw_avi::RawAvi;
@@ -2205,6 +2207,8 @@ impl PacketVideoState {
             cached_bytes: 0,
             last_target: None,
             warm: WarmBlock::default(),
+            #[cfg(feature = "ingest")]
+            require_pts: false,
             bound_preroll: std::env::var("EFFECTCRAFT_BOUND_PREROLL").as_deref() == Ok("1"),
         })
     }
@@ -2255,6 +2259,8 @@ struct PacketVideoState {
     warm: WarmBlock,
     // Opt in at open until tight-budget alternating seeks have whole-job evidence.
     bound_preroll: bool,
+    #[cfg(feature = "ingest")]
+    require_pts: bool,
 }
 
 impl PacketVideoState {
@@ -3338,6 +3344,11 @@ fn push_decoded(
 ) -> Result<()> {
     for vf in frames {
         let picture_draft = vf.draft;
+        #[cfg(feature = "ingest")]
+        if state.require_pts && vf.pts.is_none() {
+            state.failed_pts = Some(target_pts);
+            return Err(MediaError::Decode("ingest picture has no timestamp".into()));
+        }
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
         let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick).inspect_err(|_| {
