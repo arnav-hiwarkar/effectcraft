@@ -90,7 +90,9 @@ Version 1 receipts remain readable, including early ones without counters.
 
 To repeat the check, pass a new output path and both `--calibration-receipt`
 and `--replay-calibration auto-receipt.jsonl`. Only the prior final summary
-is used. Its identity, workload, route counts, choices and movie hashes must
+is used. Duplicate fields at any depth invalidate that summary. Workload
+counts and rates must be JSON integers. Its identity, workload, route
+counts, choices and movie hashes must
 match the pinned evidence and replay protocol before launching. A previous
 speed verdict never qualifies a new run. Use `--measure` for fresh timings.
 
