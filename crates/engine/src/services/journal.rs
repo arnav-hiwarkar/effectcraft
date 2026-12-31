@@ -31,13 +31,30 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 type Hash = [u8; 32];
 const MISSING: Hash = [0; 32];
 
-fn current(path: &str) -> io::Result<Hash> {
+fn current(path: &Path) -> io::Result<Hash> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(MISSING),
         Err(e) => Err(e),
-        Ok(m) if m.is_file() => FsServices.file_fingerprint(path),
+        Ok(m) if m.is_file() => FsServices.file_fingerprint(path.to_str().ok_or(io::ErrorKind::InvalidInput)?),
         Ok(_) => Err(io::Error::other("journal target must be a regular file")),
     }
+}
+
+/// Follow a final-component symlink chain (including a dangling link) so a
+/// write goes through the link to its real target and both names journal
+/// under one record. Relative links resolve against their parent.
+fn resolve(target: &Path) -> io::Result<PathBuf> {
+    let mut path = if target.is_absolute() { target.to_path_buf() } else { std::env::current_dir()?.join(target) };
+    for _ in 0..40 {
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = fs::read_link(&path)?;
+                path = if link.is_absolute() { link } else { path.parent().unwrap_or(Path::new("/")).join(link) };
+            }
+            _ => return Ok(path),
+        }
+    }
+    Err(io::Error::other("too many symbolic links in journal target"))
 }
 
 fn seal(key: &Hash, before: &Hash, after: &Hash) -> Hash {
@@ -58,20 +75,37 @@ fn prepare(record: &Path, key: &Hash, before: &Hash, data: &[u8]) -> io::Result<
     sync_dir(dir)
 }
 
-fn entry(root: &Path, target: &Path) -> io::Result<(PathBuf, PathBuf, Hash)> {
+fn entry(root: &Path, target: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf, Hash)> {
+    let target = resolve(target)?;
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+    // Absolute from here on: a bare filename has no parent for staging.
     let absolute = dir.join(target.file_name().ok_or(io::ErrorKind::InvalidInput)?);
     let key = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
     let record = root.join(format!("v1-{key:x}.redo"));
     if dir.starts_with(root.canonicalize()?) {
         return Err(io::Error::other("cannot publish into the journal directory"));
     }
-    Ok((dir, record, key.into()))
+    Ok((dir, absolute, record, key.into()))
+}
+
+/// The pending record's after-hash, if its header is intact and bound to `key`.
+fn pending_after(record: &Path, key: &Hash) -> Option<Hash> {
+    if !fs::symlink_metadata(record).ok()?.is_file() {
+        return None;
+    }
+    let mut file = File::open(record).ok()?;
+    let (mut before, mut after, mut checksum) = ([0; 32], [0; 32], [0; 32]);
+    file.read_exact(&mut before).ok()?;
+    file.read_exact(&mut after).ok()?;
+    file.read_exact(&mut checksum).ok()?;
+    (checksum == seal(key, &before, &after)).then_some(after)
 }
 
 pub(super) fn publish(root: &Path, path: &str, data: Option<&[u8]>) -> io::Result<bool> {
-    let target = Path::new(path);
-    let (dir, record, key) = entry(root, target)?;
+    let (dir, absolute, record, key) = entry(root, Path::new(path))?;
+    if data.is_none() && !record.try_exists()? {
+        return Ok(false);
+    }
     // Stable across record removal and process death. Never unlink the lock.
     let lock = File::options().create(true).truncate(false).read(true).write(true).open(root.join("publish.lock"))?;
     lock.lock()?;
@@ -81,35 +115,56 @@ pub(super) fn publish(root: &Path, path: &str, data: Option<&[u8]>) -> io::Resul
         sync_dir(root)
     };
     if record.try_exists()? {
-        let retry = data.map(|bytes| Hash::from(Sha256::digest(bytes)));
-        let committed = replay(&record, &key, path, retry)?;
-        finish()?;
-        if retry.is_none_or(|hash| hash == committed) {
-            return Ok(true);
+        match data {
+            // Recovery stays strict: replay only onto the recorded before/after
+            // state, otherwise keep the record and report the conflict.
+            None => {
+                replay(&record, &key, &absolute)?;
+                finish()?;
+                return Ok(true);
+            }
+            // An explicit write holds newer bytes in memory, so it supersedes a
+            // pending record instead of wedging on it forever (crash after
+            // prepare, then the user edits and saves again). The destination is
+            // untouched until the new install, and the new bytes are journalled
+            // before it, so no state is lost by dropping the stale record.
+            Some(bytes) => {
+                let before = current(&absolute)?;
+                let retry: Hash = Sha256::digest(bytes).into();
+                if before == retry && pending_after(&record, &key) == Some(retry) {
+                    // The interrupted rename landed; only cleanup was lost.
+                    finish()?;
+                    return Ok(true);
+                }
+                fs::remove_file(&record)?;
+                sync_dir(root)?;
+                prepare(&record, &key, &before, bytes)?;
+                install(&absolute, before, |out| out.write_all(bytes))?;
+                finish()?;
+                return Ok(true);
+            }
         }
-        // A prior rename succeeded but its cleanup was interrupted. Continue
-        // with the new save only after that commit is durable.
     }
     let Some(bytes) = data else { return Ok(false) };
-    let before = current(path)?;
+    let before = current(&absolute)?;
     prepare(&record, &key, &before, bytes)?;
-    install(path, before, |out| out.write_all(bytes))?;
+    install(&absolute, before, |out| out.write_all(bytes))?;
     finish()?;
     Ok(true)
 }
 
-fn install(path: &str, before: Hash, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    let target = Path::new(path);
+fn install(path: &Path, before: Hash, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     if before == MISSING {
         // A late arrival must win even in the final window before rename.
-        let mut tmp = tempfile::NamedTempFile::new_in(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         write(tmp.as_file_mut())?;
         tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(target)?;
+        tmp.persist_noclobber(path)?;
         return Ok(());
     }
     // Reuse the project writer's permission and group preservation on replacement.
-    config::atomic_write_with(target, &[], |out, _| {
+    config::atomic_write_with(path, &[], |out, _| {
         write(out)?;
         out.sync_all()?;
         if current(path)? != before {
@@ -119,7 +174,7 @@ fn install(path: &str, before: Hash, write: impl FnOnce(&mut File) -> io::Result
     })
 }
 
-fn replay(record: &Path, key: &Hash, path: &str, retry: Option<Hash>) -> io::Result<Hash> {
+fn replay(record: &Path, key: &Hash, path: &Path) -> io::Result<Hash> {
     if !fs::symlink_metadata(record)?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -137,9 +192,6 @@ fn replay(record: &Path, key: &Hash, path: &str, retry: Option<Hash>) -> io::Res
     }
     if found != before {
         return Err(io::Error::other("destination changed since the interrupted write"));
-    }
-    if retry.is_some_and(|hash| hash != after) {
-        return Err(io::Error::other("another write awaits recovery"));
     }
     install(path, before, |out| {
         let mut digest = Sha256::new();
@@ -165,8 +217,8 @@ mod tests {
     use super::*;
 
     fn interrupted(root: &Path, path: &str, bytes: &[u8]) -> PathBuf {
-        let (_, record, key) = entry(root, Path::new(path)).unwrap();
-        prepare(&record, &key, &current(path).unwrap(), bytes).unwrap();
+        let (_, _, record, key) = entry(root, Path::new(path)).unwrap();
+        prepare(&record, &key, &current(Path::new(path)).unwrap(), bytes).unwrap();
         record
     }
 
@@ -216,7 +268,7 @@ mod tests {
         let first = dir.path().join("first.png");
         let other = dir.path().join("other.png");
         let record = interrupted(root, first.to_str().unwrap(), b"first");
-        let (_, wrong, _) = entry(root, &other).unwrap();
+        let (_, _, wrong, _) = entry(root, &other).unwrap();
         fs::copy(&record, &wrong).unwrap();
         assert_eq!(publish(root, other.to_str().unwrap(), None).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!other.exists());
@@ -243,7 +295,7 @@ mod tests {
     fn concurrent_creation_during_staging_wins() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("frame.png");
-        let result = install(target.to_str().unwrap(), MISSING, |out| {
+        let result = install(&target, MISSING, |out| {
             out.write_all(b"staged")?;
             fs::write(&target, b"other")
         });
@@ -252,24 +304,83 @@ mod tests {
     }
 
     #[test]
-    fn pending_export_blocks_unrelated_retry_and_protects_late_arrivals() {
+    fn explicit_retry_supersedes_pending_and_recovery_protects_late_arrivals() {
         let dir = tempfile::tempdir().unwrap();
         let journal = tempfile::tempdir().unwrap();
         let root = journal.path();
         let path = dir.path().join("out.aep");
         let path = path.to_str().unwrap();
         let record = interrupted(root, path, b"export");
-        assert!(publish(root, path, Some(b"different")).is_err());
-        assert!(!Path::new(path).exists());
+        // Crash after prepare must not wedge the next save: newer explicit
+        // bytes supersede the pending record.
+        publish(root, path, Some(b"different")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"different");
+        assert!(!record.exists());
+        let record = interrupted(root, path, b"export");
         fs::write(path, b"other").unwrap();
         assert!(publish(root, path, None).is_err());
         assert_eq!(fs::read(path).unwrap(), b"other");
         assert!(record.exists());
         fs::remove_file(path).unwrap();
+        // Explicit bytes also un-wedge a record whose destination moved on.
         publish(root, path, Some(b"export")).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"export");
         publish(root, path, Some(b"next")).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"next");
         assert!(!record.exists());
+    }
+    #[test]
+    fn explicit_retry_with_damaged_payload_succeeds_from_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.xml");
+        let path = path.to_str().unwrap();
+        fs::write(path, b"prior").unwrap();
+        let record = interrupted(journal.path(), path, b"timeline");
+        let len = record.metadata().unwrap().len();
+        File::options().write(true).open(&record).unwrap().set_len(len - 1).unwrap();
+        publish(journal.path(), path, Some(b"timeline")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"timeline");
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn bare_filename_resolves_to_an_absolute_staging_parent() {
+        let journal = tempfile::tempdir().unwrap();
+        let (dir, absolute, _, _) = entry(journal.path(), Path::new("bare-frame.png")).unwrap();
+        assert!(absolute.is_absolute());
+        assert_eq!(absolute.parent(), Some(dir.as_path()));
+        assert_eq!(absolute.file_name().unwrap(), "bare-frame.png");
+        assert_eq!(dir, std::env::current_dir().unwrap().canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_and_recovery_go_through_a_symlink_to_one_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let root = journal.path();
+        let real = dir.path().join("real.ecproj");
+        let link = dir.path().join("link.ecproj");
+        fs::write(&real, b"saved").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Interrupted save journalled under the real path...
+        let record = interrupted(root, real.to_str().unwrap(), b"recovered");
+        // ...recovers when reopened through the link, which survives.
+        assert!(publish(root, link.to_str().unwrap(), None).unwrap());
+        assert_eq!(fs::read(&real).unwrap(), b"recovered");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(!record.exists());
+        // And a fresh save through the link replaces the target, not the link.
+        publish(root, link.to_str().unwrap(), Some(b"next")).unwrap();
+        assert_eq!(fs::read(&real).unwrap(), b"next");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        // A dangling link creates its target.
+        let dangling = dir.path().join("dangling.ecproj");
+        let created = dir.path().join("created.ecproj");
+        std::os::unix::fs::symlink(&created, &dangling).unwrap();
+        publish(root, dangling.to_str().unwrap(), Some(b"made")).unwrap();
+        assert_eq!(fs::read(&created).unwrap(), b"made");
+        assert!(fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
     }
 }

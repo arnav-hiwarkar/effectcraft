@@ -201,6 +201,13 @@ impl Services for FsServices {
     /// Refuses what isn't a regular file: a project can name `/dev/zero` or a FIFO, and reading
     /// those never ends (#2134).
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        // Reopening a file replays its interrupted journalled save first, so
+        // recovery has a real caller. A conflicting record stays pending and
+        // the current destination is read as-is; disabled journal is a no-op.
+        #[cfg(not(target_arch = "wasm32"))]
+        if journal::root().is_some() {
+            let _ = self.recover_write(path);
+        }
         read_regular_file(path, None)
     }
     /// Checks the size before reserving the buffer, and stops reading a file that grows past
