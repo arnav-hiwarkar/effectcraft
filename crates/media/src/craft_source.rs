@@ -2282,9 +2282,15 @@ impl PacketVideoState {
     fn age_cursor(&mut self, budget: usize) {
         let Some(slot) = self.parked.as_mut() else { return };
         if budget < slot.required_budget || slot.remaining_reads == 0 {
-            self.parked = None;
+            self.drop_parked();
         } else {
             slot.remaining_reads -= 1;
+        }
+    }
+
+    fn drop_parked(&mut self) {
+        if let Some(slot) = self.parked.take() {
+            stats::evicted(slot.cursor.decoded.len() as u64);
         }
     }
 
@@ -2301,7 +2307,6 @@ impl PacketVideoState {
             || track.entries.len() != 1
             || !track.samples[sync].is_sync
             || track.sync_sample_before(last) != active.gop_start_idx
-            || active.emitted_max_pts != Some(track.samples[last].pts)
             || active.draft_change.is_some()
             || active.failed_pts.is_some()
             || active.flushed
@@ -2309,19 +2314,34 @@ impl PacketVideoState {
         {
             return;
         }
-        let Some(picture) = cached_picture(&active.decoded, track.samples[last].pts, false) else { return };
+        let last_pts = track.samples[last].pts;
+        let Some(picture) = cached_picture(&active.decoded, last_pts, false) else { return };
+        // A frame-threaded decoder returns finished pictures in batches, so it
+        // may already have emitted past `last` when that read returns; how far
+        // past depends on worker timing. Those pictures are retained below
+        // (bounded) instead of declining the switch, so the parked cursor can
+        // still resume at `last + 1` from its own cache.
+        if active.emitted_max_pts.is_none_or(|pts| pts < last_pts) {
+            return;
+        }
         // Estimate headroom for the extra codec references from a real frame.
         // Keep one single-threaded decoder and share the movie and sample index.
         let required_budget = picture.frame.byte_size().saturating_mul(64).max(64 << 20);
         if required_budget > budget.min(256 << 20) {
             return;
         }
+        let mut future: Vec<i64> = active.decoded.iter().filter(|c| !c.draft && c.pts > last_pts).map(|c| c.pts).collect();
+        future.sort_unstable();
+        future.dedup();
+        let retain_through = future.get(MAX_WORKERS + 1).copied().or_else(|| future.last().copied());
         let mut incoming = if let Some(slot) = active.parked.take() {
             let cursor = slot.cursor;
+            let target_pts = track.samples[target].pts;
             if cursor.gop_start_idx != sync
                 || cursor.last_target.and_then(|i| i.checked_add(1)) != Some(target)
-                || cursor.emitted_max_pts.is_none_or(|pts| pts >= track.samples[target].pts)
+                || cursor.emitted_max_pts.is_none_or(|pts| pts >= target_pts && cached_picture(&cursor.decoded, target_pts, false).is_none())
             {
+                stats::evicted(cursor.decoded.len() as u64);
                 return;
             }
             cursor
@@ -2340,9 +2360,12 @@ impl PacketVideoState {
             cursor
         };
         active.warm.clear("cursor switch");
-        stats::evicted(active.decoded.len() as u64);
-        active.decoded.clear();
-        active.cached_bytes = 0;
+        // Keep only the bounded run of pictures already emitted past `last`;
+        // the rest of the outgoing cache goes, as before.
+        let old_len = active.decoded.len();
+        active.decoded.retain(|c| !c.draft && c.pts > last_pts && retain_through.is_some_and(|through| c.pts <= through));
+        active.cached_bytes = active.decoded.iter().fold(0usize, |sum, c| sum.saturating_add(c.frame.byte_size()));
+        stats::evicted((old_len - active.decoded.len()) as u64);
         std::mem::swap(active, &mut incoming);
         active.parked = Some(ParkedCursor { cursor: incoming, required_budget, remaining_reads: WARM_FRAMES });
     }
@@ -2363,8 +2386,12 @@ impl PacketVideoState {
     }
 
     fn trim_cache(&mut self, max_frames: usize, max_bytes: usize, target_pts: i64, want_draft: bool) {
-        let frames = self.decoded.len() + self.warm.frames.len();
-        let bytes = self.cached_bytes.saturating_add(self.warm.bytes);
+        // Pictures retained on the parked cursor count against the same
+        // per-source allowance as the active cache.
+        let parked_frames = self.parked.as_ref().map_or(0, |slot| slot.cursor.decoded.len());
+        let parked_bytes = self.parked.as_ref().map_or(0, |slot| slot.cursor.cached_bytes);
+        let frames = self.decoded.len() + self.warm.frames.len() + parked_frames;
+        let bytes = self.cached_bytes.saturating_add(self.warm.bytes).saturating_add(parked_bytes);
         if !self.warm.frames.is_empty() && (bytes > max_bytes || frames > max_frames) {
             // A single older full picture is expendable only with a strictly
             // better fallback already present. Larger bursts, reordering and
@@ -2386,7 +2413,14 @@ impl PacketVideoState {
                 self.warm.clear("cache pressure");
             }
         }
-        stats::evicted(trim_decoded(&mut self.decoded, &mut self.cached_bytes, max_frames, max_bytes, target_pts, want_draft));
+        stats::evicted(trim_decoded(
+            &mut self.decoded,
+            &mut self.cached_bytes,
+            max_frames.saturating_sub(parked_frames),
+            max_bytes.saturating_sub(parked_bytes),
+            target_pts,
+            want_draft,
+        ));
     }
 
     // Parking by stamp requires one unambiguous presentation order.
@@ -2722,8 +2756,6 @@ impl CraftMediaSource {
         want_draft: bool,
         budget: usize,
     ) -> Result<(Arc<VideoFrame>, i64)> {
-        stats::miss();
-
         // A scan cannot identify AVI keyframes, but each nonempty ProRes chunk is
         // an independent picture. Do not read an earlier, possibly damaged chunk.
         let direct_avi_prores = state.decoder.codec() == CodecId::ProRes && self.file.scanned_avi_has_picture(video_idx, target_idx);
@@ -2735,6 +2767,19 @@ impl CraftMediaSource {
         {
             PacketVideoState::switch_forward(state, &file.tracks[video_idx], sync_idx, target_idx, budget);
         }
+        // A resumed cursor may already hold the target: it was emitted in the
+        // same batch as the picture before it and retained across the switch.
+        // `video_frame` checked the previously active cache, so an exact hit
+        // here came from the switch; serve it instead of resetting for a
+        // target at or before the highest emitted PTS.
+        if let Some(exact) = cached_picture(&state.decoded, target_pts, want_draft) {
+            stats::hit();
+            let frame = exact.frame.clone();
+            let pts = exact.pts;
+            state.last_target = (budget > 0 && !want_draft).then_some(target_idx);
+            return Ok((frame, pts));
+        }
+        stats::miss();
         let draft_changed = state.decoder.draft() != want_draft;
         if draft_changed {
             state.decoder.set_draft(want_draft);
@@ -2762,7 +2807,7 @@ impl CraftMediaSource {
             if cancelled() {
                 return Err(MediaError::Cancelled);
             }
-            state.parked = None;
+            state.drop_parked();
             self.warm_before_reset(state, video_idx, sync_idx, target_idx, budget);
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
@@ -2852,7 +2897,13 @@ impl MediaSource for CraftMediaSource {
         }
         if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
             stats::hit();
-            return Ok(hit.frame.clone());
+            let frame = hit.frame.clone();
+            // Consecutive hits advance the position a later cursor switch
+            // parks and resumes from, like a decoded exact picture does.
+            if budget > 0 && !want_draft {
+                state.last_target = Some(target_idx);
+            }
+            return Ok(frame);
         }
         if !want_draft
             && !state.warm.frames.is_empty()
@@ -2870,8 +2921,10 @@ impl MediaSource for CraftMediaSource {
         // software feed window, where a later picture could terminate a seek early.
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let ContainerFile::Isobmff(file) = &self.file {
-            let room = MAX_CACHED_BYTES.saturating_sub(state.cached_bytes).saturating_sub(state.warm.bytes);
-            let slots = MAX_CACHED_FRAMES.saturating_sub(state.decoded.len() + state.warm.frames.len());
+            let parked_bytes = state.parked.as_ref().map_or(0, |slot| slot.cursor.cached_bytes);
+            let parked_frames = state.parked.as_ref().map_or(0, |slot| slot.cursor.decoded.len());
+            let room = MAX_CACHED_BYTES.saturating_sub(state.cached_bytes).saturating_sub(state.warm.bytes).saturating_sub(parked_bytes);
+            let slots = MAX_CACHED_FRAMES.saturating_sub(state.decoded.len() + state.warm.frames.len() + parked_frames);
             if !want_draft && let Some(frame) = state.hardware.frame(file, &*self.source, video_idx, target_idx, room, slots)? {
                 // A device can conceal damage that software shows, and no key on disk names it.
                 crate::reads::note_unrepeatable();
@@ -6346,7 +6399,7 @@ mod tests {
 
         // End on the single-thread cursor. Retiring the peer must not replay
         // this GOP, or constrain the following independent clip to one worker.
-        let parallel = open_isobmff_with_workers("parallel.mp4", source, 2).unwrap().unwrap();
+        let parallel = open_isobmff_with_workers("parallel.mp4", source.clone(), 2).unwrap().unwrap();
         let role = |index, budget| {
             let time = Tick::from_units(index, 25);
             let frame = with_read_ahead(budget, || parallel.video_frame(FrameRequest::full(time))).unwrap();
@@ -6357,8 +6410,40 @@ mod tests {
         };
         role(70, 128 << 20);
         role(190, 128 << 20);
+        // A frame-threaded decoder returns finished pictures in batches, so
+        // the read of 190 may already have emitted 191 and 192; how far it
+        // got depends on worker timing. Put the cursor in that state either
+        // way: the switch must not decline, and the parked cursor must
+        // resume at 191 from the pictures it already emitted.
+        {
+            let mut video = parallel.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &mut *video else { panic!("expected packet decoder") };
+            let picture = cached_picture(&state.decoded, 190, false).expect("picture 190 is cached").frame.clone();
+            for pts in [191, 192] {
+                if cached_picture(&state.decoded, pts, false).is_none() {
+                    let mut frame = (*picture).clone();
+                    frame.pts = Tick::from_units(pts, 25);
+                    state.cached_bytes += frame.byte_size();
+                    state.decoded.push(CachedFrame { pts, draft: false, frame: Arc::new(frame) });
+                }
+            }
+            state.emitted_max_pts = Some(state.emitted_max_pts.map_or(192, |pts| pts.max(192)));
+            state.next_decode_idx = state.next_decode_idx.max(193);
+        }
         assert!(matches!(role(71, 128 << 20), CursorRole::Auxiliary(2)));
-        assert!(matches!(role(72, 0), CursorRole::Auxiliary(2)));
+        let before = reads();
+        assert!(matches!(role(191, 128 << 20), CursorRole::Primary(2)));
+        assert_eq!(reads(), before, "resuming the parallel cursor reconstructed its prefix");
+        // A consecutive cache hit advances the parked position too.
+        assert!(matches!(role(192, 128 << 20), CursorRole::Primary(2)));
+        let before = reads();
+        assert!(matches!(role(72, 128 << 20), CursorRole::Auxiliary(2)));
+        assert_eq!(reads(), before, "resuming the auxiliary cursor reconstructed its prefix");
+        let before = reads();
+        assert!(matches!(role(193, 128 << 20), CursorRole::Primary(2)));
+        assert_eq!(reads(), before, "resuming after a cache hit reconstructed its prefix");
+        assert!(matches!(role(73, 128 << 20), CursorRole::Auxiliary(2)));
+        assert!(matches!(role(74, 0), CursorRole::Auxiliary(2)));
         assert!(matches!(role(190, 0), CursorRole::Primary(2)));
     }
 
