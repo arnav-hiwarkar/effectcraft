@@ -170,6 +170,23 @@ pub fn blur_reach_xy(id: &str, params: &crate::Params, scale: f64) -> Option<[u3
     Some([x, y].map(|axis| if axis == 0.0 { 0 } else { radius }))
 }
 
+/// Does this blur run as box passes (a running sum along each row and column)?
+/// Its rounding then depends on where each line starts, so a cropped adjustment
+/// backdrop must start at the canvas origin to match the full-canvas result to
+/// the bit. The small-sigma Gaussian is a per-pixel sampled kernel instead, and
+/// a directional blur sums its taps per pixel: both are start-independent.
+pub fn blur_is_box_pass(id: &str, params: &crate::Params, scale: f64) -> bool {
+    match id {
+        "ec.blur.gaussian" => {
+            let s = blur_sigma(params.f("blurriness")) * scale;
+            let (kx, ky) = dims_xy(params.e("dimensions"));
+            s > 0.0 && (kx > 0.0 || ky > 0.0) && !effectcraft_raster::gaussian_is_exact(s * kx, s * ky)
+        }
+        "ec.blur.fastbox" => params.f("radius") * scale > 0.0,
+        _ => false,
+    }
+}
+
 fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let len = ctx.params.f("length") * b.scale;
     let angle = ctx.params.f("direction");

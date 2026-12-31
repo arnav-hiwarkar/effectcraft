@@ -103,8 +103,8 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_pad, blur_padding, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t, glow_operation,
-    glow_sigma, linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
+    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, blur_is_box_pass, blur_pad, blur_padding, blur_reach, blur_reach_xy, drop_shadow_pad, glow_ab_t,
+    glow_operation, glow_sigma, linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
@@ -1944,9 +1944,10 @@ mod tests {
         params.values.insert("redOutBlack".into(), Value::Scalar(f64::NAN));
         assert!(!spec.pointwise_preserves_transparency(&params));
         // Parameters are not evaluated for effects whose answer cannot depend on them
-        // (evaluating them can run expressions).
+        // (evaluating them can run expressions). Gaussian blur is in SKIPS_COVER, so it
+        // skips the cover without ever asking for its parameters.
         let (spec, _) = defaults("ec.blur.gaussian");
-        assert!(!spec.skips_cover_for(|| panic!("params evaluated")));
+        assert!(spec.skips_cover_for(|| panic!("params evaluated")));
         // Flag off (default in tests): the cover decision is unchanged.
         if !rect_cull_pointwise_enabled() {
             let (spec, params) = defaults("ec.color.curves");

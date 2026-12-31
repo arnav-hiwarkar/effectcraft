@@ -839,10 +839,12 @@ fn adjustment_reach_composes_axes_and_refuses_a_single_unbounded_step() {
         let r = Renderer::new(p, &NoFootage, RenderOpts { scale: 0.5, ..Default::default() });
         r.adjustment_reach(&EvalCtx::new(p, cid, &comp, Tick::ZERO), layer)
     };
-    let [rx, no_y] = reach(&p, &horizontal).unwrap();
-    let [no_x, ry] = reach(&p, &vertical).unwrap();
-    assert!(rx > 0 && no_y == 0 && no_x == 0 && ry > 0);
-    assert_eq!(reach(&p, &mixed), Some([rx * 2, ry]));
+    // The small-sigma Gaussian is a per-pixel kernel; Fast Box is a running
+    // sum, so its crop must start at the canvas origin.
+    let ([rx, no_y], gaussian_origin) = reach(&p, &horizontal).unwrap();
+    let ([no_x, ry], fastbox_origin) = reach(&p, &vertical).unwrap();
+    assert!(rx > 0 && no_y == 0 && no_x == 0 && ry > 0 && !gaussian_origin && fastbox_origin);
+    assert_eq!(reach(&p, &mixed), Some(([rx * 2, ry], true)));
 
     // A layer padding rule or a zero default is not proof of a finite adjustment kernel.
     for spec in effectcraft_effects::registry() {
@@ -875,7 +877,7 @@ fn adjustment_bounds_fail_closed_on_overflow_and_expression_driven_reach() {
     layer.props.prop_mut("effects/#2/radius").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
     assert!(r.adjustment_reach(&ctx, &layer).is_none());
     layer.switches.effects = false;
-    assert_eq!(r.adjustment_reach(&ctx, &layer), Some([0, 0]));
+    assert_eq!(r.adjustment_reach(&ctx, &layer), Some(([0, 0], false)));
 }
 
 #[test]
@@ -1898,7 +1900,12 @@ fn only_layers_that_nothing_shows_of_are_left_out_under_a_solid() {
 fn a_layer_out_of_sight_is_left_out_unless_its_effects_or_motion_reach_the_frame() {
     let (mut p, cid, comp) = setup();
     let mut inner = Comp::new(40, 30, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
-    inner.layers.push(solid(&mut p, &comp, [0.2, 0.9, 0.4], 40, 30));
+    // Built against the outer comp, the solid would sit at its centre (100, 50),
+    // wholly outside the 40x30 inner comp: centre it in the inner comp instead,
+    // so the precomp actually has a picture for its blur to spread.
+    let mut card = solid(&mut p, &comp, [0.2, 0.9, 0.4], 40, 30);
+    card.props.prop_mut("transform/position").unwrap().value = Value::Vec3([20.0, 15.0, 0.0]);
+    inner.layers.push(card);
     let item = p.add_item("Inner", Label::Red, None, ItemKind::Comp(inner.into()));
     let mut pre = build::layer(&mut p, &comp, "Pre", LayerSource::Comp { item }, (40, 30), None);
     add_effect(&mut p, &mut pre, "ec.blur.gaussian", [40.0, 30.0], &[("blurriness", Value::Scalar(20.0))]);

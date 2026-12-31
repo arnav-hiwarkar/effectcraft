@@ -174,6 +174,10 @@ fn a_cached_layer_can_change_its_static_status_before_the_shutter_reaches_a_key(
     let cache = crate::LayerCache::new(1 << 20);
     r.cache = Some(&cache);
     assert_eq!(r.held_key(cid, at(10)).unwrap(), r.held_key(cid, at(11)).unwrap());
+    // Only a compositor that actually uses the accelerator distinguishes resident
+    // effects from uploads; an idle device on a CPU backend must not split the
+    // hold (see a_viewer_device_does_not_split_the_start_of_a_software_hold).
+    r.opts.backend = crate::Backend::Gpu;
     r.accel = Some(&probe);
     // Frame 10's earliest probe at 7 compares against 6, still on the
     // ramp. Frame 11's earliest comparison is 8 against 7, both held.
