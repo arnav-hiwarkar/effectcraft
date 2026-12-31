@@ -833,7 +833,7 @@ fn composite_pixels<P: Copy + Send>(
 ) {
     let shadows = Shadows::new(lights, casters);
     let ordered = if std::env::var_os("EFFECTCRAFT_CLASSIC_FLAT_ORDER").is_some_and(|v| v == "1") {
-        flat_depth_order(items.iter().filter(|it| it.draw).map(|it| (it.geos.as_slice(), it.order, it)))
+        flat_depth_order(items.iter().filter(|it| it.draw).map(|it| (it.geos.as_slice(), it.samples, it.order, it)))
     } else {
         None
     };
@@ -926,11 +926,12 @@ fn composite_pixels<P: Copy + Send>(
 
 /// A single order works for every visible subset of these planes. Rebuild it
 /// per composite and fall back on camera cuts or varying sample depths.
-fn flat_depth_order<'a, T>(planes: impl Iterator<Item = (&'a [Geo], usize, T)>) -> Option<Vec<T>> {
+fn flat_depth_order<'a, T>(planes: impl Iterator<Item = (&'a [Geo], usize, usize, T)>) -> Option<Vec<T>> {
     let mut camera = None;
     let mut keys = Vec::new();
-    for (geos, order, plane) in planes {
-        let [g] = geos else { return None };
+    for (geos, samples, order, plane) in planes {
+        // Clipping can leave just one geometry from a multi-sample shutter.
+        let (1, [g]) = (samples, geos) else { return None };
         let [du, dv, z] = g.depth;
         if du != 0.0 || dv != 0.0 || !z.is_finite() || *camera.get_or_insert(&g.cam) != &g.cam {
             return None;
@@ -1525,7 +1526,7 @@ mod coverage_tests {
         let planes = [(0.0, 2), (8.0, 4), (-0.0, 1), (0.0, 1), (-8.0, 0)].map(|(z, order)| (flat_plane(z), order));
         let plan = |mask: usize| {
             let visible = planes.iter().enumerate().filter(|(i, _)| mask & (1 << *i) != 0);
-            super::flat_depth_order(visible.map(|(i, (g, order))| (std::slice::from_ref(g), *order, i))).unwrap()
+            super::flat_depth_order(visible.map(|(i, (g, order))| (std::slice::from_ref(g), 1, *order, i))).unwrap()
         };
         let all = plan(31);
         assert_eq!(all, [1, 2, 3, 0, 4]);
@@ -1535,19 +1536,36 @@ mod coverage_tests {
     }
 
     #[test]
+    fn flat_order_falls_back_at_the_inclusive_tolerance_boundary() {
+        // Each adjacent pair ties by stack, but the endpoints sort by depth.
+        let plan = |step: f64| {
+            let planes = [flat_plane(0.0), flat_plane(step), flat_plane(2.0 * step)];
+            super::flat_depth_order(planes.iter().enumerate().map(|(order, g)| (std::slice::from_ref(g), 1, order, order)))
+        };
+        let step = 1e-6_f64;
+        assert!(plan(step).is_none());
+        assert_eq!(plan(step.next_up()).unwrap(), [2, 1, 0]);
+    }
+
+    #[test]
     fn flat_order_rejects_ambiguous_depths_and_camera_cuts() {
         let a = flat_plane(10.0);
         let mut b = flat_plane(20.0);
-        let eligible = |other: &[super::Geo]| super::flat_depth_order([(std::slice::from_ref(&a), 0, ()), (other, 1, ())].into_iter()).is_some();
-        assert!(eligible(&[b]));
-        assert!(!eligible(&[b, a]));
-        assert!(!eligible(&[flat_plane(10.0 + 1e-6)]));
-        assert!(!eligible(&[flat_plane(f64::NAN)]));
+        let eligible =
+            |other: &[super::Geo], samples| super::flat_depth_order([(std::slice::from_ref(&a), 1, 0, ()), (other, samples, 1, ())].into_iter()).is_some();
+        assert!(eligible(&[b], 1));
+        assert!(!eligible(&[b], 2));
+        assert!(!eligible(&[b, a], 2));
+        assert!(!eligible(&[b, a], 1));
+        assert!(!eligible(&[flat_plane(10.0 + 1e-6)], 1));
+        for z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!eligible(&[flat_plane(z)], 1));
+        }
         b.depth[1] = 0.01;
-        assert!(!eligible(&[b]));
+        assert!(!eligible(&[b], 1));
         b.depth[1] = 0.0;
         b.cam.zoom *= 2.0;
-        assert!(!eligible(&[b]));
+        assert!(!eligible(&[b], 1));
     }
 
     #[test]
