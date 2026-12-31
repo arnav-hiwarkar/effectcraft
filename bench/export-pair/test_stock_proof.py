@@ -74,6 +74,22 @@ class StockProof(unittest.TestCase):
                         self.assertIn("INVALID_STREAM", result["blockers"])
                         self.assertFalse(result["medians_base_stock"])
 
+    def test_main10_sample_formats(self):
+        case = next(case for case in run.SMOKE if case[1] == "main10")
+        frames = [f"{n:064x}" for n in range(case[-1])]
+        for pix in ("yuv420p10le", "yuv420p10be", "p010le", "p010be", "yuv410p"):
+            with self.subTest(pix=pix):
+                video = dict(width=case[2], height=case[3], codec_name="hevc", pix_fmt=pix)
+                rows = [dict(row, case=case, video=video, frames_sha256=frames)
+                        for row in self.rows]
+                result, = proof.screen(rows, [case], self.hashes, False)
+                if pix == "yuv410p":  # 8-bit despite the digits in the subsampling name.
+                    self.assertEqual(result["status"], "INVALID_STREAM")
+                    self.assertFalse(result["medians_base_stock"])
+                else:
+                    self.assertFalse(result["blockers"])
+                    self.assertTrue(result["medians_base_stock"])
+
     def test_one_malformed_stream_withholds_medians(self):
         for field in ("video", "width"):
             with self.subTest(field=field):

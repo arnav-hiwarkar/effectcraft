@@ -86,8 +86,8 @@ def validate_stream(info, geometry, codec, alpha):
     if (type(info.get("width")) is not int or type(info.get("height")) is not int
             or (info["width"], info["height"]) != geometry or info.get("codec_name") != expected):
         raise ValueError(f"stream mismatch {info}")
-    if codec == "main10" and "10" not in pix:
-        raise ValueError(f"missing 10-bit samples {pix}")
+    if codec == "main10" and pix not in ("yuv420p10le", "yuv420p10be", "p010le", "p010be"):
+        raise ValueError(f"unsupported Main10 pixel format {pix}")
     if alpha and not pix.startswith(("argb", "rgba", "bgra", "abgr", "yuva", "gbrap")):
         raise ValueError(f"missing alpha {pix}")
     return pix
