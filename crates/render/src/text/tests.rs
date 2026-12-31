@@ -1389,6 +1389,37 @@ fn guarded_fill_runs_limit_drift_from_the_painted_radius() {
 }
 
 #[test]
+fn guarded_fill_runs_preserve_growth_across_character_scales() {
+    let mut scaled = fill_run_glyph(1.0);
+    scaled.m = Mat4::scale(vec3(0.5e-9, 0.5e-9, 1.0));
+    let mut geom = TextGeom { doc: TextDoc::default(), glyphs: vec![scaled, fill_run_glyph(1e-9)], fill_stroke: 0, blend: BlendMode::Normal };
+    // The first glyph would suppress the second glyph's growth in layer space.
+    assert_eq!(runs_with_guard(&geom, false).len(), 1);
+    assert_eq!(runs_with_guard(&geom, true).len(), 2);
+    geom.glyphs[0] = fill_run_glyph(0.5e-9);
+    assert_eq!(runs_with_guard(&geom, true).len(), 2);
+    geom.glyphs[0] = fill_run_glyph(1.0);
+    geom.glyphs[0].m = Mat4::scale(vec3(2e-9, 2e-9, 1.0));
+    assert_eq!(runs_with_guard(&geom, true).len(), 1);
+}
+
+#[test]
+fn guarded_fill_runs_isolate_invalid_glyphs_on_either_side() {
+    let mut geom = TextGeom {
+        doc: TextDoc::default(),
+        glyphs: vec![fill_run_glyph(1.0), fill_run_glyph(1.0), fill_run_glyph(1.0)],
+        fill_stroke: 0,
+        blend: BlendMode::Normal,
+    };
+    geom.glyphs[1].xf.opacity = f64::INFINITY;
+    assert_eq!(runs_with_guard(&geom, true).len(), 3);
+    // Unit determinant, but squaring the horizontal scale overflows the evenness test.
+    geom.glyphs[1] = fill_run_glyph(1.0);
+    geom.glyphs[1].m = Mat4::scale(vec3(1e160, 1e-160, 1.0));
+    assert_eq!(runs_with_guard(&geom, true).len(), 3);
+}
+
+#[test]
 fn guarded_fill_runs_break_at_paint_and_blend_boundaries() {
     let mut geom = TextGeom { doc: TextDoc::default(), glyphs: vec![fill_run_glyph(0.0), fill_run_glyph(0.0)], fill_stroke: 0, blend: BlendMode::Normal };
     assert_eq!(runs_with_guard(&geom, true).len(), 1);
