@@ -48,6 +48,13 @@ impl Window<'_> {
         self.shared_excess_at_admission.min(self.bytes)
     }
 
+    /// Align audio to the independent video groups, regardless of the
+    /// worker pool. Keep the usual upper bound on the mix window and
+    /// leave the memory-limited render batch unchanged.
+    pub fn align_audio(&mut self, keyint: u32) {
+        self.group = u64::from(keyint.clamp(1, 16));
+    }
+
     pub fn limited(&self) -> bool {
         self.frames < self.group
     }

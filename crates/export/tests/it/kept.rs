@@ -452,13 +452,19 @@ fn what_no_longer_holds_is_made_again() {
         let first = run(dir, (&p, comp), &om, Some(&cache)).0;
 
         // Damaged past the head that a look before the export reads.
-        let folders = std::fs::read_dir(folder.join("encoded")).unwrap();
+        let kind = effectcraft_render::disk_cache::Kind::Encoded;
+        let keys = cache.keys(kind);
+        assert!(!keys.is_empty(), "{name}: no encoded entries to damage");
+        let folders = std::fs::read_dir(folder.join("v1").join(kind.dir())).unwrap();
+        let mut damaged = 0;
         for path in folders.flat_map(|sub| std::fs::read_dir(sub.unwrap().path()).unwrap()).map(|file| file.unwrap().path()) {
             let mut data = std::fs::read(&path).unwrap();
             let end = data.len() - 12;
             data[end] ^= 1;
             std::fs::write(&path, data).unwrap();
+            damaged += 1;
         }
+        assert_eq!(damaged, keys.len(), "{name}");
         let (again, reused) = run(dir, (&p, comp), &om, Some(&cache));
         assert_eq!(reused, 0, "{name}: damaged");
         if rated(&om) {
