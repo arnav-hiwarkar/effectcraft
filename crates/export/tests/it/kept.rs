@@ -336,7 +336,14 @@ fn independent_avc_groups_mux_identically_across_worker_counts() {
         om.resize.width = 192;
         om.resize.height = 144;
         om.audio = AudioOutput::On;
-        assert!(export(1, &om) == export(3, &om), "{name}: parallel groups changed the MP4");
+        let (one, three) = (export(1, &om), export(3, &om));
+        assert!(
+            one == three,
+            "{name}: parallel groups changed the MP4 (lens {:?} vs {:?}, first diff {:?})",
+            one.iter().map(Vec::len).collect::<Vec<_>>(),
+            three.iter().map(Vec::len).collect::<Vec<_>>(),
+            one.iter().zip(&three).find_map(|(a, b)| a.iter().zip(b).position(|(x, y)| x != y))
+        );
     }
 }
 
@@ -451,14 +458,18 @@ fn what_no_longer_holds_is_made_again() {
         let cache = DiskCache::open(&folder, 1 << 30).unwrap();
         let first = run(dir, (&p, comp), &om, Some(&cache)).0;
 
-        // Damaged past the head that a look before the export reads.
-        let folders = std::fs::read_dir(folder.join("encoded")).unwrap();
+        // Damaged past the head that a look before the export reads. The cache
+        // root holds a versioned directory; encoded pieces live under it.
+        let folders = std::fs::read_dir(folder.join("v1").join("encoded")).unwrap();
+        let mut damaged = 0;
         for path in folders.flat_map(|sub| std::fs::read_dir(sub.unwrap().path()).unwrap()).map(|file| file.unwrap().path()) {
             let mut data = std::fs::read(&path).unwrap();
             let end = data.len() - 12;
             data[end] ^= 1;
             std::fs::write(&path, data).unwrap();
+            damaged += 1;
         }
+        assert!(damaged > 0, "{name}: no encoded pieces to damage");
         let (again, reused) = run(dir, (&p, comp), &om, Some(&cache));
         assert_eq!(reused, 0, "{name}: damaged");
         if rated(&om) {

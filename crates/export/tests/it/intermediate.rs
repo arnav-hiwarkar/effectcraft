@@ -874,7 +874,7 @@ fn avc_assembly_uses_the_right_source_even_when_adjacent_sample_numbers_match() 
     let partial = BTreeMap::from([(b, sources[&b].clone())]);
     let insert_job = job(&edit, insert_id, &pool, &settings, &output, path.to_str().unwrap());
     let report = block_on(AvcIntermediate::export_assembly(&insert_job, &partial, &mut |_| true)).unwrap();
-    assert!(report.timing.encoder.contains("12 samples copied, 9 re-encoded"));
+    assert!(report.timing.encoder.contains("12 samples copied, 9 re-encoded"), "{}", report.timing.encoder);
     let assembled = std::fs::read(&path).unwrap();
     let result = open(assembled.as_slice()).unwrap();
     let input = sources[&b].bytes();

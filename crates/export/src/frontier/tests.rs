@@ -146,7 +146,7 @@ fn a_new_forecast_can_veto_a_planned_upgrade() -> std::io::Result<()> {
         })
     };
     let outcome = run(dir.path(), Duration::MAX, Class::Background, &mut predict, &mut |_| true);
-    assert!(repriced && matches!(outcome.status, Status::NotAdmitted { .. }));
+    assert!(repriced && matches!(outcome.status, Status::NotAdmitted { .. }), "repriced={repriced} {outcome:?}");
     assert!(matches!(outcome.published.as_slice(), [p] if p.report.path.ends_with("fast.mp4")));
     assert!(dir.path().join("fast.mp4").is_file());
     assert!(!dir.path().join("slow.mp4").exists() && !dir.path().join("better.mp4").exists());
@@ -191,7 +191,7 @@ fn cancelling_upgrade_at_final_progress_keeps_the_first_movie() -> std::io::Resu
         &mut predict,
         &mut |event| !matches!(event, Event::Progress { index: 2, progress } if progress.done == progress.total),
     );
-    assert!(matches!(outcome.status, Status::Cancelled));
+    assert!(matches!(outcome.status, Status::Cancelled), "{outcome:?}");
     assert!(matches!(outcome.published.as_slice(), [p] if p.report.path.ends_with("fast.mp4")));
     assert!(dir.path().join("fast.mp4").metadata()?.len() > 0);
     assert!(!dir.path().join("better.mp4").exists() && !dir.path().join("delivery.mp4").exists());
@@ -289,7 +289,7 @@ fn a_cheap_forecast_cannot_publish_an_over_cap_movie() -> std::io::Result<()> {
             true
         };
         let outcome = exercise(dir.path(), Duration::MAX, Class::Background, &mut predict, &mut notify, Some(cap));
-        assert!(progress && !outcome.delivery_fulfilled());
+        assert!(progress && !outcome.delivery_fulfilled(), "cap={cap} progress={progress} {outcome:?}");
         if cap == 1 {
             assert!(matches!(outcome.status, Status::Failed(_)));
             assert!(outcome.published.is_empty() && dir.path().read_dir()?.next().is_none());

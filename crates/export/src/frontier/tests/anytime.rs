@@ -264,7 +264,7 @@ fn recurring_matte_proxy_keeps_every_raw_sample_including_a_one_tick_exception()
     let result = block_on(export_adaptive_async(&[&proxy], COST, delivery, WINDOW, &Cancellation::default(), &mut |_| true));
     assert!(matches!(result.status, Status::NotAdmitted { .. }), "{result:?}");
     let receipt = result.frontier().unwrap();
-    assert!(receipt.cycle_frames > receipt.report.frames / 2);
+    assert!(receipt.cycle_frames > receipt.report.frames / 2, "cycle_frames={} frames={}", receipt.cycle_frames, receipt.report.frames);
     assert!(!std::path::Path::new(&target).exists());
 
     let (a, b) = (File::open(proxy).unwrap(), File::open(reference).unwrap());
@@ -408,7 +408,7 @@ fn equal_frame_centers_and_shutter_endpoints_cannot_erase_a_mid_exposure_matte_c
     let [small, requested] = result.published.as_slice() else { panic!("expected both movies") };
     assert!(small.report.width < requested.report.width);
     for (receipt, path, resolution) in [(small, half, 0.5), (requested, full, 1.0)] {
-        assert!(receipt.cycle_frames > receipt.report.frames / 2);
+        assert!(receipt.cycle_frames > receipt.report.frames / 2, "resolution {resolution}: cycle_frames={} frames={}", receipt.cycle_frames, receipt.report.frames);
         let control = RenderSettings { resolution, ..settings.clone() };
         crate::export(&pass(&scene, &control, &output, &path).job, &mut |_| true).unwrap();
         let (a, b) = (File::open(&receipt.report.path).unwrap(), File::open(path).unwrap());
