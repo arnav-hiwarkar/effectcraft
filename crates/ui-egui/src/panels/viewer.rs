@@ -155,6 +155,7 @@ pub(crate) fn stand_in(app: &EffectcraftApp, ctx: &egui::Context, cid: effectcra
 pub(crate) fn upkeep(app: &EffectcraftApp, ctx: &egui::Context) {
     if !multiview::take_drawn(ctx) {
         app.frames.retain_panes(&[]);
+        app.frames.release_stale_series(&[]);
     }
 }
 
@@ -522,6 +523,8 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     let frame = comp.frame_rate.frame_at(time);
     let key = app.frame_key(cid, frame, scale);
     app.request_frame_urgent(cid, frame, scale);
+    let shown = app.viewer_shown.as_ref().map_or(key, |(_, s)| *s);
+    app.frames.release_stale_series(&[key, shown]);
     // The frame on screen. While a drag or a property scrub is rendering, the exact key changes
     // with every edit and its render is still in flight; the newest completed revision of the
     // same frame keeps the picture following the pointer instead of freezing until it stops.

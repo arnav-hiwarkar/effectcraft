@@ -604,8 +604,10 @@ impl Comp {
                 let (&s, &e) = (w.first()?, w.last()?);
                 // Allocation-free ordered comparison (Neon micro: pooled/
                 // zero-alloc hot paths; a reorder adds a window per cut).
-                let active = |c: &Comp| c.layers.iter().filter(move |l| l.is_active_at(s)).map(|l| l.id);
-                let same = active(self).eq(active(o)) && self.layers.iter().filter(|l| l.is_active_at(s)).all(draws_same);
+                fn active(c: &Comp, s: Tick) -> impl Iterator<Item = LayerId> + '_ {
+                    c.layers.iter().filter(move |l| l.is_active_at(s)).map(|l| l.id)
+                }
+                let same = active(self, s).eq(active(o, s)) && self.layers.iter().filter(|l| l.is_active_at(s)).all(draws_same);
                 if reordered {
                     if same {
                         local.reorder_kept_windows += 1;

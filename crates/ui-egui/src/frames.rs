@@ -577,7 +577,7 @@ impl Cache {
         candidates.extend(newest);
         candidates.sort_unstable_by_key(|(_, used)| *used);
         let mut gone: HashSet<(u64, u64, u32, u64, u64)> = HashSet::new();
-        for (series, used) in candidates {
+        for &(series, used) in &candidates {
             let shown = live.iter().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series)
                 || self.playhead.is_some_and(|p| (p.series.content, p.series.comp, p.series.scale, p.series.view, p.series.opts) == series)
                 || self.panes.iter().chain(&self.landed).flatten().any(|k| (k.content, k.comp, k.scale, k.view, k.opts) == series);
@@ -1993,14 +1993,23 @@ impl Frames {
             return SwarmCounters::default();
         }
         let now_us = effectcraft_engine::render::memory::tick();
+        if self.cache.lock().is_ok_and(|c| now_us.saturating_sub(c.swarm_last_scan_us) < cfg.scan_ms.saturating_mul(1_000)) {
+            return SwarmCounters::default();
+        }
         let Ok(mut keepers) = self.keepers.lock() else { return SwarmCounters::default() };
-        let inflight_contents: HashSet<u64> = self.inflight.lock().map(|s| s.iter().map(|f| f.content).collect()).unwrap_or_default();
+        let Ok(inflight) = self.inflight.lock() else { return SwarmCounters::default() };
+        let inflight_contents: HashSet<u64> = inflight.iter().map(|f| f.content).collect();
+        drop(inflight);
         let Ok(mut cache) = self.cache.lock() else { return SwarmCounters::default() };
+        if now_us.saturating_sub(cache.swarm_last_scan_us) < cfg.scan_ms.saturating_mul(1_000) {
+            return SwarmCounters::default();
+        }
+        let prior: HashSet<u64> = cache.map.keys().map(|f| f.content).collect();
         let counters = cache.release_stale(now_us, live, &inflight_contents, cfg);
+        effectcraft_engine::project::swarm_preview::record(cfg, &counters);
         if counters.stale_series_released > 0 {
             let cached: HashSet<u64> = cache.map.keys().map(|f| f.content).collect();
-            keepers.1.retain(|id, _| cached.contains(id) || inflight_contents.contains(id));
-            effectcraft_engine::project::swarm_preview::record(cfg, &counters);
+            keepers.1.retain(|id, _| !prior.contains(id) || cached.contains(id) || inflight_contents.contains(id));
             if let Some(receipt) = counters.receipt(cfg) {
                 log::info!("swarm-preview stale release: {receipt}");
             }
@@ -2012,11 +2021,6 @@ impl Frames {
     /// frame for any other position. A position the layout hides, the active one, or one of a
     /// viewer no longer drawn would never draw the frame it asked for, so never release it.
     pub fn retain_panes(&self, side: &[usize]) {
-        // Viewer passes are the app's heartbeat: scan for stale series
-        // here (throttled inside, no-op flag-off). Shown frames are
-        // touched on draw and the playhead/panes are protected, so only
-        // series nobody has used for the grace period can leave.
-        self.release_stale_series(&[]);
         let Ok(mut cache) = self.cache.lock() else { return };
         let c = &mut *cache;
         let mut released = false;

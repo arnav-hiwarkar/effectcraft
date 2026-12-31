@@ -5512,3 +5512,21 @@ fn foreground_reserve_completes_cache_first_while_export_stays_paused() {
     app.session.poll_render();
     assert_eq!(std::fs::read(path).unwrap(), std::fs::read(control).unwrap());
 }
+
+#[test]
+fn swarm_preview_stale_scan_protects_live_and_inflight_series() {
+    let f = Frames::default();
+    f.set_budget(1024);
+    let live = key(1, 0, 0);
+    let sibling = FrameKey { frame: 1, ..live };
+    let busy = FrameKey { content: live.content + 1, ..live };
+    let stale = FrameKey { view: live.view + 1, ..live };
+    for k in [live, sibling, busy, stale] {
+        insert(&f, k);
+    }
+    let cfg = SwarmPreviewConfig { enabled: true, stale_grace_ms: 0, ..Default::default() };
+    let mut cache = f.cache.lock().unwrap();
+    cache.release_stale(u64::MAX, &[live], &HashSet::from([busy.content]), &cfg);
+    assert!(!cache.map.contains_key(&stale));
+    assert!([live, sibling, busy].iter().all(|k| cache.map.contains_key(k)));
+}

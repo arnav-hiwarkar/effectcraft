@@ -21,7 +21,7 @@
 //!   ROI is declined (CPU fallback) when it saves less than this share of
 //!   the full frame, in permille (0..=1000).
 //! - `EFFECTCRAFT_SWARM_PREVIEW_CAMERA_MEMO_ENTRIES` (default 8): bounded
-//!   per-thread active-camera memo size; 0 disables the memo only.
+//!   per-draw camera memo size; 0 disables the memo only.
 //! - `EFFECTCRAFT_SWARM_PREVIEW_RECEIPT=off|kv|json` (default `off`):
 //!   receipt rendering for [`Counters::receipt`].
 //! - `EFFECTCRAFT_SWARM_PREVIEW_RECEIPT_FIELDS=a,b,c` (default: all):
@@ -288,12 +288,8 @@ pub fn roi_decision(full_pixels: u64, roi_pixels: u64, cfg: &SwarmPreviewConfig)
     }
 }
 
-/// #4180 decision, as a bounded memo: the active camera for one immutable
-/// snapshot at one time is worked out once, however many layers,
-/// sub-samples and overlays ask. Callers key it on snapshot identity
-/// (project/comp/camera-layer addresses + time + host identity), so an
-/// edit that replaces any of those misses. Bounded LRU; capacity is
-/// customizable and 0 disables the memo.
+/// Bounded LRU for a single immutable draw. Key samples by time and camera
+/// selection. Drop the memo with the draw so edits cannot reuse samples.
 pub struct CameraMemo<K, V> {
     capacity: usize,
     entries: VecDeque<(K, V)>,

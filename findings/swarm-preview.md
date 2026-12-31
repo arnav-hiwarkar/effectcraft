@@ -27,7 +27,7 @@ counters/receipts (see `crates/project/src/swarm_preview.rs`):
    still invalidate everything. Counters: kept/dirty windows,
    full invalidations avoided.
 2. Memory stale series (`ui-egui/frames.rs`): on viewer passes
-   (`retain_panes`, throttled), series nobody shows/requests/renders and
+   (throttled), series nobody shows/requests/renders and
    untouched past grace leave RAM (CPU+GPU); playhead, pane-waited and
    inflight contents protected; keepers snapshot drops with its last
    frame. Disk copies stay. Counters: released/kept series, bytes.
@@ -35,18 +35,17 @@ counters/receipts (see `crates/project/src/swarm_preview.rs`):
    economics — decline to CPU when saving < configured permille.
    Counters: accepted/declined, pixels saved. Layer culling/effect-stack
    cropping from #4135 not ported (needs physical-GPU parity proof).
-4. Camera-once (`render/three_d/camera.rs`): bounded per-thread memo
-   keyed on project/comp/camera-layer addresses + comp id + time + expr
-   host; overrides/no-expr bypass. Counters: hits/misses/evictions.
+4. Camera-once (`render/three_d/compose.rs`) shares a bounded memo for
+   one classic 3D draw, keyed by time and camera choice. Expressions,
+   overrides and advanced rendering bypass it. Counters track hits,
+   misses and evictions.
 
 ## Evidence / limits
 
 Labels: **unmeasured**. No speed/RSS claim; counters exist for
 Mac/AnayPC measurement. Kill criterion: any frame differing from
 flag-off, or a counter firing outside its guard. Known limits:
-stale release only scans on viewer passes; camera memo trusts snapshot
-address identity (edit replaces Arc → miss; in-place mutation of a live
-snapshot would be a wrong hit — flag-off until proven); ROI decline
+stale release only scans on viewer passes; camera samples expire after the draw; ROI decline
 falls back to today's CPU path, never to a wrong frame.
 
 ## Neon pipeline incorporated (research-final/gemini-neon-pipeline.md)

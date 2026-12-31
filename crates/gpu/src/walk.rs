@@ -105,6 +105,8 @@ pub(crate) fn render_with_tail<'a>(
                     effectcraft_project::swarm_preview::record(cfg, &counters);
                     if let Some(receipt) = counters.receipt(cfg) {
                         log::info!("swarm-preview gpu roi declined: {receipt}");
+                    } else {
+                        log::info!("swarm-preview declined GPU ROI under the configured savings policy");
                     }
                     return None;
                 }
