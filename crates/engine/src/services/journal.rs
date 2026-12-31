@@ -58,40 +58,64 @@ fn prepare(record: &Path, key: &Hash, before: &Hash, data: &[u8]) -> io::Result<
     sync_dir(dir)
 }
 
+fn resolve_target(target: &Path) -> io::Result<PathBuf> {
+    let mut path = target.to_owned();
+    for _ in 0..40 {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+        let absolute = dir.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        match fs::symlink_metadata(&absolute) {
+            Ok(meta) if meta.is_symlink() => path = dir.join(fs::read_link(absolute)?),
+            Ok(_) => return Ok(absolute),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(absolute),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("too many symbolic links in journal target"))
+}
+
 fn entry(root: &Path, target: &Path) -> io::Result<(PathBuf, PathBuf, Hash)> {
-    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
-    let absolute = dir.join(target.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let absolute = resolve_target(target)?;
     let key = Sha256::digest(absolute.as_os_str().as_encoded_bytes());
     let record = root.join(format!("v1-{key:x}.redo"));
-    if dir.starts_with(root.canonicalize()?) {
+    if absolute.starts_with(root.canonicalize()?) {
         return Err(io::Error::other("cannot publish into the journal directory"));
     }
-    Ok((dir, record, key.into()))
+    Ok((absolute, record, key.into()))
 }
 
 pub(super) fn publish(root: &Path, path: &str, data: Option<&[u8]>) -> io::Result<bool> {
-    let target = Path::new(path);
-    let (dir, record, key) = entry(root, target)?;
+    let (target, record, key) = entry(root, Path::new(path))?;
+    let dir = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let path = target.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    if data.is_none() && !record.try_exists()? {
+        return Ok(false);
+    }
     // Stable across record removal and process death. Never unlink the lock.
     let lock = File::options().create(true).truncate(false).read(true).write(true).open(root.join("publish.lock"))?;
     lock.lock()?;
     let finish = || -> io::Result<()> {
-        sync_dir(&dir)?;
+        sync_dir(dir)?;
         fs::remove_file(&record)?;
         sync_dir(root)
     };
-    if record.try_exists()? {
-        let retry = data.map(|bytes| Hash::from(Sha256::digest(bytes)));
-        let committed = replay(&record, &key, path, retry)?;
+    let pending = record.try_exists()?;
+    let Some(bytes) = data else {
+        if pending {
+            replay(&record, &key, path)?;
+            finish()?;
+        }
+        return Ok(pending);
+    };
+    let before = current(path)?;
+    if pending {
+        // Explicit saves supersede even unreadable records. Only consult the
+        // header to avoid replacing a file already installed by this save.
+        let installed = header(&record, &key).is_ok_and(|(_, _, after)| after == before && after == Hash::from(Sha256::digest(bytes)));
         finish()?;
-        if retry.is_none_or(|hash| hash == committed) {
+        if installed {
             return Ok(true);
         }
-        // A prior rename succeeded but its cleanup was interrupted. Continue
-        // with the new save only after that commit is durable.
     }
-    let Some(bytes) = data else { return Ok(false) };
-    let before = current(path)?;
     prepare(&record, &key, &before, bytes)?;
     install(path, before, |out| out.write_all(bytes))?;
     finish()?;
@@ -119,7 +143,7 @@ fn install(path: &str, before: Hash, write: impl FnOnce(&mut File) -> io::Result
     })
 }
 
-fn replay(record: &Path, key: &Hash, path: &str, retry: Option<Hash>) -> io::Result<Hash> {
+fn header(record: &Path, key: &Hash) -> io::Result<(File, Hash, Hash)> {
     if !fs::symlink_metadata(record)?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -131,15 +155,17 @@ fn replay(record: &Path, key: &Hash, path: &str, retry: Option<Hash>) -> io::Res
     if checksum != seal(key, &before, &after) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid publish journal header"));
     }
+    Ok((file, before, after))
+}
+
+fn replay(record: &Path, key: &Hash, path: &str) -> io::Result<()> {
+    let (mut file, before, after) = header(record, key)?;
     let found = current(path)?;
     if found == after {
-        return Ok(after);
+        return Ok(());
     }
     if found != before {
         return Err(io::Error::other("destination changed since the interrupted write"));
-    }
-    if retry.is_some_and(|hash| hash != after) {
-        return Err(io::Error::other("another write awaits recovery"));
     }
     install(path, before, |out| {
         let mut digest = Sha256::new();
@@ -156,8 +182,7 @@ fn replay(record: &Path, key: &Hash, path: &str, retry: Option<Hash>) -> io::Res
             return Err(io::Error::new(io::ErrorKind::InvalidData, "damaged publish journal payload"));
         }
         Ok(())
-    })?;
-    Ok(after)
+    })
 }
 
 #[cfg(test)]
@@ -168,6 +193,38 @@ mod tests {
         let (_, record, key) = entry(root, Path::new(path)).unwrap();
         prepare(&record, &key, &current(path).unwrap(), bytes).unwrap();
         record
+    }
+
+    #[test]
+    fn read_recovers_only_the_requested_file_and_tolerates_conflicts() {
+        // Isolate the opt-in environment variable from parallel tests.
+        if let Some(dir) = std::env::var_os("EFFECTCRAFT_TEST_READ_DIR") {
+            let dir = PathBuf::from(dir);
+            let path = dir.join("project");
+            let path = path.to_str().unwrap();
+            let root = root().unwrap();
+            let record = interrupted(&root, path, b"saved");
+            let other = dir.join("other");
+            let pending = interrupted(&root, other.to_str().unwrap(), b"unrelated");
+            assert_eq!(FsServices.read_file(path).unwrap(), b"saved");
+            assert!(!record.exists());
+            assert!(pending.exists() && !other.exists());
+
+            interrupted(&root, path, b"next");
+            fs::write(path, b"edited").unwrap();
+            assert_eq!(FsServices.read_file(path).unwrap(), b"edited");
+            assert!(record.exists());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("read_recovers_only_the_requested_file_and_tolerates_conflicts")
+            .env("EFFECTCRAFT_TEST_READ_DIR", dir.path())
+            .env("EFFECTCRAFT_PUBLISH_JOURNAL", journal.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
@@ -237,6 +294,47 @@ mod tests {
         assert_eq!(publish(journal.path(), path, None).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(path).unwrap(), b"prior");
         assert!(record.exists());
+
+        publish(journal.path(), path, Some(b"timeline")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"timeline");
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn bare_filename_resolves_to_an_absolute_install_path() {
+        let journal = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(".").unwrap();
+        let name = Path::new(file.path().file_name().unwrap());
+        let (target, _, _) = entry(journal.path(), name).unwrap();
+        assert_eq!(target, Path::new(".").canonicalize().unwrap().join(name));
+        file.close().unwrap();
+        publish(journal.path(), target.to_str().unwrap(), Some(b"frame")).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"frame");
+        fs::remove_file(target).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlink_chain_shares_the_real_targets_record() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        let middle = dir.path().join("middle");
+        symlink("real", &middle).unwrap();
+        symlink("middle", &link).unwrap();
+        let path = link.to_str().unwrap();
+        publish(journal.path(), path, Some(b"first")).unwrap();
+        assert_eq!(fs::read(&real).unwrap(), b"first");
+        let record = interrupted(journal.path(), real.to_str().unwrap(), b"second");
+        assert!(publish(journal.path(), path, None).unwrap());
+        assert_eq!(fs::read(&real).unwrap(), b"second");
+        assert!(!record.exists());
+        assert!(link.is_symlink() && middle.is_symlink());
+        fs::remove_file(&real).unwrap();
+        symlink("link", &real).unwrap();
+        assert!(publish(journal.path(), path, Some(b"loop")).is_err());
     }
 
     #[test]
@@ -252,20 +350,28 @@ mod tests {
     }
 
     #[test]
-    fn pending_export_blocks_unrelated_retry_and_protects_late_arrivals() {
+    fn explicit_save_supersedes_pending_export_but_recovery_protects_late_arrivals() {
         let dir = tempfile::tempdir().unwrap();
         let journal = tempfile::tempdir().unwrap();
         let root = journal.path();
         let path = dir.path().join("out.aep");
         let path = path.to_str().unwrap();
         let record = interrupted(root, path, b"export");
-        assert!(publish(root, path, Some(b"different")).is_err());
-        assert!(!Path::new(path).exists());
+        publish(root, path, Some(b"different")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"different");
+        assert!(!record.exists());
+
+        interrupted(root, path, b"export");
         fs::write(path, b"other").unwrap();
         assert!(publish(root, path, None).is_err());
         assert_eq!(fs::read(path).unwrap(), b"other");
         assert!(record.exists());
+        publish(root, path, Some(b"export")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"export");
+        assert!(!record.exists());
+
         fs::remove_file(path).unwrap();
+        interrupted(root, path, b"export");
         publish(root, path, Some(b"export")).unwrap();
         assert_eq!(fs::read(path).unwrap(), b"export");
         publish(root, path, Some(b"next")).unwrap();
