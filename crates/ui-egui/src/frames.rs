@@ -2175,18 +2175,6 @@ impl Frames {
             return Admission::Refused;
         }
         let want = if want == Want::Playback { Want::Prefetch } else { want };
-        // FrameKey equality ignores revision. Promote queued work for identical
-        // content before pruning old revisions, including its in-flight index.
-        if urgent && self.preview_policy && inf.get(&key).is_some_and(|k| k.revision != key.revision) {
-            if let Some(job) = q.jobs.iter_mut().find(|j| j.key == key) {
-                job.key = key;
-                inf.replace(key);
-            }
-            if let Some(mut job) = q.requeue.remove(&key) {
-                job.key = key;
-                q.requeue.insert(key, job);
-            }
-        }
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len() + q.requeue.len();
         q.jobs.retain(|j| j.key.revision >= key.revision);
@@ -2241,6 +2229,12 @@ impl Frames {
             for j in q.jobs.iter_mut() {
                 j.urgent = j.key == key;
                 if j.key == key {
+                    // FrameKey equality ignores revision: a queued job promoted
+                    // after a same-content edit must publish as the new revision,
+                    // not be freshness-rejected with no replacement queued.
+                    if self.preview_policy {
+                        j.key.revision = key.revision;
+                    }
                     j.seek_epoch = seek_epoch;
                     // The viewer waits for it now: it is no longer background work.
                     j.background = false;
@@ -2271,6 +2265,9 @@ impl Frames {
             for (k, j) in &mut q.requeue {
                 j.urgent = *k == key;
                 if *k == key {
+                    if self.preview_policy {
+                        j.key.revision = key.revision;
+                    }
                     j.seek_epoch = seek_epoch;
                     j.background = false;
                 }
