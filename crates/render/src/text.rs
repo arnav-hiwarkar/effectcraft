@@ -1300,6 +1300,11 @@ fn solid_fill(g: &PlacedGlyph, stroke: bool) -> bool {
 /// crossbars of "ff") or overlap join without a seam (#415). Under an Inter-Character Blending
 /// mode other than Normal every character is still composited onto the others on its own.
 fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
+    static GUARD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GUARD_FILL_RUNS").is_some_and(|v| v == "1"));
+    runs_with_guard(geom, *GUARD)
+}
+
+fn runs_with_guard(geom: &TextGeom, guard: bool) -> Vec<(Vec<usize>, bool)> {
     let mut out: Vec<(Vec<usize>, bool)> = vec![];
     for (gi, stroke) in passes(geom) {
         let g = &geom.glyphs[gi];
@@ -1312,9 +1317,15 @@ fn runs(geom: &TextGeom) -> Vec<(Vec<usize>, bool)> {
             && solid_fill(g, stroke)
             && g.bold_is_even()
             && let Some((run, false)) = out.last_mut()
-            && run.last().is_some_and(|&p| {
+            // All passes share this layer's clip. The raster uses the first glyph's
+            // radius, so comparing only neighbours can accumulate error along a run.
+            && (if guard { run.first() } else { run.last() }).is_some_and(|&p| {
                 let q = &geom.glyphs[p];
-                solid_fill(q, false) && q.fill == g.fill && q.bold_is_even() && (q.bold_in_layer() - g.bold_in_layer()).abs() < 1e-6
+                solid_fill(q, false)
+                    && q.fill == g.fill
+                    && q.bold_is_even()
+                    && (!guard || (q.bold == 0.0) == (g.bold == 0.0))
+                    && (q.bold_in_layer() - g.bold_in_layer()).abs() < 1e-6
             })
         {
             run.push(gi);

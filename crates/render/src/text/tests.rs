@@ -1363,6 +1363,51 @@ fn touching_glyphs_join_without_a_seam() {
     assert!(multiply[3] < 0.9, "{multiply:?}");
 }
 
+fn fill_run_glyph(bold: f64) -> PlacedGlyph {
+    PlacedGlyph {
+        local: BezPath::new(),
+        m: Mat4::IDENTITY,
+        xf: CharXf::default(),
+        fill: [1.0; 4],
+        stroke: [0.0; 4],
+        stroke_width: 0.0,
+        join: effectcraft_path::Join::Miter,
+        bold,
+        apply_fill: true,
+        char_index: 0,
+        rest: [0.0; 2],
+    }
+}
+
+#[test]
+fn guarded_fill_runs_limit_drift_from_the_painted_radius() {
+    let step = 0.75e-6;
+    let glyphs = [1.0, 1.0 + step, 1.0 + 2.0 * step, 1.0 + 2.0 * step].map(fill_run_glyph).to_vec();
+    let geom = TextGeom { doc: TextDoc::default(), glyphs, fill_stroke: 0, blend: BlendMode::Normal };
+    assert_eq!(runs_with_guard(&geom, false).len(), 1);
+    assert_eq!(runs_with_guard(&geom, true), vec![(vec![0, 1], false), (vec![2, 3], false)]);
+}
+
+#[test]
+fn guarded_fill_runs_break_at_paint_and_blend_boundaries() {
+    let mut geom = TextGeom { doc: TextDoc::default(), glyphs: vec![fill_run_glyph(0.0), fill_run_glyph(0.0)], fill_stroke: 0, blend: BlendMode::Normal };
+    assert_eq!(runs_with_guard(&geom, true).len(), 1);
+    geom.blend = BlendMode::Multiply;
+    assert_eq!(runs_with_guard(&geom, true).len(), 2);
+    geom.blend = BlendMode::Normal;
+    for change in ["color", "opacity", "blur", "bold"] {
+        let mut glyph = fill_run_glyph(0.0);
+        match change {
+            "color" => glyph.fill[0] = 0.0,
+            "opacity" => glyph.xf.opacity = 50.0,
+            "blur" => glyph.xf.blur[0] = 1.0,
+            _ => glyph.bold = 0.5e-6,
+        }
+        geom.glyphs[1] = glyph;
+        assert_eq!(runs_with_guard(&geom, true).len(), 2, "{change}");
+    }
+}
+
 /// #1676: Faux Bold, and the synthetic bold of a style the family has no face for, are drawn.
 #[test]
 fn faux_bold_and_synthetic_bold_thicken_the_glyphs() {
