@@ -156,21 +156,23 @@ impl SealedAvcTrack {
         }
         // Compare the controls even for an identity miss. A broken reference
         // must not be counted as a correctly rejected prediction.
-        fresh.compare_video(control).map_err(Failure::Control)?;
+        let controls = fresh.compare_video(control);
         if !current() {
             return Ok(Outcome::Interrupted);
         }
+        controls.map_err(Failure::Control)?;
         let outcome = if let Err(reason) = self.identity(fresh) {
-            Outcome::IdentityMiss(reason)
+            Ok(Outcome::IdentityMiss(reason))
+        } else if let Err(reason) = self.compare_packets(fresh) {
+            Err(Failure::FalseHit(reason))
         } else {
-            self.compare_packets(fresh).map_err(Failure::FalseHit)?;
             // Equal probe receipts cannot establish external device identity.
-            match self.report.timing.movie.as_ref().map(|m| m.choice) {
+            Ok(match self.report.timing.movie.as_ref().map(|m| m.choice) {
                 Some(EncoderChoice::BuiltInDefault | EncoderChoice::BuiltInFormat) => Outcome::Matched { frames: fresh.report.frames },
                 _ => Outcome::UnverifiedProvider,
-            }
+            })
         };
-        Ok(if current() { outcome } else { Outcome::Interrupted })
+        if current() { outcome } else { Ok(Outcome::Interrupted) }
     }
 }
 
@@ -320,6 +322,23 @@ fn sealed_track_shadow_fails_on_a_wrong_frame_in_either_comparison() {
     Arc::make_mut(&mut donor.source.movie)[byte] ^= 1;
     assert_eq!(donor.audit(&fresh, &control, || true), Err(Failure::FalseHit(TrackMismatch::Sample(last))));
     assert_eq!(fresh.audit(&control, &donor, || true), Err(Failure::Control(TrackMismatch::Sample(last))));
+    // Expiry during either failing comparison invalidates the trial.
+    let mut checks = 0;
+    assert_eq!(
+        fresh.audit(&control, &donor, || {
+            checks += 1;
+            checks < 2
+        }),
+        Ok(Outcome::Interrupted)
+    );
+    let mut checks = 0;
+    assert_eq!(
+        donor.audit(&fresh, &control, || {
+            checks += 1;
+            checks < 3
+        }),
+        Ok(Outcome::Interrupted)
+    );
     // A real changed picture is a miss. Simulate a broken prediction by
     // giving that different render the same picture identity.
     let mut changed = capture_panels(&crate::cert::visibility_tests::panels(160.0, false));
