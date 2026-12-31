@@ -184,6 +184,9 @@ pub struct Job<'a> {
 /// Job options beyond the Render Settings and Output Module.
 #[derive(Default)]
 pub struct JobOptions<'a> {
+    /// Optional one-shot idle handoff for this output only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub idle: Option<&'a speculate::IdleExport>,
     /// Opt in to bounded, forward-only video MP4 fragments with optional
     /// early delivery. The default remains a progressive, seekable movie.
     pub fragmented_mp4: Option<FragmentedMp4<'a>>,
@@ -364,6 +367,23 @@ pub async fn export_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> 
 /// A rated video is taken whole or encoded from the beginning. Independently
 /// encoded frames and constant-quality groups can still be reused after edits.
 pub async fn export_continuous_async(job: &Job<'_>, progress: &mut dyn FnMut(&Progress) -> bool) -> Result<Report> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(idle) = job.options.idle
+        && let Some(ticket) = idle.claim(job)
+    {
+        let reader = Job {
+            options: JobOptions {
+                idle: None,
+                kept: Some(ticket.cache()),
+                label: job.options.label.clone(),
+                overflow: job.options.overflow.clone(),
+                ..job.options
+            },
+            ..*job
+        };
+        let mut guarded = |p: &Progress| ticket.current() && progress(p) && ticket.current();
+        return export_with_policy(&reader, &mut guarded, kept::RateReuse::Whole, false, None, |_| {}).await;
+    }
     export_with_policy(job, progress, kept::RateReuse::Whole, false, None, |_| {}).await
 }
 
