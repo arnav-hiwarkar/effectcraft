@@ -674,7 +674,11 @@ impl VideoHelperEncoder {
         let requirement = self.requirement.check(job.uses_hardware_api(), job.on_hardware()).map_err(|why| HardwareRefusal::Declined(why.into()))?;
         job.description.push_str(requirement);
         if adapter.calibration.is_some() {
-            job.description.push_str(", automatic selection with installed BD-rate calibration");
+            job.description.push_str(if self.requirement.allows_fallback() {
+                ", automatic selection with installed BD-rate calibration"
+            } else {
+                ", required installed BD-rate calibration"
+            });
         }
         job.description.push_str(earlier);
         job.helper.dedicate_to_export(job.opened.job);

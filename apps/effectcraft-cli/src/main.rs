@@ -14,7 +14,7 @@
 //! effectcraft-cli render-frame [--comp C] [--time S|--frame N] [--max-side PX|--scale K] [--out F.png] [--transparent]
 //! effectcraft-cli render [--comp C] --out FILE [--format h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff] [--start S] [--end S]
 //!     [--work-area] [--fps N] [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
-//!     [--video-encoder auto|hardware|software] [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
+//!     [--video-encoder auto|hardware|software] [--require-calibration] [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
 //!     [--jpeg-quality N] [--bitrate KBPS] [--prores proxy|lt|standard|hq|4444|4444xq] [--audio auto|on|off]
 //!     [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality 1-100]
 //!     [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
@@ -134,7 +134,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   render-frame [--comp C] [--time S | --frame N] [--max-side PX | --scale K] [--out F.png] [--transparent]
   render [--comp C] --out FILE [--format F] [--start S] [--end S] [--work-area] [--fps N]
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
-         [--video-encoder auto|hardware|software] [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
+         [--video-encoder auto|hardware|software] [--require-calibration] [--video-helper API=ABSOLUTE_PATH]... [--vt-quality-permille 1..1000]
          [--deadline-ms N --proxy-out FILE ... [--proxy-half-rate] [--proxy-estimate-ms N] [--delivery-estimate-ms N]]
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
@@ -157,6 +157,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            calibrated bundled helpers when available. Software uses built-in codecs.
                                            Hardware requires a confirmed hardware session for H.264 or HEVC bitrate
                                            output. API-only bridges fail. Quality may differ. No software fallback.
+                                           --require-calibration with hardware uses only the bundled helper and
+                                           requires matching workload and quality evidence. Omit --video-helper.
                                            --video-helper: run trusted executables in order for one H.264, HEVC or
                                            AV1 output (up to five). vt uses the separate macOS prototype. nvenc, amf,
                                            qsv and vaapi need external video protocol adapters. On Linux, svt-av1,
@@ -364,6 +366,7 @@ const FLAGS: &[&str] = &[
     "--empty",
     "--gpu",
     "--require-hardware",
+    "--require-calibration",
     "--list",
     "--schemas",
     "--enabled",
@@ -840,6 +843,9 @@ fn emit(v: &Value, json_out: bool) {
 }
 
 fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
+    if args.flag("--require-calibration") && (cmd != "render" || args.flag("--queue") || !args.flag("--video-encoder")) {
+        return usage_err("--require-calibration requires a single render with --video-encoder hardware");
+    }
     if args.flag("--require-hardware") && !args.flag("--video-helper") {
         return usage_err("--require-hardware needs a named --video-helper probe");
     }
@@ -1213,14 +1219,15 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
 
     let specs = args.opts("--video-helper");
     let points = args.opts("--vt-quality-permille");
-    let choice = video_choice::select(&args.opts("--video-encoder"), !specs.is_empty(), !points.is_empty()).map_err(|why| Failure::Usage(why.into()))?;
+    let choice = video_choice::select(&args.opts("--video-encoder"), !specs.is_empty(), !points.is_empty(), args.flag("--require-calibration"))
+        .map_err(|why| Failure::Usage(why.into()))?;
     match choice {
         Choice::Session => return Ok(()),
         Choice::Software => {
             s.exporter = Some(std::sync::Arc::new(effectcraft_host::FileExporter::default()));
             return Ok(());
         }
-        Choice::Hardware | Choice::Helpers => {}
+        Choice::Hardware | Choice::CalibratedHardware | Choice::Helpers => {}
     }
     let format = match args.opt("--format") {
         Some(f) => OutputFormat::from_name(f),
@@ -1251,9 +1258,15 @@ fn video_helpers(args: &Args, s: &mut Session) -> Result<(), Failure> {
         return usage_err("--video-quality needs --rate-control quality and an integer from 1 to 100 for HEVC or AV1");
     }
     let adapters = specs.into_iter().map(str::parse::<VideoAdapter>).collect::<Result<Vec<_>, _>>().map_err(Failure::Usage)?;
-    if choice == Choice::Hardware {
+    if matches!(choice, Choice::Hardware | Choice::CalibratedHardware) {
         if format == Some(OutputFormat::Av1) || control == Some(RateControlMode::Quality) || args.flag("--video-quality") {
             return usage_err("--video-encoder hardware needs H.264 or HEVC bitrate output");
+        }
+        if choice == Choice::CalibratedHardware {
+            let exporter = HardwareExporter::calibrated().map_err(Failure::Error)?;
+            s.exporter = Some(std::sync::Arc::new(exporter));
+            note!("Installed quality calibration and hardware session required. Software fallback disabled.");
+            return Ok(());
         }
         if !adapters.iter().all(VideoAdapter::requires_hardware_probe) {
             return usage_err("--video-encoder hardware requires a live hardware probe for every helper, for example nvenc-probe=ABSOLUTE_PATH");
@@ -1490,6 +1503,9 @@ fn render_receipt(
     }
     if args.opt("--video-encoder") == Some("hardware") {
         receipt["requireHardwareSession"] = json!(true);
+    }
+    if args.flag("--require-calibration") {
+        receipt["requireHardwareCalibration"] = json!(true);
     }
     memory::finish(&mut receipt, args)?;
     if let Some((name, item)) = pending {
@@ -2396,6 +2412,21 @@ mod tests {
             assert_eq!(receipt["requireHardwareApi"] == true, options.contains(&"--require-hardware"));
             assert_eq!(receipt["requireHardwareSession"] == true, options.contains(&"--video-encoder"));
         }
+    }
+
+    #[test]
+    fn calibrated_hardware_records_both_requirements_and_rejects_quality_mode() {
+        let mut session = Session::default();
+        let args = parse(&["render", "--out", "movie.mp4", "--video-encoder", "hardware", "--require-calibration"]).unwrap();
+        let receipt = render_receipt(&session, &args, &Default::default(), false, std::time::Instant::now(), None).map_err(Failure::message).unwrap();
+        assert_eq!(receipt["requestedVideoEncoder"], "hardware");
+        assert_eq!(receipt["requireHardwareSession"], true);
+        assert_eq!(receipt["requireHardwareCalibration"], true);
+        let args =
+            parse(&["render", "--out", "movie.mp4", "--format", "hevc", "--video-encoder", "hardware", "--require-calibration", "--rate-control", "quality"])
+                .unwrap();
+        assert!(matches!(video_helpers(&args, &mut session), Err(Failure::Usage(_))));
+        assert!(session.exporter.is_none());
     }
 
     #[test]
