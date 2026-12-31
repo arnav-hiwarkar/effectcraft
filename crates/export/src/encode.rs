@@ -1528,8 +1528,13 @@ fn encode_aac(encoder: &mut craft_audio::aac::Encoder, pcm: &[f32], channels: us
     encoder.encode(&refs).into_iter().map(|au| (au, AAC_FRAME)).collect()
 }
 
+#[cfg(feature = "pcm-cache")]
+mod pcm_receipt;
+
 struct MovieAudio {
     plan: Option<AacPlan>,
+    #[cfg(feature = "pcm-cache")]
+    receipt: Option<pcm_receipt::Receipt>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<aac_worker::Worker>,
     track: Option<(Audio, usize)>,
@@ -1566,7 +1571,7 @@ impl MovieTracks {
         let vt = job.timed(Stage::Write, || mux.add_track(vcfg).map_err(mux_err))?;
         let plan = if let Some((Audio::Aac(encoder), config)) = &audio
             && job.output.audio_sample_rate == 48_000
-            && std::env::var_os("EFFECTCRAFT_QUEUE_PCM").is_some_and(|v| v == "1")
+            && cfg!(feature = "pcm-cache")
         {
             Some(AacPlan::new(config, movie_ts, i64::from(encoder.priming_samples()))?)
         } else {
@@ -1589,6 +1594,9 @@ impl MovieTracks {
             vt,
             MovieAudio {
                 plan,
+                #[cfg(feature = "pcm-cache")]
+                receipt: matches!(track, Some((Audio::Aac(_), _)))
+                    .then(|| pcm_receipt::Receipt::new(job.settings.span(comp).0.to_units_floor(i64::from(job.output.audio_sample_rate)))),
                 #[cfg(not(target_arch = "wasm32"))]
                 worker,
                 track,
@@ -1630,6 +1638,13 @@ impl MovieAudio {
                 }
                 Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
             })?;
+            #[cfg(feature = "pcm-cache")]
+            if let Some(receipt) = self.receipt {
+                let (blocks, hits) = receipt.verify(samples).map_err(enc)?;
+                log::info!(target: "effectcraft_export",
+                    "pcm-cache rate={} channels={} samples={samples} blocks={blocks} child_hits={hits} priming={} aac_frames={}",
+                    self.sr, self.chans, e.priming_samples(), e.stats().frames);
+            }
         }
         if let Some(plan) = self.plan {
             plan.finish(samples)?;
@@ -1651,16 +1666,25 @@ impl MovieAudio {
         let n = (end - *cursor) as usize;
         let start = Tick::from_units(*cursor, i64::from(sr));
         let start = if start.to_units_floor(i64::from(sr)) < *cursor { Tick(start.0.saturating_add(1)) } else { start };
-        let buf = job.timed(Stage::Audio, || {
-            if self.plan.is_some()
+        #[cfg(not(feature = "pcm-cache"))]
+        let buf = job.timed(Stage::Audio, || mix(job, start, n, sr));
+        #[cfg(feature = "pcm-cache")]
+        let buf = job.timed(Stage::Audio, || -> Result<_> {
+            let Some(receipt) = &mut self.receipt else { return Ok(mix(job, start, n, sr)) };
+            let (buf, hits) = if self.plan.is_some()
                 && let Some(caches) = job.options.caches
             {
-                let stereo = effectcraft_render::audio::mix_queue_pcm(&job.project, job.footage, job.expr, caches.cpu, job.comp, start, n);
-                if chans == 1 { mono(&stereo).collect() } else { stereo }
+                let (stereo, hits) = effectcraft_render::audio::mix_queue_pcm(&job.project, job.footage, job.expr, caches.cpu, job.comp, start, n);
+                (if chans == 1 { mono(&stereo).collect() } else { stereo }, hits)
+            } else if job.expr.is_none() {
+                let (stereo, hits) = effectcraft_render::audio::mix_comp_cached(&job.project, job.footage, job.comp, start, n, sr);
+                (if chans == 1 { mono(&stereo).collect() } else { stereo }, hits)
             } else {
-                mix(job, start, n, sr)
-            }
-        });
+                (mix(job, start, n, sr), 0)
+            };
+            receipt.record(*cursor, end, chans as usize, buf.len(), hits).map_err(enc)?;
+            Ok(buf)
+        })?;
         *cursor = end;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.worker
