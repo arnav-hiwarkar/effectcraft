@@ -1434,7 +1434,11 @@ mod tests {
         let mut route = Route::default();
         read(&mut route, 0);
         let anchor = route.lookup(3, true).unwrap().0;
+        // Holding the same picture must not earn protection.
+        assert!(Arc::ptr_eq(&anchor, &route.lookup(3, true).unwrap().0));
         read(&mut route, 16);
+        route.protect_revisits = true;
+        assert_eq!(route.prediction(format, track, WINDOW_LIMIT, 64).unwrap().target, 32);
         assert!(Arc::ptr_eq(&anchor, &route.lookup(3, true).unwrap().0));
         for first in [32, 48] {
             read(&mut route, first);
@@ -1445,7 +1449,7 @@ mod tests {
                 if predict {
                     triggered = true;
                     route.protect_revisits = false;
-                    assert!(route.prediction(format, track, WINDOW_LIMIT, 64).is_some());
+                    assert_eq!(route.prediction(format, track, WINDOW_LIMIT, 64).unwrap().target, first + 16);
                     route.protect_revisits = true;
                     // Only the first scan still has the return in its history.
                     assert_eq!(route.prediction(format, track, WINDOW_LIMIT, 64).is_some(), first == 48);
