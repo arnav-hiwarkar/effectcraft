@@ -360,6 +360,24 @@ fn a_long_hd_group_fits_idle_work_without_expanding_the_render_window() {
 }
 
 #[test]
+fn whole_groups_admit_uhd_and_every_hd_group_but_stop_before_the_ticket_expires() {
+    let (interval, groups) = (60, 4);
+    let total = interval * groups;
+    let (ahead, whole) = (Plan::ahead(groups as usize), Plan::whole(groups as usize));
+    assert!(ahead.horizon((3840, 2160), 0, total) < interval);
+    assert!(ahead.horizon((1920, 1080), 0, total) < 2 * interval);
+    for size in [(1920, 1080), (3840, 2160)] {
+        assert_eq!(whole.horizon(size, 0, total), total);
+        assert_eq!(render_window(size, total, 4), 1);
+    }
+    assert!(Plan::whole(usize::MAX).groups <= MAX_GROUPS);
+    // Losing the ticket to its age would also lose every sealed group.
+    assert!(whole.admits_another(Duration::ZERO, whole.until));
+    assert!(!whole.admits_another(whole.until, Duration::from_millis(1)));
+    assert!(whole.until < MAX_AGE);
+}
+
+#[test]
 fn unrelated_grade_does_not_block_idle_work_but_a_nested_grade_does() {
     use effectcraft_project::{LayerSource, build};
 
