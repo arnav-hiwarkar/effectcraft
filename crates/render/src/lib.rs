@@ -124,6 +124,8 @@ pub struct Renderer<'a> {
     /// the caller must discard it. Only for software renders: an accelerator's own caches and the
     /// Auto timings don't expect unfinished pictures.
     pub stop_when_called_off: bool,
+    /// Propagate adjustment output bounds through a fused CPU colour suffix.
+    fuse_adjustment_roi: bool,
     /// Enable channel fusion on a retained CPU damage window.
     pub fuse_window_grades: bool,
     /// The part of the frame to draw ([`Renderer::comp_region`]).

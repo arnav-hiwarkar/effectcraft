@@ -1,5 +1,6 @@
 //! The wasmi-backed [`EffectPlugin`] (WebAssembly ABI v1 and v2, see the crate docs).
 
+mod cache;
 mod census;
 
 use std::sync::Mutex;
@@ -135,7 +136,7 @@ pub struct WasmPlugin {
     source: String,
     /// The WebAssembly ABI the module implements (`ec_api_version`).
     abi: u32,
-    engine: Engine,
+    reuse: bool,
     module: Module,
     /// Idle instances.
     pool: Mutex<Vec<Inst>>,
@@ -147,14 +148,25 @@ pub struct WasmPlugin {
 impl WasmPlugin {
     /// Load `bytes` and its manifest; errors on imports, a bad manifest or a missing export.
     pub fn new(bytes: &[u8], source: &str) -> Result<WasmPlugin, String> {
-        let mut config = Config::default();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config);
-        let module = Module::new(&engine, bytes).map_err(|e| format!("not a valid WebAssembly module: {e}"))?;
+        let cache = std::env::var_os("EFFECTCRAFT_WASM_REUSE").is_some_and(|v| v == "1").then_some(&cache::MODULES);
+        Self::load(bytes, source, cache)
+    }
+
+    fn load(bytes: &[u8], source: &str, cache: Option<&cache::Cache>) -> Result<Self, String> {
+        let key = cache.and_then(|c| c.key(bytes).map(|hash| (c, hash)));
+        let cached = key.and_then(|(c, hash)| c.get(hash, bytes));
+        let miss = cached.is_none();
+        let module = if let Some(module) = cached {
+            module
+        } else {
+            let mut config = Config::default();
+            config.consume_fuel(true);
+            Module::new(&Engine::new(&config), bytes).map_err(|e| format!("not a valid WebAssembly module: {e}"))?
+        };
         if let Some(i) = module.imports().next() {
             return Err(format!("plug-ins can't import anything (the module imports `{}.{}`)", i.module(), i.name()));
         }
-        let mut pending = begin(&engine, &module)?;
+        let mut pending = begin(module.engine(), &module)?;
         let version = pending.func::<(), i32>("ec_api_version")?;
         let abi = abi_of(version.call(&mut pending.store, ()).map_err(err)?)?;
         let ptr = pending.func::<(), i32>("ec_manifest_ptr")?.call(&mut pending.store, ()).map_err(err)?;
@@ -170,9 +182,12 @@ impl WasmPlugin {
             return Err(format!("parameter `{}`: WebAssembly plug-ins use plug-in API 1 parameter types (no point3, layer, text or hidden)", p.id));
         }
         let inst = pending.finish(abi)?;
+        if miss && let Some((c, hash)) = key {
+            c.admit(hash, bytes, &module);
+        }
         let census = std::env::var_os("EFFECTCRAFT_WASM_JIT_CENSUS").is_some_and(|v| v == "1").then(|| Box::new(census::Census::new(abi)));
         let in_place = std::env::var_os("EFFECTCRAFT_WASM_IN_PLACE").is_some_and(|v| v == "1");
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), in_place, census })
+        Ok(WasmPlugin { manifest, source: source.to_string(), abi, reuse: cache.is_some(), module, pool: Mutex::new(vec![inst]), in_place, census })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
@@ -180,7 +195,7 @@ impl WasmPlugin {
         if let Some(i) = self.pool.lock().ok().and_then(|mut p| p.pop()) {
             return Ok(i);
         }
-        instantiate(&self.engine, &self.module, self.abi)
+        instantiate(self.module.engine(), &self.module, self.abi)
     }
 
     /// Return a working instance to the pool.
@@ -261,6 +276,9 @@ impl WasmPlugin {
     /// ABI 1: parameters, then the pixels; `ec_render`.
     fn render_v1(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64) -> Result<(), String> {
         let n = frame.pixels.len();
+        if self.reuse {
+            check_pixels(frame.width, frame.height, n)?;
+        }
         let mut attempt = self.census.as_ref().map(|c| c.attempt(n));
         let params_bytes = params.flat.len() * 8;
         let total = params_bytes + n * 16;
@@ -301,10 +319,13 @@ impl WasmPlugin {
         frame: &mut PluginFrame,
         params: &PluginParams,
         time: f64,
-        prev: Option<(f64, &PluginImage)>,
-        next: Option<(f64, &PluginImage)>,
+        prev: Option<(f64, PluginImage)>,
+        next: Option<(f64, PluginImage)>,
     ) -> Result<(), String> {
         let n = frame.pixels.len();
+        if self.reuse {
+            check_pixels(frame.width, frame.height, n)?;
+        }
         let mut attempt = self.census.as_ref().map(|c| c.attempt(n));
         let params_bytes = params.flat.len() * 8;
         let frame_bytes = n * 16;
@@ -312,8 +333,9 @@ impl WasmPlugin {
         if total > i32::MAX as usize {
             return Err("frame too large for a 32-bit plug-in".into());
         }
-        let prev_px = prev.map(|(t, img)| (t, img.on_grid(frame.width, frame.height, frame.origin, frame.scale)));
-        let next_px = next.map(|(t, img)| (t, img.on_grid(frame.width, frame.height, frame.origin, frame.scale)));
+        let prepare = |(t, img): (f64, PluginImage)| neighbour_pixels(img, frame, self.reuse).map(|px| (t, px));
+        let prev_px = prev.map(prepare).transpose()?;
+        let next_px = next.map(prepare).transpose()?;
         let prev = prev_px.as_ref().filter(|(_, px)| px.len() == n);
         let next = next_px.as_ref().filter(|(_, px)| px.len() == n);
         let mut inst = self.take()?;
@@ -363,6 +385,24 @@ impl WasmPlugin {
         }
         r
     }
+}
+
+fn check_pixels(width: u32, height: u32, count: usize) -> Result<(), String> {
+    if (width as usize).checked_mul(height as usize) != Some(count) {
+        return Err("WebAssembly frame dimensions do not match pixel count".into());
+    }
+    Ok(())
+}
+
+// The host already hands us owned frames. Move their storage only for identical grids.
+fn neighbour_pixels(img: PluginImage, frame: &PluginFrame, reuse: bool) -> Result<Vec<[f32; 4]>, String> {
+    if reuse {
+        check_pixels(img.width, img.height, img.pixels.len())?;
+        if img.width == frame.width && img.height == frame.height && img.origin == frame.origin && img.scale == frame.scale {
+            return Ok(img.pixels);
+        }
+    }
+    Ok(img.on_grid(frame.width, frame.height, frame.origin, frame.scale))
 }
 
 /// Append pixels to the little-endian buffer the module reads.
@@ -430,8 +470,8 @@ impl EffectPlugin for WasmPlugin {
         let (prev_time, next_time) = neighbour_times(time, host.frame_rate());
         let prev = host.input_at(prev_time);
         let next = host.input_at(next_time);
-        let prev = prev.as_ref().map(|img| (prev_time, img));
-        let next = next.as_ref().map(|img| (next_time, img));
+        let prev = prev.map(|img| (prev_time, img));
+        let next = next.map(|img| (next_time, img));
         self.render_v2(frame, params, time, prev, next)
     }
 }
@@ -440,6 +480,76 @@ impl EffectPlugin for WasmPlugin {
 mod tests {
     use super::{EffectPlugin, PluginFrame, PluginImage, PluginParams, WasmPlugin, census, neighbour_times};
     use crate::tests::{gain_module, neighbour_module};
+
+    #[test]
+    fn translation_hits_share_code_but_keep_guest_memory_private() {
+        let cache = super::cache::Cache::new(2, 1 << 20);
+        let bytes = gain_module("org.test.reuse", "");
+        let first = WasmPlugin::load(bytes.as_bytes(), "a", Some(&cache)).unwrap();
+        let mut inst = first.take().unwrap();
+        inst.memory.write(&mut inst.store, 0, &[42]).unwrap();
+        first.give_back(inst);
+        let second = WasmPlugin::load(bytes.as_bytes(), "b", Some(&cache)).unwrap();
+        assert!(wasmi::Engine::same(first.module.engine(), second.module.engine()));
+        assert_eq!(second.source(), "b");
+        let inst = second.take().unwrap();
+        assert_eq!(inst.memory.data(&inst.store)[0], 0);
+        let changed = gain_module("org.test.reuse", "unreachable");
+        let other = WasmPlugin::load(changed.as_bytes(), "a", Some(&cache)).unwrap();
+        assert!(!wasmi::Engine::same(first.module.engine(), other.module.engine()));
+        let uncached = WasmPlugin::load(bytes.as_bytes(), "a", None).unwrap();
+        assert!(!wasmi::Engine::same(first.module.engine(), uncached.module.engine()));
+    }
+
+    #[test]
+    fn admission_evicts_cold_translations_and_bypasses_oversize_or_invalid_loads() {
+        let [a, b, c] = ["org.test.a", "org.test.b", "org.test.c"].map(|id| gain_module(id, ""));
+        for (slots, budget) in [(2, 3 * a.len()), (3, 2 * a.len())] {
+            let cache = super::cache::Cache::new(slots, budget);
+            let load = |s: &str| WasmPlugin::load(s.as_bytes(), "test", Some(&cache)).unwrap().module;
+            let first = load(&a);
+            let cold = load(&b);
+            load(&a);
+            load(&c);
+            let large = format!("{a}{}", " ".repeat(budget));
+            assert!(!wasmi::Engine::same(load(&large).engine(), load(&large).engine()));
+            assert!(WasmPlugin::load(b"(module)", "bad", Some(&cache)).is_err());
+            assert!(cache.get(cache.key(b"(module)").unwrap(), b"(module)").is_none());
+            let hash = cache.key(a.as_bytes()).unwrap();
+            assert!(cache.get(hash, b"different bytes").is_none());
+            assert!(wasmi::Engine::same(first.engine(), load(&a).engine()));
+            assert!(!wasmi::Engine::same(cold.engine(), load(&b).engine()));
+        }
+    }
+
+    #[test]
+    fn invalid_current_frame_fails_without_touching_pixels() {
+        let cache = super::cache::Cache::new(2, 1 << 20);
+        for module in [gain_module("org.test.badsize", ""), neighbour_module("org.test.badsize2")] {
+            let plugin = WasmPlugin::load(module.as_bytes(), "test", Some(&cache)).unwrap();
+            let params = PluginParams { manifest: plugin.manifest(), flat: &[0.5, 0.0, 0.0, 0.0, 1.0], texts: &[] };
+            let mut frame = PluginFrame { width: 1, height: 1, pixels: &mut [[0.75; 4]; 2], origin: [0.0; 2], scale: 1.0, layer_size: [1.0; 2] };
+            assert!(plugin.render(&mut frame, &params, 0.0).is_err());
+            assert_eq!(frame.pixels, &[[0.75; 4]; 2]);
+        }
+    }
+
+    #[test]
+    fn neighbour_storage_moves_only_on_an_exact_grid() {
+        use super::{PluginImage, neighbour_pixels};
+        let frame = PluginFrame { width: 2, height: 1, pixels: &mut [[0.0; 4]; 2], origin: [0.0; 2], scale: 1.0, layer_size: [2.0, 1.0] };
+        let image = || PluginImage { width: 2, height: 1, pixels: vec![[0.25; 4], [0.75; 4]], origin: frame.origin, scale: frame.scale };
+        let img = image();
+        let ptr = img.pixels.as_ptr();
+        let pixels = neighbour_pixels(img, &frame, true).unwrap();
+        assert_eq!(pixels.as_ptr(), ptr);
+        assert_eq!(pixels, neighbour_pixels(image(), &frame, false).unwrap());
+        for img in [PluginImage { origin: [1.0, 0.0], ..image() }, PluginImage { scale: 0.5, ..image() }, PluginImage { width: 1, height: 2, ..image() }] {
+            let expected = img.on_grid(frame.width, frame.height, frame.origin, frame.scale);
+            assert_eq!(neighbour_pixels(img, &frame, true).unwrap(), expected);
+        }
+        assert!(neighbour_pixels(PluginImage { pixels: vec![], ..image() }, &frame, true).is_err());
+    }
 
     #[test]
     fn shadow_counts_real_repeats_and_revokes_them_on_a_late_trap() {
@@ -505,7 +615,7 @@ mod tests {
                 let result = if p.abi == 1 {
                     p.render_v1(&mut frame, &params, time)
                 } else {
-                    p.render_v2(&mut frame, &params, time, near.then_some((0.0, &prev)), near.then_some((1.0, &next)))
+                    p.render_v2(&mut frame, &params, time, near.then(|| (0.0, prev.clone())), near.then(|| (1.0, next.clone())))
                 };
                 (result, px.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>())
             };

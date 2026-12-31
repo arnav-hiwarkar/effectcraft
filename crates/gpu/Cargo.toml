@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 readback-counters = []
+roi-readback-plan = []
 
 [dependencies]
 effectcraft-time = { workspace = true }

@@ -740,7 +740,7 @@ fn put_disk_frame(dc: &DiskCache, dk: u128, img: &FrameImage, files: &ReadFiles,
     }
     match img {
         // (one copy; the disk cache's writer thread compresses it)
-        FrameImage::Cpu(img) => dc.put_frame_owned(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw().to_vec(), files, virtual_id, since),
+        FrameImage::Cpu(img) => dc.put_frame(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw(), files, virtual_id, since),
         FrameImage::CpuF16(f) => dc.put_frame_f16(dk, f.width, f.height, f.bits(), files, virtual_id, since),
         FrameImage::Gpu(_) => false,
     }

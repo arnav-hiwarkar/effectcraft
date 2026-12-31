@@ -204,7 +204,7 @@ fn damaged_segments_miss_and_leave_the_good_segment_intact() {
             "short packet" => data = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &data[8..end - 1]),
             "trailing byte" => data = seal_format(Kind::Encoded, FORMAT_ENCODED_FILES, &data[8..=end]),
             "missing" => fs::remove_file(&path).unwrap(),
-            _ => panic!("unknown cache fault {fault}"),
+            _ => unreachable!(),
         }
         if fault != "missing" {
             fs::write(&path, data).unwrap();

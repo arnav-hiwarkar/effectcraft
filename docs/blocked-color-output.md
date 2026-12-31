@@ -7,8 +7,10 @@ Audit of fork base `10wh/all` at `56aeed757`. Paths below are relative to `crate
 * `color/src/space.rs::Conversion::new` elides identity. `convert_px` in render color divides positive-alpha RGB by alpha, applies the transform and multiplies back. `effects/src/ocio/lut.rs` handles file LUTs via `load_file` and `FileXform::apply`. The compositor's separate `Pipe::convert_8bit` table handles eligible opaque codes with scalar fallback.
 * `render/src/pipeline.rs::comp_frame_cpu` calls `Pipe::convert_and_quantize` after linear blending and for managed output. Each fallback runs two full-frame passes. The separate HDR output step and downstream 10-bit encoder planes in `export/src/encode.rs` remain unchanged.
 
+With #418 merged, the blocked path reads `EFFECTCRAFT_SMART_IDENTITY` once per image after the table declines. On native builds, setting it to `1` enables the same identity checks and bitwise run reuse as `convert`. Runs stop at each 512-pixel boundary (1024 in the ordinary smart pass). Otherwise each nonzero block converts pixel by pixel. Both modes quantize after conversion.
+
 Enable with `--features effectcraft-render/blocked-color-output` (default off).
-After the existing table declines, integer projects run both stages on each 512-pixel block, retaining the vectorized `raster/src/over.rs::quantize_row`. Completely zero blocks require only a scan. No neighboring samples, new buffers, cache keys or changes to rounding order are needed.
+After the existing table declines, integer projects run both stages on each 512-pixel block, retaining the vectorized `raster/src/over.rs::quantize_row`. All-positive-zero blocks require only a scan. No neighboring samples, new buffers, cache keys or changes to rounding order are needed.
 
 ## Traffic model and promotion gate
 

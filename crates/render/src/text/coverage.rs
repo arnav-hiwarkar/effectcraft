@@ -22,7 +22,7 @@ pub(super) struct Raster<'a> {
 }
 
 impl Raster<'_> {
-    fn draw(&self) -> Mask {
+    pub(super) fn draw(&self) -> Mask {
         let Self { paths, matrix, size: [w, h], bold, stroke } = *self;
         raster_census::record(Kind::Text, &(paths, bold, stroke), &matrix, &(), [w, h]);
         let Some((width, join)) = stroke else { return grown_coverage(paths, &matrix, w, h, bold) };
@@ -41,7 +41,7 @@ impl Raster<'_> {
         }
     }
 
-    fn proof(&self) -> Option<Vec<u64>> {
+    pub(super) fn proof(&self) -> Option<Vec<u64>> {
         // Avoid copying arbitrary amounts of geometry or retaining enormous one-off patches.
         let [w, h] = self.size;
         if u64::from(w) * u64::from(h) > 2 << 20 || self.paths.len() > 4096 {
