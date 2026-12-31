@@ -10,6 +10,7 @@ mod link_manifest;
 #[cfg(not(target_arch = "wasm32"))]
 mod matched;
 mod period_packets;
+mod plane_runs;
 pub(crate) mod priors;
 mod prores_slices;
 mod raw_holds;
@@ -2347,6 +2348,7 @@ async fn write_movie_stream<'a>(
     if fmt == OutputFormat::Uncompressed {
         repeats.raw_cycle = job.frontier_cycle.as_ref();
     }
+    let coalesce = std::env::var_os("EFFECTCRAFT_STREAM_HELD_RUNS").is_some_and(|v| v == "1");
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // A streaming encoder has its own one-picture queue. Do not render
     // the next window as well when that queue will consume it.
@@ -2582,22 +2584,29 @@ async fn write_movie_stream<'a>(
         {
             // A one-picture handoff releases each CPU copy as soon as the encoder
             // accepts it. Dropping either endpoint releases its blocked peer.
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Arc<Pixels>)>(1);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let held = &held;
             let produce = async move {
                 let frames = (i..end).collect::<Vec<_>>();
-                job.send_planes(comp, &frames, held, (w, h), source, |k, picture| tx.send((k, picture)).is_ok())
+                job.send_plane_runs(comp, &frames, held, (w, h), source, |indices, picture| {
+                    plane_runs::send(indices, coalesce, |run| tx.send((run, Arc::clone(picture))).is_ok())
+                })
             };
             let (encoded_end, rendered) = job
                 .beside(beside, produce, || -> Result<u64> {
                     let mut next = i;
-                    for (k, picture) in rx {
-                        if k != next || k >= end {
+                    for (run, picture) in rx {
+                        if !plane_runs::in_sequence(&run, next, end) {
                             return Err(enc("out-of-order packed frame"));
                         }
-                        let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
-                        next += 1;
-                        write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
+                        for k in run {
+                            if coalesce {
+                                check_movie_stop(job)?;
+                            }
+                            let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
+                            next += 1;
+                            write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
+                        }
                     }
                     Ok(next)
                 })
