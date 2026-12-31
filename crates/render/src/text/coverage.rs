@@ -10,6 +10,7 @@ use kurbo::PathEl;
 
 use super::{PlacedGlyph, TextGeom, grown_coverage};
 use crate::LayerCache;
+use crate::raster_census::{self, Kind};
 
 #[derive(Clone, Copy)]
 pub(super) struct Raster<'a> {
@@ -23,6 +24,7 @@ pub(super) struct Raster<'a> {
 impl Raster<'_> {
     fn draw(&self) -> Mask {
         let Self { paths, matrix, size: [w, h], bold, stroke } = *self;
+        raster_census::record(Kind::Text, &(paths, bold, stroke), &matrix, &(), [w, h]);
         let Some((width, join)) = stroke else { return grown_coverage(paths, &matrix, w, h, bold) };
         if bold > 0.0 {
             // The stroke of the bold outline is the band between its grown and shrunk edges.

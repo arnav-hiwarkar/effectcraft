@@ -21,6 +21,7 @@ pub mod masks;
 pub mod memory;
 pub mod packed;
 pub mod passes;
+pub mod raster_census;
 pub mod reads;
 pub mod shapes;
 pub mod styles;

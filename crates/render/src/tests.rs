@@ -30,6 +30,7 @@ mod paint;
 mod placement;
 mod plugin_params;
 mod proxy_cache;
+mod raster_census;
 mod raster_clip;
 mod remap;
 mod roi;
