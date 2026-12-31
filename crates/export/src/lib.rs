@@ -672,7 +672,7 @@ async fn sequence(cx: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) 
     let png = sequence_encode::Png::for_format(fmt)?;
     let _ = cx.png.set(png);
     cx.check_replacement_room(f0, st.total)?;
-    let window = admission::admit(cx, comp, st.total);
+    let window = admission::admit(cx, comp, st.total)?;
     let stream = kept::Stream::new(cx, comp, kept::StreamPlan::independent(st.total), || png.description());
     let earlier: std::collections::HashMap<u64, kept::Piece> =
         stream.iter().flat_map(|s| s.pieces()).filter(|p| matches!(p, kept::Piece::Kept { .. })).map(|p| (p.range().start, p)).collect();
@@ -1219,7 +1219,7 @@ async fn gif_export(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_
     let cs_per_frame = 100.0 * rate.den as f64 / rate.num as f64;
     let mut clock = 0.0f64;
     let mut emitted = 0u64;
-    let window = admission::admit(job, comp, st.total);
+    let window = admission::admit(job, comp, st.total)?;
     let mut i = 0;
     while i < st.total {
         let end = (i + window.frames).min(st.total);
