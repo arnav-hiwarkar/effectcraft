@@ -509,6 +509,9 @@ async fn export_with_setup(
     if let Some(t) = &timing {
         log::info!(target: "effectcraft_export", "{}: {}", cx.job.options.label, t.summary());
     }
+    if let Some(census) = effectcraft_render::raster_census::report() {
+        log::info!(target: "effectcraft_export", "{}: {census}", cx.job.options.label);
+    }
     let log = cx.write_log(&r, wall, timing.as_ref().or(unfinished.as_ref()))?;
     if let Ok(rep) = &mut r {
         rep.timing = timing.unwrap_or_default();
