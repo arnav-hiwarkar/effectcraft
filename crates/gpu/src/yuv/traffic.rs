@@ -27,7 +27,7 @@ impl PackedPathTraffic {
 
     pub fn bytes_per_pixel(&self) -> Option<f64> {
         let bytes = u128::from(self.texture_reads) + u128::from(self.storage_writes) + self.copy_bytes();
-        (self.pixels != 0).then(|| bytes as f64 / self.pixels as f64)
+        (self.pixels != 0).then_some(bytes as f64 / self.pixels as f64)
     }
 }
 
@@ -138,7 +138,7 @@ impl PackedTraffic {
     pub fn bytes_per_pixel(&self) -> Option<f64> {
         let bytes = u128::from(self.texture_reads) + u128::from(self.storage_writes) + self.copy_bytes();
         let pixels = u128::from(self.submitted_pixels) + u128::from(self.held_pixels);
-        (pixels != 0).then(|| bytes as f64 / pixels as f64)
+        (pixels != 0).then_some(bytes as f64 / pixels as f64)
     }
 }
 
