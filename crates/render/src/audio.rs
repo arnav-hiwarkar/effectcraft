@@ -51,8 +51,68 @@ const MAX_PEAK_SECONDS: i64 = 24 * 3600;
 /// interleaved (L R L R …).
 pub fn mix_comp(project: &Project, footage: &dyn FootageSource, expr: Option<&dyn ExprHost>, comp: ItemId, start: Tick, frames: usize, rate: u32) -> Vec<f32> {
     let mut out = vec![0.0f32; frames * 2];
-    mix_into(&mut AudioSources { project, footage, expr, rate, silent: HashMap::new() }, comp, start, &mut out, 0);
+    mix_into(&mut AudioSources { project, footage, expr, rate, cache: None, silent: HashMap::new() }, comp, start, &mut out, 0);
     out
+}
+
+/// Mix 48 kHz stereo for a queue export, sharing processed layer PCM across jobs.
+/// The cache sits after source reads and before the parent mix and gains.
+pub fn mix_queue_pcm(
+    project: &Project,
+    footage: &dyn FootageSource,
+    expr: Option<&dyn ExprHost>,
+    cache: &crate::LayerCache,
+    comp: ItemId,
+    start: Tick,
+    frames: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0; frames * 2];
+    let mut sources = AudioSources { project, footage, expr, rate: 48_000, cache: Some(cache), silent: HashMap::new() };
+    mix_into(&mut sources, comp, start, &mut out, 0);
+    out
+}
+
+type Effect<'a> = (&'a str, &'a effectcraft_project::PropGroup, Params);
+
+fn pcm_proof(fx: &[Effect<'_>], rate: u32, start: f64, pre: usize, input: &[f32]) -> Option<Vec<u8>> {
+    // Bound transient proof storage too. Long histories take the ordinary path.
+    if input.len() > MAX_READ * 2 || fx.len() > 64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size_of_val(input) + 256);
+    bytes.extend(rate.to_le_bytes());
+    bytes.extend(start.to_le_bytes());
+    bytes.extend(pre.to_le_bytes());
+    bytes.extend(fx.len().to_le_bytes());
+    for (id, group, params) in fx {
+        if params.values.len() > 128 || (audio_fx::per_sample(id) && animated(group)) {
+            return None;
+        }
+        bytes.extend(id.len().to_le_bytes());
+        bytes.extend(id.as_bytes());
+        let mut values: Vec<_> = params.values.iter().collect();
+        values.sort_unstable_by_key(|(name, _)| *name);
+        bytes.extend(values.len().to_le_bytes());
+        for (name, value) in values {
+            if name.len() > 256 || bytes.len() > 64 * 1024 {
+                return None;
+            }
+            bytes.extend(name.len().to_le_bytes());
+            bytes.extend(name.as_bytes());
+            let (tag, bits) = match value {
+                Value::Scalar(v) => (0, v.to_bits()),
+                Value::Bool(v) => (1, u64::from(*v)),
+                Value::Enum(v) => (2, u64::from(*v)),
+                _ => return None,
+            };
+            bytes.push(tag);
+            bytes.extend(bits.to_le_bytes());
+        }
+    }
+    for sample in input {
+        bytes.extend(sample.to_le_bytes());
+    }
+    Some(bytes)
 }
 
 /// Whether the comp has anything audible (footage with audio, a sound generator, or a precomp
@@ -355,7 +415,7 @@ impl MixEnv<'_, '_> {
     /// `i0 .. i0 + n`.
     fn layer_audio(&mut self, l: &Layer, i0: i64, n: usize) -> Vec<f32> {
         let t = sample_tick(i0, self.rate);
-        let fx: Vec<(&str, &effectcraft_project::PropGroup, Params)> = audio_effect_groups(l).map(|(id, g)| (id, g, self.params(l, g, t))).collect();
+        let fx: Vec<Effect<'_>> = audio_effect_groups(l).map(|(id, g)| (id, g, self.params(l, g, t))).collect();
         if fx.is_empty() {
             return self.layer_raw(l, i0, n, false);
         }
@@ -376,8 +436,19 @@ impl MixEnv<'_, '_> {
             pre = pre.min(usize::try_from(available).unwrap_or(usize::MAX));
         }
         let b0 = i0 - pre as i64;
-        let mut buf = self.layer_raw(l, b0, n + pre, reversed);
+        let buf = self.layer_raw(l, b0, n + pre, reversed);
         let start = fx_clock(l, sample_tick(b0, self.rate));
+        let process = |buf| self.apply_effects(l, &fx, b0, pre, start, buf);
+        if let Some(cache) = self.sources.cache
+            && let Some(proof) = pcm_proof(&fx, self.rate, start, pre, &buf)
+        {
+            return cache.processed_pcm(proof, || process(buf));
+        }
+        process(buf)
+    }
+
+    fn apply_effects(&self, l: &Layer, fx: &[Effect<'_>], b0: i64, pre: usize, start: f64, mut buf: Vec<f32>) -> Vec<f32> {
+        let n = buf.len() / 2 - pre;
         for (index, (id, g, p)) in fx.iter().enumerate() {
             // Only the last effect can discard history output. Earlier stages feed it downstream.
             if index + 1 == fx.len()
@@ -447,6 +518,7 @@ impl MixEnv<'_, '_> {
 
 /// Shared inputs for composition audio mixing, including nested compositions.
 struct AudioSources<'a> {
+    cache: Option<&'a crate::LayerCache>,
     project: &'a Project,
     footage: &'a dyn FootageSource,
     expr: Option<&'a dyn ExprHost>,
@@ -717,6 +789,47 @@ mod tests {
         f.missing = true;
         assert!(!comp_has_audio(&p, root));
         assert_eq!(mix_comp(&p, &Dc, None, root, Tick::ZERO, 32, 8000), expected);
+    }
+
+    #[test]
+    fn queue_pcm_reuses_effects_but_reads_the_source_and_applies_current_levels() {
+        let mut p = Project::default();
+        let mut c = Comp::new(8, 8, FrameRate::FPS_29_97, Tick::from_seconds_f64(1.0));
+        let f = Footage { kind: FootageKind::Audio, has_audio: true, ..Default::default() };
+        let item = p.add_item("Music", effectcraft_color::Label::Red, None, ItemKind::Footage(f));
+        let mut layer = build::layer(&mut p, &c, "Music", LayerSource::Footage { item }, (0, 0), None);
+        let spec = effectcraft_effects::find("ec.audio.stereomixer").unwrap();
+        let fx = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut p.next_id), spec.name, [8.0, 8.0]);
+        layer.props.sub_mut("effects").unwrap().children.push(fx.into());
+        c.layers.push(layer);
+        let root = p.add_item("Root", effectcraft_color::Label::Red, None, ItemKind::Comp(c.into()));
+        let cache = crate::LayerCache::default();
+        let mix = |p: &Project, src: &dyn FootageSource| {
+            let output = mix_queue_pcm(p, src, None, &cache, root, Tick::ZERO, 1601);
+            let direct = mix_comp(p, src, None, root, Tick::ZERO, 1601, 48_000);
+            assert!(output.iter().map(|s| s.to_bits()).eq(direct.iter().map(|s| s.to_bits())));
+            output
+        };
+        let cold = mix(&p, &Dc);
+        cache.forget_job();
+        let hits = cache.stats().hits;
+        p.comp_mut(root).unwrap().layers[0].props.prop_mut("audio/levels").unwrap().value = Value::Vec2([-6.0, 0.0]);
+        let warm = mix(&p, &Dc);
+        assert_ne!(cold, warm);
+        assert!(cache.stats().hits > hits);
+        let hits = cache.stats().hits;
+        assert_ne!(mix(&p, &Tone), warm);
+        assert_eq!(cache.stats().hits, hits);
+        let Node::Group(fx) = &mut p.comp_mut(root).unwrap().layers[0].props.sub_mut("effects").unwrap().children[0] else { panic!() };
+        fx.prop_mut("invertPhase").unwrap().value = Value::Bool(true);
+        assert_ne!(mix(&p, &Dc), warm);
+        assert_eq!(cache.stats().hits, hits);
+
+        // A stepped control can agree at the block start and differ later.
+        let Node::Group(fx) = &mut p.comp_mut(root).unwrap().layers[0].props.sub_mut("effects").unwrap().children[0] else { panic!() };
+        fx.prop_mut("leftLevel").unwrap().expr = Some(effectcraft_project::Expression { enabled: true, text: "gain".into() });
+        mix(&p, &Dc);
+        assert_eq!(cache.stats().hits, hits);
     }
 
     #[test]

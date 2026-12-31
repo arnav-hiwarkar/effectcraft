@@ -78,13 +78,14 @@ enum CachedPixels {
     Layer(Arc<Buf>),
     Backdrop(Arc<Vec<[u8; 4]>>),
     Glyph(Arc<glyph::Glyph>),
+    Pcm(Arc<Pcm>),
 }
 
 impl CachedPixels {
     fn layer(&self) -> Option<&Arc<Buf>> {
         match self {
             Self::Layer(buf) => Some(buf),
-            Self::Backdrop(_) | Self::Glyph(_) => None,
+            Self::Backdrop(_) | Self::Glyph(_) | Self::Pcm(_) => None,
         }
     }
 
@@ -92,8 +93,37 @@ impl CachedPixels {
         match self {
             Self::Layer(buf) => Arc::strong_count(buf) == 1,
             Self::Backdrop(px) => Arc::strong_count(px) == 1,
+            Self::Pcm(pcm) => Arc::strong_count(pcm) == 1,
             Self::Glyph(glyph) => Arc::strong_count(glyph) == 1 && glyph.free(),
         }
+    }
+}
+
+struct Pcm {
+    proof: Box<[u8]>,
+    samples: Box<[f32]>,
+}
+
+impl LayerCache {
+    // Memory only. Re-read sources on every request and verify their exact
+    // samples along with the effect controls before skipping DSP.
+    pub(crate) fn processed_pcm(&self, proof: Vec<u8>, process: impl FnOnce() -> Vec<f32>) -> Vec<f32> {
+        let mut hash = std::hash::DefaultHasher::new();
+        "layer pcm".hash(&mut hash);
+        proof.hash(&mut hash);
+        let key = hash.finish();
+        if let Some((CachedPixels::Pcm(pcm), _)) = self.kept_pixels(key, true)
+            && pcm.proof.as_ref() == proof
+        {
+            return pcm.samples.to_vec();
+        }
+        let start = web_time::Instant::now();
+        let output = process();
+        if !self.gated() {
+            let pcm = Pcm { proof: proof.into_boxed_slice(), samples: output.as_slice().into() };
+            self.insert_pixels(key, CachedPixels::Pcm(Arc::new(pcm)), &Arc::new(ReadFiles::default()), Some(start.elapsed()));
+        }
+        output
     }
 }
 
@@ -668,6 +698,7 @@ impl LayerCache {
         let bytes = match &pixels {
             CachedPixels::Layer(buf) => buf_bytes(buf),
             CachedPixels::Glyph(glyph) => glyph.bytes(),
+            CachedPixels::Pcm(pcm) => size_of::<Pcm>() + pcm.proof.len() + size_of_val(pcm.samples.as_ref()),
             CachedPixels::Backdrop(px) => px.capacity().checked_mul(size_of::<[u8; 4]>())?,
         };
         let cost_us = took.map_or_else(
