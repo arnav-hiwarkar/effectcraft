@@ -141,6 +141,14 @@ def verified_routes(controls, runs, captured_runs, version):
     return routes
 
 
+# A repeated field can hide a contradictory route at any nesting level.
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate calibration receipt field")
+    return fields
+
+
 def check_prior(path, point, controls, captured_runs):
     # A prior footer is an expectation, never authority to select a helper,
     # install a table or carry a speed verdict into a fresh run.
@@ -148,13 +156,6 @@ def check_prior(path, point, controls, captured_runs):
         last = ""
         for line in prior:
             last = line
-
-    # A repeated field can hide a contradictory route at any nesting level.
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("duplicate calibration receipt field")
-        return fields
 
     footer = json.loads(last, object_pairs_hook=unique_fields)
     previous = footer.get("calibration_receipt") if isinstance(footer, dict) else None
@@ -245,7 +246,7 @@ def audit(args):
                 child["EFFECTCRAFT_HW_PAIR_GENERATION"] = identity["generation"] + "-mismatch"
             row = json.loads(subprocess.check_output(
                 [exe, mode, "-", project, job.comp, movie, job.codec, str(args.kbps)],
-                env=child, timeout=3600))
+                env=child, timeout=3600), object_pairs_hook=unique_fields)
             actual = digest(movie)
             movie.unlink()
             counters = {}

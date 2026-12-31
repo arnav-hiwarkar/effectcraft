@@ -164,9 +164,9 @@ class AutoReplay(unittest.TestCase):
             args = Namespace(root=root, scene="demo", sha256=digest(index), project=project,
                              executable=exe, measure=False, calibration_receipt=False, replay_calibration=None, kbps=500, receipt=root / "result")
 
-            def run_audit():
+            def run_audit(output=launch):
                 with (patch("hardware_auto.read_capture", return_value=(job, records, [])),
-                      patch("hardware_auto.subprocess.check_output", launch)):
+                      patch("hardware_auto.subprocess.check_output", output)):
                     audit(args)
 
             run_audit()
@@ -187,6 +187,29 @@ class AutoReplay(unittest.TestCase):
 
             self.assertEqual(proof["declines"], {"auto": 0, "stale": 1})
 
+            # A second field must never hide a live decline or a different device.
+            for arm, field, conflict in (
+                (("--control", False), "choice", "LiveProbeAccepted"),
+                (("--auto", False), "choice", "OpenDeclined"),
+                (("--auto", False), "pair_key", 17),
+                (("--auto", True), "choice", "BuiltInDefault"),
+            ):
+                def ambiguous_output(*args, **kwargs):
+                    raw = launch(*args, **kwargs)
+                    if calls[-1] != arm:
+                        return raw
+                    marker = f'"{field}":'
+                    return raw.replace(marker, f'{marker} {json.dumps(conflict)}, {marker}', 1)
+
+                with self.subTest(arm=arm, field=field):
+                    args.receipt = root / f"duplicate-{conflict}"
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        run_audit(ambiguous_output)
+                    self.assertEqual(calls[-1], arm)
+                    for line in args.receipt.read_text().splitlines():
+                        self.assertFalse({"complete", "route_verified", "calibration_receipt"} & json.loads(line).keys())
+
+            args.receipt = root / "verified"
             prior = json.loads(args.receipt.read_text().splitlines()[-1])
             routes = proof["routes"]
             self.assertEqual((routes["hardware"]["requested"], routes["hardware"]["actual"],
