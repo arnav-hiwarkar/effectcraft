@@ -644,6 +644,77 @@ fn cancelled_preview_during_disk_lookup_preserves_the_replacement() {
     }
 }
 
+/// The viewer moves on while a software render evaluates its first layer. With the opt-in the
+/// layer above is never drawn. Either way the frame is not cached, and coming back to it over the
+/// same layer cache shows it whole.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_superseded_software_render_stops_midway_and_keeps_nothing_unfinished() {
+    use effectcraft_engine::project::{Layer, Property, Value};
+    use effectcraft_engine::render::EvalCtx;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Runs `leave` once, on the first evaluation for the bottom layer; counts the top layer's.
+    struct MoveOn {
+        bottom: u64,
+        leave: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        top: AtomicUsize,
+    }
+    impl ExprHost for MoveOn {
+        fn eval(&self, _: &EvalCtx, layer: &Layer, _: &Property, value: &Value) -> Result<Value, String> {
+            if layer.id.0 != self.bottom {
+                self.top.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(leave) = self.leave.lock().unwrap().take() {
+                leave();
+            }
+            Ok(value.clone())
+        }
+    }
+
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"width": 16, "height": 16, "duration": 1})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let mut add = |color: &str| {
+        let layer = s.execute("layer.newSolid", json!({"color": color})).unwrap()["layer"].clone();
+        s.execute("effect.apply", json!({"layers": [layer], "effect": "ec.blur.gaussian"})).unwrap();
+        s.execute("prop.setExpression", json!({"layer": layer, "path": "effects/#1/blurriness", "expression": "value"})).unwrap();
+        layer.as_u64().unwrap()
+    };
+    let bottom = add("#ff0000");
+    add("#0000ff");
+    let opts = RenderOpts::default();
+    let a = FrameKey { comp: cid.0, ..key(1, 0, opts_hash(&opts)) };
+    let b = FrameKey { frame: 1, ..a };
+    let next = s.project.comp(cid).unwrap().frame_rate.tick_of(b.frame);
+    let drawn_after_leaving = |enabled: bool| {
+        let mut frames = Frames { stop_cancelled_renders: enabled, ..Default::default() };
+        frames.set_remote(Some(Arc::new(Idle))); // Drive the local worker one job at a time.
+        let frames = Arc::new(frames);
+        let host = Arc::new(MoveOn { bottom, leave: Mutex::default(), top: AtomicUsize::new(0) });
+        let src = RenderSource { project: s.project.clone(), expr: Some(host.clone()), ..idle_source() };
+        let (viewer, elsewhere) = (frames.clone(), src.clone());
+        *host.leave.lock().unwrap() = Some(Box::new(move || {
+            viewer.request_urgent(&elsewhere, b, cid, next, opts);
+        }));
+        let worker = frames.worker();
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        assert!(worker.run_next(None));
+        assert!(host.leave.lock().unwrap().is_none(), "the viewer moved on during the render");
+        let top = host.top.load(Ordering::SeqCst);
+        assert!(!frames.is_cached(&a), "an abandoned frame was cached");
+        assert!(worker.run_next(None), "the newer frame renders");
+        assert!(frames.is_cached(&b));
+        frames.request_urgent(&src, a, cid, Tick::ZERO, opts);
+        assert!(worker.run_next(None));
+        let Some(FrameImage::Cpu(image)) = frames.get(&a) else { panic!("missing settled preview") };
+        assert_eq!(image.as_raw(), [0, 0, 255, 255].repeat(256).as_slice(), "the frame is whole");
+        assert_eq!(frames.inflight(), 0);
+        top
+    };
+    assert!(drawn_after_leaving(true) < drawn_after_leaving(false), "the abandoned render drew its next layer");
+}
+
 /// Quitting while frames render: `main` returned with a worker still inside a frame's GPU work,
 /// and the process's exit handlers tore the device down under it (SIGSEGV or abort at exit).
 /// `shutdown` returns only once the running frame is done, and the queued ones never start.
@@ -1154,7 +1225,7 @@ impl RemoteFrames for Holding {
 
 #[test]
 fn preview_policy_rejects_late_replies_after_a_cached_seek_or_same_content_edit() {
-    for (seek, promoted) in [(true, false), (false, false), (true, true)] {
+    for (seek, promoted) in [(true, false), (false, false), (true, true), (false, true)] {
         let holding = Arc::new(Holding::default());
         let mut f = Frames { preview_policy: true, ..Default::default() };
         f.set_remote(Some(holding.clone()));
@@ -1203,6 +1274,7 @@ fn preview_policy_keeps_exact_undo_hits_but_skips_intermediate_edits() {
     assert_eq!(f.viewer_frame(&wanted, Some(&shown)).unwrap().key, middle);
     f.preview_policy = true;
     assert!(f.viewer_frame(&wanted, Some(&shown)).is_none());
+    assert_eq!(f.get_for_viewer(&wanted, Some(&shown)).unwrap().0, middle);
     let undo = FrameKey { revision: 4, ..middle };
     assert_eq!(f.viewer_frame(&undo, Some(&shown)).unwrap().key.revision, undo.revision);
 }

@@ -740,7 +740,7 @@ fn put_disk_frame(dc: &DiskCache, dk: u128, img: &FrameImage, files: &ReadFiles,
     }
     match img {
         // (one copy; the disk cache's writer thread compresses it)
-        FrameImage::Cpu(img) => dc.put_frame_owned(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw().to_vec(), files, virtual_id, since),
+        FrameImage::Cpu(img) => dc.put_frame(dk, img.size[0] as u32, img.size[1] as u32, img.as_raw(), files, virtual_id, since),
         FrameImage::CpuF16(f) => dc.put_frame_f16(dk, f.width, f.height, f.bits(), files, virtual_id, since),
         FrameImage::Gpu(_) => false,
     }
@@ -864,7 +864,7 @@ pub enum Admission {
 pub struct Frames {
     /// Opt in to charging prefetch slots by admission while testing fill and first-frame latency.
     pub(crate) prefetch_admissions: bool,
-    /// Opt in to active-viewer freshness and adaptive playback recovery.
+    /// Opt in to seek and revision freshness checks for the active viewer.
     pub(crate) preview_policy: bool,
     cancel_preview_probe: bool,
     /// Opt in to withdrawing unstarted side-pane renders when the layout hides them.
@@ -941,6 +941,9 @@ pub struct Frames {
     batch_disk_probes: bool,
     /// Skip starting a local render if the request was cancelled during cache lookup.
     skip_cancelled_renders: bool,
+    /// Opt in to stopping a software render between layers, effects and samples once its request
+    /// is cancelled.
+    stop_cancelled_renders: bool,
 }
 
 /// An edit's kept frames, to find on disk under the comp's new content key: those of `comp` in
@@ -1105,6 +1108,7 @@ impl Frames {
             disk_series: Arc::default(),
             batch_disk_probes: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TIMELINE_DISK_BATCH").is_some_and(|v| v == "1"),
             skip_cancelled_renders: std::env::var("EFFECTCRAFT_SKIP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
+            stop_cancelled_renders: std::env::var("EFFECTCRAFT_STOP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -2229,6 +2233,7 @@ impl Frames {
     /// A render worker sharing this cache's queue, cache and in-flight set.
     fn worker(&self) -> Worker {
         Worker {
+            preview_policy: self.preview_policy,
             cancel_preview_probe: self.cancel_preview_probe,
             queue: self.queue.clone(),
             cache: self.cache.clone(),
@@ -2238,6 +2243,7 @@ impl Frames {
             content_keys: self.content_keys.clone(),
             virtual_id: self.virtual_id.clone(),
             skip_cancelled_renders: self.skip_cancelled_renders,
+            stop_cancelled_renders: self.stop_cancelled_renders,
             gpu_retired: self.gpu_retired.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             closing: self.closing.clone(),
@@ -2390,6 +2396,7 @@ impl Frames {
 /// Renders queued jobs (on a pool thread, or the UI thread on wasm32).
 #[derive(Clone)]
 struct Worker {
+    preview_policy: bool,
     cancel_preview_probe: bool,
     queue: Arc<Mutex<Queue>>,
     cache: Arc<Mutex<Cache>>,
@@ -2399,6 +2406,7 @@ struct Worker {
     content_keys: ContentKeys,
     virtual_id: Option<Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync>>,
     skip_cancelled_renders: bool,
+    stop_cancelled_renders: bool,
     gpu_retired: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     closing: Arc<AtomicBool>,
@@ -2574,11 +2582,11 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         let since = disk.as_ref().map(|(dc, _, since)| DiskSince::of(dc, *since));
-        let published = self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
+        let accepted = self.finish(&job, ci.clone(), Some(files.clone()), since, t0);
         let took_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         // The GPU's part is done; storing it on disk is the CPU's.
         drop(slot);
-        if published && !disk_hit
+        if accepted && !disk_hit
             && let Some((dc, k, since)) = &disk
             // (only a frame that costs more to render again than to read back, #3301)
             && dc.pays_off(ci.bytes(), took_us)
@@ -2628,30 +2636,39 @@ impl Worker {
         t0: web_time::Instant,
     ) -> bool {
         let urgent = viewer_epoch.is_some();
+        if urgent
+            && !self.preview_policy
+            && let Ok(mut l) = self.last.lock()
+        {
+            *l = t0.elapsed().as_secs_f64() * 1000.0;
+        }
         let ram = if img.is_gpu() { 0 } else { img.bytes() };
         let mut published = false;
         {
             // A side pane's job someone else asked for while it rendered lands as theirs. The
             // queue stays locked until the frame is stored: `request_with` holds it from its cache
             // check to its claim, so a request either claims the frame first or finds it stored.
-            let Some(q) = self.queue.lock().ok() else {
-                self.release(key, urgent, false);
-                return false;
-            };
+            let q = self.queue.lock().ok();
             // Include remote replies and disk hits that raced cancellation. A
             // background job promoted mid-render has only its cancellation token.
-            if q.viewer.is_some_and(|v| match viewer_epoch {
-                Some(epoch) => v.seek_epoch != epoch || !v.matches(key),
-                None => q.running_cancels.iter().any(|r| r.urgent && r.key == key && r.cancel.load(Ordering::Relaxed)),
-            }) {
+            if self.preview_policy
+                && let Some(queue) = q.as_deref()
+                && queue.viewer.is_some_and(|v| match viewer_epoch {
+                    Some(epoch) => v.seek_epoch != epoch || !v.matches(key),
+                    None => queue.running_cancels.iter().any(|r| r.urgent && r.key == key && r.cancel.load(Ordering::Relaxed)),
+                })
+            {
                 drop(q);
                 self.release(key, urgent, false);
                 return false;
             }
-            if urgent && let Ok(mut l) = self.last.lock() {
+            if urgent
+                && self.preview_policy
+                && let Ok(mut l) = self.last.lock()
+            {
                 *l = t0.elapsed().as_secs_f64() * 1000.0;
             }
-            let pane = pane && !q.claimed.contains(&key);
+            let pane = pane && !q.as_ref().is_some_and(|q| q.claimed.contains(&key));
             if let Ok(mut c) = self.cache.lock()
                 && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))
             {
@@ -2662,7 +2679,8 @@ impl Worker {
         // (with the locks released: the accountant asks every cache for its bytes)
         effectcraft_engine::render::memory::Accountant::global().note_growth(ram);
         self.release(key, urgent, published);
-        published
+        // Only freshness rejection vetoes persistence. RAM admission is independent.
+        true
     }
 
     /// The job of `key` is no longer queued or running (rendered or dropped). `published`: the
@@ -2822,6 +2840,8 @@ impl Worker {
         r.cache = gpu_allowed.then_some(job.src.layer_cache.as_ref());
         let gpu = job.src.gpu.as_ref().filter(|_| gpu_allowed);
         r.accel = gpu.map(|g| g as &dyn effectcraft_engine::render::Accelerator);
+        // `run_next` discards the unfinished frame: a job's cancellation is never withdrawn.
+        r.stop_when_called_off = self.stop_cancelled_renders && gpu.is_none();
         // Only a fresh software render can certify the original pixels. A disk
         // hit, GPU readback or Auto frame with accelerated effects cannot.
         if let Some(previews) = job.src.disk.as_ref().and_then(|dc| dc.previews.as_ref())
