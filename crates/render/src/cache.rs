@@ -33,6 +33,7 @@ use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
 
 mod across;
+mod cas;
 mod damage;
 mod dependencies;
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,13 +79,14 @@ enum CachedPixels {
     Layer(Arc<Buf>),
     Backdrop(Arc<Vec<[u8; 4]>>),
     Glyph(Arc<glyph::Glyph>),
+    Pcm(Arc<Pcm>),
 }
 
 impl CachedPixels {
     fn layer(&self) -> Option<&Arc<Buf>> {
         match self {
             Self::Layer(buf) => Some(buf),
-            Self::Backdrop(_) | Self::Glyph(_) => None,
+            Self::Backdrop(_) | Self::Glyph(_) | Self::Pcm(_) => None,
         }
     }
 
@@ -92,8 +94,37 @@ impl CachedPixels {
         match self {
             Self::Layer(buf) => Arc::strong_count(buf) == 1,
             Self::Backdrop(px) => Arc::strong_count(px) == 1,
+            Self::Pcm(pcm) => Arc::strong_count(pcm) == 1,
             Self::Glyph(glyph) => Arc::strong_count(glyph) == 1 && glyph.free(),
         }
+    }
+}
+
+struct Pcm {
+    proof: Box<[u8]>,
+    samples: Box<[f32]>,
+}
+
+impl LayerCache {
+    // Memory only. Re-read sources on every request and verify their exact
+    // samples along with the effect controls before skipping DSP.
+    pub(crate) fn processed_pcm(&self, proof: Vec<u8>, process: impl FnOnce() -> Vec<f32>) -> Vec<f32> {
+        let mut hash = std::hash::DefaultHasher::new();
+        "layer pcm".hash(&mut hash);
+        proof.hash(&mut hash);
+        let key = hash.finish();
+        if let Some((CachedPixels::Pcm(pcm), _)) = self.kept_pixels(key, true)
+            && pcm.proof.as_ref() == proof
+        {
+            return pcm.samples.to_vec();
+        }
+        let start = web_time::Instant::now();
+        let output = process();
+        if !self.gated() {
+            let pcm = Pcm { proof: proof.into_boxed_slice(), samples: output.as_slice().into() };
+            self.insert_pixels(key, CachedPixels::Pcm(Arc::new(pcm)), &Arc::new(ReadFiles::default()), Some(start.elapsed()));
+        }
+        output
     }
 }
 
@@ -116,6 +147,7 @@ struct Entry {
 }
 
 struct Inner {
+    cas: Option<Box<cas::Policy>>,
     map: HashMap<u64, Entry>,
     // Job-only coverage has no persistent layer key. Its bytes still count against this cache.
     mattes: Vec<matte::Prepared>,
@@ -199,6 +231,9 @@ impl Inner {
     /// Mark the entry under `key` as used at `now` (the clock), for `order` and the accountant.
     fn touch(&mut self, key: u64, now: u64) {
         let Some(e) = self.map.get_mut(&key) else { return };
+        if let Some(policy) = &mut self.cas {
+            policy.record(key);
+        }
         self.order.remove(&e.last_use);
         e.last_use = now;
         if !std::mem::replace(&mut e.reused, true) {
@@ -211,6 +246,9 @@ impl Inner {
     /// Keep `e` under `key` (replacing what was there).
     fn put(&mut self, key: u64, e: Entry) {
         self.take(key);
+        if let Some(policy) = &mut self.cas {
+            policy.admit(key);
+        }
         self.order.insert(e.last_use, key);
         self.bytes = self.bytes.saturating_add(e.bytes);
         if !e.reused {
@@ -222,6 +260,9 @@ impl Inner {
     /// Take the entry under `key` out (its bytes no longer counted).
     fn take(&mut self, key: u64) -> Option<Entry> {
         let e = self.map.remove(&key)?;
+        if let Some(policy) = &mut self.cas {
+            policy.remove(key);
+        }
         self.order.remove(&e.last_use);
         self.bytes = self.bytes.saturating_sub(e.bytes);
         if !e.reused {
@@ -287,10 +328,15 @@ impl Default for LayerCache {
 impl LayerCache {
     /// A cache holding at most `budget` bytes of pixels.
     pub fn new(budget: usize) -> LayerCache {
+        Self::with_cas(budget, std::env::var_os("EFFECTCRAFT_LAYER_CAS").is_some_and(|v| v == "1"))
+    }
+
+    fn with_cas(budget: usize, enabled: bool) -> LayerCache {
         LayerCache {
             #[cfg(not(target_arch = "wasm32"))]
             finished: Mutex::new(None),
             inner: Mutex::new(Inner {
+                cas: enabled.then(Box::default),
                 map: HashMap::new(),
                 mattes: Vec::new(),
                 order: Default::default(),
@@ -367,7 +413,7 @@ impl LayerCache {
     /// The pixels of `buf`, kept under `key`, in bytes. `None` for a buffer nobody asked for again
     /// (it would take as long to make them as they save), and one that bytes don't hold.
     pub(crate) fn bytes_of(&self, key: u64, buf: &Arc<Buf>) -> Option<Arc<Bytes>> {
-        {
+        let enabled = {
             let mut g = self.inner.lock().ok()?;
             let e = g.map.get_mut(&key).filter(|e| e.pixels.layer().is_some_and(|layer| Arc::ptr_eq(layer, buf)))?;
             if let Some(whole) = &e.whole {
@@ -378,8 +424,10 @@ impl LayerCache {
             }
             // (one render makes them; others meanwhile do without)
             e.whole = Some(None);
-        }
-        let whole = Arc::new(Bytes::new(&buf.img)?);
+            g.cas.is_some()
+        };
+        let hint = enabled.then(|| cas::ByteHint::new(&buf.img));
+        let whole = hint.and_then(|id| self.shared_bytes(id, &buf.img)).or_else(|| Bytes::new(&buf.img).map(Arc::new))?;
         let size = whole.size();
         {
             let mut g = self.inner.lock().ok()?;
@@ -389,6 +437,10 @@ impl LayerCache {
             if let Some(Some(whole)) = &e.whole {
                 return Some(whole.clone());
             }
+            if let (Some(policy), Some(id)) = (&mut g.cas, hint) {
+                policy.publish(id, key);
+            }
+            // Charge each reference in full so eviction of the original cannot undercount.
             e.whole = Some(Some(whole.clone()));
             e.bytes = e.bytes.saturating_add(size);
             g.bytes = g.bytes.saturating_add(size);
@@ -668,6 +720,7 @@ impl LayerCache {
         let bytes = match &pixels {
             CachedPixels::Layer(buf) => buf_bytes(buf),
             CachedPixels::Glyph(glyph) => glyph.bytes(),
+            CachedPixels::Pcm(pcm) => size_of::<Pcm>() + pcm.proof.len() + size_of_val(pcm.samples.as_ref()),
             CachedPixels::Backdrop(px) => px.capacity().checked_mul(size_of::<[u8; 4]>())?,
         };
         let cost_us = took.map_or_else(
@@ -704,6 +757,10 @@ impl LayerCache {
                 let Some(victim) = g.scan_victim() else { break };
                 g.evict(victim);
             }
+        } else if g.bytes > g.budget - bytes
+            && let Some(victim) = g.window_victim()
+        {
+            g.evict(victim);
         }
         g.put(key, Entry { pixels, files: files.clone(), bytes, last_use: now, used: crate::memory::tick(), cost_us, reused: false, whole: None, clear: None });
         g.evict_unused();
@@ -739,6 +796,9 @@ impl LayerCache {
         if let Ok(mut g) = self.inner.lock() {
             #[cfg(not(target_arch = "wasm32"))]
             self.discard_queue_blur();
+            if let Some(policy) = &mut g.cas {
+                **policy = Default::default();
+            }
             g.map.clear();
             g.mattes.clear();
             g.order.clear();

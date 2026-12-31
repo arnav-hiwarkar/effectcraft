@@ -53,6 +53,7 @@ mod fx_tone;
 mod fx_transition;
 mod fx_vr;
 mod fx_warp;
+mod hdr_output;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod init;
 mod inpaint;

@@ -10,10 +10,13 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+# Final linear half-float frame to a negotiated host surface.
+fp16-surface = ["dep:half"]
 # Experimental exact coarse shading for sampled Gaussian blur and feathered masks.
 coarse-gaussian = []
 
 [dependencies]
+half = { workspace = true, optional = true }
 craft-exr = { workspace = true }
 effectcraft-geom = { workspace = true }
 effectcraft-color = { workspace = true }

@@ -474,11 +474,11 @@ impl JobShared {
             .collect()
     }
 
-    /// The first worker item without a terminal update, applied or pending.
-    pub(crate) fn first_unfinished(&self, ids: &[u64]) -> Option<u64> {
-        let pending: HashSet<_> = lock(&self.updates).iter().filter_map(ItemUpdate::finished_id).collect();
+    /// The worker items without a terminal update, applied or pending, each once in dispatch order.
+    pub(crate) fn unfinished(&self, ids: &[u64]) -> Vec<u64> {
+        let mut seen: HashSet<_> = lock(&self.updates).iter().filter_map(ItemUpdate::finished_id).collect();
         let applied = lock(&self.outcomes);
-        ids.iter().copied().find(|id| !applied.latest.contains_key(id) && !pending.contains(id))
+        ids.iter().copied().filter(|id| !applied.latest.contains_key(id) && seen.insert(*id)).collect()
     }
 
     fn update_reply(&self, updates: &[ItemUpdate]) {

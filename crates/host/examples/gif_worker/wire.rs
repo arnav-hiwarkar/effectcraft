@@ -263,6 +263,29 @@ fn require_eof(mut input: impl Read) -> io::Result<()> {
     Ok(())
 }
 
+pub fn worker_io(err: io::Error, done: u64) -> io::Error {
+    match err.kind() {
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+            io::Error::new(err.kind(), format!("GIF worker disconnected without a terminal report at {done}/{TOTAL}: {err}"))
+        }
+        _ => err,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Running,
+    Pausing,
+    Resuming,
+    Resumed,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Terminal {
+    Stopped,
+    Closed,
+}
+
 // The supervisor owns the sole preview credit until it consumes the result.
 // A pending running frame cannot satisfy a parked or resumed request.
 pub fn drive(
@@ -272,14 +295,12 @@ pub fn drive(
     requests: mpsc::SyncSender<u64>,
     replies: mpsc::Receiver<Pixels>,
     progress: &mut Progress,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Terminal, Box<dyn std::error::Error>> {
     let mut command = POLL;
-    let mut requested = false;
-    let mut resumed = false;
+    let mut phase = Phase::Running;
     let mut parked_pixels = None;
     let mut evidence = PreviewEvidence::default();
     let mut pending = None;
-    let mut running_again = false;
     let mut pause_gate = PauseGate::default();
     for seq in 0u64.. {
         // A reply brackets a preview only if we had its pixels
@@ -293,56 +314,65 @@ pub fn drive(
         } else {
             None
         };
-        send(&mut output, seq, command, 0)?;
-        let (state, count) = receive(&mut input, seq, false, progress.done)?;
-        if resumed && !running_again && state == RUNNING {
+        let (state, count) =
+            send(&mut output, seq, command, 0).and_then(|()| receive(&mut input, seq, false, progress.done)).map_err(|err| worker_io(err, progress.done))?;
+        if phase == Phase::Resuming && state == RUNNING {
             // Require fresh post-render running confirmation after resume.
             evidence = PreviewEvidence::default();
-            running_again = true;
+            phase = Phase::Resumed;
         }
         evidence.reply(state, count);
         let mut next = POLL;
-        if !requested && let Some((first, second, confirmed)) = evidence.credit {
+        if phase == Phase::Running
+            && let Some((first, second, confirmed)) = evidence.credit
+        {
             eprintln!("foreground RGBA changed at worker counts {first} and {second}, confirmed running at {confirmed}");
-            requested = true;
+            phase = Phase::Pausing;
             next = PAUSE;
         }
         if command == STOP || state == STOPPED {
             if command == STOP && state == STOPPED && count == progress.done {
                 require_eof(input)?;
                 eprintln!("stop acknowledged at {count}/{TOTAL}");
-                return Ok(());
+                return Ok(Terminal::Stopped);
             }
             return Err("invalid stop acknowledgement".into());
         }
         if state == CLOSED {
             // A parked worker cannot finish until we send RESUME. Preserve
             // the last accepted count just as for a drifting stop reply.
-            if pause_gate.parked.is_some() && !resumed {
+            if pause_gate.parked.is_some() && phase == Phase::Pausing {
                 return Err("lost stable pause".into());
             }
             progress.done = count;
-            if !running_again || evidence.credit.is_none() || stop {
+            if phase != Phase::Resumed || evidence.credit.is_none() || stop {
                 return Err("missing resumed foreground frame".into());
             }
             require_eof(input)?;
             // Close the request queue so the lane exits after its one pending
             // render. Late pixels earn no credit, but verification still gates publication.
             drop(requests);
-            for result in replies {
-                if result?.is_empty() {
+            if pending.is_some() {
+                let pixels = match ready {
+                    Some(pixels) => pixels,
+                    None => replies.recv().map_err(|_| "missing final preview report")??,
+                };
+                if pixels.is_empty() {
                     return Err("empty preview".into());
                 }
             }
+            if replies.recv().is_ok() {
+                return Err("unexpected extra preview report".into());
+            }
             eprintln!("resumed foreground confirmed at {:?}, closed at {count}/{TOTAL}", evidence.credit);
-            return Ok(());
+            return Ok(Terminal::Closed);
         }
-        if state == PARKED && (!requested || running_again) {
+        if state == PARKED && matches!(phase, Phase::Running | Phase::Resumed) {
             return Err("unexpected pause".into());
         }
         // Only consecutive parked replies can bracket a parked render.
         // Keep checking delayed PARKED replies until RUNNING confirms resume.
-        let stable = requested && !running_again && pause_gate.stable(state, count, evidence.credit.is_some())?;
+        let stable = matches!(phase, Phase::Pausing | Phase::Resuming) && pause_gate.stable(state, count, evidence.credit.is_some())?;
         progress.done = count;
         command = next;
         if let Some((issued_state, issued_done)) = pending {
@@ -365,18 +395,20 @@ pub fn drive(
                             return Err("unchanged parked preview".into());
                         }
                         command = if stop { STOP } else { RESUME };
-                        resumed = !stop;
+                        if !stop {
+                            phase = Phase::Resuming;
+                        }
                     } else {
                         parked_pixels = Some(pixels);
                     }
                     progress.parked += 1;
                 } else if issued_state == state && state == RUNNING {
-                    progress.record_running(running_again, issued_done, count);
+                    progress.record_running(phase == Phase::Resumed, issued_done, count);
                     evidence.observe(state, issued_done, pixels);
                 }
             }
         }
-        if pending.is_none() && evidence.candidate.is_none() && command == POLL && !(resumed && state == PARKED) {
+        if pending.is_none() && evidence.candidate.is_none() && command == POLL && phase != Phase::Resuming {
             requests.send(progress.issued)?;
             progress.issued += 1;
             pending = Some((state, count));
@@ -401,7 +433,7 @@ mod integration {
         Trailing,
     }
 
-    fn trial(stop: bool, fault: Fault) -> Result<(), Box<dyn std::error::Error>> {
+    fn trial(stop: bool, fault: Fault) -> Result<Terminal, Box<dyn std::error::Error>> {
         let (parent, mut worker) = UnixStream::pair()?;
         parent.set_read_timeout(Some(Duration::from_secs(2)))?;
         worker.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -536,7 +568,7 @@ mod integration {
             }
         }
 
-        for invalid in [false, true] {
+        for last in [Some(Ok(vec![6])), Some(Err("wrong final preview".into())), None] {
             let mut input = Vec::new();
             let states = [
                 (RUNNING, 1),
@@ -560,17 +592,17 @@ mod integration {
             for pixel in 0..6 {
                 results.send(Ok(vec![pixel])).unwrap();
             }
-            let last = if invalid { Err("wrong final preview".into()) } else { Ok(vec![6]) };
-            let stream = input.as_slice().chain(FinalPreview(results, Some(last)));
+            let expected = last.clone();
+            let stream = input.as_slice().chain(FinalPreview(results, last));
             let mut progress = Progress::default();
             let result = drive(stream, io::sink(), false, requests, replies, &mut progress);
             assert_eq!(jobs.into_iter().count(), 7);
             assert_eq!(progress.declined(), 1);
             assert_eq!(progress.resumed, 2);
-            if invalid {
-                assert_eq!(result.unwrap_err().to_string(), "wrong final preview");
-            } else {
-                result.unwrap();
+            match expected {
+                Some(Ok(_)) => assert_eq!(result.unwrap(), Terminal::Closed),
+                Some(Err(error)) => assert_eq!(result.unwrap_err().to_string(), error),
+                None => assert_eq!(result.unwrap_err().to_string(), "missing final preview report"),
             }
         }
         Ok(())
@@ -669,6 +701,23 @@ mod integration {
     }
 
     #[test]
+    fn full_progress_without_terminal_report_fails() -> io::Result<()> {
+        let mut records = Vec::new();
+        send(&mut records, 0, RUNNING, TOTAL)?;
+        let boundary = records.len();
+        send(&mut records, 1, CLOSED, TOTAL)?;
+        for end in [boundary, records.len() - 1] {
+            let (requests, _jobs) = mpsc::sync_channel(1);
+            let (_results, replies) = mpsc::sync_channel(1);
+            let mut progress = Progress::default();
+            let error = drive(&records[..end], io::sink(), false, requests, replies, &mut progress).unwrap_err();
+            assert!(error.to_string().contains("without a terminal report"));
+            assert_eq!(progress.done, TOTAL);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn early_close_declines_the_outstanding_request() -> io::Result<()> {
         let mut input = Vec::new();
         send(&mut input, 0, RUNNING, 1)?;
@@ -686,7 +735,7 @@ mod integration {
     #[test]
     fn credit_returns_during_pause_for_resume_and_stop() {
         for stop in [true, false] {
-            trial(stop, Fault::None).unwrap();
+            assert_eq!(trial(stop, Fault::None).unwrap(), if stop { Terminal::Stopped } else { Terminal::Closed });
         }
     }
 
