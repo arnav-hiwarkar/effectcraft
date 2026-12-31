@@ -2358,6 +2358,93 @@ fn finish_movie_files(job: &Cx, file: Broadcast<Out<'_>, Mp4Mirror>, companions:
     Ok(bytes)
 }
 
+/// Write fresh packets, extending the kept stream and period capture.
+fn write_encoded_packets(
+    job: &Cx<'_>,
+    stream: Option<&Stream<'_, '_>>,
+    rate: FrameRate,
+    ps: &[Packet],
+    taken: u64,
+    recording: &mut Option<period_packets::PeriodPackets>,
+    emit: &mut impl FnMut(WriteSample<'_>) -> Result<()>,
+) -> Result<()> {
+    for p in ps {
+        if let Some(stream) = stream {
+            stream.add(&p.data, None, p.key, p.cto, taken);
+        }
+        emit(WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })?;
+    }
+    if let Some(store) = recording {
+        store.capture(job, ps);
+    }
+    Ok(())
+}
+
+fn prime_external(beside: &Beside, external: Option<&crate::hardware::Hardware<'_>>) -> bool {
+    beside.render_pool().is_some() && external.is_some_and(crate::hardware::Hardware::prefers_early_submit)
+}
+
+fn initial_movie_runs<'s, 'c, 'a>(
+    stream: Option<&'s Stream<'c, 'a>>,
+    ready: Option<crate::kept::Preferred>,
+    total: u64,
+    ahead: usize,
+    step: i64,
+    delay: i64,
+) -> Result<Runs<'s, 'c, 'a>> {
+    match ready {
+        Some(ready) => stream.and_then(|s| Runs::preferred(s, step, delay, ready)).ok_or_else(|| enc("cached video entry or clock changed during selection")),
+        None => Ok(Runs::movie(stream, total, ahead, step, delay)),
+    }
+}
+
+fn replay_parallel(first_run: Option<u64>, parallel: bool) -> bool {
+    first_run.is_none() && parallel
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_raw_cycle<'a>(repeats: &mut Repeats<'a>, fmt: OutputFormat, cycle: Option<&'a crate::frontier::Cycle>) {
+    if fmt == OutputFormat::Uncompressed {
+        repeats.raw_cycle = cycle;
+    }
+}
+
+fn first_movie_end(prime: bool, run_end: u64, window: &crate::admission::Window<'_>, opening_end: u64) -> u64 {
+    if prime { run_end.min(1) } else { window.movie_end(0, opening_end) }
+}
+
+fn report_link_manifest<F: Fn(&[u8]) -> Option<bool>>(manifest: Option<Box<link_manifest::Manifest<F>>>, total: u64) {
+    if let Some(probe) = manifest {
+        probe.report(total);
+    }
+}
+
+fn packed_gop_planes(job: &Cx<'_>, replay_parallel: bool, parallel: bool) -> bool {
+    (replay_parallel || parallel) && job.gpu_gop_planes()
+}
+
+fn avc_link_shadow(fmt: OutputFormat) -> bool {
+    fmt == OutputFormat::H264 && std::env::var_os("EFFECTCRAFT_AVC_LINK_SHADOW").is_some_and(|v| v == "1")
+}
+
+fn avc_link_whole(stream: bool, even: bool, rate_reuse: crate::kept::RateReuse, link_none: bool, first_run_none: bool) -> bool {
+    stream && !even && rate_reuse != crate::kept::RateReuse::Groups && link_none && first_run_none
+}
+
+/// Raw holds only run on the plain single-output path: no kept stream,
+/// companions, external encoder, reuse slot or period capture beside them.
+fn raw_movie_holds(
+    job: &Cx<'_>,
+    rate: FrameRate,
+    stream_none: bool,
+    companions_none: bool,
+    using_external: bool,
+    reuse_none: bool,
+    capture_none: bool,
+) -> raw_holds::Holds {
+    if stream_none && companions_none && !using_external && reuse_none && capture_none { raw_holds::Holds::new(job, rate) } else { raw_holds::Holds::default() }
+}
+
 /// Ordinary packet path, including replay and any additional muxers.
 async fn write_movie_stream<'a>(
     job: &Cx<'a>,
@@ -2373,7 +2460,7 @@ async fn write_movie_stream<'a>(
     let MovieTracks { rate, brand, movie_ts, total, w, h, .. } = tracks;
     let using_external = external.is_some();
     crate::preset::admit(job, comp, (w, h), rate, total, limits.h264, using_external);
-    let prime = beside.render_pool().is_some() && external.as_ref().is_some_and(crate::hardware::Hardware::prefers_early_submit);
+    let prime = prime_external(beside, external.as_ref());
     let with_audio = tracks.audio.is_some();
     let workers = limits.mov;
     let encoders = MovieEncoders { w, h, rate, codes, channels, keyint, even, threads: limits.h264, gop_pool: limits.gop_pool };
@@ -2386,18 +2473,12 @@ async fn write_movie_stream<'a>(
     let initial = opening.first()?;
     let delay = initial.media_start().unwrap_or(0);
     let link = job.source_link.as_deref().filter(|link| link.compatible(&initial.sample_entry(), delay));
-    let mut runs = match ready {
-        Some(ready) => stream
-            .as_ref()
-            .and_then(|s| Runs::preferred(s, rate.den, delay, ready))
-            .ok_or_else(|| enc("cached video entry or clock changed during selection"))?,
-        None => Runs::movie(stream.as_ref(), total, plan.ahead(window.frames), rate.den, delay),
-    };
+    let mut runs = initial_movie_runs(stream.as_ref(), ready, total, plan.ahead(window.frames), rate.den, delay)?;
     runs.repeat(opening.lanes());
     let runs_plan = movie_runs(job, comp, &tracks, keyint, initial.as_ref(), &mut runs)?;
     let MovieRuns { first_run, mut fresh_end, mut capture } = runs_plan.with_source(link);
     let mut linked = 0;
-    let replay_parallel = first_run.is_none() && opening.parallel();
+    let replay_parallel = replay_parallel(first_run, opening.parallel());
     let mut gops = encoders.initial_run(job, &tracks, opening, first_run)?;
     let mut reuse = first_run.and(reuse);
     // Choose Main10 plane sharing before trimming. This input serves every
@@ -2406,7 +2487,7 @@ async fn write_movie_stream<'a>(
     let run_end = first_run.unwrap_or(0);
     trim_gop_caches(fmt, gops.encoders(), 0..run_end, keyint);
     // Preserve the original packing choice for a later fresh run after replay.
-    let packed = (replay_parallel || gops.parallel()) && job.gpu_gop_planes();
+    let packed = packed_gop_planes(job, replay_parallel, gops.parallel());
     let render = |ks| job.gop_frames(comp, ks, (channels, w, h), input, packed);
     let held = crate::pipeline::Held::new();
     #[cfg(not(target_arch = "wasm32"))]
@@ -2443,9 +2524,7 @@ async fn write_movie_stream<'a>(
     let mut repeats = Repeats::new(fmt, job.project.settings.bit_depth, job.options.strict_footage, rayon::current_num_threads());
     repeats.producer = producer.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
-    if fmt == OutputFormat::Uncompressed {
-        repeats.raw_cycle = job.frontier_cycle.as_ref();
-    }
+    set_raw_cycle(&mut repeats, fmt, job.frontier_cycle.as_ref());
     let coalesce = std::env::var_os("EFFECTCRAFT_STREAM_HELD_RUNS").is_some_and(|v| v == "1");
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // A streaming encoder has its own one-picture queue. Do not render
@@ -2456,7 +2535,7 @@ async fn write_movie_stream<'a>(
     // VT must establish its parameter sets on frame zero. Let the existing
     // one-batch queue render ahead during that round trip. The next batch
     // still ends at the original mux boundary, even on a short movie.
-    let first_end = if prime { run_end.min(1) } else { window.movie_end(0, opening_end) };
+    let first_end = first_movie_end(prime, run_end, &window, opening_end);
     let cq = |enc: &mut Box<dyn VideoEncoder + '_>, px: &Pixels, k| priors::submit(producer.as_ref(), enc.as_mut(), px, k).map(gop_packets);
     let (mut pending, mut ready, seed) = if first_run.is_none() {
         (Vec::new(), Vec::new(), None)
@@ -2511,19 +2590,15 @@ async fn write_movie_stream<'a>(
     let mut mux: Writer = mux?;
     let first = gops.first();
     let entry = first.sample_entry();
-    let mut manifest = if fmt == OutputFormat::H264 && std::env::var_os("EFFECTCRAFT_AVC_LINK_SHADOW").is_some_and(|v| v == "1") {
-        let whole = stream.is_some() && !even && job.rate_reuse != crate::kept::RateReuse::Groups && link.is_none() && first_run.is_none();
+    let mut manifest = if avc_link_shadow(fmt) {
+        let whole = avc_link_whole(stream.is_some(), even, job.rate_reuse, link.is_none(), first_run.is_none());
         link_manifest::start(&entry, (w, h), rate, delay, whole, with_audio).map(Box::new)
     } else {
         None
     };
     let (vt, mut audio) = tracks.add(job, comp, entry, first.media_start(), &mut mux)?;
 
-    let mut holds = if stream.is_none() && companions.is_none() && !using_external && reuse.is_none() && capture.is_none() {
-        raw_holds::Holds::new(job, rate)
-    } else {
-        raw_holds::Holds::default()
-    };
+    let mut holds = raw_movie_holds(job, rate, stream.is_none(), companions.is_none(), using_external, reuse.is_none(), capture.is_none());
     let mut write_video = |audio: &mut MovieAudio, mux: &mut Writer, video: Video<'_>, recording: &mut Option<period_packets::PeriodPackets>| -> Result<()> {
         audio.drain(job, mux)?;
         job.timed(Stage::Write, || {
@@ -2539,16 +2614,7 @@ async fn write_movie_stream<'a>(
                 Video::Ready(sample) => return emit(sample),
                 Video::Encoded(ps, taken) => (ps, taken),
             };
-            for p in ps {
-                if let Some(stream) = &stream {
-                    stream.add(&p.data, None, p.key, p.cto, taken);
-                }
-                emit(WriteSample { data: &p.data, duration: rate.den as u32, composition_offset: p.cto, is_sync: p.key })?;
-            }
-            if let Some(store) = recording {
-                store.capture(job, ps);
-            }
-            Ok(())
+            write_encoded_packets(job, stream.as_ref(), rate, ps, taken, recording, &mut emit)
         })
     };
     // The sound up to each boundary not yet reached by `end`.
@@ -2773,9 +2839,7 @@ async fn write_movie_stream<'a>(
     #[cfg(not(target_arch = "wasm32"))]
     runs.finish_file()?;
     let bytes = finish_movie_files(job, file, companions, linked, holds.saved)?;
-    if let Some(probe) = manifest {
-        probe.report(total);
-    }
+    report_link_manifest(manifest, total);
     Ok(Some(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() }))
 }
 

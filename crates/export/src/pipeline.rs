@@ -1283,120 +1283,128 @@ impl<'a> Cx<'a> {
             audio_seconds: self.phases.measured(Stage::Audio),
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
-            renderer: self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(
-                || "none was needed".to_string(),
-                |c| {
-                    let mut label = self.describe(&c);
-                    if movie_replay
-                        && let Some(start) = self.movie_traffic_start
-                        && let Some(end) = self.job.accel.and_then(|a| a.movie_traffic())
-                        && let Some(detail) = movie_transfers(start, end)
-                    {
-                        label.push_str(&detail);
-                    }
-                    label
-                },
-            ),
+            renderer: self.renderer_label(movie_replay),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             reused_frames,
             group_repeats,
             packet_replay,
             movie: None,
-            encoder: if let Some(&copied) = self.linked_samples.get().filter(|&&n| n == frames) {
-                let method = self.passed_through.get().copied().unwrap_or("remuxed original samples");
-                format!("AVC source passthrough ({method}): {copied} samples copied, 0 re-encoded")
-            } else if let Some(method) = self.passed_through.get() {
-                format!("{}, intermediate passthrough ({method})", self.master_description())
-            } else if frames == 0 && self.hardware.get().is_none() && self.options.hardware.is_some_and(|hook| hook.requires_hardware_api()) {
-                format!("{}, hardware required, no encoder receipt", self.output.format.label())
-            } else {
-                let mut label = describe_encoder(self.job.output, self.hardware.get());
-                if let Some(&copied) = self.linked_samples.get() {
-                    label.push_str(&format!(", AVC source passthrough: {copied} samples copied, {} re-encoded", frames.saturating_sub(copied)));
-                } else if self.source_link.is_some() {
-                    label.push_str(", AVC source passthrough declined");
-                }
-                let previews = self.preview_lookups.load(std::sync::atomic::Ordering::Relaxed);
-                if previews > 0 {
-                    label.push_str(&format!(", {previews} exact CPU preview lookup hits"));
-                }
-                if self.job.output.format == OutputFormat::ProRes {
-                    label.push_str(", ");
-                    label.push_str(&self.master_description());
-                }
-                if let Some(level) = self.pcm_level.get() {
-                    label.push_str(&format!(", {level}"));
-                }
-                if frames > 0 && self.job.options.fragmented_mp4.is_some() {
-                    label.push_str(", fragmented MP4");
-                }
-                self.describe_reuse(&mut label, frames, reused_frames);
-                if let Some(choice) = self.h264_auto.get().filter(|_| !matches!(self.hardware.get(), Some(Ok(_)))) {
-                    label.push_str(&choice.summary());
-                } else if self.output.format == OutputFormat::H264
-                    && self.output.h264_preset == crate::render_queue::H264Preset::Auto
-                    && matches!(self.hardware.get(), Some(Ok(_)))
+            encoder: self.encoder_label(frames, reused_frames, group_repeats, packet_replay),
+        }
+    }
+
+    fn renderer_label(&self, movie_replay: bool) -> String {
+        self.choice().filter(|_| self.passed_through.get().is_none()).map_or_else(
+            || "none was needed".to_string(),
+            |c| {
+                let mut label = self.describe(&c);
+                if movie_replay
+                    && let Some(start) = self.movie_traffic_start
+                    && let Some(end) = self.job.accel.and_then(|a| a.movie_traffic())
+                    && let Some(detail) = movie_transfers(start, end)
                 {
-                    label.push_str(", Auto accepted the configured provider's settings");
-                }
-                if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
-                    label.push_str(&format!(", {}", png.description()));
-                }
-                if let Some(saved) = self.raw_mov_vfr.as_ref().and_then(|v| v.get()) {
-                    label.push_str(&format!(", raw MOV VFR, {saved} duplicate samples omitted"));
-                }
-                if let Some((encodes, samples, proof)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
-                    label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples, duration proof by {proof}"));
-                } else if self.output.format == OutputFormat::Hevc && self.hevc_vfr.is_some() && frames > 0 {
-                    label.push_str(", variable durations requested but unused");
-                }
-                let rows = self.packed_row_frames.load(std::sync::atomic::Ordering::Relaxed);
-                if rows > 0 {
-                    label.push_str(&format!(", {rows} direct CPU row packs"));
-                }
-                let packs = self.main10_packs.load(std::sync::atomic::Ordering::Relaxed);
-                if packs > 0 {
-                    label.push_str(&format!(", {packs} direct CPU Main10 packs"));
-                }
-                if let Some(displays) = &self.av1_displays {
-                    let skipped = displays.load(std::sync::atomic::Ordering::Relaxed);
-                    if skipped > 0 {
-                        label.push_str(&format!(", {skipped} AV1 inter encodes skipped"));
-                    }
-                }
-                let hits = self.matte_hits.load(std::sync::atomic::Ordering::Relaxed);
-                if hits > 0 {
-                    label.push_str(&format!(", {hits} matte encodes reused"));
-                }
-                let scheduled = self.sequence_overlap.load(std::sync::atomic::Ordering::Relaxed);
-                if scheduled > 0 {
-                    let task = if self.job.output.format == OutputFormat::TargaSequence { "Targa packing" } else { "compression" };
-                    label.push_str(&format!(", {scheduled} pictures scheduled for overlapping {task}"));
-                }
-                if let Some(groups) = group_repeats {
-                    label.push_str(&format!(", repeated groups planned {} frames, loaded {}", groups.planned_frames, groups.loaded_frames));
-                    if let Some(miss) = groups.first_miss {
-                        label.push_str(&format!(", first repeat miss at frame {} ({:?})", miss.frame, miss.stage));
-                    }
-                }
-                let repeats = self.sequence_repeats.load(std::sync::atomic::Ordering::Relaxed);
-                if repeats > 0 {
-                    label.push_str(&format!(", {repeats} files reused within this sequence"));
-                }
-                if self.job.output.format == OutputFormat::PngSequence
-                    && let Some(planned) = self.replay_plan.get()
-                {
-                    let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
-                    label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
-                }
-                if let Some(replay) = packet_replay {
-                    label.push_str(&format!(", in-movie replay planned {} frames, muxed {}", replay.planned_frames, replay.muxed_frames));
-                    if let Some(miss) = replay.first_miss {
-                        label.push_str(&format!(", first replay miss ({miss:?})"));
-                    }
+                    label.push_str(&detail);
                 }
                 label
             },
+        )
+    }
+
+    fn encoder_label(&self, frames: u64, reused_frames: u64, group_repeats: Option<GroupRepeats>, packet_replay: Option<PacketReplay>) -> String {
+        if let Some(&copied) = self.linked_samples.get().filter(|&&n| n == frames) {
+            let method = self.passed_through.get().copied().unwrap_or("remuxed original samples");
+            format!("AVC source passthrough ({method}): {copied} samples copied, 0 re-encoded")
+        } else if let Some(method) = self.passed_through.get() {
+            format!("{}, intermediate passthrough ({method})", self.master_description())
+        } else if frames == 0 && self.hardware.get().is_none() && self.options.hardware.is_some_and(|hook| hook.requires_hardware_api()) {
+            format!("{}, hardware required, no encoder receipt", self.output.format.label())
+        } else {
+            let mut label = describe_encoder(self.job.output, self.hardware.get());
+            if let Some(&copied) = self.linked_samples.get() {
+                label.push_str(&format!(", AVC source passthrough: {copied} samples copied, {} re-encoded", frames.saturating_sub(copied)));
+            } else if self.source_link.is_some() {
+                label.push_str(", AVC source passthrough declined");
+            }
+            let previews = self.preview_lookups.load(std::sync::atomic::Ordering::Relaxed);
+            if previews > 0 {
+                label.push_str(&format!(", {previews} exact CPU preview lookup hits"));
+            }
+            if self.job.output.format == OutputFormat::ProRes {
+                label.push_str(", ");
+                label.push_str(&self.master_description());
+            }
+            if let Some(level) = self.pcm_level.get() {
+                label.push_str(&format!(", {level}"));
+            }
+            if frames > 0 && self.job.options.fragmented_mp4.is_some() {
+                label.push_str(", fragmented MP4");
+            }
+            self.describe_reuse(&mut label, frames, reused_frames);
+            if let Some(choice) = self.h264_auto.get().filter(|_| !matches!(self.hardware.get(), Some(Ok(_)))) {
+                label.push_str(&choice.summary());
+            } else if self.output.format == OutputFormat::H264
+                && self.output.h264_preset == crate::render_queue::H264Preset::Auto
+                && matches!(self.hardware.get(), Some(Ok(_)))
+            {
+                label.push_str(", Auto accepted the configured provider's settings");
+            }
+            if let Some(png @ crate::sequence_encode::Png::Level(_)) = self.png.get() {
+                label.push_str(&format!(", {}", png.description()));
+            }
+            if let Some(saved) = self.raw_mov_vfr.as_ref().and_then(|v| v.get()) {
+                label.push_str(&format!(", raw MOV VFR, {saved} duplicate samples omitted"));
+            }
+            if let Some((encodes, samples, proof)) = self.hevc_vfr.as_ref().and_then(|v| v.get()) {
+                label.push_str(&format!(", VFR, {encodes} IDR encodes, {samples} video samples, duration proof by {proof}"));
+            } else if self.output.format == OutputFormat::Hevc && self.hevc_vfr.is_some() && frames > 0 {
+                label.push_str(", variable durations requested but unused");
+            }
+            let rows = self.packed_row_frames.load(std::sync::atomic::Ordering::Relaxed);
+            if rows > 0 {
+                label.push_str(&format!(", {rows} direct CPU row packs"));
+            }
+            let packs = self.main10_packs.load(std::sync::atomic::Ordering::Relaxed);
+            if packs > 0 {
+                label.push_str(&format!(", {packs} direct CPU Main10 packs"));
+            }
+            if let Some(displays) = &self.av1_displays {
+                let skipped = displays.load(std::sync::atomic::Ordering::Relaxed);
+                if skipped > 0 {
+                    label.push_str(&format!(", {skipped} AV1 inter encodes skipped"));
+                }
+            }
+            let hits = self.matte_hits.load(std::sync::atomic::Ordering::Relaxed);
+            if hits > 0 {
+                label.push_str(&format!(", {hits} matte encodes reused"));
+            }
+            let scheduled = self.sequence_overlap.load(std::sync::atomic::Ordering::Relaxed);
+            if scheduled > 0 {
+                let task = if self.job.output.format == OutputFormat::TargaSequence { "Targa packing" } else { "compression" };
+                label.push_str(&format!(", {scheduled} pictures scheduled for overlapping {task}"));
+            }
+            if let Some(groups) = group_repeats {
+                label.push_str(&format!(", repeated groups planned {} frames, loaded {}", groups.planned_frames, groups.loaded_frames));
+                if let Some(miss) = groups.first_miss {
+                    label.push_str(&format!(", first repeat miss at frame {} ({:?})", miss.frame, miss.stage));
+                }
+            }
+            let repeats = self.sequence_repeats.load(std::sync::atomic::Ordering::Relaxed);
+            if repeats > 0 {
+                label.push_str(&format!(", {repeats} files reused within this sequence"));
+            }
+            if self.job.output.format == OutputFormat::PngSequence
+                && let Some(planned) = self.replay_plan.get()
+            {
+                let written = self.replay_written.load(std::sync::atomic::Ordering::Relaxed);
+                label.push_str(&format!(", PNG cycle planned {planned} frames, wrote {written}"));
+            }
+            if let Some(replay) = packet_replay {
+                label.push_str(&format!(", in-movie replay planned {} frames, muxed {}", replay.planned_frames, replay.muxed_frames));
+                if let Some(miss) = replay.first_miss {
+                    label.push_str(&format!(", first replay miss ({miss:?})"));
+                }
+            }
+            label
         }
     }
 

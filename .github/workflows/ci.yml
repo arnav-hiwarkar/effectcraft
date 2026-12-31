@@ -95,10 +95,11 @@ jobs:
       # Manual 10wh fork runs have no main build to restore. Build all six legs' binaries once.
       # The builder runs the usual last leg (GPU libtest, translations and doctests), recording
       # its Cargo units for the cache. Five parallel consumers run the same hash:K/5 partitions
-      # from this run's archive. Keep the normal gate for PRs, main and the cold nightly check.
+      # from this run's archive (at $NEXTEST_ARCHIVE_FILE, where gate.yml uploads and downloads it).
+      # Keep the normal gate for PRs, main and the cold nightly check.
       archive-command: >-
         ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/10wh/')
-        && 'cargo nextest archive --workspace --lib --bins --tests --archive-file nextest-archive.tar.zst' || '' }}
+        && 'cargo nextest archive --workspace --lib --bins --tests --archive-file "$NEXTEST_ARCHIVE_FILE"' || '' }}
       after-archive-command: >-
         ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/10wh/')
         && 'EFFECTCRAFT_REQUIRE_GPU=1 cargo xtask ci --tests --shard 6/6' || '' }}
@@ -110,7 +111,7 @@ jobs:
       shard-command: >-
         export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
         ${{ github.event_name == 'workflow_dispatch' && github.event.repository.fork && startsWith(github.ref, 'refs/heads/10wh/')
-        && 'cargo xtask audio-backend && cargo nextest run --archive-file nextest-archive.tar.zst --no-fail-fast -E "not package(effectcraft-gpu)" --partition "$NEXTEST_PARTITION"'
+        && 'cargo xtask audio-backend && cargo nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" --no-fail-fast -E "not package(effectcraft-gpu)" --partition "$NEXTEST_PARTITION"'
         || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
         && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1 --shard "$GATE_SHARD/$GATE_SHARDS"'
         || 'cargo xtask ci --tests --shard "$GATE_SHARD/$GATE_SHARDS"' }}
