@@ -4,6 +4,7 @@ mod census;
 
 use std::sync::Mutex;
 
+use wasmi::errors::MemoryError;
 use wasmi::{Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, WasmParams, WasmResults};
 
 use crate::{EffectPlugin, MIN_WASM_API_VERSION, PluginFrame, PluginManifest, PluginParams, WASM_API_VERSION};
@@ -122,6 +123,12 @@ fn guest_call(
     result
 }
 
+fn count_copies(attempt: &mut Option<census::Attempt<'_>>, frames: usize) {
+    if let Some(a) = attempt {
+        a.copied(frames);
+    }
+}
+
 /// A loaded WebAssembly effect plug-in.
 pub struct WasmPlugin {
     manifest: PluginManifest,
@@ -132,6 +139,8 @@ pub struct WasmPlugin {
     module: Module,
     /// Idle instances.
     pool: Mutex<Vec<Inst>>,
+    /// Encode and decode frames directly in guest memory instead of through a host buffer.
+    in_place: bool,
     census: Option<Box<census::Census>>,
 }
 
@@ -162,7 +171,8 @@ impl WasmPlugin {
         }
         let inst = pending.finish(abi)?;
         let census = std::env::var_os("EFFECTCRAFT_WASM_JIT_CENSUS").is_some_and(|v| v == "1").then(|| Box::new(census::Census::new(abi)));
-        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), census })
+        let in_place = std::env::var_os("EFFECTCRAFT_WASM_IN_PLACE").is_some_and(|v| v == "1");
+        Ok(WasmPlugin { manifest, source: source.to_string(), abi, engine, module, pool: Mutex::new(vec![inst]), in_place, census })
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
@@ -180,6 +190,74 @@ impl WasmPlugin {
         }
     }
 
+    /// Write the parameters, then `frames` (`None` = a zeroed frame of `frame_bytes`), at `base`
+    /// in guest memory. Returns the host buffer [`Self::receive`] reuses, empty when in place.
+    fn send(
+        &self,
+        inst: &mut Inst,
+        base: usize,
+        params: &[f64],
+        frames: &[Option<&[[f32; 4]]>],
+        frame_bytes: usize,
+        attempt: &mut Option<census::Attempt<'_>>,
+    ) -> Result<Vec<u8>, String> {
+        let params_bytes = params.len() * 8;
+        let total = params_bytes + frame_bytes * frames.len();
+        let bounds = |e: MemoryError| format!("ec_alloc returned a buffer out of bounds: {e}");
+        if self.in_place {
+            // The whole range is checked before the first byte is written, as `Memory::write` does.
+            let guest = base.checked_add(total).and_then(|end| inst.memory.data_mut(&mut inst.store).get_mut(base..end));
+            let (head, mut rest) = guest.ok_or_else(|| bounds(MemoryError::OutOfBoundsAccess))?.split_at_mut(params_bytes);
+            for (b, v) in head.as_chunks_mut::<8>().0.iter_mut().zip(params) {
+                *b = v.to_le_bytes();
+            }
+            for frame in frames {
+                let (slot, tail) = rest.split_at_mut(frame_bytes);
+                match frame {
+                    Some(px) => write_pixels(slot, px),
+                    // A pooled instance still holds its last call's frames.
+                    None => slot.fill(0),
+                }
+                rest = tail;
+            }
+            count_copies(attempt, frames.len());
+            return Ok(Vec::new());
+        }
+        // Little-endian, as WebAssembly memory is.
+        let mut buf: Vec<u8> = Vec::with_capacity(total);
+        for v in params {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for frame in frames {
+            match frame {
+                Some(px) => push_pixels(&mut buf, px),
+                None => buf.resize(buf.len() + frame_bytes, 0),
+            }
+        }
+        count_copies(attempt, frames.len());
+        inst.memory.write(&mut inst.store, base, &buf).map_err(bounds)?;
+        count_copies(attempt, frames.len());
+        Ok(buf)
+    }
+
+    /// Read the frame the module left at `at` into `pixels`, through `buf` (from [`Self::send`])
+    /// unless in place.
+    fn receive(&self, inst: &Inst, at: usize, mut buf: Vec<u8>, pixels: &mut [[f32; 4]], attempt: &mut Option<census::Attempt<'_>>) -> Result<(), String> {
+        let frame_bytes = pixels.len() * 16;
+        if self.in_place {
+            // Borrowed again after the call: the module may have grown its memory.
+            let guest = at.checked_add(frame_bytes).and_then(|end| inst.memory.data(&inst.store).get(at..end));
+            read_pixels(guest.ok_or_else(|| err(MemoryError::OutOfBoundsAccess))?, pixels);
+        } else {
+            buf.truncate(frame_bytes);
+            inst.memory.read(&inst.store, at, &mut buf).map_err(err)?;
+            count_copies(attempt, 1);
+            read_pixels(&buf, pixels);
+        }
+        count_copies(attempt, 1);
+        Ok(())
+    }
+
     /// ABI 1: parameters, then the pixels; `ec_render`.
     fn render_v1(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64) -> Result<(), String> {
         let n = frame.pixels.len();
@@ -192,13 +270,7 @@ impl WasmPlugin {
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        // Parameters, then pixels (little-endian, as WebAssembly memory is).
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
-        for v in params.flat {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        push_pixels(&mut buf, frame.pixels);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
+        let buf = self.send(&mut inst, base, params.flat, &[Some(&*frame.pixels)], n * 16, &mut attempt)?;
         let px_ptr = (base + params_bytes) as i32;
         let r = match &inst.render {
             Renderer::V1(f) => guest_call(&mut attempt, &mut inst.store, |store| {
@@ -208,11 +280,7 @@ impl WasmPlugin {
             Renderer::V2(_) => return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into()),
         };
         let r = match r {
-            Ok(0) => {
-                inst.memory.read(&inst.store, base + params_bytes, &mut buf[params_bytes..]).map_err(err)?;
-                read_pixels(&buf[params_bytes..], frame.pixels);
-                Ok(())
-            }
+            Ok(0) => self.receive(&inst, base + params_bytes, buf, frame.pixels, &mut attempt),
             Ok(code) => Err(format!("ec_render returned error {code}")),
             Err(e) => Err(e),
         };
@@ -251,14 +319,8 @@ impl WasmPlugin {
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * (n as u64 * 3)).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
-        for v in params.flat {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        push_pixels(&mut buf, frame.pixels);
-        push_neighbour(&mut buf, prev, frame_bytes);
-        push_neighbour(&mut buf, next, frame_bytes);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
+        let frames = [Some(&*frame.pixels), prev.map(|(_, px)| px.as_slice()), next.map(|(_, px)| px.as_slice())];
+        let buf = self.send(&mut inst, base, params.flat, &frames, frame_bytes, &mut attempt)?;
         let px_ptr = (base + params_bytes) as i32;
         let prev_ptr = (base + params_bytes + frame_bytes) as i32;
         let next_ptr = (base + params_bytes + frame_bytes * 2) as i32;
@@ -289,12 +351,7 @@ impl WasmPlugin {
             Renderer::V1(_) => return Err("the module implements WebAssembly ABI 2 but exports ec_render".into()),
         };
         let r = match r {
-            Ok(0) => {
-                let mut out = vec![0u8; frame_bytes];
-                inst.memory.read(&inst.store, base + params_bytes, &mut out).map_err(err)?;
-                read_pixels(&out, frame.pixels);
-                Ok(())
-            }
+            Ok(0) => self.receive(&inst, base + params_bytes, buf, frame.pixels, &mut attempt),
             Ok(code) => Err(format!("ec_render2 returned error {code}")),
             Err(e) => Err(e),
         };
@@ -317,11 +374,12 @@ fn push_pixels(buf: &mut Vec<u8>, px: &[[f32; 4]]) {
     }
 }
 
-/// The neighbour's pixels, or `frame_bytes` zeroed bytes when there is no frame.
-fn push_neighbour(buf: &mut Vec<u8>, neighbour: Option<&(f64, Vec<[f32; 4]>)>, frame_bytes: usize) {
-    match neighbour {
-        Some((_, px)) => push_pixels(buf, px),
-        None => buf.resize(buf.len() + frame_bytes, 0),
+/// Encode pixels little-endian into `bytes`, a buffer of exactly their size.
+fn write_pixels(bytes: &mut [u8], px: &[[f32; 4]]) {
+    for (b, p) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(px) {
+        for (b, c) in b.as_chunks_mut::<4>().0.iter_mut().zip(p) {
+            *b = c.to_le_bytes();
+        }
     }
 }
 
@@ -380,7 +438,7 @@ impl EffectPlugin for WasmPlugin {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectPlugin, PluginFrame, PluginParams, WasmPlugin, census, neighbour_times};
+    use super::{EffectPlugin, PluginFrame, PluginImage, PluginParams, WasmPlugin, census, neighbour_times};
     use crate::tests::{gain_module, neighbour_module};
 
     #[test]
@@ -411,6 +469,60 @@ mod tests {
                 }
             }
             assert_eq!(census.eligible_repeats(), if observed.abi == 1 { 0 } else { 3 });
+        }
+    }
+
+    /// Both transports give the same pixels and errors, and direct access halves the copies.
+    #[test]
+    fn in_place_transport_matches_the_staged_one_with_half_the_copies() {
+        // Grows its memory while rendering, then traps, fails or renders depending on the time.
+        let body = "i32.const 1 memory.grow drop \
+                    local.get $t f64.const 2 f64.eq if unreachable end \
+                    local.get $t f64.const 3 f64.eq if i32.const 7 return end";
+        let gain = gain_module("org.test.inplace", body);
+        let oob = gain.replace("    i32.const 65536)", "    i32.const -16)");
+        assert_ne!(gain, oob);
+        // NaN payloads and signed zeros must cross unchanged; the frame is larger than the
+        // memory the module starts with.
+        let input: Vec<[f32; 4]> = (0..64 * 200u32).map(|i| [i as f32, -0.0, f32::from_bits(0x7fc0_0000 | i), 1.0]).collect();
+        let image = |red| PluginImage { width: 64, height: 200, pixels: vec![[red, 0.0, 0.0, 1.0]; input.len()], origin: [0.0; 2], scale: 1.0 };
+        let (prev, next) = (image(0.25), image(0.75));
+        // The fixed buffer of the neighbour module needs a memory that holds three frames.
+        let neighbours = neighbour_module("org.test.inplace2").replace("(memory (export \"memory\") 2)", "(memory (export \"memory\") 16)");
+        for module in [gain, oob, neighbours] {
+            let load = |in_place| {
+                let mut p = WasmPlugin::new(module.as_bytes(), "transport").unwrap();
+                p.in_place = in_place;
+                p.census = Some(Box::new(census::Census::new(p.abi)));
+                p
+            };
+            let (staged, direct) = (load(false), load(true));
+            let render = |p: &WasmPlugin, time: f64, near: bool| {
+                let flat: &[f64] = if p.abi == 1 { &[0.5, 1.0, 0.0, 0.0, 1.0] } else { &[] };
+                let params = PluginParams { manifest: p.manifest(), flat, texts: &[] };
+                let mut px = input.clone();
+                let mut frame = PluginFrame { width: 64, height: 200, pixels: &mut px, scale: 1.0, origin: [0.0; 2], layer_size: [64.0, 200.0] };
+                let result = if p.abi == 1 {
+                    p.render_v1(&mut frame, &params, time)
+                } else {
+                    p.render_v2(&mut frame, &params, time, near.then_some((0.0, &prev)), near.then_some((1.0, &next)))
+                };
+                (result, px.iter().map(|c| c.map(f32::to_bits)).collect::<Vec<_>>())
+            };
+            // Real neighbours first, then none: the reused instance must not show the old ones.
+            for (time, near) in [(0.0, true), (1.0, false), (2.0, false), (3.0, false), (0.0, true)] {
+                let (a, b) = (render(&staged, time, near), render(&direct, time, near));
+                assert!(a == b, "time {time}: {:?} / {:?}", a.0, b.0);
+                let changed = input.iter().zip(&b.1).any(|(i, o)| i.map(f32::to_bits) != *o);
+                assert_eq!(changed, b.0.is_ok(), "a failed call leaves the frame alone");
+            }
+            let copies = |p: &WasmPlugin| p.census.as_ref().unwrap().frame_copies();
+            // An out-of-bounds buffer is refused after staging, but before any direct copy.
+            if copies(&direct) == 0 {
+                assert!(render(&direct, 0.0, false).0.unwrap_err().contains("out of bounds"));
+            } else {
+                assert_eq!(copies(&staged), 2 * copies(&direct));
+            }
         }
     }
 

@@ -10,6 +10,8 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+# Experiment for movie AAC inputs only.
+pcm-cache = ["effectcraft-render/pcm-cache"]
 # Shadow comparison only. Ordinary exports never retain a movie for this.
 sealed-track = []
 

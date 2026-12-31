@@ -10,6 +10,7 @@ mod link_manifest;
 #[cfg(not(target_arch = "wasm32"))]
 mod matched;
 mod period_packets;
+mod plane_runs;
 pub(crate) mod priors;
 mod prores_slices;
 mod raw_holds;
@@ -1476,7 +1477,12 @@ fn encode_aac(encoder: &mut craft_audio::aac::Encoder, pcm: &[f32], channels: us
     encoder.encode(&refs).into_iter().map(|au| (au, AAC_FRAME)).collect()
 }
 
+#[cfg(feature = "pcm-cache")]
+mod pcm_receipt;
+
 struct MovieAudio {
+    #[cfg(feature = "pcm-cache")]
+    receipt: Option<pcm_receipt::Receipt>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<aac_worker::Worker>,
     track: Option<(Audio, usize)>,
@@ -1527,6 +1533,9 @@ impl MovieTracks {
         Ok((
             vt,
             MovieAudio {
+                #[cfg(feature = "pcm-cache")]
+                receipt: matches!(track, Some((Audio::Aac(_), _)))
+                    .then(|| pcm_receipt::Receipt::new(job.settings.span(comp).0.to_units_floor(i64::from(job.output.audio_sample_rate)))),
                 #[cfg(not(target_arch = "wasm32"))]
                 worker,
                 track,
@@ -1568,6 +1577,13 @@ impl MovieAudio {
                 }
                 Ok(tail.into_iter().map(|au| (au, AAC_FRAME)).collect())
             })?;
+            #[cfg(feature = "pcm-cache")]
+            if let Some(receipt) = self.receipt {
+                let (blocks, hits) = receipt.verify(samples).map_err(enc)?;
+                log::info!(target: "effectcraft_export",
+                    "pcm-cache rate={} channels={} samples={samples} blocks={blocks} child_hits={hits} priming={} aac_frames={}",
+                    self.sr, self.chans, e.priming_samples(), e.stats().frames);
+            }
         }
         Ok(())
     }
@@ -1586,7 +1602,20 @@ impl MovieAudio {
         let n = (end - *cursor) as usize;
         let start = Tick::from_units(*cursor, i64::from(sr));
         let start = if start.to_units_floor(i64::from(sr)) < *cursor { Tick(start.0.saturating_add(1)) } else { start };
+        #[cfg(not(feature = "pcm-cache"))]
         let buf = job.timed(Stage::Audio, || mix(job, start, n, sr));
+        #[cfg(feature = "pcm-cache")]
+        let buf = job.timed(Stage::Audio, || -> Result<_> {
+            let Some(receipt) = &mut self.receipt else { return Ok(mix(job, start, n, sr)) };
+            let (buf, hits) = if job.expr.is_none() {
+                let (stereo, hits) = effectcraft_render::audio::mix_comp_cached(&job.project, job.footage, job.comp, start, n, sr);
+                (if chans == 1 { mono(&stereo).collect() } else { stereo }, hits)
+            } else {
+                (mix(job, start, n, sr), 0)
+            };
+            receipt.record(*cursor, end, chans as usize, buf.len(), hits).map_err(enc)?;
+            Ok(buf)
+        })?;
         *cursor = end;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker) = &self.worker
@@ -1701,7 +1730,7 @@ fn prepare_movie<'a>(job: &Cx<'a>, comp: &Comp, w: u32, h: u32, total: u64, try_
     let channels = job.output.channels;
     let codes = output_codes(&job.project.settings, channels);
 
-    let window = crate::admission::admit(job, comp, total);
+    let window = crate::admission::admit(job, comp, total)?;
     static SERIAL: Beside = Beside::SERIAL;
     let MuxSetup { tracks, window, span_end, cursor, samples } = prepare_mux(job, comp, w, h, total, window)?;
     let brand = tracks.brand;
@@ -2072,7 +2101,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         && let Some(link) = job.source_link.as_deref()
         && let Some((entry, delay)) = link.complete_track(st.total)
     {
-        let window = crate::admission::admit_remux(job, comp, st.total);
+        let window = crate::admission::admit_remux(job, comp, st.total)?;
         let setup = prepare_mux(job, comp, w, h, st.total, window)?;
         let mut packets = link.packets();
         let report = write_ready_avc(job, comp, st, setup, entry, delay, |_| {
@@ -2347,6 +2376,7 @@ async fn write_movie_stream<'a>(
     if fmt == OutputFormat::Uncompressed {
         repeats.raw_cycle = job.frontier_cycle.as_ref();
     }
+    let coalesce = std::env::var_os("EFFECTCRAFT_STREAM_HELD_RUNS").is_some_and(|v| v == "1");
     let streaming = || encoders.streaming(job, comp, beside, input, brand, window.frames);
     // A streaming encoder has its own one-picture queue. Do not render
     // the next window as well when that queue will consume it.
@@ -2582,22 +2612,29 @@ async fn write_movie_stream<'a>(
         {
             // A one-picture handoff releases each CPU copy as soon as the encoder
             // accepts it. Dropping either endpoint releases its blocked peer.
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Arc<Pixels>)>(1);
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let held = &held;
             let produce = async move {
                 let frames = (i..end).collect::<Vec<_>>();
-                job.send_planes(comp, &frames, held, (w, h), source, |k, picture| tx.send((k, picture)).is_ok())
+                job.send_plane_runs(comp, &frames, held, (w, h), source, |indices, picture| {
+                    plane_runs::send(indices, coalesce, |run| tx.send((run, Arc::clone(picture))).is_ok())
+                })
             };
             let (encoded_end, rendered) = job
                 .beside(beside, produce, || -> Result<u64> {
                     let mut next = i;
-                    for (k, picture) in rx {
-                        if k != next || k >= end {
+                    for (run, picture) in rx {
+                        if !plane_runs::in_sequence(&run, next, end) {
                             return Err(enc("out-of-order packed frame"));
                         }
-                        let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
-                        next += 1;
-                        write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
+                        for k in run {
+                            if coalesce {
+                                check_movie_stop(job)?;
+                            }
+                            let packets = job.timed(Stage::Encode, || priors::submit_shared(producer.as_ref(), gops.first().as_mut(), &picture, k))?;
+                            next += 1;
+                            write_video(&mut audio, &mut mux, Video::Encoded(&packets, next), &mut capture)?;
+                        }
                     }
                     Ok(next)
                 })

@@ -360,6 +360,7 @@ impl<'a> Renderer<'a> {
             gpu_export: false,
             gpu_cover_union: false,
             animated_panel_cover: *ANIMATED_PANEL_COVER,
+            stop_when_called_off: false,
             fuse_window_grades: false,
             clip: None,
             part: None,
@@ -373,6 +374,7 @@ impl<'a> Renderer<'a> {
             collapse3d: None,
             inherited: None,
             defer_dof: false,
+            census: None,
             top: true,
             through: [None; MAX_THROUGH],
             through_lost: false,
@@ -385,6 +387,17 @@ impl<'a> Renderer<'a> {
     /// called off, as they may have come back empty ([`FootageSource::called_off`], #329).
     pub(crate) fn cache_to_keep(&self) -> Option<&'a LayerCache> {
         self.cache.filter(|_| !self.footage.called_off() && self.vector_failure.is_none_or(|failure| failure.get().is_none()))
+    }
+
+    /// Whether to stop drawing here ([`Renderer::stop_when_called_off`]). What is being made is
+    /// then noted as partial, so no cache keeps it or anything made from it. A render that was
+    /// called off stays so: work that starts on unfinished pixels stops at its own first check.
+    pub(crate) fn abandoned(&self) -> bool {
+        let stop = self.stop_when_called_off && self.footage.called_off();
+        if stop {
+            self.note_partial();
+        }
+        stop
     }
 
     /// `read`, a read of this render's footage source, with the files it uses noted in
@@ -562,6 +575,7 @@ impl<'a> Renderer<'a> {
             opacity_mul: 1.0,
             collapse3d: None,
             defer_dof: false,
+            census: None,
             top: false,
             through: [None; MAX_THROUGH],
             through_lost: false,
@@ -652,9 +666,13 @@ impl<'a> Renderer<'a> {
         let (l2c, _) = self.layer_to_comp(ctx, layer);
         let outer = Some(self.outer.map_or(l2c, |o| o * l2c));
         let world = self.world_matrix(ctx, layer);
+        let cameras = self.census.filter(|_| self.collapse3d.is_none());
+        if let Some(stages) = cameras {
+            stages.needs_cameras(1);
+        }
         let c3 = Collapse3d {
             world: self.collapse3d.map_or(world, |c| c.world * world),
-            cam: three_d::compose::camera_for(self, ctx),
+            cam: three_d::compose::census::timed(cameras, |s| &s.camera, || three_d::compose::camera_for(self, ctx)),
             parent: self.collapse3d.map_or(*ctx, |c| c.parent),
         };
         // Motion blur follows the precomp layer's own motion too.
@@ -1360,6 +1378,9 @@ impl<'a> Renderer<'a> {
         let mut previous_blur = None;
         let mut i = 0;
         while i < visible.len() {
+            if self.abandoned() {
+                return;
+            }
             if visible[i].switches.adjustment && *skip_adjustments.get_or_insert_with(|| blank_start && self.identity_adjustments(ctx, visible)) {
                 log::trace!(target: "effectcraft_cover", "cpu_adjustment outcome=identity");
                 blank = false;
@@ -1588,6 +1609,9 @@ impl<'a> Renderer<'a> {
         let fuse = accel.is_none() && timing.is_none();
         let band = fuse && adjustment && cache::pointwise(layer);
         while k < stack.len() {
+            if self.abandoned() {
+                return;
+            }
             let (i, g, spec) = stack[k];
             // A run of GPU effects goes to the accelerator in one go.
             if let Some(a) = accel

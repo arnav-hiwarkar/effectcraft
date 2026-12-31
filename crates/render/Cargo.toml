@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+pcm-cache = []
 linear-working-f16 = ["dep:craft-color"]
 
 [dependencies]

@@ -939,6 +939,9 @@ pub struct Frames {
     batch_disk_probes: bool,
     /// Skip starting a local render if the request was cancelled during cache lookup.
     skip_cancelled_renders: bool,
+    /// Opt in to stopping a software render between layers, effects and samples once its request
+    /// is cancelled.
+    stop_cancelled_renders: bool,
 }
 
 /// An edit's kept frames, to find on disk under the comp's new content key: those of `comp` in
@@ -1102,6 +1105,7 @@ impl Frames {
             disk_series: Arc::default(),
             batch_disk_probes: !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_TIMELINE_DISK_BATCH").is_some_and(|v| v == "1"),
             skip_cancelled_renders: std::env::var("EFFECTCRAFT_SKIP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
+            stop_cancelled_renders: std::env::var("EFFECTCRAFT_STOP_CANCELLED_PREVIEW_RENDERS").is_ok_and(|v| v == "1"),
         }
     }
 
@@ -2221,6 +2225,7 @@ impl Frames {
             content_keys: self.content_keys.clone(),
             virtual_id: self.virtual_id.clone(),
             skip_cancelled_renders: self.skip_cancelled_renders,
+            stop_cancelled_renders: self.stop_cancelled_renders,
             gpu_retired: self.gpu_retired.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             closing: self.closing.clone(),
@@ -2381,6 +2386,7 @@ struct Worker {
     content_keys: ContentKeys,
     virtual_id: Option<Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync>>,
     skip_cancelled_renders: bool,
+    stop_cancelled_renders: bool,
     gpu_retired: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     closing: Arc<AtomicBool>,
@@ -2789,6 +2795,8 @@ impl Worker {
         r.cache = gpu_allowed.then_some(job.src.layer_cache.as_ref());
         let gpu = job.src.gpu.as_ref().filter(|_| gpu_allowed);
         r.accel = gpu.map(|g| g as &dyn effectcraft_engine::render::Accelerator);
+        // `run_next` discards the unfinished frame: a job's cancellation is never withdrawn.
+        r.stop_when_called_off = self.stop_cancelled_renders && gpu.is_none();
         // Only a fresh software render can certify the original pixels. A disk
         // hit, GPU readback or Auto frame with accelerated effects cannot.
         if let Some(previews) = job.src.disk.as_ref().and_then(|dc| dc.previews.as_ref())
