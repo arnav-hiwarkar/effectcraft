@@ -7,9 +7,61 @@ use effectcraft_geom::Mat3;
 use effectcraft_path::{BezPath, Join, StrokeStyle};
 use effectcraft_raster::Mask;
 use kurbo::PathEl;
+use rayon::prelude::*;
 
 use super::{PlacedGlyph, TextGeom, grown_coverage};
 use crate::LayerCache;
+
+pub(crate) static RETAIN_FILLS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_RETAIN_FILLS").is_some_and(|v| v == "1"));
+
+/// Keep the rasterizer's native coverage until the final tint and source-over.
+/// Only normal, solid fills qualify. An empty sample vector means transparent.
+pub(crate) struct Fill {
+    samples: Arc<Vec<u8>>,
+    width: usize,
+}
+
+impl Fill {
+    pub(crate) fn new(paths: &[BezPath], matrix: Mat3, size: [u32; 2], rule: effectcraft_path::FillRule, cache: Option<&LayerCache>) -> Self {
+        let [w, h] = size;
+        let draw = || effectcraft_path::fill_samples(paths, &matrix, w, h, rule).unwrap_or_default();
+        let raster = Raster { paths, matrix, size, bold: 0.0, stroke: None };
+        let samples = if let Some(cache) = cache
+            && let Some(mut proof) = raster.proof()
+        {
+            proof.push(rule as u64);
+            cache.fill_samples(proof, draw)
+        } else {
+            Arc::new(draw())
+        };
+        Self { samples, width: w as usize }
+    }
+
+    pub(crate) fn paint<const PARALLEL: bool>(&self, dst: &mut effectcraft_raster::Image, at: [usize; 2], tint: impl Fn(f32) -> [f32; 4]) {
+        if self.samples.is_empty() || self.width == 0 {
+            return;
+        }
+        // Keep the caller's multiplication order. Text folds opacity into
+        // alpha first, shapes multiply coverage by opacity first.
+        let table: [_; 256] = std::array::from_fn(|i| tint(i as f32 / 255.0));
+        let paint_row = |(out, row): (&mut [[f32; 4]], &[u8])| {
+            for (d, &sample) in out[at[0]..at[0] + self.width].iter_mut().zip(row) {
+                let [r, g, b, a] = table[sample as usize];
+                if a > 0.0 {
+                    let k = 1.0 - a;
+                    *d = [r + d[0] * k, g + d[1] * k, b + d[2] * k, a + d[3] * k];
+                }
+            }
+        };
+        let stride = dst.width as usize;
+        let rows = &mut dst.data[at[1] * stride..(at[1] + self.samples.len() / self.width) * stride];
+        if PARALLEL && self.samples.len() >= 64 * 1024 {
+            rows.par_chunks_mut(stride).zip(self.samples.par_chunks(self.width)).for_each(paint_row);
+        } else {
+            rows.chunks_mut(stride).zip(self.samples.chunks(self.width)).for_each(paint_row);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Raster<'a> {
@@ -102,6 +154,34 @@ mod tests {
     use kurbo::Shape;
 
     use super::*;
+
+    #[test]
+    fn retained_fill_repaints_exact_samples_and_separates_winding_rules() {
+        use effectcraft_color::BlendMode;
+        use effectcraft_path::FillRule;
+        use effectcraft_raster::Image;
+
+        let cache = LayerCache::new(1 << 20);
+        let paths = [kurbo::Circle::new((43.75, 48.5), 40.25).to_path(0.1), kurbo::Circle::new((43.75, 48.5), 15.25).to_path(0.1)];
+        let fill = |rule| Fill::new(&paths, Mat3::IDENTITY, [96, 100], rule, Some(&cache));
+        let first = fill(FillRule::NonZero);
+        let hole = fill(FillRule::EvenOdd);
+        assert_ne!(first.samples, hole.samples);
+        let mask = effectcraft_path::fill_coverage(&paths, &Mat3::IDENTITY, 96, 100, FillRule::NonZero);
+        let mut actual = Image::new(105, 108);
+        actual.data.fill([0.2, 0.3, 0.1, 0.5]);
+        let mut expected = actual.clone();
+        for col in [[1.125, -0.25, 0.875, 0.731], [0.02, 1.5, 0.4, 0.91]] {
+            let again = fill(FillRule::NonZero);
+            assert!(Arc::ptr_eq(&first.samples, &again.samples));
+            again.paint::<false>(&mut actual, [4, 6], |c| {
+                let a = c * (col[3] * 0.625);
+                [col[0] * a, col[1] * a, col[2] * a, a]
+            });
+            super::super::paint_pass(&mut expected, [4, 6], BlendMode::Normal, &mask, col, 62.5, [0.0; 2]);
+            assert_eq!(actual.data, expected.data);
+        }
+    }
 
     #[test]
     fn reuse_needs_the_same_phase_outline_clip_and_stroke_geometry() {

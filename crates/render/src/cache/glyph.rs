@@ -17,12 +17,14 @@ pub(super) struct Glyph {
 
 enum Pixels {
     Coverage(Arc<Mask>),
+    Samples(Arc<Vec<u8>>),
     Plane(Arc<Buf>),
 }
 
 impl Glyph {
     pub(super) fn bytes(&self) -> usize {
         let storage = match &self.pixels {
+            Pixels::Samples(bytes) => bytes.capacity() + size_of::<Vec<u8>>(),
             Pixels::Coverage(mask) => mask.data.capacity() * size_of::<f32>() + size_of::<Mask>(),
             Pixels::Plane(buf) => buf.img.data.capacity() * size_of::<effectcraft_raster::Px>() + size_of::<Buf>(),
         };
@@ -31,6 +33,7 @@ impl Glyph {
 
     pub(super) fn free(&self) -> bool {
         match &self.pixels {
+            Pixels::Samples(bytes) => Arc::strong_count(bytes) == 1,
             Pixels::Coverage(mask) => Arc::strong_count(mask) == 1,
             Pixels::Plane(buf) => Arc::strong_count(buf) == 1,
         }
@@ -45,6 +48,13 @@ fn address(kind: &str, proof: &[u64]) -> u64 {
 }
 
 impl LayerCache {
+    pub(crate) fn fill_samples(&self, proof: Vec<u64>, draw: impl FnOnce() -> Vec<u8>) -> Arc<Vec<u8>> {
+        self.glyph_at(address("fill samples", &proof), proof, draw, Pixels::Samples, |p| match p {
+            Pixels::Samples(bytes) => Some(bytes),
+            _ => None,
+        })
+    }
+
     pub(crate) fn glyph_mask(&self, proof: Vec<u64>, draw: impl FnOnce() -> Mask) -> Arc<Mask> {
         self.mask_at(address("glyph coverage", &proof), proof, draw)
     }
@@ -52,14 +62,14 @@ impl LayerCache {
     fn mask_at(&self, key: u64, proof: Vec<u64>, draw: impl FnOnce() -> Mask) -> Arc<Mask> {
         self.glyph_at(key, proof, draw, Pixels::Coverage, |p| match p {
             Pixels::Coverage(mask) => Some(mask),
-            Pixels::Plane(_) => None,
+            Pixels::Plane(_) | Pixels::Samples(_) => None,
         })
     }
 
     pub(crate) fn glyph_plane(&self, proof: Vec<u64>, draw: impl FnOnce() -> Buf) -> Arc<Buf> {
         self.glyph_at(address("glyph plane", &proof), proof, draw, Pixels::Plane, |p| match p {
             Pixels::Plane(buf) => Some(buf),
-            Pixels::Coverage(_) => None,
+            Pixels::Coverage(_) | Pixels::Samples(_) => None,
         })
     }
 

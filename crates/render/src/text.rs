@@ -20,7 +20,7 @@ use effectcraft_text::{CharGlyph, TextLayout, char_glyph_style, layout_doc};
 
 use crate::eval::EvalCtx;
 
-mod coverage;
+pub(crate) mod coverage;
 mod placement;
 use placement::Placed;
 pub use placement::TextPlacement;
@@ -1368,9 +1368,24 @@ fn draw_glyphs(geom: &TextGeom, img: &mut Image, to_px: &Mat3, s: f64, only: Opt
             bold,
             stroke: stroke.then_some((g.stroke_width, g.join)),
         };
-        let mask = raster.mask(cache);
         let mode = if only.is_some() { BlendMode::Normal } else { geom.blend };
         let col = if stroke { g.stroke } else { g.fill };
+        if *coverage::RETAIN_FILLS
+            && !stroke
+            && bold == 0.0
+            && blur == [0.0; 2]
+            && mode == BlendMode::Normal
+            && u64::from(raster.size[0]) * u64::from(raster.size[1]) >= 4096
+        {
+            let fill = coverage::Fill::new(&paths, raster.matrix, raster.size, FillRule::NonZero, cache);
+            let alpha = col[3] * (g.xf.opacity / 100.0).clamp(0.0, 1.0) as f32;
+            fill.paint::<false>(img, [rect[0] as usize, rect[1] as usize], |c| {
+                let a = c * alpha;
+                [col[0] * a, col[1] * a, col[2] * a, a]
+            });
+            continue;
+        }
+        let mask = raster.mask(cache);
         paint_pass(img, [rect[0], rect[1]], mode, &mask, col, g.xf.opacity, blur);
     }
 }
