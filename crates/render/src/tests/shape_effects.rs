@@ -340,6 +340,28 @@ fn shape_effect_cache_tracks_returning_shutter_paths_with_the_same_center() {
     }
 }
 
+#[test]
+fn returning_shape_effect_is_not_static_against_the_previous_frame() {
+    // The frame instant matches the previous frame (the excursion returns to
+    // its start), but the shutter averages different pixels, so the processed
+    // buffer is not the previous frame's: an accelerator must not draw it
+    // from the layer cache instead of keeping the effect resident.
+    for parented in [false, true] {
+        let (project, comp_id, time) = returning_transform_scene(parented, 40.0);
+        let cache = LayerCache::default();
+        let mut renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        renderer.cache = Some(&cache);
+        let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+        assert!(!renderer.layer_is_static(&ctx, &ctx.comp.layers[0]), "parented={parented}: a returning shutter path is not static");
+    }
+    let (project, comp_id) = scene();
+    let cache = LayerCache::default();
+    let mut renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    renderer.cache = Some(&cache);
+    let ctx = renderer.eval_ctx(comp_id, FrameRate::FPS_30.tick_of(1)).unwrap();
+    assert!(renderer.layer_is_static(&ctx, &ctx.comp.layers[0]), "an unanimated shape effect stays static");
+}
+
 /// Original synthetic shape/precomp shutter paths; direction 1 cancels child motion, -1 adds to it.
 fn paired_motion_scene(direction: f64) -> (Project, ItemId, Tick) {
     let (mut project, inner_id) = scene();
