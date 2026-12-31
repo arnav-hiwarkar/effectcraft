@@ -554,6 +554,17 @@ class GateTest(unittest.TestCase):
         _, frozen = self.trial(seed, receipt_for=lambda p, f: clean_receipt(dict(scene="rigsharp"), f))
         self.assertIn("withheld", frozen["matte_cost"])
 
+    def test_matte_rig_tile_and_fill_channels_are_zero_or_full(self):
+        for scene in expression_scenes.MATTED:
+            shapes = [params for cmd, params in expression_scenes.rig(scene)
+                      if cmd == "layer.newShape"]
+            for prefix in ("Tile ", "Fill "):
+                with self.subTest(scene=scene, prefix=prefix):
+                    colors = [shape["fill"] for shape in shapes if shape["name"].startswith(prefix)]
+                    self.assertTrue(colors)
+                    for color in colors:
+                        self.assertRegex(color, r"^#(?:00|[fF]{2}){3}$")
+
     def test_reused_matte_on_the_wrong_tile_is_rejected(self):
         layers = []
         for i in range(50):
