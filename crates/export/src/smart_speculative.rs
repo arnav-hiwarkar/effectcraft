@@ -199,12 +199,12 @@ impl<A> Policy<A> {
             if groups.len() == budget.groups || remaining == 0 {
                 break;
             }
-            if g.frames == 0
-                || g.frames > remaining
-                || g.start.checked_add(g.frames).is_none()
-                || groups.contains(&g)
-                || self.ready.iter().any(|(r, _)| *r == g)
-            {
+            let Some(end) = g.start.checked_add(g.frames) else {
+                continue;
+            };
+            // Selected and retained groups already passed the same end check.
+            let overlaps = |other: &Group| g.start < other.start + other.frames && other.start < end;
+            if g.frames == 0 || g.frames > remaining || groups.iter().any(overlaps) || self.ready.iter().any(|(r, _)| overlaps(r)) {
                 continue;
             }
             remaining -= g.frames;
@@ -379,6 +379,17 @@ mod tests {
             let batch = p.plan(&[far, G, b, a, b], 10, 60, limit).unwrap();
             assert_eq!(batch.groups(), &[b, a]);
         }
+    }
+
+    #[test]
+    fn skip_overlaps_with_ready_and_selected_groups_but_allow_adjacent_groups() {
+        let mut p = prepared(&request());
+        let overlaps_ready = Group { start: 6, ..G };
+        let first = Group { start: 15, ..G };
+        let overlaps_first = Group { start: 19, ..G };
+        let adjacent = Group { start: 20, ..G };
+        let batch = p.plan(&[adjacent, overlaps_first, first, overlaps_ready], 10, 15, LIMIT).unwrap();
+        assert_eq!(batch.groups(), &[first, adjacent]);
     }
 
     #[test]
