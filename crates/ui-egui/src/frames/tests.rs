@@ -5530,3 +5530,20 @@ fn swarm_preview_stale_scan_protects_live_and_inflight_series() {
     assert!(!cache.map.contains_key(&stale));
     assert!([live, sibling, busy].iter().all(|k| cache.map.contains_key(k)));
 }
+
+#[test]
+fn stale_scan_keeps_displayed_and_requested_series_across_edits() {
+    let f = Frames::default();
+    let displayed = key(1, 0, 0);
+    let wanted = key(2, 0, 0);
+    let stale = key(3, 0, 0);
+    for k in [displayed, wanted, stale] {
+        insert(&f, k);
+    }
+    let cfg = SwarmPreviewConfig { enabled: true, ..Default::default() };
+    let mut cache = f.cache.lock().unwrap();
+    cache.release_stale(u64::MAX, &[wanted, displayed], &HashSet::new(), &cfg);
+    assert!(cache.map.contains_key(&displayed));
+    assert!(cache.map.contains_key(&wanted));
+    assert!(!cache.map.contains_key(&stale));
+}

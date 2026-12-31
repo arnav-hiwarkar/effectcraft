@@ -1390,6 +1390,7 @@ impl Frames {
     }
 
     pub(crate) fn viewer_frame(&self, wanted: &FrameKey, shown: Option<&FrameKey>) -> Option<ViewerFrame> {
+        self.release_stale_series(&[*wanted, shown.copied().unwrap_or(*wanted)]);
         let mut c = self.cache.lock().ok()?;
         let key = if c.map.contains_key(wanted) {
             *wanted
@@ -1987,7 +1988,7 @@ impl Frames {
     /// identity whose last frame left and nothing is rendering, so the
     /// project snapshot does not outlive its frames. Lock order matches
     /// [`Frames::content_of`]: keepers, then inflight, then cache.
-    pub fn release_stale_series(&self, live: &[FrameKey]) -> SwarmCounters {
+    fn release_stale_series(&self, live: &[FrameKey]) -> SwarmCounters {
         let cfg = SwarmPreviewConfig::from_env();
         if !cfg.enabled {
             return SwarmCounters::default();
