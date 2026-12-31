@@ -1,6 +1,8 @@
 //! GPU effects: the same steps as the CPU effects in `effectcraft-effects` (padding, blur
 //! radii, parameter conversions), with the pixel loops as compute kernels.
 
+mod pass_batch;
+
 use std::borrow::Borrow;
 
 use effectcraft_effects::{Buf, EffectCtx};
@@ -872,7 +874,12 @@ fn grade_candidate(step: &FxStep, expected_layer_size: Option<[f64; 2]>) -> Resu
 
 /// Pack only the consecutive eligible prefix. A later barrier leaves an
 /// already useful prefix intact for the caller to dispatch.
-fn plan_grades(steps: &[FxStep], levels: Option<f32>, surface: Option<GradeSurface>) -> Result<(usize, Params), GradeDecline> {
+fn plan_grades(
+    steps: &[FxStep],
+    levels: Option<f32>,
+    surface: Option<GradeSurface>,
+    pass_batch_enabled: bool,
+) -> Result<(pass_batch::Batch, Params), GradeDecline> {
     if steps.len() < 2 {
         return Err(GradeDecline::TooShort);
     }
@@ -886,34 +893,49 @@ fn plan_grades(steps: &[FxStep], levels: Option<f32>, surface: Option<GradeSurfa
     }
     let expected_layer_size = surface.map(|_| steps[0].ctx.layer_size);
     let mut p = Params::default();
-    let mut count = 0;
-    for (i, step) in steps.iter().take(5).enumerate() {
+    let mut decline = GradeDecline::Unsupported;
+    let grades = steps.iter().map(|step| {
         let grade = match grade_candidate(step, expected_layer_size) {
             Ok(grade) => grade,
-            Err(reason) if i < 2 => return Err(reason),
-            Err(_) => break,
+            Err(reason) => {
+                decline = reason;
+                return None;
+            }
         };
-        p.u[1 + i / 4][i % 4] = grade.u[0][0] | (grade.u[0][1] << 8);
-        p.f[2 * i] = grade.f[0];
-        p.f[2 * i + 1] = grade.f[1];
-        count += 1;
+        Some((grade.u[0][0] | (grade.u[0][1] << 8), [grade.f[0], grade.f[1]]))
+    });
+    let batch = pass_batch::plan(pass_batch_enabled, grades, &mut p.u, &mut p.f);
+    if batch.count < 2 {
+        return Err(decline);
     }
-    p.u[0][0] = count as u32;
+    p.u[0][0] = batch.count as u32;
     p.f[10] = [levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0, 0.0];
-    Ok((count, p))
+    Ok((batch, p))
 }
 
-/// Up to five grades in one uniform block. Each pixel keeps the intermediate
-/// premultiplied result in registers, including the depth rounding at every
-/// boundary. Other modes and unavailable pipelines use the normal dispatch.
+/// Keep intermediate results in registers, rounding at every boundary.
+/// Only the opt-in path can spill grade parameters beyond the uniform block.
 fn grade_chain(e: &mut Enc, steps: &[FxStep], src: &GpuImage, levels: Option<f32>) -> Option<(usize, GpuImage)> {
     static GUARDS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_GPU_FUSION_GUARDS").is_some_and(|v| v == "1"));
     let surface = (*GUARDS).then(|| GradeSurface { format: src.texture.format(), extent: src.texture.size(), size: [src.width, src.height] });
-    let (count, p) = plan_grades(steps, levels, surface).ok()?;
+    let (batch, p) = plan_grades(steps, levels, surface, e.g.pass_batch).ok()?;
+    let count = batch.count;
     if !e.g.has_kernel("grade_chain") {
         return None;
     }
-    let mut out = kernel(e, "grade_chain", &p, src, None, None);
+    let tail = (!batch.tail.is_empty()).then(|| e.data(&batch.tail));
+    let mut out = kernel(e, "grade_chain", &p, src, None, tail.as_ref());
+    if e.g.pass_batch {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = &e.g.transfers;
+        t.batch_passes.fetch_add(count as u64, Relaxed);
+        let flush = match batch.flush {
+            pass_batch::Flush::Hazard => &t.batch_hazards,
+            pass_batch::Flush::Capacity => &t.batch_capacity,
+            pass_batch::Flush::End => &t.batch_ends,
+        };
+        flush.fetch_add(1, Relaxed);
+    }
     out.levels = levels;
     Some((count, out))
 }
@@ -1033,6 +1055,24 @@ mod grade_tests {
     const SURFACE: GradeSurface =
         GradeSurface { format: crate::context::FORMAT, extent: wgpu::Extent3d { width: 73, height: 41, depth_or_array_layers: 1 }, size: [73, 41] };
 
+    fn uniform_plan(steps: &[FxStep], levels: Option<f32>, surface: Option<GradeSurface>) -> Result<(usize, Params), GradeDecline> {
+        plan_grades(steps, levels, surface, false).map(|(batch, params)| (batch.count, params))
+    }
+
+    #[test]
+    fn guarded_batch_stops_at_invalid_tail_without_losing_the_prefix() {
+        let values = Values::default();
+        let mut bad = Values::default();
+        bad.values.insert("amount".into(), Value::Scalar(-1.0));
+        let steps: [_; 8] = std::array::from_fn(|i| step("ec.color.tint", if i == 6 { &bad } else { &values }));
+        let (batch, packed) = plan_grades(&steps, Some(255.0), Some(SURFACE), true).unwrap();
+        assert_eq!(batch.flush, pass_batch::Flush::Hazard);
+        assert_eq!(batch.count, 6);
+        assert_eq!(packed.u[0][0] as usize, batch.count);
+        assert_eq!(batch.tail.len(), 8);
+        assert_eq!(plan_grades(&steps, Some(255.0), None, true).unwrap().0.count, steps.len());
+    }
+
     fn step<'a>(id: &str, params: &'a Values) -> FxStep<'a> {
         let ctx = EffectCtx { params, time: 0.0, layer_size: [146.0, 82.0], seed: 0, adjustment: false, env: Default::default() };
         FxStep { spec: effectcraft_effects::find(id).unwrap(), ctx }
@@ -1042,7 +1082,7 @@ mod grade_tests {
     fn grades_require_matching_surface_and_supported_depth() {
         let values = Values::default();
         let mut pair = [step("ec.color.tint", &values), step("ec.channel.invert", &values)];
-        let plan = |surface, levels| plan_grades(&pair, levels, Some(surface)).map(|(count, _)| count);
+        let plan = |surface, levels| uniform_plan(&pair, levels, Some(surface)).map(|(count, _)| count);
         for levels in [None, Some(255.0), Some(32768.0)] {
             assert_eq!(plan(SURFACE, levels), Ok(pair.len()));
         }
@@ -1050,7 +1090,7 @@ mod grade_tests {
         assert_eq!(plan(GradeSurface { format: wgpu::TextureFormat::Rgba16Float, ..SURFACE }, None), Err(GradeDecline::Format));
         assert_eq!(plan(GradeSurface { size: [41, 73], ..SURFACE }, None), Err(GradeDecline::Size));
         pair[1].ctx.layer_size[1] += 1.0;
-        assert_eq!(plan_grades(&pair, None, Some(SURFACE)).unwrap_err(), GradeDecline::Size);
+        assert_eq!(uniform_plan(&pair, None, Some(SURFACE)).unwrap_err(), GradeDecline::Size);
     }
 
     #[test]
@@ -1064,8 +1104,8 @@ mod grade_tests {
             let mut bad = Values::default();
             bad.values.insert(key.into(), Value::Scalar(value));
             let pair = [step("ec.color.tint", &values), step(id, &bad)];
-            assert_eq!(plan_grades(&pair, None, Some(SURFACE)).unwrap_err(), reason);
-            assert!(plan_grades(&pair, None, None).is_ok());
+            assert_eq!(uniform_plan(&pair, None, Some(SURFACE)).unwrap_err(), reason);
+            assert!(uniform_plan(&pair, None, None).is_ok());
         }
     }
 
@@ -1079,11 +1119,11 @@ mod grade_tests {
             let mut bad = Values::default();
             bad.values.insert(key.into(), Value::Color([0.0, 0.0, component, 1.0]));
             let steps = [tint(), tint(), step(id, &bad), tint()];
-            let (count, packed) = plan_grades(&steps, None, Some(SURFACE)).unwrap();
+            let (count, packed) = uniform_plan(&steps, None, Some(SURFACE)).unwrap();
             assert_eq!(count, 2);
             assert_eq!(packed.u[0][0] as usize, count);
-            assert_eq!(plan_grades(&steps[1..], None, Some(SURFACE)).unwrap_err(), GradeDecline::Color);
-            assert_eq!(plan_grades(&steps, None, None).unwrap().0, steps.len());
+            assert_eq!(uniform_plan(&steps[1..], None, Some(SURFACE)).unwrap_err(), GradeDecline::Color);
+            assert_eq!(uniform_plan(&steps, None, None).unwrap().0, steps.len());
         }
     }
 
@@ -1094,9 +1134,9 @@ mod grade_tests {
         values.values.insert("blend".into(), Value::Scalar(37.0));
         let tint = || step("ec.color.tint", &values);
         let steps = [tint(), step("ec.channel.invert", &values), step("ec.blur.gaussian", &values), tint()];
-        let (count, _) = plan_grades(&steps, None, Some(SURFACE)).unwrap();
+        let (count, _) = uniform_plan(&steps, None, Some(SURFACE)).unwrap();
         assert_eq!(steps[count].spec.id, "ec.blur.gaussian");
-        assert_eq!(plan_grades(&steps[1..], None, Some(SURFACE)).unwrap_err(), GradeDecline::Unsupported);
-        assert_eq!(plan_grades(&steps[..1], None, Some(SURFACE)).unwrap_err(), GradeDecline::TooShort);
+        assert_eq!(uniform_plan(&steps[1..], None, Some(SURFACE)).unwrap_err(), GradeDecline::Unsupported);
+        assert_eq!(uniform_plan(&steps[..1], None, Some(SURFACE)).unwrap_err(), GradeDecline::TooShort);
     }
 }

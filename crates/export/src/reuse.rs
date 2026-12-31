@@ -66,6 +66,11 @@ impl Reservation {
         }
         // The new holder is already in cached. Window estimates are separate
         // from cache holders. Stage credits overlap both and keep their own cap.
+        // Strict windows publish before their final census. Sample after
+        // registering this holder so simultaneous admissions see each other.
+        #[cfg(target_os = "linux")]
+        let reserved =
+            if limit != usize::MAX && crate::peak::installed() && crate::admission::strict_enabled() { crate::admission::reserved_bytes() } else { reserved };
         if limit != usize::MAX && reserved != 0 {
             let fits = reserved <= (limit - cached) as u128;
             record_window_check(fits);

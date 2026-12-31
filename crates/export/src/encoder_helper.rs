@@ -135,7 +135,7 @@ impl Mp4Request {
         {
             return Err(invalid("expected progressive RGB AV1 MP4 with a software AV1 backend"));
         }
-        let config = Av1Config::from_output(om, project, size, rate, Some(i32::from(preset)))?;
+        let mut config = Av1Config::from_output(om, project, size, rate, Some(i32::from(preset)))?;
         if config.bit_depth != 8 || config.color != [1, 1, 1] || config.rate_control != RateControl::BitrateKbps(om.bitrate_kbps) {
             return Err(invalid("expected 8-bit Rec.709 at the requested target bitrate"));
         }
@@ -143,6 +143,8 @@ impl Mp4Request {
         if unsupported_level || config.preset != preset || config.keyframe_interval != om.keyint(rate.as_f64()) {
             return Err(invalid("unsupported AV1 preset, keyframe interval or level"));
         }
+        let adaptive = backend == Backend::SvtAv1 && std::env::var_os("EFFECTCRAFT_SVT_TIERS").is_some_and(|v| v == "1");
+        config.preset = preset::workload_preset(adaptive, &config);
         Ok(Self { backend, config })
     }
 }
