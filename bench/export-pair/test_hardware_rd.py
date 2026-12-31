@@ -53,16 +53,27 @@ class DeferredEvidence(unittest.TestCase):
         from argparse import Namespace
         from hardware_rd import verify_pair
 
-        args = Namespace(frames=30, adapter="nvenc-probe")
-        label = ("HEVC, external encoder (hardware execution unverified): NVENC "
-                 "(helper reported forced IDR, 3 checked packets, device #1), VBR request 100 kbps,")
+        args = Namespace(frames=30, size=[640, 360], codec="hevc", adapter="nvenc-probe")
+        label = ("HEVC, profile Main, 100 kbps, external encoder (hardware execution unverified): NVENC "
+                 "(helper reported forced IDR, 3 checked packets, device #1), main 8-bit 640x360 at 30/1, VBR request 100 kbps,")
         row = dict(index=1, frames=30, renderer_identity="cpu", wall_us=1, encoder=label, encoder_report=label,
                    choice="LiveProbeAccepted", probe={"checked_packets": 3})
         verify_pair(row, "head", 1, args, "cpu", 100, None)
         for api, count in (("QSV", 4), ("NVENC", 7), ("VAAPI", 3), ("MF", 3), ("AMF", 3), ("D3D12VA", 3)):
             actual = label.replace("NVENC", api).replace("3 checked", f"{count} checked")
             run = dict(row, encoder=actual, encoder_report=actual, probe={"checked_packets": count})
-            verify_pair(run, "head", 1, Namespace(frames=30, adapter=f"{api.lower()}-probe"), "cpu", 100, None)
+            verify_pair(run, "head", 1, Namespace(frames=30, size=[640, 360], codec="hevc", adapter=f"{api.lower()}-probe"), "cpu", 100, None)
+        second = label.replace("device #1", "device #12")
+        verify_pair(dict(row, encoder=second, encoder_report=second), "head", 1, args, "cpu", 100, None)
+        for clause in ("device #0", "device #01", "device #", "device #-1", "gpu", "device #1, 4 checked packets",
+                       "device #1, device #2", "device #1, QSV", "device #1 (QSV)"):
+            bad = label.replace("device #1", clause)
+            with self.subTest(clause=clause), self.assertRaisesRegex(ValueError, "device"):
+                verify_pair(dict(row, encoder=bad, encoder_report=bad), "head", 1, args, "cpu", 100, None)
+        for suffix in (" device #2", " 4 checked packets"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "device"):
+                verify_pair(dict(row, encoder=label + suffix, encoder_report=label + suffix),
+                            "head", 1, args, "cpu", 100, None)
         # Host reports the live probe and may repeat the request in its summary.
         for mode in ("VBR", "CBR"):
             live = label.replace("VBR", mode)
@@ -70,7 +81,10 @@ class DeferredEvidence(unittest.TestCase):
                            " driver controls unverified, bitrate request 100 kbps,"):
                 verify_pair(dict(row, encoder=live + suffix, encoder_report=live + suffix),
                             "head", 1, args, "cpu", 100, None)
-        for bad in (label.replace("100 kbps", "200 kbps"), label.partition("VBR")[0],
+        for bad in (label.replace("640x360", "1280x720"), label.replace("30/1", "60/1"),
+                    label.replace("main 8-bit", "main10 10-bit"), label.replace("main", "high"),
+                    label.replace("main 8-bit", "main 10-bit"), label.replace("request 100", "request 200"), label.replace("100", "101", 1),
+                    label.replace("HEVC, profile Main", "H.264"), label.partition("VBR")[0],
                     label + " VBR request 200 kbps,", label + " CBR request 100 kbps,"):
             with self.subTest(report=bad), self.assertRaises(ValueError):
                 verify_pair(dict(row, encoder=bad, encoder_report=bad), "head", 1, args, "cpu", 100, None)
@@ -82,6 +96,35 @@ class DeferredEvidence(unittest.TestCase):
                        *(dict(probe={"checked_packets": n}) for n in (None, 0, 3.0, 4))):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify_pair(dict(row, **change), "head", 1, args, "cpu", 100, None)
+
+    def test_forced_vt_binds_prepared_settings_to_h264_job(self):
+        from argparse import Namespace
+        from hardware_rd import verify_pair
+
+        args = Namespace(frames=30, size=[640, 360], codec="h264", adapter="vt-probe")
+        plan = '{"codec":"h264","profile":"high","bit_depth":8,"bitrate_kbps":500,"width":640,"height":360,"rate":[30,1],"keyint":30}'
+
+        def check(payload):
+            label = ("H.264, 500 kbps, hardware encoder: VideoToolbox "
+                     f"(VT rate v1 plan requested, prepared {payload})")
+            row = dict(index=1, frames=30, renderer_identity="cpu", wall_us=1, encoder=label, encoder_report=label,
+                       choice="PreparedSettingsAccepted", probe={"checked_packets": None})
+            verify_pair(row, "head", 1, args, "cpu", 500, None)
+
+        check(plan)
+        invalid_intervals = (plan.replace('"keyint":30', f'"keyint":{value}')
+                             for value in ("0", "-1", "true", "30.0", '"30"', "2147483648"))
+        for bad in (plan.replace(',"keyint":30', ''), *invalid_intervals,
+                    plan[:-1] + ',"max_kbps":1}', plan[:-1] + ',"frames":31,"match_video_bytes":2000}',
+                    plan[:-1] + ',"vt_quality_permille":500}', "{}", "null", plan[:-1],
+                    plan.replace("h264", "hevc"), plan.replace("high", "main"),
+                    plan.replace(":8", ":10"), plan.replace(":8", ":8.0"), plan.replace(":500", ":501"),
+                    plan.replace(":640", ":1280"), plan.replace(":360", ":720"),
+                    plan.replace("[30,1]", "[60,1]"), plan.replace("[30,1]", "[30,true]"),
+                    plan.replace('"width":640,', ''), plan.replace(',"rate":[30,1]', ''),
+                    plan.replace(":500", ':501,"bitrate_kbps":500')):
+            with self.subTest(plan=bad), self.assertRaises(ValueError):
+                check(bad)
 
     def test_ladder_cannot_collapse_at_engine_bitrate_limits(self):
         from argparse import Namespace
@@ -110,10 +153,16 @@ class DeferredEvidence(unittest.TestCase):
         def fake_export(command, timeout, env=None):
             control = command[1] == "--control"
             Path(command[5]).write_bytes(command[1].encode())
-            label = ("HEVC, built-in software encoder (not a hardware encoder)" if control else
-                     'HEVC, hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared {})')
+            label = f"HEVC, profile Main, {command[-1]} kbps, " + (
+                "built-in software encoder (not a hardware encoder)" if control else
+                'hardware encoder: VideoToolbox (VT rate v1 plan requested, prepared '
+                + json.dumps(dict(codec="hevc", profile="main", bit_depth=8, width=2, height=2, rate=[30, 1],
+                                  keyint=keyint, bitrate_kbps=int(command[-1]))) + ")")
             identity = label if control else label + ", VT helper reported auto depth cap 4"
-            report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2"
+            report = label if control else label + ", VT helper reported auto depth 2/4, peak pending 2, submit 123 ns, host slot waits 2 (18 ns)"
+            if not control:
+                report += (", host nv12 surface preparation 1/1 inputs, 6 B written, 7 ns of 100 ns"
+                           " first input to flush (7.000%, below 8%, sender only)")
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=identity, encoder_report=report,
                                    choice="BuiltInDefault" if control else "PreparedSettingsAccepted",
                                    probe=None if control else {"pair_key": 3, "checked_packets": None},
@@ -127,12 +176,36 @@ class DeferredEvidence(unittest.TestCase):
                                       comp="Comp", project=source, reference=source, hardware=source,
                                       software=source, probe=f"vt-probe={source}")
             with patch("hardware_rd.subprocess.check_output", fake_export):
+                failed = root / "invalid"
+                failed.mkdir()
+                keyint = 0
+                with self.assertRaisesRegex(ValueError, "VT plan"):
+                    capture(args, failed)
+                for line in (failed / "capture.jsonl").read_text().splitlines():
+                    self.assertNotIn("captured", json.loads(line))
+                keyint = 30
                 capture(args, root)
             _, records, samples = read_capture(root, source)
             self.assertEqual(len(samples), 8)
             # Uniform substitutions survive the within-arm stability check.
             manifest = root / "capture.jsonl"
             text = manifest.read_text()
+            # A contradictory first field disappears if parsing keeps only the last.
+            for field, original, conflict in [
+                    ("choice", '"choice": "BuiltInDefault"', '"choice": "PreparedSettingsAccepted"'),
+                    ("pair_key", '"pair_key": 3', '"pair_key": 4')]:
+                def ambiguous(*args, **kwargs):
+                    return fake_export(*args, **kwargs).replace(original, conflict + ", " + original)
+
+                failed = root / field
+                failed.mkdir()
+                with self.subTest(field=field, phase="capture"), patch("hardware_rd.subprocess.check_output", ambiguous):
+                    with self.assertRaisesRegex(ValueError, "duplicate"):
+                        capture(args, failed)
+                    self.assertNotIn('"captured"', (failed / "capture.jsonl").read_text())
+                manifest.write_text(text.replace(original, conflict + ", " + original))
+                with self.subTest(field=field, phase="replay"), self.assertRaisesRegex(ValueError, "duplicate"):
+                    read_capture(root, source)
             for old, new in [("PreparedSettingsAccepted", "LiveProbeAccepted"),
                              ('"checked_packets": null', '"checked_packets": 3'),
                              ("VideoToolbox", "QSV"), ("vt-probe", "qsv-probe"),
@@ -219,8 +292,8 @@ class WindowsComparison(unittest.TestCase):
             api = command[2].split("-")[0].upper()
             mode = env["EFFECTCRAFT_HW_RATE"].upper()
             Path(command[5]).write_bytes(api.encode())
-            label = (f"HEVC, external encoder (hardware execution unverified): {api} "
-                     f"(helper reported forced IDR, 3 checked packets, device #1), {mode} request {command[-1]} kbps,")
+            label = (f"HEVC, profile Main, {command[-1]} kbps, external encoder (hardware execution unverified): {api} "
+                     f"(helper reported forced IDR, 3 checked packets, device #1), main 8-bit 2x2 at 30/1, {mode} request {command[-1]} kbps,")
             return json.dumps(dict(renderer_identity="cpu", frames=1, encoder=label, encoder_report=label,
                                    choice="LiveProbeAccepted", probe={"pair_key": 3, "checked_packets": 3}))
 

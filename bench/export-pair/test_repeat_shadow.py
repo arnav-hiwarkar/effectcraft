@@ -18,7 +18,9 @@ class RepeatShadow(unittest.TestCase):
                     switch_comp=None, omit_comp=False, drift=None, extra_stream=None):
         # Model a whole-movie cache by project, including misses on bypass.
         cache = {}
-        decoded = {}
+        pending = {}
+        decoded = set()
+        replacements = {}
 
         def export(cmd, **kwargs):
             if drift == "between":
@@ -63,14 +65,22 @@ class RepeatShadow(unittest.TestCase):
                     reused = hits
             if movie.stem == arm and replace_media:
                 replace_media()
-            decoded[movie] = pictures
+            pending[movie] = pictures
             movie.write_bytes(encoder.encode() + pictures.encode() + (suffix if movie.stem == arm else b""))
+            if drift == "movie" and movie.stem == arm:
+                # Different container bytes, same decoded pictures.
+                replacements[movie] = movie.read_bytes()
+                movie.write_bytes(b"X" + replacements[movie][1:])
             timing = dict(frames=3)
             if reused:
                 timing["reused_frames"] = reused
             return json.dumps(dict(rendered=[dict(comp=selected, timing=timing)]))
 
         def decode(movie, *args, **kwargs):
+            pictures = pending.pop(movie)
+            if movie in replacements:
+                movie.write_bytes(replacements[movie])
+            decoded.add(movie)
             if extra_stream is not None and arm in ("all", movie.stem):
                 video = dict(codec_type="video", codec_name="h264", pix_fmt="yuv420p", width=64, height=48)
 
@@ -78,12 +88,12 @@ class RepeatShadow(unittest.TestCase):
                     if cmd[0] == "ffprobe":
                         streams = [video] if "-select_streams" in cmd else [video, extra_stream]
                         return json.dumps(dict(streams=streams))
-                    return "\n".join(f"{ord(c):064x}" for c in decoded[movie])
+                    return "\n".join(f"{ord(c):064x}" for c in pictures)
 
                 with patch("run.subprocess.check_output", probe):
                     return decode_movie(movie, *args, **kwargs)
 
-            return {"pix_fmt": "yuv420p"}, decoded[movie]
+            return {"pix_fmt": "yuv420p"}, pictures
 
         def read_digest(path):
             value = digest(path)
@@ -91,7 +101,7 @@ class RepeatShadow(unittest.TestCase):
                 # The fresh export has completed its final input checks.
                 binary.write_bytes(b"build B")
             # Simulate loss or replacement immediately after recording the seal.
-            if damage and path.name == "seed.mp4":
+            if damage and path in decoded and path.name == "seed.mp4":
                 damage(path)
             return value
 
@@ -245,6 +255,12 @@ class RepeatShadow(unittest.TestCase):
                                  ("no_prior", "eligible", "project_changed", "eligible"), strict=True):
             self.assertEqual(audit["rows"][label].pop("seal"), reason)
         self.assertEqual(audit, control)
+
+    def test_movie_replaced_during_decode_cannot_pass_as_byte_identical(self):
+        for arm in ("original", "seed", "repeat", "fresh", "edit", "repeat_edit"):
+            with self.subTest(arm=arm):
+                with self.assertRaisesRegex(ValueError, f"{arm}: movie changed during decode"):
+                    self.run_history(audit=True, arm=arm, drift="movie")
 
     def test_damaged_prior_declines_despite_matching_project(self):
         for reason, damage in [("unreadable", Path.unlink),

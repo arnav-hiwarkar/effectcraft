@@ -1,4 +1,4 @@
-//! Per-load upper bound on repeat guest work. Never selects an execution engine.
+//! Per-load upper bound on repeat guest work, and the frame copies made to reach it. Never selects an execution engine.
 
 use std::io::Write;
 use std::sync::Mutex;
@@ -22,6 +22,7 @@ struct Totals {
     guest: Duration,
     fuel: u128,
     missing_fuel: u64,
+    copies: u64,
 }
 
 impl Totals {
@@ -45,13 +46,18 @@ impl Census {
         self.totals.lock().unwrap().eligible()
     }
 
+    #[cfg(test)]
+    pub(super) fn frame_copies(&self) -> u64 {
+        self.totals.lock().unwrap().copies
+    }
+
     fn emit(&self, t: &Totals) {
-        let Totals { ok, empty, setup, traps, errors, readback, guest, fuel, missing_fuel } = *t;
+        let Totals { ok, empty, setup, traps, errors, readback, guest, fuel, missing_fuel, copies } = *t;
         let attempts = ok + empty + setup + traps + errors + readback;
         let _ = writeln!(
             std::io::stderr().lock(),
             "wasm_jit_census load={} abi={} attempts={attempts} ok={ok} empty={empty} setup_failed={setup} traps={traps} errors={errors} \
-             readback_failed={readback} guest_ns={} guest_fuel={fuel} missing_fuel={missing_fuel} eligible_repeats={}",
+             readback_failed={readback} guest_ns={} guest_fuel={fuel} missing_fuel={missing_fuel} eligible_repeats={} frame_copies={copies}",
             self.id,
             self.abi,
             guest.as_nanos(),
@@ -60,7 +66,7 @@ impl Census {
     }
 
     pub(super) fn attempt(&self, pixels: usize) -> Attempt<'_> {
-        Attempt { census: self, pixels, outcome: Outcome::SetupFailed, guest: Duration::ZERO, fuel: None }
+        Attempt { census: self, pixels, outcome: Outcome::SetupFailed, guest: Duration::ZERO, fuel: None, copies: 0 }
     }
 }
 
@@ -80,6 +86,7 @@ pub(super) struct Attempt<'a> {
     outcome: Outcome,
     guest: Duration,
     fuel: Option<u64>,
+    copies: u64,
 }
 
 impl Attempt<'_> {
@@ -93,6 +100,14 @@ impl Attempt<'_> {
         };
     }
 
+    /// Whole frames moved between host and guest memory, staging included and failed calls too.
+    /// Zero-filled absent neighbours count; fetching and regridding neighbours does not.
+    pub(super) fn copied(&mut self, frames: usize) {
+        if self.pixels > 0 {
+            self.copies += frames as u64;
+        }
+    }
+
     pub(super) fn success(mut self) {
         self.outcome = Outcome::Success;
     }
@@ -102,6 +117,7 @@ impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         let mut t = self.census.totals.lock().unwrap_or_else(|e| e.into_inner());
         t.guest += self.guest;
+        t.copies += self.copies;
         if let Some(fuel) = self.fuel {
             t.fuel += u128::from(fuel);
         } else if !matches!(self.outcome, Outcome::SetupFailed) {

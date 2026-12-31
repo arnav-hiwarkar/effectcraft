@@ -101,6 +101,16 @@ def inventory(head):
     return rows
 
 
+def unreviewed(head):
+    """Switches production code gained since the release that no reviewed trial covers."""
+    pattern = r"""var(_os)?\("EFFECTCRAFT_[A-Z0-9_]+"\)"""
+    head_names, release_names = (
+        set(re.findall("EFFECTCRAFT_[A-Z0-9_]+", git("grep", "-hoE", pattern, revision, "--", *PRODUCTION)))
+        for revision in (head, RELEASE)
+    )
+    return sorted(head_names - release_names - {f"EFFECTCRAFT_{name}" for name in TRIALS.values()})
+
+
 def inventory_counts(rows):
     controls = {row["control"] for row in rows}
     return dict(trials=len(rows), distinct_controls=len(controls),
@@ -147,21 +157,28 @@ def screen(rows, cases, hashes, mac):
         reasons = [] if status == "FILE_MATCH" else [status]
         metrics = {}
         if pairs is not None:
+            valid_samples = True
             for key in ("wall_s", "process_s", "cpu_s", "max_rss_kib", "size"):
                 values = [[row.get(key) for row in group] for group in pairs]
                 types = (int,) if key in ("size", "max_rss_kib") else (int, float)
                 if any(type(v) not in types or not 0 < v < float("inf")
                        for group in values for v in group):
+                    valid_samples = False
                     reasons.append(f"invalid {key}")
                     continue
                 base, stock = values
                 metrics[key] = [median(base), median(stock)]
-                if key in ("size", "max_rss_kib") and any(b > a for a, b in zip(base, stock)):
+                increased = any(b > a for a, b in zip(base, stock))
+                if key in ("size", "max_rss_kib") and increased:
                     reasons.append(f"increased {key}")
-                elif key == "size" and status == "FILE_MATCH" and len(set(base + stock)) != 1:
-                    reasons.append("inconsistent file size")
+                if key == "size" and status == "FILE_MATCH" and len(set(base + stock)) != 1:
+                    valid_samples = False
+                    if not increased:
+                        reasons.append("inconsistent file size")
                 if key in ("wall_s", "process_s") and median(b / a for a, b in zip(base, stock)) > 1:
                     reasons.append(f"slower {key}")
+            if not valid_samples:
+                metrics.clear()
         evidence = "measured CPU pairs" if metrics else "no reportable pairs"
         results.append(dict(case=case, status=status, blockers=reasons, evidence=evidence,
                             medians_base_stock=metrics))
@@ -177,6 +194,7 @@ def main():
     controls = inventory(head)
     report = dict(expected_sources={"base": RELEASE, "stock": head}, reviewed=REVIEWED,
                   controls=controls, inventory_counts=inventory_counts(controls),
+                  unreviewed_switches=unreviewed(head),
                   evidence="static guard review")
     if not args.run:
         print(json.dumps(report, indent=2))

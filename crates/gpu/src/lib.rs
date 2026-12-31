@@ -92,6 +92,8 @@ pub mod placement;
 mod readback;
 #[cfg(feature = "readback-counters")]
 pub mod readback_counters;
+#[cfg(feature = "roi-readback-plan")]
+pub mod roi_readback;
 mod upload;
 mod walk;
 mod yuv;

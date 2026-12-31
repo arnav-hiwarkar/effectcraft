@@ -196,6 +196,7 @@ impl Software {
         }
         match self.provider {
             Provider::SvtAv1P10 => "SVT-AV1",
+            Provider::SvtAv1Tier { .. } => "SVT-AV1 offline (experimental tiered random access, changes pixels)",
             Provider::SvtAv1Offline(_) => "SVT-AV1 offline (experimental P10 random access, changes pixels)",
             Provider::SvtAv1P10Screen => "SVT-AV1 P10 (experimental scene selection)",
             Provider::SvtAv1P10Grain8 => "SVT-AV1 P10 (experimental denoise + film grain 8 requested, changes pixels)",
