@@ -52,6 +52,8 @@ pub mod frontier;
 mod gop;
 pub mod grain;
 mod hardware;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hardware_calibration;
 mod hevc_av1;
 mod intermediate;
 pub mod jnd;
