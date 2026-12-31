@@ -3131,6 +3131,7 @@ dependencies = [
  "rayon",
  "rustix 1.1.6",
  "same-file",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "web-time",
