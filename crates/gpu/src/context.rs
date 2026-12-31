@@ -909,6 +909,8 @@ pub struct GpuContext {
     pub(crate) equalize_input: bool,
     pub(crate) grain_input: bool,
     pub(crate) auto_grade_input: bool,
+    /// Compand / tone-map the finished canvas here instead of on the CPU (opt-in trial).
+    pub(crate) hdr_output: bool,
     /// Whether the planes last started are made (see `read_mapped`).
     pub(crate) ahead: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// Readback staging buffers by size.
@@ -1253,6 +1255,7 @@ impl GpuContext {
             grain_input: std::env::var_os("EFFECTCRAFT_GPU_GRAIN_INPUT").is_some_and(|v| v == "1"),
             auto_grade_input: std::env::var_os("EFFECTCRAFT_GPU_AUTO_GRADE_INPUT").is_some_and(|v| v == "1"),
             equalize_input: std::env::var_os("EFFECTCRAFT_GPU_EQUALIZE_INPUT").is_some_and(|v| v == "1"),
+            hdr_output: std::env::var_os("EFFECTCRAFT_GPU_HDR_OUTPUT").is_some_and(|v| v == "1"),
             upload_full_warned: Default::default(),
             pool,
             staging: Default::default(),
@@ -1878,6 +1881,7 @@ impl GpuContext {
             grain_input: self.grain_input,
             auto_grade_input: self.auto_grade_input,
             equalize_input: self.equalize_input,
+            hdr_output: self.hdr_output,
             ahead: Default::default(),
             damage: None,
             damage_export_only: false,
