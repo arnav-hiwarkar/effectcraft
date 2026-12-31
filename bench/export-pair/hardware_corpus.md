@@ -85,6 +85,8 @@ Version 2 records the request, actual route, evidence source and fallback
 reason per arm. The hardware arm comes from the pinned forced probe capture.
 Only software and the two Auto arms run during installed replay. An external
 encoder receipt alone cannot establish physical hardware execution.
+Duplicate JSON fields at any depth in a fresh process report stop the audit
+before that run is counted or a verified footer is written.
 Replay requires zero ordinary declines and one stale calibration decline.
 Version 1 receipts remain readable, including early ones without counters.
 
