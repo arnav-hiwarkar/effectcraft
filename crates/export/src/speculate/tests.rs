@@ -494,3 +494,59 @@ fn ordinary_export_replays_only_the_unchanged_opening() {
     revision.clock.fetch_add(1, Ordering::Release);
     assert_eq!(export(&job), 0);
 }
+
+#[test]
+fn dirty_preparation_links_only_the_shots_reached_by_the_radius() {
+    use effectcraft_project::{LayerSource, Solid, build};
+
+    // Isolate the process flag and foreground activity from other tests.
+    if std::env::var("EFFECTCRAFT_CUT_CACHE").as_deref() != Ok("1") {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "speculate::tests::dirty_preparation_links_only_the_shots_reached_by_the_radius"])
+            .env("EFFECTCRAFT_CUT_CACHE", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && log.contains("1 passed"), "{log}");
+        return;
+    }
+
+    let _idle = IDLE.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dirty.mp4");
+    let mut project = Project::default();
+    let rate = FrameRate::FPS_25;
+    let mut comp = Comp::new(64, 48, rate, rate.tick_of(10));
+    let solid = Solid { width: 8, height: 8, color: [0.0, 1.0, 0.0], pixel_aspect: 1.0 };
+    let item = project.add_item("Card", Label::Red, None, ItemKind::Solid(solid));
+    let mut card = build::layer(&mut project, &comp, "Card", LayerSource::Solid { item }, (8, 8), None);
+    card.in_point = rate.tick_of(3);
+    card.out_point = rate.tick_of(8);
+    comp.layers.push(card);
+    let id = project.add_item("Cuts", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let mut output = OutputModule::for_format(OutputFormat::Hevc);
+    output.codec.rate_control = RateControlMode::Quality;
+    output.audio = AudioOutput::Off;
+    let job = Job {
+        project: &project,
+        footage: &effectcraft_render::NoFootage,
+        expr: None,
+        accel: None,
+        comp: id,
+        settings: &settings,
+        output: &output,
+        path: path.to_str().unwrap(),
+        sink: None,
+        nested_switches: true,
+        options: JobOptions { strict_footage: true, ..Default::default() },
+    };
+    let revision = Revision { clock: Arc::new(AtomicU64::new(1)), expected: 1 };
+    let mut worker = Speculator::default();
+    let idle = || Conditions { idle: true, power: Power::External, spare_memory: 1 << 30, spare_disk: 1 << 30 };
+    assert!(worker.prepare_dirty(&job, 3..4, 1, revision, false, idle).unwrap());
+    assert!(!path.exists());
+    let report = worker.export(job, &mut |_| true).unwrap();
+    assert_eq!(report.timing.reused_frames, report.frames - 2);
+    assert_eq!(worker.receipt().last_unused_frames, 0);
+}
