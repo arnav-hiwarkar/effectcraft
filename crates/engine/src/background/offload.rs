@@ -951,21 +951,32 @@ impl Session {
                     // Items run in job order and each ends with one Finished reply, so the
                     // failing item is the first without one. Throttled progress snapshots can
                     // still name the previous item.
-                    if let Some(id) = shared.first_unfinished(&remote.ids) {
-                        crate::render_queue::lock(&shared.updates).push(ItemUpdate::Finished {
-                            id,
-                            status: RenderStatus::Failed(error),
-                            seconds: 0.0,
-                            output: None,
-                            timing: None,
-                        });
+                    if let Some(id) = shared.unfinished(&remote.ids).first() {
+                        crate::render_queue::lock(&shared.updates).push(unreported(*id, error));
                     }
                 }
-                WorkerReply::Done => crate::render_queue::lock(&shared.state).finished = true,
+                WorkerReply::Done => {
+                    // Only a finish reply proves an item rendered. One the host lost, or that a
+                    // dead worker never sent, must not count as rendered or stay "Rendering".
+                    // (a stopped job's items are wrapped up by `stop_render`)
+                    if !shared.cancel.load(Ordering::Relaxed) {
+                        let lost = shared.unfinished(&remote.ids).into_iter().map(|id| unreported(id, NO_RESULT.into()));
+                        crate::render_queue::lock(&shared.updates).extend(lost);
+                    }
+                    crate::render_queue::lock(&shared.state).finished = true;
+                }
                 _ => {}
             }
         }
     }
+}
+
+/// Why an item failed whose worker ended without a finish reply for it.
+const NO_RESULT: &str = "the render worker ended without reporting a result for this item";
+
+/// The finish of an item its worker never reported.
+fn unreported(id: u64, error: String) -> ItemUpdate {
+    ItemUpdate::Finished { id, status: RenderStatus::Failed(error), seconds: 0.0, output: None, timing: None }
 }
 
 /// `live` if only it changed since `base`, `result` if only that did (or both the same way);

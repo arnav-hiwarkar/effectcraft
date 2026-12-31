@@ -74,6 +74,42 @@ fn lead_of(after: impl Fn(i64) -> Option<i64>, cached: &[i64], max: i64) -> (i64
     (ahead.iter().filter(|f| cached.binary_search(f).is_ok()).count() as i64, ahead.len() as i64)
 }
 
+fn adaptive_tiers_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("EFFECTCRAFT_ADAPTIVE_PREVIEW_TIERS").is_ok_and(|v| v == "1"))
+}
+
+// Auto scales are positive fractions of full resolution. Check before min can hide a NaN.
+fn valid_preview_scale(scale: f64) -> bool {
+    scale > 0.0 && scale <= 1.0
+}
+
+/// Leave time for the first frames at a new scale, including GPU warm-up.
+fn lower_preview_scale(enabled: bool, scale: f64, floor: f64, elapsed: f64) -> Option<f64> {
+    if !valid_preview_scale(scale) || !valid_preview_scale(floor) || !elapsed.is_finite() {
+        return None;
+    }
+    let lower = scale * 0.5;
+    let delay = if enabled { 0.75 } else { 2.0 };
+    (elapsed >= delay && lower >= floor).then_some(lower)
+}
+
+/// A healthy lower tier doesn't guarantee the next one can keep up. Wait longer
+/// to recover and only switch if the higher tier has a cached way forward.
+fn higher_preview_scale(scale: f64, ceiling: f64, elapsed: f64, keeps_up: bool, cached: impl FnOnce(f64) -> bool) -> Option<f64> {
+    if !valid_preview_scale(scale) || !valid_preview_scale(ceiling) || !elapsed.is_finite() {
+        return None;
+    }
+    let higher = (scale * 2.0).min(ceiling);
+    (elapsed >= 6.0 && keeps_up && higher > scale && cached(higher)).then_some(higher)
+}
+
+/// Both frames must coexist in one snapshot, even when the next played frame wraps.
+fn recovery_cached(plan: &effectcraft_engine::preview::PreviewPlan, cur: i64, cached: &[i64]) -> bool {
+    let Some(next) = plan.frame_after(cur, 1) else { return false };
+    next != cur && cached.binary_search(&cur).is_ok() && cached.binary_search(&next).is_ok()
+}
+
 impl PlaybackPass<'_> {
     /// The frame `k` played frames after `from` (wrapping as the preview loops), `None` once a
     /// preview that doesn't loop has reached its end.
@@ -155,10 +191,12 @@ impl EffectcraftApp {
             return;
         }
         self.start_held_audio(&pass, fit);
-        if self.advance_audio_clock(&pass, step) {
-            return;
+        if !self.advance_audio_clock(&pass, step) {
+            self.advance_frame_clock(&pass, step, fit_ahead);
         }
-        self.advance_frame_clock(&pass, step, fit_ahead);
+        if video && self.playback.playing && !self.playback.waiting && adaptive_tiers_enabled() {
+            self.recover_preview_tier(&pass);
+        }
     }
 
     /// While paused (scrubbing, editing) the viewer's frame comes first: prefetch only a few
@@ -588,29 +626,53 @@ impl EffectcraftApp {
 
     /// Settings ▸ Previews ▸ Lower Resolution When Playback Can't Keep Up: a preview at
     /// Resolution Auto plays under 80 % of its frame rate (its pace, or stalled on a frame that
-    /// isn't cached) two seconds after it started or last stepped down (the first frames at a
-    /// new scale, and the GPU's warm-up frames, take a moment), so it plays on at half `scale`,
+    /// isn't cached) after a warm-up at the current scale, so it plays on at half `scale`,
     /// no lower than the Adaptive Resolution Limit. An explicit Resolution is kept.
-    // ponytail: it never steps back up during a play, and frames cached at the higher scale aren't
-    // shown once it stepped down; add both if loops over a partly cached comp need them.
     fn step_down(&mut self, now: f64, scale: f64) {
         let pb = &self.playback;
         let since = pb.adaptive.map_or(pb.starting_since, |(_, t)| t);
         let step = pb.plan.map_or(1, |p| p.step).max(1) as f64;
-        let lower = scale * 0.5;
-        if (self.ui.viewer.cpu_preview != craft_preview_policy::Mode::Adaptive
-            && self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, scale)))
-            || !self.session.prefs.previews.adaptive_playback
-            || pb.res.is_some()
-            || !self.viewer_res().is_auto()
-            || now - since < 2.0
-            // (a rate from before a stall: nothing shown for a second isn't keeping up)
-            || (pb.shown_at.back().is_some_and(|t| now - t <= 1.0) && pb.achieved_fps().is_some_and(|f| f * step >= pb.fps * 0.8))
-            || lower < self.session.prefs.adaptive_limit() - 1e-9
+        // A rate from before a stall: nothing shown for a second isn't keeping up.
+        if !self.can_adapt_preview(scale) || (pb.shown_at.back().is_some_and(|t| now - t <= 1.0) && pb.achieved_fps().is_some_and(|f| f * step >= pb.fps * 0.8))
         {
             return;
         }
+        let Some(lower) = lower_preview_scale(adaptive_tiers_enabled(), scale, self.session.prefs.adaptive_limit(), now - since) else { return };
         self.playback.adaptive = Some((lower, now));
+        self.playback.shown_at.clear();
+    }
+
+    fn can_adapt_preview(&self, scale: f64) -> bool {
+        let Some(comp) = self.session.active_comp_id() else { return false };
+        self.session.prefs.previews.adaptive_playback
+            && self.playback.res.is_none()
+            && self.viewer_res().is_auto()
+            && (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Adaptive || !self.cpu_preview(comp, scale))
+    }
+
+    fn recover_preview_tier(&mut self, pass: &PlaybackPass<'_>) {
+        let Some((scale, since)) = self.playback.adaptive else { return };
+        let Some((cid, base)) = self.viewer_base_scale else { return };
+        let Some(plan) = pass.plan else { return };
+        if cid != pass.cid || self.session.active_comp_id() != Some(cid) || scale != pass.scale || !self.can_adapt_preview(base) {
+            return;
+        }
+        // Fast Previews can temporarily cap the displayed scale below the zoom ceiling.
+        if self.ui.viewer.interacting || self.ui.viewer.property_interacting {
+            return;
+        }
+        // Check the new playhead after the clock advanced, including skip and loop order.
+        let cur = pass.frame_rate.frame_at(self.session.time());
+        if cur == pass.cur {
+            return;
+        }
+        let cached = |higher| {
+            let series = self.frame_series(cid, higher);
+            // Avoid replacing the playing series' snapshot on the common higher-tier miss.
+            self.frames.is_cached(&FrameKey { frame: cur, ..series }) && recovery_cached(&plan, cur, &self.frames.cached_snapshot(&series))
+        };
+        let Some(higher) = higher_preview_scale(scale, base, pass.now - since, self.playback.keeps_up(pass.now), cached) else { return };
+        self.playback.adaptive = Some((higher, pass.now));
         self.playback.shown_at.clear();
     }
 
@@ -710,7 +772,72 @@ impl EffectcraftApp {
 
 #[cfg(test)]
 mod pace_tests {
-    use super::{lead_of, pace_for, pace_horizon};
+    use super::{higher_preview_scale, lead_of, lower_preview_scale, pace_for, pace_horizon, recovery_cached};
+
+    #[test]
+    fn invalid_tiers_and_clocks_never_switch_or_probe_the_cache() {
+        let unexpected = |_: f64| -> bool { panic!("invalid input reached the cache") };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0, f64::MAX] {
+            assert!(lower_preview_scale(true, bad, 0.125, 8.0).is_none());
+            assert!(lower_preview_scale(true, 0.5, bad, 8.0).is_none());
+            assert!(higher_preview_scale(bad, 1.0, 8.0, true, unexpected).is_none());
+            assert!(higher_preview_scale(0.5, bad, 8.0, true, unexpected).is_none());
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(lower_preview_scale(true, 0.5, 0.125, bad).is_none());
+            assert!(higher_preview_scale(0.5, 1.0, bad, true, unexpected).is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_needs_both_played_frames_across_a_skipped_loop() {
+        use effectcraft_engine::{
+            preview,
+            project::Comp,
+            time::{FrameRate, Tick},
+        };
+
+        let rate = FrameRate::FPS_30;
+        let comp = Comp::new(16, 16, rate, rate.tick_of(6));
+        let mut plan = preview::plan(&preview::PreviewPreset { skip: 1, loop_: true, ..Default::default() }, &comp, Tick::ZERO);
+        // Played frames are 0, 2, 4. Frame 5 is cached but skipped.
+        assert!(!recovery_cached(&plan, 4, &[2, 4, 5]));
+        assert!(!recovery_cached(&plan, 4, &[0, 2, 5]));
+        assert!(recovery_cached(&plan, 4, &[0, 4]));
+        plan.looping = false;
+        assert!(!recovery_cached(&plan, 4, &[0, 4, 5]));
+        plan.looping = true;
+        plan.step = 6;
+        assert!(!recovery_cached(&plan, 0, &[0]), "one repeated frame is not a cached successor");
+    }
+
+    #[test]
+    fn opt_in_drops_before_legacy_but_recovers_later() {
+        let scale = lower_preview_scale(true, 1.0, 0.125, 1.0).unwrap();
+        assert!(scale < 1.0);
+        assert!(lower_preview_scale(false, 1.0, 0.125, 1.0).is_none());
+        assert!(lower_preview_scale(false, 1.0, 0.125, 3.0).is_some());
+        assert!(lower_preview_scale(true, scale, 0.125, 0.1).is_none());
+        assert!(higher_preview_scale(scale, 1.0, 3.0, true, |_| true).is_none());
+        assert!(higher_preview_scale(scale, 1.0, 8.0, true, |_| true).is_some());
+    }
+
+    #[test]
+    fn recovery_requires_real_time_and_cached_frames() {
+        assert!(higher_preview_scale(0.25, 1.0, 8.0, false, |_| true).is_none());
+        assert!(higher_preview_scale(0.25, 1.0, 8.0, true, |_| false).is_none());
+        let higher = higher_preview_scale(0.25, 1.0, 8.0, true, |scale| scale < 1.0).unwrap();
+        assert!(higher > 0.25 && higher < 1.0);
+    }
+
+    #[test]
+    fn tiers_respect_preference_floor_and_zoom_ceiling() {
+        assert!(lower_preview_scale(true, 0.25, 0.25, 8.0).is_none());
+        let ceiling = 1.0 / 3.0;
+        let higher = higher_preview_scale(0.25, ceiling, 8.0, true, |_| true).unwrap();
+        assert!(higher > 0.25 && higher <= ceiling);
+        assert!(higher_preview_scale(0.5, ceiling, 8.0, true, |_| true).is_none());
+    }
 
     /// The lead is measured over no more frames than the RAM preview keeps ahead of the current
     /// one, so a full cache plays in real time. (It counted out of twice the prefetch depth: with

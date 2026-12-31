@@ -195,6 +195,8 @@ impl FileExporter {
             path: job.path,
             sink: self.sink.as_deref(),
             options: effectcraft_export::JobOptions {
+                #[cfg(not(target_arch = "wasm32"))]
+                idle: None,
                 fragmented_mp4: None,
                 strict_footage: job.strict_footage,
                 stop: job.stop,

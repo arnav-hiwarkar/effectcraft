@@ -11,6 +11,7 @@ use rayon::prelude::*;
 
 use super::{PlacedGlyph, TextGeom, grown_coverage};
 use crate::LayerCache;
+use crate::raster_census::{self, Kind};
 
 pub(crate) static RETAIN_FILLS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("EFFECTCRAFT_RETAIN_FILLS").is_some_and(|v| v == "1"));
 
@@ -22,9 +23,18 @@ pub(crate) struct Fill {
 }
 
 impl Fill {
-    pub(crate) fn new(paths: &[BezPath], matrix: Mat3, size: [u32; 2], rule: effectcraft_path::FillRule, cache: Option<&LayerCache>) -> Self {
+    pub(crate) fn new(paths: &[BezPath], matrix: Mat3, size: [u32; 2], rule: effectcraft_path::FillRule, cache: Option<&LayerCache>, kind: Kind) -> Self {
         let [w, h] = size;
-        let draw = || effectcraft_path::fill_samples(paths, &matrix, w, h, rule).unwrap_or_default();
+        let draw = || {
+            // Same identities the mask paths record, and only on a cache miss:
+            // work a cache avoids does not appear in the census.
+            match kind {
+                Kind::Text => raster_census::record(kind, &(paths, 0.0f64, None::<(f64, Join)>), &matrix, &(), size),
+                Kind::Shape => raster_census::record(kind, &(paths, Some(&rule), None::<(&StrokeStyle, f64)>), &matrix, &(), size),
+                Kind::Mask => {}
+            }
+            effectcraft_path::fill_samples(paths, &matrix, w, h, rule).unwrap_or_default()
+        };
         let raster = Raster { paths, matrix, size, bold: 0.0, stroke: None };
         let samples = if let Some(cache) = cache
             && let Some(mut proof) = raster.proof()
@@ -73,8 +83,9 @@ pub(super) struct Raster<'a> {
 }
 
 impl Raster<'_> {
-    fn draw(&self) -> Mask {
+    pub(super) fn draw(&self) -> Mask {
         let Self { paths, matrix, size: [w, h], bold, stroke } = *self;
+        raster_census::record(Kind::Text, &(paths, bold, stroke), &matrix, &(), [w, h]);
         let Some((width, join)) = stroke else { return grown_coverage(paths, &matrix, w, h, bold) };
         if bold > 0.0 {
             // The stroke of the bold outline is the band between its grown and shrunk edges.
@@ -91,7 +102,7 @@ impl Raster<'_> {
         }
     }
 
-    fn proof(&self) -> Option<Vec<u64>> {
+    pub(super) fn proof(&self) -> Option<Vec<u64>> {
         // Avoid copying arbitrary amounts of geometry or retaining enormous one-off patches.
         let [w, h] = self.size;
         if u64::from(w) * u64::from(h) > 2 << 20 || self.paths.len() > 4096 {
@@ -163,7 +174,7 @@ mod tests {
 
         let cache = LayerCache::new(1 << 20);
         let paths = [kurbo::Circle::new((43.75, 48.5), 40.25).to_path(0.1), kurbo::Circle::new((43.75, 48.5), 15.25).to_path(0.1)];
-        let fill = |rule| Fill::new(&paths, Mat3::IDENTITY, [96, 100], rule, Some(&cache));
+        let fill = |rule| Fill::new(&paths, Mat3::IDENTITY, [96, 100], rule, Some(&cache), Kind::Shape);
         let first = fill(FillRule::NonZero);
         let hole = fill(FillRule::EvenOdd);
         assert_ne!(first.samples, hole.samples);

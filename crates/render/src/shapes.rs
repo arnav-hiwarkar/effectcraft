@@ -23,6 +23,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 use crate::eval::EvalCtx;
+use crate::raster_census::{self, Kind};
 
 #[derive(Clone, Debug)]
 enum Paint {
@@ -660,10 +661,24 @@ fn paint(img: &mut Image, r: PxRect, cov: &Mask, opacity: f32, blend: BlendMode,
     }
 }
 
+/// The buffer matrix shifted so that the pixel rectangle starts at 0,0.
+fn patch_matrix(m: &Mat3, r: PxRect) -> Mat3 {
+    Mat3::translate(vec2(-(r.x0 as f64), -(r.y0 as f64))) * *m
+}
+
+/// Tell the opt-in raster census about a painted draw (hit tests are not counted). The colour
+/// is left out: it does not change the coverage.
+fn census(d: &Draw, paths: &[BezPath], m: &Mat3, r: PxRect) {
+    let (rule, stroke) = match &d.paint {
+        Paint::Fill { rule, .. } | Paint::Gradient { rule, stroke: None, .. } => (Some(rule), None),
+        Paint::Stroke { style, .. } | Paint::Gradient { stroke: Some(style), .. } => (None, Some((style, d.xf.mean_scale()))),
+    };
+    raster_census::record(Kind::Shape, &(paths, rule, stroke), &patch_matrix(m, r), &(), [r.w, r.h]);
+}
+
 /// Coverage of one draw inside its pixel rectangle.
 fn draw_coverage(d: &Draw, paths: &[BezPath], m: &Mat3, r: PxRect) -> Mask {
-    // Rasterise into a small mask: shift the buffer matrix so the rectangle starts at 0,0.
-    let sub = Mat3::translate(vec2(-(r.x0 as f64), -(r.y0 as f64))) * *m;
+    let sub = patch_matrix(m, r);
     let stroke = |style: &StrokeStyle| {
         // Strokes scale with their group transform.
         let mut st = style.clone();
@@ -819,6 +834,7 @@ impl crate::layers::content::Artwork for Resolved {
     }
 
     fn paint(self, [w, h]: [u32; 2], offset: [f64; 2], s: f64, cache: Option<&crate::LayerCache>) -> Image {
+        use crate::raster_census::Kind;
         use crate::text::coverage::{Fill, RETAIN_FILLS};
         enum Coverage {
             Mask(Mask),
@@ -853,9 +869,11 @@ impl crate::layers::content::Artwork for Resolved {
                         && color[3].is_finite()
                         && u64::from(r.w) * u64::from(r.h) >= 4096
                     {
-                        let sub = Mat3::translate(vec2(-(r.x0 as f64), -(r.y0 as f64))) * m;
-                        return Coverage::Solid(Fill::new(paths, sub, [r.w, r.h], *rule, cache), *color);
+                        // The census records inside `Fill::new`'s draw, so a cache hit
+                        // is not counted as a raster (see docs/raster-census.md).
+                        return Coverage::Solid(Fill::new(paths, patch_matrix(&m, *r), [r.w, r.h], *rule, cache, Kind::Shape), *color);
                     }
+                    census(d, paths, &m, *r);
                     Coverage::Mask(draw_coverage(d, paths, &m, *r))
                 })
                 .collect();
