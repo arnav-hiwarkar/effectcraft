@@ -338,6 +338,7 @@ pub(super) struct Route {
     cursor: usize,
     fallback: Option<Arc<fallback::Outcomes>>,
     tried: bool,
+    protect_revisits: bool,
     // Lifetime count of opt-in declines, independent of software decode success.
     software_requests: u64,
     unavailable: Option<&'static str>,
@@ -435,6 +436,7 @@ impl Route {
                 self.unavailable = Some("admission");
                 self.ready = Format::admit(file, track).and_then(|f| match process::Install::load() {
                     Ok(install) => {
+                        self.protect_revisits = install.prefetch() && std::env::var("EFFECTCRAFT_HW_KEEP_REVISITS").as_deref() == Ok("1");
                         self.unavailable = None;
                         Some((f, Arc::new(install)))
                     }
@@ -564,7 +566,7 @@ impl Route {
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, Codec, Format, Track, Transfer, WINDOW_LIMIT, colour, isobmff, picture, regular};
+    use super::{Batch, Codec, Format, Transfer, WINDOW_LIMIT, colour, isobmff, picture, regular};
     use crate::craft_source::tests::generated_h264_movie;
 
     #[test]
@@ -716,7 +718,9 @@ mod tests {
         assert!(Format::admit(&file, &track).is_some());
         let whole = isobmff::Edit { segment_duration: 100, media_time: 0, media_rate: 0x0001_0000 };
         let admitted = |edits: &[isobmff::Edit], edit_offset| {
-            let track = Track { edits: edits.to_vec(), edit_offset, ..track.clone() };
+            let mut track = track.clone();
+            track.edits = edits.to_vec();
+            track.edit_offset = edit_offset;
             Format::admit(&file, &track).is_some()
         };
         assert!(admitted(&[whole], 0));
