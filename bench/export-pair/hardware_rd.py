@@ -393,9 +393,13 @@ def verify_encoder(row, adapter, target, *, native_rate=None, automatic=False):
         raise ValueError("missing live forced-IDR evidence in hardware comparison")
 
     # hardware_export may trim trailing AMF/QSV wait counters for identity.
+    # The host numbers devices from one. Match its whole clause, so a second
+    # count, device or provider cannot hide before the closing parenthesis.
     if (report.count(" (helper reported forced IDR,") != 1
-            or not label.partition(_BRIDGE)[2].startswith(f"{api} (helper reported forced IDR, {packets} checked packets,")):
-        raise ValueError("wrong provider in hardware comparison")
+            or report.count("checked packets") != 1 or report.count("device #") != 1
+            or not re.match(rf"{api} \(helper reported forced IDR, {packets} checked packets, device #[1-9][0-9]*\), ",
+                            label.partition(_BRIDGE)[2])):
+        raise ValueError("wrong provider, packet count or device in hardware comparison")
 
     size, mode = picture_settings(row, adapter, target)
     # Held sessions may repeat the request with a generic bitrate label.

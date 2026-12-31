@@ -63,6 +63,17 @@ class DeferredEvidence(unittest.TestCase):
             actual = label.replace("NVENC", api).replace("3 checked", f"{count} checked")
             run = dict(row, encoder=actual, encoder_report=actual, probe={"checked_packets": count})
             verify_pair(run, "head", 1, Namespace(frames=30, size=[640, 360], codec="hevc", adapter=f"{api.lower()}-probe"), "cpu", 100, None)
+        second = label.replace("device #1", "device #12")
+        verify_pair(dict(row, encoder=second, encoder_report=second), "head", 1, args, "cpu", 100, None)
+        for clause in ("device #0", "device #01", "device #", "device #-1", "gpu", "device #1, 4 checked packets",
+                       "device #1, device #2", "device #1, QSV", "device #1 (QSV)"):
+            bad = label.replace("device #1", clause)
+            with self.subTest(clause=clause), self.assertRaisesRegex(ValueError, "device"):
+                verify_pair(dict(row, encoder=bad, encoder_report=bad), "head", 1, args, "cpu", 100, None)
+        for suffix in (" device #2", " 4 checked packets"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "device"):
+                verify_pair(dict(row, encoder=label + suffix, encoder_report=label + suffix),
+                            "head", 1, args, "cpu", 100, None)
         # Host reports the live probe and may repeat the request in its summary.
         for mode in ("VBR", "CBR"):
             live = label.replace("VBR", mode)

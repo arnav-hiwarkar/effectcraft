@@ -345,6 +345,20 @@ class AutoReplay(unittest.TestCase):
 
             self.assertEqual(proof["declines"], {"auto": 0, "stale": 1})
 
+            # Identical movie bytes must not certify a contradictory probe clause.
+            valid = automatic
+            for i, clause in enumerate(("device #0", "device #1, 4 checked packets", "device #1, QSV")):
+                with self.subTest(clause=clause):
+                    args.receipt = root / f"wrong-device-{i}"
+                    automatic = valid.replace("device #1", clause)
+                    with self.assertRaisesRegex(ValueError, "device"):
+                        run_audit()
+                    rows = [json.loads(line) for line in args.receipt.read_text().splitlines()]
+                    self.assertEqual(rows[-1]["run"]["encoder_report"], automatic)
+                    for entry in rows:
+                        self.assertFalse({"complete", "route_verified", "calibration_receipt"} & entry.keys())
+            automatic = valid
+
             # A second field must never hide a live decline or a different device.
             for arm, field, conflict in (
                 (("--control", False), "choice", "LiveProbeAccepted"),
