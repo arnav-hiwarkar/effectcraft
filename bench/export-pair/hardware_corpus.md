@@ -4,7 +4,11 @@ Run from this directory. Use one trusted, installed helper and a single
 machine for all timed exports. Use the same patched build for both arms
 when measuring hardware eligibility. A comparison against 0.27.1 belongs
 in a separate diagnostic run. Each plan covers one API and one codec at
-30 fps in limited-range BT.709 I420. A plan has these JSON fields.
+30 fps in limited-range BT.709 I420. Forced capture and replay reject
+duplicate JSON fields anywhere in an export report or capture manifest,
+including nested probe data. A failed capture has no completion footer.
+
+A plan has these JSON fields.
 
 | Field | Value |
 | --- | --- |

@@ -13,6 +13,7 @@ from hardware_corpus import Cohort, admitted_rates, scenes
 from hardware_rd import ORDER, block_speedups, read_capture
 from hardware_table import pinned
 from run import digest
+from hardware_rd import unique_fields
 
 
 # AVC and HEVC settings from export::pipeline::describe_encoder.
@@ -139,14 +140,6 @@ def verified_routes(controls, runs, captured_runs, version):
     if version == 2:
         routes["hardware"] = route("hardware", captured_runs)
     return routes
-
-
-# A repeated field can hide a contradictory route at any nesting level.
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate calibration receipt field")
-    return fields
 
 
 def check_prior(path, point, controls, captured_runs):
