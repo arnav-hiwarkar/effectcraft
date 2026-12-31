@@ -338,6 +338,8 @@ pub(super) type CycleChecks = std::sync::Mutex<std::collections::HashMap<(ItemId
 impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
+        static FUSE_ADJUSTMENT_ROI: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_FUSE_ADJUSTMENT_ROI").is_some_and(|v| v == "1"));
         static ANIMATED_PANEL_COVER: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_ANIMATED_PANEL_COVER").is_some_and(|v| v == "1"));
         Renderer {
@@ -361,6 +363,7 @@ impl<'a> Renderer<'a> {
             gpu_cover_union: false,
             animated_panel_cover: *ANIMATED_PANEL_COVER,
             stop_when_called_off: false,
+            fuse_adjustment_roi: *FUSE_ADJUSTMENT_ROI,
             fuse_window_grades: false,
             clip: None,
             part: None,
@@ -1541,8 +1544,7 @@ impl<'a> Renderer<'a> {
             None => std::sync::OnceLock::new(),
         });
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref(), aux: &Default::default() };
-        // Intermediate steps must materialize the halo for downstream
-        // readers. Only the last standalone CPU step may return less.
+        // Keep the halo until the last consumer that can read neighbours.
         let mut window = window;
         let output = window.as_mut().and_then(|w| w.output.take());
         let env = EffectEnv {
@@ -1574,6 +1576,13 @@ impl<'a> Renderer<'a> {
             .collect();
         let accel = self.active_accel();
         let mut k = 0;
+        let fuse = accel.is_none() && timing.is_none();
+        let band = fuse && adjustment && cache::pointwise(layer);
+        // Walk demand backwards through the maximal unconditional suffix.
+        // A conditional step is a barrier here: don't evaluate expressions
+        // out of order. The forward scan may still fold it into the final run.
+        let compact = fuse && adjustment && self.fuse_adjustment_roi && output.is_some();
+        let output_after = if compact { stack.iter().rposition(|(_, _, s)| !cache::pointwise_effect(s.id)).map_or(0, |i| i + 1) } else { stack.len() };
         let run_cpu = |target: &mut dyn FxTarget, step: &FxStep, previous_control: bool, timing: Option<&mut Vec<(String, f64)>>| {
             let t0 = web_time::Instant::now();
             // The host is shared by all steps, including multiple composites after a
@@ -1594,6 +1603,11 @@ impl<'a> Renderer<'a> {
                 } else {
                     effectcraft_effects::apply(step.spec, &step.ctx, buf)
                 };
+                if output_after < stack.len()
+                    && let Some(rect) = step.ctx.env.adjustment_window.and_then(|w| w.output)
+                {
+                    buf = crate::pointwise::trim_halo(self.pipe, buf, rect);
+                }
                 if !control || !previous_control {
                     self.pipe.quantize(&mut buf.img);
                 }
@@ -1606,8 +1620,6 @@ impl<'a> Renderer<'a> {
         };
         let mut previous_control = false;
         let mut pending = None;
-        let fuse = accel.is_none() && timing.is_none();
-        let band = fuse && adjustment && cache::pointwise(layer);
         while k < stack.len() {
             if self.abandoned() {
                 return;
@@ -1732,7 +1744,7 @@ impl<'a> Renderer<'a> {
             let params = pending.take().unwrap_or_else(|| self.effect_params(ctx, layer, g));
             let host = FxHost { index: i, ..host };
             let mut env = EffectEnv { host: Some(&host), effect_index: i, ..env };
-            if k == stack.len()
+            if k == output_after
                 && let Some(w) = &mut env.adjustment_window
             {
                 w.output = output;
