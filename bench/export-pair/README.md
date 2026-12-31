@@ -631,6 +631,9 @@ excluded feature. The check compares production guard lines at HEAD to
 the reviewed commit and checks the overlap parser, derived host defaults
 and Cargo feature separately. A changed guard needs review. This static
 check cannot detect every downstream bypass or establish runtime use.
+`unreviewed_switches` lists the variables production code gained since
+v0.27.1 that no reviewed trial covers. Some of them are on by default.
+For a real project through the shipped CLI, use [release_pair.md](release_pair.md).
 
 For a Mac or Linux AnayPC run, use the archive build loop above with
 `BASE` extracted from v0.27.1 (`2a24a6de40d9b8b9e00ec6bcf0aec9dddbeb4dcd`)
