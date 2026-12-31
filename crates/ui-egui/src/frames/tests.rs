@@ -1266,6 +1266,24 @@ fn preview_policy_rejects_late_replies_after_a_cached_seek_or_same_content_edit(
 }
 
 #[test]
+fn preview_policy_queued_promotion_publishes_as_the_new_revision() {
+    let holding = Arc::new(Holding::default());
+    let mut f = Frames { preview_policy: true, ..Default::default() };
+    f.set_remote(Some(holding.clone()));
+    let src = idle_source();
+    let a = key(1, 0, 0);
+    // Queued (not yet dispatched) background work for the same content.
+    f.request_background(&src, a, ItemId(1), Tick::ZERO, RenderOpts::default());
+    let wanted = FrameKey { revision: a.revision + 1, ..a };
+    assert_eq!(f.request_urgent(&src, wanted, ItemId(1), Tick::ZERO, RenderOpts::default()), Admission::Joined);
+    assert_eq!(f.dispatch_remote(), 1);
+    let (_, done) = holding.jobs.lock().unwrap().pop().unwrap();
+    done(Ok(RemoteFrame { width: 1, height: 1, pixels: RemotePixels::Rgba8(vec![0, 0, 0, 255]), ms: 1.0 }));
+    assert!(f.is_cached(&wanted), "promoted queued job must not be freshness-rejected");
+    assert!(!f.urgent_pending());
+}
+
+#[test]
 fn preview_policy_keeps_exact_undo_hits_but_skips_intermediate_edits() {
     let mut f = Frames::default();
     let (shown, middle, wanted) = (key(1, 0, 0), key(2, 0, 0), key(3, 0, 0));
