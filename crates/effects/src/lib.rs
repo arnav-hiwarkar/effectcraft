@@ -868,15 +868,28 @@ impl EffectSpec {
         if self.skips_cover() {
             return true;
         }
-        if self.id == "ec.generate.fill" {
-            let p = params();
-            return !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0;
+        // Match the id before evaluating `params`: evaluating them can run expressions,
+        // and no other effect's answer depends on them.
+        match self.id {
+            "ec.generate.fill" => {
+                let p = params();
+                !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0
+            }
+            // Opt-in (default off): rect-culling for transparency-preserving pointwise
+            // colour effects, so a text/shape stack of only these keeps its painted-rect
+            // buffer instead of covering the whole layer rectangle. Promotion needs
+            // paired whole-job numbers and pixel parity on a text-heavy comp; kill if
+            // <1.30x there. Exposure preserves transparency whatever its parameters.
+            "ec.color.exposure" => rect_cull_pointwise_enabled(),
+            "ec.color.curves" | "ec.color.levels" | "ec.color.levelsic" => rect_cull_pointwise_enabled() && self.pointwise_preserves_transparency(&params()),
+            _ => false,
         }
-        // Opt-in (default off): rect-culling for transparency-preserving pointwise colour
-        // effects, so a text/shape stack of only these keeps its painted-rect buffer
-        // instead of covering the whole layer rectangle. Promotion needs paired
-        // whole-job numbers and pixel parity on a text-heavy comp; kill if <1.30x there.
-        rect_cull_pointwise_enabled() && self.pointwise_preserves_transparency(&params())
+    }
+
+    /// [`EffectSpec::pointwise_preserves_transparency`] under its opt-in gate, for
+    /// callers that already hold the parameters (the spread decision in render).
+    pub fn pointwise_rect_cull(&self, params: &Params) -> bool {
+        rect_cull_pointwise_enabled() && self.pointwise_preserves_transparency(params)
     }
 
     /// True when this instance is a per-pixel colour effect that maps a fully transparent
@@ -1924,6 +1937,16 @@ mod tests {
         // A non-pointwise effect never culls, whatever its params.
         let (spec, params) = defaults("ec.blur.gaussian");
         assert!(!spec.pointwise_preserves_transparency(&params));
+        // Levels with a non-finite per-channel RGB control: the second pass would
+        // premultiply NaN by alpha 0 on transparent pixels, so it must not cull.
+        let (spec, mut params) = defaults("ec.color.levels");
+        params.values.insert("alphaOutBlack".into(), Value::Scalar(-0.25));
+        params.values.insert("redOutBlack".into(), Value::Scalar(f64::NAN));
+        assert!(!spec.pointwise_preserves_transparency(&params));
+        // Parameters are not evaluated for effects whose answer cannot depend on them
+        // (evaluating them can run expressions).
+        let (spec, _) = defaults("ec.blur.gaussian");
+        assert!(!spec.skips_cover_for(|| panic!("params evaluated")));
         // Flag off (default in tests): the cover decision is unchanged.
         if !rect_cull_pointwise_enabled() {
             let (spec, params) = defaults("ec.color.curves");

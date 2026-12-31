@@ -417,7 +417,7 @@ impl Renderer<'_> {
                 "ec.generate.fill" if spec.skips_cover_for(|| params.clone()) => 0.0,
                 // Opt-in pointwise rect-culling: these paint nothing outside the painted
                 // rectangle, so they spread 0 (same gate as the cover decision).
-                _ if effectcraft_effects::rect_cull_pointwise_enabled() && spec.pointwise_preserves_transparency(&params) => 0.0,
+                _ if spec.pointwise_rect_cull(&params) => 0.0,
                 id => f64::from(effectcraft_effects::blur_reach(id, &params, 1.0)?),
             };
             Some(spread + more)

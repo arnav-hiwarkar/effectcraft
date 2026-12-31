@@ -361,6 +361,13 @@ pub fn levels_channels_identity(ctx: &EffectCtx) -> bool {
 /// pixels untouched), under both clip settings: the larger, so `<= 0` is safe at either
 /// bit depth. Exact: the same settings parse and `level_alpha` the render path uses.
 pub(crate) fn levels_alpha_at_zero(params: &crate::Params) -> f32 {
+    // The per-channel pass premultiplies its RGB result by the new alpha, so a
+    // non-finite RGB control turns a transparent pixel NaN (NaN * 0), not transparent.
+    for ch in 1..=3 {
+        if levels_channel_ids(ch).iter().any(|id| params.get(id).is_some_and(|v| !v.as_f64().is_finite())) {
+            return f32::NAN;
+        }
+    }
     let ids = levels_channel_ids(4);
     let v: [f32; 5] = std::array::from_fn(|k| params.get(&ids[k]).map(|v| v.as_f64() as f32).unwrap_or(LEVELS_IDENTITY[k]));
     let v = [v[0], v[1], v[2].max(0.01), v[3], v[4]];
