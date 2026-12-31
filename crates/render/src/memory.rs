@@ -66,6 +66,13 @@ pub fn tick() -> u64 {
     }
 }
 
+/// Whether the opt-in memory governor is on (`EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR=1`, native
+/// builds): stores outside the common budget then register with the [`Accountant`] too, and
+/// exports leave room for what it counts.
+pub fn governor_enabled() -> bool {
+    !cfg!(target_arch = "wasm32") && std::env::var_os("EFFECTCRAFT_EXPORT_MEMORY_GOVERNOR").is_some_and(|v| v == "1")
+}
+
 /// Inserts balance at most this often ([`Accountant::note_growth`])…
 const BALANCE_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 

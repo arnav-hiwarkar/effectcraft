@@ -1,10 +1,45 @@
 //! The ready queues retain encoded packets, separately from render-window admission.
 //! Only the reservations survive a render or callback, never the accounting lock.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use effectcraft_render::memory::{Accountant, Candidate, MemoryHolder};
 
 const WATERMARK: u128 = 64 << 20;
 static SHARED: Budget = Budget::new();
+
+/// The shared queues as the memory accountant sees them: packets waiting for the muxer and the
+/// room claimed for the pass that is encoding. Nothing here can be dropped, so other caches give
+/// way for it.
+struct Holder(&'static Budget);
+
+impl MemoryHolder for Holder {
+    fn name(&self) -> &'static str {
+        "Export packet queues"
+    }
+
+    fn bytes(&self) -> usize {
+        let used = self.0.usage();
+        usize::try_from(used.queued.saturating_add(used.reserved)).unwrap_or(usize::MAX)
+    }
+
+    fn oldest(&self) -> Option<Candidate> {
+        None
+    }
+
+    fn drop_oldest(&self) -> usize {
+        0
+    }
+}
+
+/// [`SHARED`], known to the accountant when the memory governor is on.
+fn shared() -> &'static Budget {
+    static HOLDER: OnceLock<Arc<dyn MemoryHolder>> = OnceLock::new();
+    if effectcraft_render::memory::governor_enabled() {
+        Accountant::global().register(HOLDER.get_or_init(|| Arc::new(Holder(&SHARED))));
+    }
+    &SHARED
+}
 
 struct Usage {
     queued: u128,
@@ -44,7 +79,7 @@ pub(super) struct Queued {
 
 impl Queued {
     pub(super) fn new(parallel: bool) -> Self {
-        if parallel && std::env::var("EFFECTCRAFT_SHARED_GOP_BUDGET").is_ok_and(|value| value == "1") { SHARED.queue() } else { Self::default() }
+        if parallel && std::env::var("EFFECTCRAFT_SHARED_GOP_BUDGET").is_ok_and(|value| value == "1") { shared().queue() } else { Self::default() }
     }
 
     pub(super) fn full(&self) -> bool {
@@ -140,5 +175,19 @@ mod tests {
         drop(second);
         assert!(first.reserve().is_some());
         assert!(POOL.idle());
+    }
+
+    #[test]
+    fn a_pass_stays_charged_from_its_claim_until_its_packets_are_muxed() {
+        static POOL: Budget = Budget::new();
+        let holder = Holder(&POOL);
+        let mut queue = POOL.queue();
+        let growth = queue.reserve().unwrap();
+        assert!(holder.bytes() > 0, "charged before a packet exists");
+        queue.add(2 << 20);
+        drop(growth);
+        assert_eq!(holder.bytes(), 2 << 20);
+        queue.clear();
+        assert_eq!(holder.bytes(), 0);
     }
 }

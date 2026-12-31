@@ -133,6 +133,24 @@ impl Anim {
         Anim::new(frames, starts).ok_or_else(|| MediaError::Decode("GIF: no frames".into()))
     }
 
+    /// The bytes the decoded frames hold.
+    pub(crate) fn bytes(&self) -> usize {
+        self.frames.iter().map(|f| f.as_bytes().len()).fold(0, usize::saturating_add)
+    }
+
+    /// The bytes the frames of a GIF or animated WebP will hold by its headers, at most what
+    /// [`Anim::load`] accepts (0 when they can't be read: the load fails too).
+    pub(crate) fn promised_bytes(bytes: &[u8]) -> usize {
+        let (width, height, frames) = if crate::webp_anim::is_webp(bytes) {
+            craft_webp::scan(bytes, MAX_FRAMES).map(|i| (i.width, i.height, i.frames.len()))
+        } else {
+            craft_gif::scan(bytes, MAX_FRAMES).map(|i| (u32::from(i.width), u32::from(i.height), i.frames.len()))
+        }
+        .unwrap_or_default();
+        let canvas = usize::try_from(u64::from(width) * u64::from(height) * 4).unwrap_or(usize::MAX);
+        canvas.saturating_mul(frames).min(MAX_BYTES)
+    }
+
     /// How many frames were decoded.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {

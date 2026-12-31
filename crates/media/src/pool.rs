@@ -14,6 +14,7 @@ use effectcraft_render::{FloatCurve, FootageSource, RenderRead};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use image::metadata::Orientation;
 
+use crate::anim_store::AnimStore;
 use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, frame_to_rgba8_scaled, turned};
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
@@ -876,9 +877,6 @@ fn channel_order(src: &MediaSource, header: Option<&[u8]>, file: Option<&dyn cra
     }
 }
 
-/// An animated GIF by path, as [`SourceSlot`] (the error message when it failed to load).
-type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile)>>;
-
 /// An immutable registration. Replacing the bytes also discards the native
 /// interpretation established on the first successful passthrough check.
 #[derive(Clone)]
@@ -900,7 +898,7 @@ struct Inner {
     models: Mutex<HashMap<String, (Option<Arc<effectcraft_model::Model>>, Arc<ReadFiles>)>>,
     /// Decoded animated GIFs and WebPs by path, loaded by the first caller while the others wait (an
     /// `Err` is not retried until `forget`).
-    gifs: Mutex<HashMap<Arc<str>, GifSlot>>,
+    gifs: Arc<AnimStore>,
     cache: Mutex<CacheState>,
     budget: AtomicU64,
     read_ahead: AtomicBool,
@@ -1072,19 +1070,25 @@ impl MediaPool {
     /// A pool whose frame cache holds at most `bytes` of decoded frames, in the common memory
     /// budget ([`effectcraft_render::memory::Accountant`]).
     pub fn with_budget(bytes: usize) -> Self {
-        let pool = Self::unregistered(bytes);
+        let accountant = effectcraft_render::memory::Accountant::global();
+        let gifs = if effectcraft_render::memory::governor_enabled() { AnimStore::governed(accountant) } else { Arc::default() };
+        let pool = Self::with_animations(bytes, gifs);
         let holder: Arc<dyn effectcraft_render::memory::MemoryHolder> = pool.inner.clone();
-        effectcraft_render::memory::Accountant::global().register(&holder);
+        accountant.register(&holder);
         pool
     }
 
     fn unregistered(bytes: usize) -> Self {
+        Self::with_animations(bytes, Arc::default())
+    }
+
+    fn with_animations(bytes: usize, gifs: Arc<AnimStore>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 sources: Mutex::default(),
                 files: Mutex::default(),
                 models: Mutex::default(),
-                gifs: Mutex::default(),
+                gifs,
                 cache: Mutex::default(),
                 budget: AtomicU64::new(bytes as u64),
                 read_ahead: AtomicBool::new(cfg!(not(target_arch = "wasm32"))),
@@ -1173,7 +1177,7 @@ impl MediaPool {
         c.forgets = c.forgets.wrapping_add(1);
         drop(c);
         // Decoded GIFs sit outside the frame budget; Purge frees them too.
-        lock(&self.inner.gifs).clear();
+        self.inner.gifs.clear();
     }
 
     /// Drop every cached frame and decoder, and what was found of them.
@@ -1192,7 +1196,7 @@ impl MediaPool {
     pub fn forget(&self, path: &str) {
         lock(&self.inner.sources).forget(path);
         lock(&self.inner.models).remove(path);
-        lock(&self.inner.gifs).remove(path);
+        self.inner.gifs.forget(path);
         let mut c = lock(&self.inner.cache);
         let keys: Vec<Key> = c.lru.map.keys().filter(|k| &*k.path == path).cloned().collect();
         for k in keys {
@@ -1745,20 +1749,11 @@ impl Inner {
         }
     }
 
-    /// The decoded frames of the animated GIF or WebP at `path`. The first caller decodes it, outside the
-    /// map's lock; callers asking for the same file meanwhile wait for that.
+    /// The decoded frames of the animated GIF or WebP at `path` ([`AnimStore::get`]).
     fn gif(&self, path: &Arc<str>) -> Result<Arc<Anim>> {
-        let slot = lock(&self.gifs).entry(path.clone()).or_default().clone();
-        let (loaded, file) = slot.get_or_init(|| {
-            let (bytes, file) = self.read_file(path);
-            let loaded = bytes.and_then(|bytes| Anim::load(&bytes)).map(Arc::new).map_err(|e| {
-                log::warn!("media: cannot decode {path}: {e}");
-                e.to_string()
-            });
-            (loaded, file)
-        });
-        reads::note(file.clone());
-        loaded.clone().map_err(|e| MediaError::Decode(format!("{path}: {e}")))
+        let (loaded, file) = self.gifs.get(path, || self.read_file(path));
+        reads::note(file);
+        loaded.map_err(|e| MediaError::Decode(format!("{path}: {e}")))
     }
 
     /// The frame index (in the footage's interpreted rate) shown at source time `t`, after
@@ -2808,7 +2803,7 @@ fn describe_problem(codec: &str, e: &MediaError) -> String {
     if unsupported { format!("{what} isn't supported by the built-in decoder: {detail}") } else { format!("{what} can't be decoded: {detail}") }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

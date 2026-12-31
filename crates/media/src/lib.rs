@@ -17,6 +17,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod aac;
+mod anim_store;
 mod convert;
 mod craft_source;
 pub mod downmix;
