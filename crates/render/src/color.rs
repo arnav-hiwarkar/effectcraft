@@ -245,7 +245,26 @@ impl Pipe {
     /// the canvas has already been quantised after each layer. For an opaque pixel
     /// and independent channel curves there are only 256 possible channel inputs.
     pub(crate) fn convert_and_quantize(&self, img: &mut Image, c: &Conversion) {
-        if !self.convert_8bit::<true>(img, c) {
+        if self.convert_8bit::<true>(img, c) {
+            return;
+        }
+        if cfg!(feature = "blocked-color-output")
+            && let Some(levels) = self.levels
+        {
+            // Keep 8 KiB of converted pixels hot for the existing vectorised quantizer.
+            // Neither operation depends on row boundaries or neighbouring pixels.
+            img.data.par_chunks_mut(512).for_each(|block| {
+                // An all-positive-zero block is unchanged by both stages.
+                // Transparent pixels can still have hidden RGB or signed zeros.
+                if block.as_flattened().iter().all(|v| v.to_bits() == 0) {
+                    return;
+                }
+                for p in &mut *block {
+                    *p = convert_px(*p, c);
+                }
+                quantize_row(block, levels);
+            });
+        } else {
             convert(img, c);
             self.quantize(img);
         }
@@ -523,6 +542,40 @@ mod tests {
                     let (x, y) = (i as u32 % 23, i as u32 / 23);
                     let w = if x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 { want.data[i] } else { *p };
                     assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "{levels} {r:?} px ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_output_matches_two_pass_across_rows_and_block_tails() {
+        use effectcraft_project::BitDepth;
+        let mut canvas = Image::new(103, 16);
+        canvas.data[1023] = [-0.0, 1.0, 0.0, 0.0];
+        for (i, p) in canvas.data.iter_mut().enumerate().skip(1024) {
+            let v = (i % 1024) as f32 / 1023.0;
+            *p = match i % 5 {
+                0 => [v, -0.0, 2.0, 0.0],
+                1 => [v, v * 0.5, 0.0, v],
+                2 => [-0.1, 1.5, v, 1.0],
+                3 => [f32::NAN, f32::INFINITY, v, 0.5],
+                _ => [v, 0.25, v, 1.0],
+            };
+        }
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            let pipe = Pipe::of(&ProjectSettings { bit_depth: depth, ..Default::default() });
+            for c in [
+                Conversion { decode: None, hlg_ootf: None, matrix: None, encode: None },
+                Conversion::hlg_to_sdr(ColorSpace::Srgb, false),
+                Conversion::linearize(ColorSpace::Srgb),
+            ] {
+                let mut expected = canvas.clone();
+                convert(&mut expected, &c);
+                pipe.quantize(&mut expected);
+                let mut actual = canvas.clone();
+                pipe.convert_and_quantize(&mut actual, &c);
+                for (p, q) in actual.data.iter().zip(&expected.data) {
+                    assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "{depth:?}, {c:?}");
                 }
             }
         }
