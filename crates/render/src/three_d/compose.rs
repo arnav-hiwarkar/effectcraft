@@ -320,8 +320,11 @@ fn frame_plan_enabled() -> bool {
 // workers, never across frames. A shutter can cross a camera cut.
 #[derive(Default)]
 pub(crate) struct FrameCameras {
+    preview: OnceLock<Mutex<PreviewCameras>>,
     samples: Mutex<HashMap<(Tick, Option<LayerId>), CameraState>>,
 }
+
+type PreviewCameras = effectcraft_project::swarm_preview::CameraMemo<(Tick, Option<LayerId>), CameraState>;
 
 impl FrameCameras {
     fn sample(&self, time: Tick, camera: Option<LayerId>, evaluate: impl FnOnce() -> CameraState) -> CameraState {
@@ -342,6 +345,10 @@ impl FrameCameras {
 
 /// The camera a renderer uses at a context time (view override only for the top-level comp).
 pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
+    camera_for_config(r, ctx, effectcraft_project::swarm_preview::SwarmPreviewConfig::from_env())
+}
+
+fn camera_for_config(r: &Renderer, ctx: &EvalCtx, cfg: &effectcraft_project::swarm_preview::SwarmPreviewConfig) -> CameraState {
     // Collapsed precomps see through the parent's camera.
     if let Some(c) = r.collapse3d {
         return c.cam;
@@ -362,10 +369,19 @@ pub(crate) fn camera_for(r: &Renderer, ctx: &EvalCtx) -> CameraState {
     let Some(frame) = r.lookup_for(ctx) else { return evaluate() };
     // Never hold the lock across an expression callback (including a parent
     // transform). Re-evaluation can have observable reads or errors.
+
+    let preview = cfg.enabled && cfg.camera_memo_entries > 0;
     let cameras = frame
         .classic_cameras
-        .get_or_init(|| (frame_plan_enabled() && !ctx.comp.layers.iter().any(|l| crate::cache::has_expression(&l.props))).then(Box::default));
+        .get_or_init(|| ((preview || frame_plan_enabled()) && !ctx.comp.layers.iter().any(|l| crate::cache::has_expression(&l.props))).then(Box::default));
     let Some(cameras) = cameras else { return evaluate() };
+    if preview {
+        let memo = cameras.preview.get_or_init(|| Mutex::new(PreviewCameras::new(cfg.camera_memo_entries)));
+        let Ok(mut memo) = memo.lock() else { return evaluate() };
+        let state = memo.get_or_compute((ctx.time, camera), evaluate);
+        effectcraft_project::swarm_preview::record(cfg, &std::mem::take(&mut memo.counters));
+        return state;
+    }
     cameras.sample(ctx.time, camera, evaluate)
 }
 
@@ -1692,6 +1708,32 @@ mod coverage_tests {
         let (a, b) = rayon::join(sample, sample);
         assert_eq!(a, b);
         assert_eq!(evaluations.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn swarm_preview_camera_expires_between_draws_at_the_same_time() {
+        use super::{Renderer, Tick};
+        use crate::three_d::tests::{set, setup_sized};
+        use effectcraft_keyframe::Value;
+        use effectcraft_project::{LayerSource, build, swarm_preview::SwarmPreviewConfig};
+
+        let (mut p, cid, comp) = setup_sized(100, 50);
+        let cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (100, 50), None);
+        p.comp_mut(cid).unwrap().layers.push(cam);
+        let cfg = SwarmPreviewConfig { enabled: true, ..Default::default() };
+        let mut draw = |zoom| {
+            set(&mut p.comp_mut(cid).unwrap().layers[0], "cameraOptions/zoom", Value::Scalar(zoom));
+            let comp = p.comp(cid).unwrap();
+            let lookup = crate::eval::FrameLookup::new(comp);
+            let r = Renderer { frame_lookup: Some(&lookup), ..Renderer::new(&p, &crate::NoFootage, Default::default()) };
+            let ctx = r.ctx(cid, comp, Tick::ZERO);
+            let first = super::camera_for_config(&r, &ctx, &cfg);
+            assert_eq!(first, super::camera_for_config(&r, &ctx, &cfg));
+            assert_eq!(first, super::active_camera(&ctx));
+            first
+        };
+        let before = draw(777.0);
+        assert_ne!(before, draw(999.0));
     }
 
     #[test]
