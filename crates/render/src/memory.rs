@@ -135,8 +135,10 @@ struct ProcessWatch {
 /// through the lower boundary or the process returns to its purge limit.
 fn pressure_plan(used: u64, purge: u64, hard: u64, credit: u64, was_hard: bool) -> (u64, u64, bool) {
     let line = (purge as f64 * TRIM_TO) as u64;
+    // A dip can return freed memory to the system even while usage stays above purge.
+    let credit = credit.min(used.saturating_sub(line));
     if used <= purge {
-        return (credit.min(used.saturating_sub(line)), 0, false);
+        return (credit, 0, false);
     }
     let effective = used.saturating_sub(credit);
     let release = purge.max((hard as f64 * TRIM_TO) as u64);
@@ -248,11 +250,12 @@ impl Accountant {
     fn process_excess(&self, now: u64) -> (u64, bool) {
         let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(read) = p.read else { return (0, false) };
+        // Only a successful reading can release hard pressure. With tiers off, hard stays false.
         if p.read_at.is_some_and(|at| now.saturating_sub(at) < PROCESS_READ_EVERY) {
-            return (0, false);
+            return (0, p.hard);
         }
         p.read_at = Some(now);
-        let Some(used) = read() else { return (0, false) };
+        let Some(used) = read() else { return (0, p.hard) };
         if *PRESSURE_TIERS {
             let (credit, excess, hard) = pressure_plan(used, p.purge_at, p.hard_at, p.credited, p.hard);
             p.credited = credit;
@@ -272,6 +275,11 @@ impl Accountant {
     /// The caches freed `bytes` for the process's memory.
     fn credit(&self, bytes: usize) {
         let mut p = self.process.lock().unwrap_or_else(PoisonError::into_inner);
+        // A limit change during eviction invalidates this pass's reading. Balances are
+        // serialized, so no newer reading can replace it before this pass finishes.
+        if p.read_at.is_none() {
+            return;
+        }
         p.credited = p.credited.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
     }
 
@@ -563,6 +571,27 @@ mod tests {
         assert_eq!(plan(1001, credit).1, 1001 - 999);
         let (reset, _, _) = plan(800, credit);
         assert_eq!(plan(1001, reset).1, freed);
+    }
+
+    #[test]
+    fn rebound_above_purge_charges_growth_after_a_partial_recovery() {
+        let (_, freed, _) = pressure_plan(1400, 1000, 1500, 0, false);
+        let (credit, excess, _) = pressure_plan(1100, 1000, 1500, freed, false);
+        assert_eq!(excess, 0);
+        assert_eq!(pressure_plan(1400, 1000, 1500, credit, false).1, 1400 - 1100);
+    }
+
+    #[test]
+    fn hard_pressure_survives_skipped_and_failed_reads() {
+        let acc = Accountant::new(1000);
+        {
+            let mut watch = acc.process.lock().unwrap();
+            watch.read = Some(|| None);
+            watch.read_at = Some(0);
+            watch.hard = true;
+        }
+        assert_eq!(acc.process_excess(PROCESS_READ_EVERY - 1), (0, true));
+        assert_eq!(acc.process_excess(PROCESS_READ_EVERY), (0, true));
     }
 
     #[test]
