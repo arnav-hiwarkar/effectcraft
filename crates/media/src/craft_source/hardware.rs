@@ -22,6 +22,7 @@ use craft_media_source::{MediaError, Result, cancel::cancelled};
 use super::{ISOBMFF_IDENTITY_MATRIX, stats, unescape_rbsp};
 
 const INPUT_LIMIT: usize = 16 << 20;
+const FRAGMENT_LIMIT: usize = INPUT_LIMIT + (1 << 20);
 const OUTPUT_LIMIT: usize = 384 << 20;
 const WINDOW_LIMIT: usize = 64 << 20;
 const INITIAL_FRAMES: usize = 16;
@@ -326,7 +327,7 @@ impl Batch {
             Some(())
         })?;
         let data = writer.finish().ok()?.into_inner();
-        (data.len() <= INPUT_LIMIT + (1 << 20)).then_some(data)
+        (data.len() <= FRAGMENT_LIMIT).then_some(data)
     }
 }
 
@@ -466,7 +467,7 @@ impl Route {
             if predict
                 && install.prefetch()
                 && let Some(batch) = self.prediction(format, track, room, slots)
-                && let Some(permit) = process::Permit::acquire()
+                && let Ok(permit) = process::Permit::acquire(batch)
                 && let Some(input) = install.input(batch, file, source, index)
             {
                 self.parked.clear();
@@ -507,7 +508,10 @@ impl Route {
             let Some(batch) = batch.or_else(|| if install.native { self.native_long_seek(format, track, target, room, slots) } else { None }) else {
                 return fallback(self, "no_batch");
             };
-            let Some(permit) = process::Permit::acquire() else { return fallback(self, "permit_busy") };
+            let permit = match process::Permit::acquire(batch) {
+                Ok(permit) => permit,
+                Err(reason) => return fallback(self, reason),
+            };
             let Some(input) = install.input(batch, file, source, index) else {
                 if cancelled() {
                     self.clear();

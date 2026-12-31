@@ -7,8 +7,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,21 +18,100 @@ use craft_media_source::cancel::cancelled;
 
 use super::{Batch, CLOCK, Codec, native, output, stats};
 
-static BUSY: AtomicBool = AtomicBool::new(false);
+// One policy for every cursor, including speculative reads. Never wait for
+// capacity while holding the source lock.
+const MAX_INPUTS_PER_OUTPUT: usize = 4;
+static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(env::var("EFFECTCRAFT_HW_DECODE_LEASES").as_deref() == Ok("1"), super::OUTPUT_LIMIT));
 
-/// Never queue behind another source. A stuck pipe or slow reaper continues
-/// holding the only credit, even after the requester has fallen back.
-pub(super) struct Permit;
+#[derive(Default, Clone, Copy)]
+struct Usage {
+    active: usize,
+    bytes: usize,
+    peak_bytes: usize,
+    admitted: u64,
+    busy: u64,
+    over_budget: u64,
+    poor_ratio: u64,
+    disabled: bool,
+}
+
+struct Pool {
+    enabled: bool,
+    budget: usize,
+    usage: Mutex<Usage>,
+}
+
+impl Pool {
+    fn new(enabled: bool, budget: usize) -> Self {
+        Self { enabled, budget, usage: Mutex::default() }
+    }
+
+    fn reserve(&'static self, batch: Batch) -> Result<Arc<Permit>, &'static str> {
+        let inputs = batch.end - batch.start;
+        let outputs = batch.retained().len();
+        // Bound in-flight payload, including fragment framing, downloaded
+        // preroll and helper slack. Driver-private allocations are unknown.
+        let bytes = super::FRAGMENT_LIMIT + (batch.downloads().len() + extra_surfaces(batch)) * batch.format.bytes();
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = if self.enabled { 2 } else { 1 };
+        let result = if usage.disabled || usage.active >= slots {
+            usage.busy += 1;
+            Err("permit_busy")
+        } else if self.enabled && inputs > MAX_INPUTS_PER_OUTPUT * outputs {
+            usage.poor_ratio += 1;
+            Err("permit_ratio")
+        } else if self.enabled && bytes > self.budget - usage.bytes {
+            usage.over_budget += 1;
+            Err("permit_budget")
+        } else {
+            usage.active += 1;
+            usage.bytes += bytes;
+            usage.peak_bytes = usage.peak_bytes.max(usage.bytes);
+            usage.admitted += 1;
+            Ok(Arc::new(Permit { pool: self, bytes }))
+        };
+        let snapshot = *usage;
+        drop(usage);
+        if self.enabled {
+            log::debug!(
+                "media: hw_decode lease={} inputs={inputs} retained={outputs} requested_bytes={bytes} active={} bytes={} peak_bytes={} admitted={} busy={} over_budget={} poor_ratio={}",
+                result.as_ref().err().copied().unwrap_or("admitted"),
+                snapshot.active,
+                snapshot.bytes,
+                snapshot.peak_bytes,
+                snapshot.admitted,
+                snapshot.busy,
+                snapshot.over_budget,
+                snapshot.poor_ratio
+            );
+        }
+        result
+    }
+}
+
+/// A stuck pipe or slow reaper retains both the slot and its byte charge.
+pub(super) struct Permit {
+    pool: &'static Pool,
+    bytes: usize,
+}
 
 impl Permit {
-    pub(super) fn acquire() -> Option<Arc<Self>> {
-        BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Arc::new(Self))
+    pub(super) fn acquire(batch: Batch) -> Result<Arc<Self>, &'static str> {
+        POOL.reserve(batch)
+    }
+
+    fn disable_pool(&self) {
+        // No proof of exit. Block every slot, including the second one.
+        self.pool.usage.lock().unwrap_or_else(|e| e.into_inner()).disabled = true;
+        log::warn!("media: could not reap hardware decoder, disabling further hardware reads");
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        BUSY.store(false, Ordering::Release);
+        let mut usage = self.pool.usage.lock().unwrap_or_else(|e| e.into_inner());
+        usage.active -= 1;
+        usage.bytes -= self.bytes;
     }
 }
 
@@ -340,16 +419,14 @@ impl Drop for Running {
             })
             .is_err()
         {
-            // If even the reaper cannot start, keep the single credit spent.
-            std::mem::forget(self.permit.clone());
-            log::warn!("media: could not reap hardware decoder, disabling further hardware reads");
+            self.permit.disable_pool();
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Batch, Codec, Permit, extra_surfaces};
+    use super::{Batch, Codec, LazyLock, Pool, extra_surfaces};
     use crate::craft_source::hardware::Format;
 
     #[cfg(any(target_os = "linux", windows))]
@@ -440,16 +517,64 @@ mod tests {
         assert_eq!(extra_surfaces(run), extra_surfaces(Batch { start: 59, ..run }));
     }
 
+    fn run() -> Batch {
+        Batch { format: Format { width: 1920, height: 1080, ten: false, codec: Codec::Hevc }, start: 0, target: 0, download: 0, end: 8, step: 1 }
+    }
+
+    #[test]
+    fn leases_share_bytes_until_last_owner_and_reuse_freed_capacity() {
+        static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(true, 128 << 20));
+        let batch = run();
+        let deep = Batch { format: Format { ten: true, ..batch.format }, ..batch };
+        let first = POOL.reserve(deep).unwrap();
+        let worker = first.clone();
+        drop(first);
+        assert_eq!(POOL.reserve(batch).err(), Some("permit_budget"));
+        drop(worker);
+        let a = POOL.reserve(batch).unwrap();
+        let b = POOL.reserve(batch).unwrap();
+        assert_eq!(POOL.reserve(batch).err(), Some("permit_busy"));
+        let peak = a.bytes + b.bytes;
+        drop((a, b));
+        let usage = *POOL.usage.lock().unwrap();
+        assert_eq!((usage.bytes, usage.active, usage.peak_bytes), (0, 0, peak));
+        assert_eq!((usage.admitted, usage.over_budget, usage.busy), (3, 1, 1));
+    }
+
+    #[test]
+    fn admission_counts_only_retained_outputs_even_when_preroll_is_downloaded() {
+        static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(true, 128 << 20));
+        let batch = Batch { target: 6, ..run() };
+        assert!(POOL.reserve(batch).is_ok());
+        for costly in [Batch { target: 7, ..batch }, Batch { step: 2, download: 6, ..batch }] {
+            assert_eq!(POOL.reserve(costly).err(), Some("permit_ratio"));
+        }
+        let usage = *POOL.usage.lock().unwrap();
+        assert_eq!((usage.poor_ratio, usage.admitted, usage.bytes), (2, 1, 0));
+    }
+
+    #[test]
+    fn reaper_start_failure_blocks_spare_slots_even_after_release() {
+        static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(true, 128 << 20));
+        let lease = POOL.reserve(run()).unwrap();
+        lease.disable_pool();
+        assert!(POOL.reserve(run()).is_err());
+        drop(lease);
+        assert!(POOL.reserve(run()).is_err());
+    }
+
     #[test]
     fn last_pipe_or_reaper_owns_the_decoder_until_release() {
-        let request = Permit::acquire().unwrap();
+        static POOL: LazyLock<Pool> = LazyLock::new(|| Pool::new(false, 0));
+        let acquire = || POOL.reserve(Batch { target: 7, ..run() }).ok();
+        let request = acquire().unwrap();
         let pipe = request.clone();
         let reaper = request.clone();
         drop(request);
-        assert!(Permit::acquire().is_none());
+        assert!(acquire().is_none());
         drop(pipe);
-        assert!(Permit::acquire().is_none());
+        assert!(acquire().is_none());
         drop(reaper);
-        assert!(Permit::acquire().is_some());
+        assert!(acquire().is_some());
     }
 }
