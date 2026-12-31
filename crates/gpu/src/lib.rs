@@ -493,6 +493,7 @@ impl Accelerator for Gpu {
         self.admit_half_surface(format, resize).is_some()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn comp_frame_resized_surface(
         &self,
         r: &Renderer,
