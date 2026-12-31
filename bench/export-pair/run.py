@@ -78,20 +78,28 @@ def valid_sha256(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
+def validate_stream(info, geometry, codec, alpha):
+    expected = {"main10": "hevc", "hevc-cq": "hevc", "raw": "rawvideo"}.get(codec, codec)
+    pix = info.get("pix_fmt") if isinstance(info, dict) else None
+    if not isinstance(pix, str) or not pix.strip():
+        raise ValueError(f"missing pixel format {info}")
+    if (type(info.get("width")) is not int or type(info.get("height")) is not int
+            or (info["width"], info["height"]) != geometry or info.get("codec_name") != expected):
+        raise ValueError(f"stream mismatch {info}")
+    if codec == "main10" and pix not in ("yuv420p10le", "yuv420p10be", "p010le", "p010be"):
+        raise ValueError(f"unsupported Main10 pixel format {pix}")
+    if alpha and not pix.startswith(("argb", "rgba", "bgra", "abgr", "yuva", "gbrap")):
+        raise ValueError(f"missing alpha {pix}")
+    return pix
+
+
 def decode(path, geometry, codec, alpha):
     probe = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
         "-show_entries", "stream=width,height,pix_fmt,codec_name", path,
     ], timeout=90)
     info, = json.loads(probe)["streams"]
-    expected = {"main10": "hevc", "hevc-cq": "hevc", "raw": "rawvideo"}.get(codec, codec)
-    pix = info["pix_fmt"]
-    if (info["width"], info["height"]) != geometry or info["codec_name"] != expected:
-        raise ValueError(f"stream mismatch {info}")
-    if codec == "main10" and "10" not in pix:
-        raise ValueError(f"missing 10-bit samples {pix}")
-    if alpha and not pix.startswith(("argb", "rgba", "bgra", "abgr", "yuva", "gbrap")):
-        raise ValueError(f"missing alpha {pix}")
+    pix = validate_stream(info, geometry, codec, alpha)
     # Preserve native depth and alpha, and require every decoded frame.
     out = subprocess.check_output([
         "ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-i", path, "-map", "0:v:0",

@@ -125,6 +125,7 @@ def screen(rows, cases, hashes, mac):
             status, pairs = "INVALID_SCHEDULE", None
         captured = rows[index * block:(index + 1) * block]
         if pairs is not None:
+            scene, codec, width, height, _ = case
             # run.py reverses the starting arm every case and every pair.
             for position, row in enumerate(captured):
                 rep, arm = divmod(position, 2)
@@ -132,6 +133,12 @@ def screen(rows, cases, hashes, mac):
                 if (row["threads"] != THREADS or type(row["rep"]) is not int
                         or row["rep"] != rep or row["binary"] != expected):
                     status, pairs = "INVALID_SCHEDULE", None
+                    break
+                # Matching arms can both describe the wrong export.
+                try:
+                    run.validate_stream(row["video"], (width, height), codec, scene == "alpha")
+                except ValueError:
+                    status, pairs = "INVALID_STREAM", None
                     break
         # run.measure brackets the entire child lifetime, including the
         # export clock. Check each job before medians can hide a bad sample.
