@@ -39,7 +39,7 @@ struct Pass {
 }
 
 impl Plan {
-    fn pass<P>(&self, head: usize, cap: usize, dispatch: &mut Dispatch, batch: &Batch<'_, Receipt<P>>) -> Result<Option<Pass>> {
+    fn pass<P>(&self, head: usize, cap: usize, dispatch: &mut Dispatch, batch: &mut Batch<'_, Receipt<P>>) -> Result<Option<Pass>> {
         if cap <= 1 {
             return Ok(None);
         }
@@ -197,7 +197,7 @@ impl<P: Send> Shards<P> {
                     Some(worker) => (worker, None),
                     None => {
                         let worker = dispatch.head(k)?;
-                        (worker, plan.pass(worker, cap(), dispatch, &batch)?)
+                        (worker, plan.pass(worker, cap(), dispatch, &mut batch)?)
                     }
                 };
                 let mut indices = vec![k];
@@ -250,7 +250,7 @@ impl<P: Send> Shards<P> {
                                 return Ok(true);
                             }
                             cancelled(job)?;
-                            let Some(next) = plan.pass(head, cap(), dispatch, &batch)? else { return Ok(true) };
+                            let Some(next) = plan.pass(head, cap(), dispatch, &mut batch)? else { return Ok(true) };
                             pictures = render(next.tasks.iter().map(|task| task.index).collect()).await.into_iter();
                             pass = next;
                         }
@@ -329,7 +329,7 @@ mod tests {
                     workers[head] = None;
                     let mut batch = Batch { ready: &mut shards.ready, buffered: &mut shards.buffered, complete: false };
                     for _ in 0..5 {
-                        let pass = shards.plan.pass(head, 3, &mut shards.dispatch, &batch).unwrap().unwrap();
+                        let pass = shards.plan.pass(head, 3, &mut shards.dispatch, &mut batch).unwrap().unwrap();
                         let frames: Vec<_> = pass.tasks.iter().map(|t| t.index).collect();
                         done += frames.len() as u64;
                         assert!(pass.encode(&mut workers, frames.into_iter(), &job, &record, &mut shards.dispatch, &mut batch).unwrap());
