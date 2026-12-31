@@ -87,7 +87,8 @@ Both reports for hardware must match the job dimensions and 30/1 frame
 rate. VideoToolbox requires the bitrate probe’s exact prepared fields,
 including a positive integer key interval matching the scored capture.
 Peak, quality and size controls invalidate this probe. Auto must report
-installed calibration and repeat the scored bridge mode (VBR or CBR). Queue and
+installed calibration and repeat the scored bridge mode (VBR or CBR). A bridge
+report must name one packet count and one device, numbered from one. Queue and
 wait counters can vary between runs. Matching movie bytes and keys
 alone cannot establish which route ran.
 Version 2 records the request, actual route, evidence source and fallback
