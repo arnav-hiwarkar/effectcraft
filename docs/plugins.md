@@ -200,6 +200,11 @@ sum all render exports, including failed calls, excluding allocation, neighbour 
 pixel transfers. Concurrent times overlap. Measure whole export time separately with the
 diagnostic off. The counters retain no pixels, parameters, module names or paths.
 
+`frame_copies` counts whole frames moved between host and guest memory, staging buffers and
+failed calls included. Set `EFFECTCRAFT_WASM_IN_PLACE=1` before loading a module to encode and
+decode frames directly in guest memory instead of through a host buffer, which halves that
+count. It is off by default, and its effect on render time has not been measured.
+
 ### The manifest
 
 Every plug-in describes itself with a JSON manifest:
