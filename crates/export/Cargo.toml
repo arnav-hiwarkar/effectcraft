@@ -14,6 +14,7 @@ workspace = true
 pcm-cache = ["effectcraft-render/pcm-cache"]
 # Shadow comparison only. Ordinary exports never retain a movie for this.
 sealed-track = []
+pipeline-planner = []
 
 [dependencies]
 effectcraft-color = { workspace = true }
@@ -32,6 +33,7 @@ rayon = { workspace = true }
 web-time = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = { workspace = true }
