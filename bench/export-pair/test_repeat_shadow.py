@@ -20,6 +20,8 @@ class RepeatShadow(unittest.TestCase):
         decoded = {}
 
         def export(cmd, **kwargs):
+            if drift == "between":
+                self.assertEqual(binary.read_bytes(), b"build A", "launched a changed CLI")
             movie = Path(cmd[cmd.index("--out") + 1])
             project = cmd[cmd.index("--project") + 1]
             original = project == seed if same_key else project.read_bytes() == b"original"
@@ -47,6 +49,10 @@ class RepeatShadow(unittest.TestCase):
             if drift == "revision" and movie.stem == "undo":
                 revision.write_bytes(b"edited again")
             if movie.stem == arm:
+                if drift == "binary":
+                    Path(cmd[0]).write_bytes(b"build B")
+                if drift == "missing_binary":
+                    Path(cmd[0]).unlink()
                 if drift == "project":
                     # The CLI already read this version and returns correct old bytes.
                     project.write_bytes(b"changed!")
@@ -68,24 +74,40 @@ class RepeatShadow(unittest.TestCase):
 
         def read_digest(path):
             value = digest(path)
+            if drift == "between" and path == seed and decoded:
+                # The fresh export has completed its final input checks.
+                binary.write_bytes(b"build B")
             # Simulate loss or replacement immediately after recording the seal.
             if damage and path.name == "seed.mp4":
                 damage(path)
             return value
 
         with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "cli"
+            binary.write_bytes(b"build A")
             seed, revision = Path(tmp) / "seed", Path(tmp) / "revision"
             seed.write_bytes(b"original")
             revision.write_bytes(b"original" if same_key else edited_bytes)
             with (patch("repeat_shadow.subprocess.check_output", export),
                   patch("repeat_shadow.decode", decode), patch("repeat_shadow.digest", read_digest)):
-                report = shadow("cli", seed, None if switch_comp is not None else revision, "Main", (64, 48), 3,
+                report = shadow(binary, seed, None if switch_comp is not None else revision, "Main", (64, 48), 3,
                                 watch_media=watch_media,
                                 copy_seed=copy_seed, identity_shadow=identity, sealed_track_audit=audit,
                                 same_path_edit=same_path, switch_comp=switch_comp,
                                 undo_redo=undo_redo, preserve_mtime=preserve_mtime)
             self.assertEqual(seed.read_bytes(), b"original")
             return report
+
+    def test_rebuilt_cli_invalidates_matching_exports(self):
+        for arm in ("original", "seed", "repeat", "fresh", "edit", "repeat_edit"):
+            with self.subTest(arm=arm):
+                with self.assertRaisesRegex(ValueError, f"{arm}: CLI binary changed"):
+                    self.run_history(identity=True, arm=arm, drift="binary")
+
+        with self.assertRaisesRegex(ValueError, "repeat_edit: CLI binary unreadable"):
+            self.run_history(identity=True, drift="missing_binary")
+        with self.assertRaisesRegex(ValueError, "seed: CLI binary changed"):
+            self.run_history(audit=True, drift="between")
 
     def test_watched_media_drift_invalidates_even_matching_movies(self):
         with tempfile.TemporaryDirectory() as tmp:

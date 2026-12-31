@@ -74,6 +74,11 @@ encoded frames reused on the first export of each version and full reuse on both
 repeats. A mismatch reports the first zero-based frame index when pictures differ.
 This checks one cache history and makes no speed or audio claim.
 
+Every identity audit pins the CLI executable by SHA-256 before and after
+each export, including fresh controls (12 full reads for six exports).
+A changed or unreadable binary fails the run. This cannot detect a swap
+reverted between reads or attest shared libraries or external tools.
+
 Add `--identity-shadow` to audit predictions keyed by project SHA-256 and
 composition name within this fixed build and recipe. Each of the four cache-enabled renders
 counts once. Missing or changed prior keys decline. Equal keys must match
