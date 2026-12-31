@@ -50,9 +50,13 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
     elif revision is None:
         raise ValueError("provide a revision or --switch-comp")
     same_path_edit = same_path_edit or undo_redo or preserve_mtime
-    watched = dict.fromkeys(watch_media)
-    sealed_track_audit = sealed_track_audit or same_path_edit or bool(watched)
+    watched = dict.fromkeys(("watched media", path) for path in watch_media)
+    media_count = len(watched)
+    sealed_track_audit = sealed_track_audit or same_path_edit or bool(media_count)
     identity_shadow = identity_shadow or sealed_track_audit or copy_seed
+    if identity_shadow:
+        binary = Path(binary).absolute()
+        watched["CLI binary", binary] = None
     seals = {"eligible": 0, "no_prior": 0, "project_changed": 0, "unreadable": 0, "bytes_changed": 0}
     if switch_comp is not None:
         seals["comp_changed"] = 0
@@ -67,20 +71,19 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
         baseline = None
         fixed_digest = digest(seed) if switch_comp is not None else None
 
-        def check_media(label):
-            # Pin each supplied path across the entire history, including fresh
-            # controls. Reopen it each time so a replaced symlink is observed.
-            for path, expected in watched.items():
+        def check_inputs(label):
+            # Reopen each path across the whole history, including fresh controls.
+            for (kind, path), expected in watched.items():
                 try:
                     if not path.is_file():
-                        raise ValueError(f"{label}: watched media unreadable: {path}")
+                        raise ValueError(f"{label}: {kind} unreadable: {path}")
                     current = digest(path)
                 except OSError as error:
-                    raise ValueError(f"{label}: watched media unreadable: {path}") from error
+                    raise ValueError(f"{label}: {kind} unreadable: {path}") from error
                 if expected is None:
-                    watched[path] = current
+                    watched[kind, path] = current
                 elif current != expected:
-                    raise ValueError(f"{label}: watched media changed: {path}")
+                    raise ValueError(f"{label}: {kind} changed: {path}")
 
         def render(label, project, *, selected=comp, reference=None, repeat=False):
             nonlocal prior
@@ -107,7 +110,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                        "--audio", "off", "--out", movie]
             if reference is not None:
                 command.extend(["--disk-cache", root / "cache"])
-            check_media(label)
+            check_inputs(label)
             receipt = json.loads(subprocess.check_output(command, env=env, timeout=900))
             item, = receipt["rendered"]
             timing = item["timing"]
@@ -132,7 +135,7 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
                 if sealed_track_audit:
                     detail += f" sealed_track_audit={json.dumps(seals)}"
                 raise ValueError(detail) from error
-            check_media(label)
+            check_inputs(label)
             if type(hits) is not int or hits != (frames if repeat else 0):
                 raise ValueError(f"{label}: unexpected reuse ({hits})")
             # An edit after the CLI reads its input can leave both movies
@@ -192,8 +195,8 @@ def shadow(binary, seed, revision, comp, size, frames, *, copy_seed=False, ident
             render("undo", stage(seed), reference=original, repeat=True)
             render("redo", stage(revision), reference=fresh, repeat=True)
     report = dict(frames=frames, changed_frames=changed, rows=rows)
-    if watched:
-        report["watched_media"] = len(watched)
+    if media_count:
+        report["watched_media"] = media_count
     if switch_comp is not None:
         report["compositions"] = [comp, switch_comp]
     if preserve_mtime:
