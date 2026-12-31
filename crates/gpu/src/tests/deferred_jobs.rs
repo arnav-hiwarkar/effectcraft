@@ -71,10 +71,23 @@ fn particle_producer_history_is_part_of_the_deferred_key() {
     let first = SimRequest { key: 0x1955_0def, steps: 1, births: &births, producers: &first_producers, system };
     g.frame_begin();
     g.pass_begin();
+    let before = g.ctx.placement_stats();
+    assert!(g.simulate(&SimRequest { producers: &[], ..first }).is_none());
+    if let Some(mut expected) = before {
+        expected.particle_declines += 1;
+        assert_eq!(g.ctx.placement_stats(), Some(expected));
+    }
     assert!(g.simulate(&first).unwrap().is_empty() && g.pass_missed(), "the first readback starts");
+    let submitted = g.ctx.placement_stats();
+    if let Some(stats) = before {
+        let after = submitted.unwrap();
+        assert_eq!(after.particle_state_copies - stats.particle_state_copies, 1);
+        assert_eq!(after.particle_state_bytes - stats.particle_state_bytes, 48 * births.len() as u64);
+    }
     settle(g);
     g.pass_begin();
     let ready = g.simulate(&first).unwrap();
+    assert_eq!(g.ctx.placement_stats(), submitted, "ready replay must not submit another copy");
     assert!(!ready.is_empty() && !g.pass_missed(), "the first readback is ready");
     assert!((ready[0].p[0] - 10.0).abs() < 1e-4, "{:?}", ready[0].p);
 

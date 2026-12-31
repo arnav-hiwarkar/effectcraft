@@ -282,7 +282,7 @@ pub fn drive(
     let mut running_again = false;
     let mut pause_gate = PauseGate::default();
     for seq in 0u64.. {
-        // A running reply brackets a preview only if we had its pixels
+        // A reply brackets a preview only if we had its pixels
         // before sending this poll. The worker can finish while we read.
         let ready = if pending.is_some() {
             match replies.try_recv() {
@@ -326,6 +326,14 @@ pub fn drive(
                 return Err("missing resumed foreground frame".into());
             }
             require_eof(input)?;
+            // Close the request queue so the lane exits after its one pending
+            // render. Late pixels earn no credit, but verification still gates publication.
+            drop(requests);
+            for result in replies {
+                if result?.is_empty() {
+                    return Err("empty preview".into());
+                }
+            }
             eprintln!("resumed foreground confirmed at {:?}, closed at {count}/{TOTAL}", evidence.credit);
             return Ok(());
         }
@@ -338,10 +346,10 @@ pub fn drive(
         progress.done = count;
         command = next;
         if let Some((issued_state, issued_done)) = pending {
-            // Drain a crossing request on entry to pause. Parked samples
-            // can wait for pixels because the worker stays paused.
+            // Only drain a crossing request on entry to pause. A parked
+            // preview needs a fresh PARKED poll after its pixels arrive.
             let reply = match ready {
-                None if state == PARKED => Some(replies.recv()??),
+                None if state == PARKED && issued_state == RUNNING => Some(replies.recv()??),
                 other => other,
             };
             if let Some(pixels) = reply {
@@ -516,6 +524,59 @@ mod integration {
     }
 
     #[test]
+    fn final_preview_is_checked_but_never_credited_after_close() -> io::Result<()> {
+        // Release the last result only at EOF, after every pre-poll check.
+        struct FinalPreview(mpsc::SyncSender<Pixels>, Option<Pixels>);
+        impl Read for FinalPreview {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if let Some(result) = self.1.take() {
+                    let _ = self.0.send(result);
+                }
+                Ok(0)
+            }
+        }
+
+        for invalid in [false, true] {
+            let mut input = Vec::new();
+            let states = [
+                (RUNNING, 1),
+                (RUNNING, 2),
+                (RUNNING, 3),
+                (RUNNING, 4),
+                (PARKED, 5),
+                (PARKED, 5),
+                (PARKED, 5),
+                (RUNNING, 6),
+                (RUNNING, 7),
+                (RUNNING, 8),
+                (RUNNING, 9),
+                (CLOSED, TOTAL),
+            ];
+            for (seq, (state, count)) in states.into_iter().enumerate() {
+                send(&mut input, seq as u64, state, count)?;
+            }
+            let (requests, jobs) = mpsc::sync_channel(7);
+            let (results, replies) = mpsc::sync_channel(6);
+            for pixel in 0..6 {
+                results.send(Ok(vec![pixel])).unwrap();
+            }
+            let last = if invalid { Err("wrong final preview".into()) } else { Ok(vec![6]) };
+            let stream = input.as_slice().chain(FinalPreview(results, Some(last)));
+            let mut progress = Progress::default();
+            let result = drive(stream, io::sink(), false, requests, replies, &mut progress);
+            assert_eq!(jobs.into_iter().count(), 7);
+            assert_eq!(progress.declined(), 1);
+            assert_eq!(progress.resumed, 2);
+            if invalid {
+                assert_eq!(result.unwrap_err().to_string(), "wrong final preview");
+            } else {
+                result.unwrap();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_polls_and_export_boundaries_do_not_inflate_coverage() -> io::Result<()> {
         let mut input = Vec::new();
         // Each poll consumes the previous preview and issues the next one.
@@ -540,26 +601,56 @@ mod integration {
         Ok(())
     }
 
+    struct Replies {
+        records: io::Cursor<Vec<u8>>,
+        preview: Option<mpsc::SyncSender<Pixels>>,
+    }
+    impl Read for Replies {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.records.read(buf)?;
+            if self.records.position() == self.records.get_ref().len() as u64
+                && let Some(sender) = self.preview.take()
+            {
+                sender.send(Ok(vec![1])).map_err(io::Error::other)?;
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn parked_reply_sent_before_preview_return_cannot_confirm_pause() -> io::Result<()> {
+        // Inject either parked preview during a stable read. The first
+        // poll after its arrival sees drift, so only earlier credits stand.
+        for confirmed in 0..=1 {
+            let mut records = Vec::new();
+            for seq in 0..4 {
+                send(&mut records, seq, RUNNING, seq + 1)?;
+            }
+            for seq in 4..=5 + confirmed {
+                send(&mut records, seq, PARKED, 5)?;
+            }
+            let mut drift = Vec::new();
+            send(&mut drift, 6 + confirmed, PARKED, 6)?;
+            let (requests, jobs) = mpsc::sync_channel(5);
+            let (results, replies) = mpsc::sync_channel(3);
+            for pixel in 0..2 + confirmed {
+                results.send(Ok(vec![pixel as u8])).unwrap();
+            }
+            let input = Replies { records: io::Cursor::new(records), preview: Some(results.clone()) }.chain(&drift[..]);
+            let mut progress = Progress::default();
+            let err = drive(input, io::sink(), true, requests, replies, &mut progress).unwrap_err();
+            assert!(err.to_string().contains("lost stable pause"));
+            assert_eq!(progress.parked, confirmed);
+            assert_eq!(progress.declined(), 1);
+            assert_eq!(jobs.into_iter().count() as u64, 3 + confirmed);
+        }
+        Ok(())
+    }
+
     #[test]
     fn running_reply_sent_before_preview_return_cannot_prove_coverage() -> io::Result<()> {
         // Both running replies are already on the wire when the preview
         // finishes. The first poll after its return sees only CLOSED.
-        struct Replies {
-            running: io::Cursor<Vec<u8>>,
-            preview: Option<mpsc::SyncSender<Pixels>>,
-        }
-        impl Read for Replies {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                let n = self.running.read(buf)?;
-                if self.running.position() == self.running.get_ref().len() as u64
-                    && let Some(sender) = self.preview.take()
-                {
-                    sender.send(Ok(vec![1])).map_err(io::Error::other)?;
-                }
-                Ok(n)
-            }
-        }
-
         let mut running = Vec::new();
         send(&mut running, 0, RUNNING, 1)?;
         send(&mut running, 1, RUNNING, 2)?;
@@ -567,7 +658,7 @@ mod integration {
         send(&mut closed, 2, CLOSED, TOTAL)?;
         let (requests, _jobs) = mpsc::sync_channel(2);
         let (results, replies) = mpsc::sync_channel(1);
-        let input = Replies { running: io::Cursor::new(running), preview: Some(results) }.chain(&closed[..]);
+        let input = Replies { records: io::Cursor::new(running), preview: Some(results) }.chain(&closed[..]);
         let mut progress = Progress::default();
         let err = drive(input, io::sink(), false, requests, replies, &mut progress).unwrap_err();
         assert!(err.to_string().contains("missing resumed"));
