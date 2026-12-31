@@ -37,6 +37,10 @@ pub(crate) struct Window<'a> {
     unfunded: Option<credits::Unfunded>,
 }
 
+pub(crate) fn next_group_end(start: u64, total: u64, group: u64) -> Option<u64> {
+    (start < total).then(|| start.saturating_add(group - start % group).min(total))
+}
+
 impl Window<'_> {
     // Prior windows may already exceed this job's ceiling. Only a forced
     // single frame can add excess, and stage credits cannot shrink it further.
@@ -57,7 +61,7 @@ impl Window<'_> {
 
     /// The next boundary after frame `start` ([`Window::ends_group`]); `None` at the end.
     pub fn next_end(&self, start: u64, total: u64) -> Option<u64> {
-        (start < total).then(|| ((start / self.group + 1) * self.group).min(total))
+        next_group_end(start, total, self.group)
     }
 
     /// Last complete mix boundary at or before `end`, including a short final group.
