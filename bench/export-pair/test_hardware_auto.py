@@ -230,8 +230,22 @@ class AutoReplay(unittest.TestCase):
 
             calls.clear()
             args.receipt = root / "rejected"
+            # A last-key-wins parser would hide the conflicting forced route.
+            for footer, field, value, conflict in (
+                (prior, "actual", "software", "external"),
+                (prior, "requested", "hardware", "auto"),
+                (legacy, "choice", "BuiltInDefault", "OpenDeclined"),
+            ):
+                marker = f'"{field}": "{value}"'
+                ambiguous = json.dumps(footer).replace(marker, f'"{field}": "{conflict}", {marker}', 1)
+                args.replay_calibration.write_text(ambiguous)
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    run_audit()
+                self.assertFalse(calls)
+                self.assertFalse(args.receipt.exists())
             for path, value in [(("complete",), False), (("route_verified",), False),
                                 (("calibration_receipt", "workload", "kbps"), 501),
+                                (("calibration_receipt", "workload", "kbps"), 500.0),
                                 (("calibration_receipt", "routes", "auto", "runs"), 0),
                                 (("calibration_receipt", "routes", "auto", "runs"), True),
                                 (("calibration_receipt", "routes", "hardware", "source"), "installed"),
