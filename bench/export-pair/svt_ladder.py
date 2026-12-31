@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -96,7 +97,8 @@ def summarize(scenes, arm):
     known = {n: s for n, s in sizes.items() if s is not None}
     geo = lambda values: math.exp(sum(map(math.log, values)) / len(values))
     return dict(
-        scenes=rows, missing=sorted(sizes.keys() - known.keys()),
+        scenes=rows, missing=sorted(n for n, r in rows.items()
+                                   if any(r[p]["size_pct"] is None for p in "yuv")),
         size_pct_geomean=100 * (geo([1 + s / 100 for s in known.values()]) - 1) if known else None,
         size_pct_worst=max(known.items(), key=lambda kv: kv[1]) if known else None,
         cpu_speed_geomean=geo([r["cpu_s_speed"] for r in rows.values()]),
@@ -172,14 +174,21 @@ def psnr(raw, movie, size):
 
 def ivf_payload(path, frames):
     data = path.read_bytes()
-    at_, total, count = int.from_bytes(data[6:8], "little"), 0, set()
-    while at_ < len(data):
-        n = int.from_bytes(data[at_:at_ + 4], "little")
-        count.add(data[at_ + 4:at_ + 12])
-        total += n
-        at_ += 12 + n
-    if at_ != len(data) or len(count) != frames:
-        raise RuntimeError("truncated stream or missing pictures")
+    # This benchmark writes one temporal unit per 30 Hz input picture.
+    header = struct.pack("<4sHH4s", b"DKIF", 0, 32, b"AV01")
+    if len(data) < 32 or not data.startswith(header) or struct.unpack_from("<II", data, 16) != (30, 1):
+        raise RuntimeError("expected a 30 Hz AV1 IVF stream")
+    offset, total = 32, 0
+    for expected in range(frames):
+        if offset + 12 > len(data):
+            raise RuntimeError("missing or truncated picture")
+        size, pts = struct.unpack_from("<IQ", data, offset)
+        if pts != expected or not size:
+            raise RuntimeError(f"expected nonempty picture {expected}, got timestamp {pts}, size {size}")
+        total += size
+        offset += 12 + size
+    if offset != len(data):
+        raise RuntimeError("truncated stream or extra pictures")
     return total
 
 
@@ -220,6 +229,8 @@ def main():
     if args.merge:
         print(json.dumps(merge([json.loads(p.read_text()) for p in args.merge]), indent=1))
         return
+    if min(args.frames, args.repeat, args.jobs) < 1:
+        parser.error("frames, repeat and jobs must be positive")
     if len(set(args.crf)) < 3:
         parser.error("need at least three CRF points")
     arms = ["offline", *(a for a in args.arms if a != "offline")]
@@ -237,11 +248,14 @@ def main():
                     rate = crf
                     if ARMS[arm].get("rc"):  # ask for the bitrate the base arm really spent
                         rate = max(1, round(result["offline"][i]["bytes"] * 8 * 30 / args.frames / 1000))
-                    runs = [encode(raw, movie, args.size, ARMS[arm], rate) for _ in range(args.repeat)]
-                    builds.update(r["build"] for r in runs)
-                    result[arm].append(dict(rate=rate, bytes=ivf_payload(movie, args.frames),
-                                            quality=psnr(raw, movie, args.size),
-                                            **{k: min(r[k] for r in runs) for k in ("wall_s", "cpu_s")}))
+                    runs = []
+                    for _ in range(args.repeat):
+                        run = encode(raw, movie, args.size, ARMS[arm], rate)
+                        builds.add(run.pop("build"))
+                        runs.append(dict(rate=rate, bytes=ivf_payload(movie, args.frames),
+                                         quality=psnr(raw, movie, args.size), **run))
+                    # Keep timing, bytes and quality from the same validated encode.
+                    result[arm].append(min(runs, key=lambda run: run["wall_s"]))
                 print(f"{name}: {i + 1}/{len(args.crf)} rates", file=sys.stderr, flush=True)
             return result
 
@@ -250,7 +264,8 @@ def main():
     if len(builds) != 1:
         raise RuntimeError(f"encoder changed during the run: {builds}")
     print(json.dumps(report(dict(
-        regime="cold software encode, synthetic scenes, PSNR", build=builds.pop(), size=args.size, frames=args.frames,
+        regime="cold software encode, synthetic scenes, PSNR", packet_check="consecutive-30hz",
+        build=builds.pop(), size=args.size, frames=args.frames,
         crf=args.crf, jobs=args.jobs, repeat=args.repeat, arms={a: ARMS[a] for a in arms}), scenes), indent=1))
 
 

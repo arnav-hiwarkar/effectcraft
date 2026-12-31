@@ -1,3 +1,6 @@
+from pathlib import Path
+import struct
+import tempfile
 import unittest
 
 import svt_ladder as s
@@ -49,6 +52,25 @@ class Ladder(unittest.TestCase):
         for p, b in zip(head, BASE):
             p["quality"] = dict(p["quality"], u=b["quality"]["u"] - 8)
         self.assertTrue(judged(head)[1].startswith("kill"))
+
+    def test_missing_chroma_cannot_clear_a_recipe(self):
+        head = scaled(.5)
+        for p in head:
+            p["quality"]["v"] = 20
+        self.assertTrue(judged(head)[1].startswith("hold"))
+
+    def test_packet_count_alone_does_not_prove_picture_order(self):
+        with tempfile.TemporaryDirectory() as work:
+            movie = Path(work) / "out.ivf"
+            def write(times):
+                header = struct.pack("<4sHH4sHHIIII", b"DKIF", 0, 32, b"AV01", 16, 16, 30, 1, 3, 0)
+                movie.write_bytes(header + b"".join(struct.pack("<IQ", 1, t) + b"x" for t in times))
+            write([0, 1, 2])
+            self.assertEqual(s.ivf_payload(movie, 3), 3)
+            for times in ([0, 2, 1], [1, 2, 3], [0, 1, 1, 2], [0, 1]):
+                write(times)
+                with self.assertRaises(RuntimeError):
+                    s.ivf_payload(movie, 3)
 
     def test_pictures_are_paired_by_position(self):
         # Three flat pictures; the decode is off by one level in each.
