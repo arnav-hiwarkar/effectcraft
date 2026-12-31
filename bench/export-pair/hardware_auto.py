@@ -148,10 +148,23 @@ def check_prior(path, point, controls, captured_runs):
         last = ""
         for line in prior:
             last = line
-    footer = json.loads(last)
+
+    # A repeated field can hide a contradictory route at any nesting level.
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate calibration receipt field")
+        return fields
+
+    footer = json.loads(last, object_pairs_hook=unique_fields)
     previous = footer.get("calibration_receipt") if isinstance(footer, dict) else None
+
+    # Python equality conflates integer counts with booleans and floats.
+    def matches(field, value):
+        return json.dumps(previous.get(field), sort_keys=True) == json.dumps(value, sort_keys=True)
+
     if (not isinstance(previous, dict) or footer.get("complete") is not True or footer.get("route_verified") is not True
-            or any(previous.get(k) != v for k, v in point.items())):
+            or any(not matches(k, v) for k, v in point.items())):
         raise ValueError("missing or mismatched installed calibration receipt")
     screen = previous.get("speed_screen")
     if screen not in ("unmeasured", "pass", "hold"):
@@ -161,10 +174,6 @@ def check_prior(path, point, controls, captured_runs):
     if type(version) is not int or version not in (1, 2):
         raise ValueError("unknown calibration receipt version")
     expected = verified_routes(controls, runs, captured_runs, version)
-    # JSON booleans compare equal to integer counts in Python.
-    def matches(field, value):
-        return json.dumps(previous.get(field), sort_keys=True) == json.dumps(value, sort_keys=True)
-
     if not matches("routes", expected):
         raise ValueError("prior routes differ from scored evidence")
     # Early v1 receipts predate decline counters. Any supplied counts must
